@@ -1,6 +1,7 @@
 //! Servidor MCP (stdio) para Vijeo-Designer. stdout es el canal MCP: el log va a stderr o a fichero.
 
 mod config;
+mod resources;
 mod server;
 
 use std::process::ExitCode;

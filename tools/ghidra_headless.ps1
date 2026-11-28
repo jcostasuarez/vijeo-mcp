@@ -1,6 +1,6 @@
 ﻿# Ejecuta Ghidra headless con un entorno aislado (JDK, ajustes, caché y temporales bajo C:\tools).
 # Copia el binario a una ruta sin espacios/paréntesis (los .bat de Ghidra no los soportan) y
-# ejecuta un script de tools/ghidra_scripts como post-script.
+# ejecuta un script de docs/ghidra_scripts como post-script.
 #
 # Uso:
 #   ghidra_headless.ps1 -Binary <exe/dll> -Project <nombre> -Out <fichero.c> -ScriptArgs 004F4100,004F73A8
@@ -36,7 +36,7 @@ if (-not $Reuse) { Copy-Item $Binary $local -Force }
 
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $log = "$HomeDir\logs\${Project}_$stamp.log"
-$scriptDir = Join-Path $PSScriptRoot 'ghidra_scripts'
+$scriptDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'docs\ghidra_scripts'
 $common = @('-log', $log, '-scriptPath', $scriptDir, '-postScript', $Script, $Out) + $ScriptArgs
 if ($Reuse) {
   $argv = @($ProjectsDir, $Project, '-process', $name, '-noanalysis', '-readOnly') + $common

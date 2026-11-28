@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use vijeo_core::{VijeoError, VijeoResult};
@@ -16,11 +17,11 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgCtrlID, GetParent, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, EN_KILLFOCUS, SendMessageTimeoutW, BM_CLICK, CBN_CLOSEUP, CBN_SELCHANGE, CBN_SELENDOK, CB_GETCOUNT, CB_GETLBTEXT, CB_GETLBTEXTLEN,
-    CB_SETCURSEL, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_CLOSE, WM_COMMAND, WM_SETTEXT,
+    GetDlgCtrlID, GetParent, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, EN_KILLFOCUS, SendMessageTimeoutW, BM_CLICK, CBN_CLOSEUP, CBN_SELCHANGE, CBN_SELENDOK, CB_GETCOUNT,
+    CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_CLOSE, WM_COMMAND, WM_SETTEXT,
 };
 
-use crate::dialog::{class_of, describe, descendants_of, text_of, top_windows_of, DialogInfo};
+use crate::dialog::{class_of, describe_with_controls, descendants_of, text_of, top_windows_of, DialogInfo};
 
 /// Un control de un diálogo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +183,8 @@ fn hwnd(v: isize) -> HWND {
 
 pub struct UiInstance {
     child: Child,
+    /// `HWND` en caché del marco principal (0 si todavía no se ha localizado o se invalidó).
+    frame_hwnd: AtomicIsize,
 }
 
 impl UiInstance {
@@ -203,7 +206,7 @@ impl UiInstance {
         if !crate::process::tie_to_this_process(HANDLE(child.as_raw_handle())) {
             tracing::warn!(pid = child.id(), "no se pudo atar Vijeo-Frame al job del MCP: si el MCP muere de golpe, quedará abierto");
         }
-        Ok(Self { child })
+        Ok(Self { child, frame_hwnd: AtomicIsize::new(0) })
     }
 
     pub fn pid(&self) -> u32 {
@@ -219,8 +222,25 @@ impl UiInstance {
     }
 
     /// Marco principal: la primera ventana visible con título que no es un diálogo.
+    /// Se guarda en caché y se valida con `IsWindow`/`IsWindowVisible`/PID antes de recorrer `EnumWindows`.
     fn frame(&self) -> Option<HWND> {
-        self.visible_tops().into_iter().find(|&h| class_of(h) != "#32770" && !text_of(h).is_empty())
+        let cached = self.frame_hwnd.load(Ordering::Relaxed);
+        if cached != 0 {
+            let h = hwnd(cached);
+            if unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() } {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+                if pid == self.pid() {
+                    return Some(h);
+                }
+            }
+            self.frame_hwnd.store(0, Ordering::Relaxed);
+        }
+        let found = self.visible_tops().into_iter().find(|&h| class_of(h) != "#32770" && !text_of(h).is_empty());
+        if let Some(h) = found {
+            self.frame_hwnd.store(h.0 as isize, Ordering::Relaxed);
+        }
+        found
     }
 
     /// Título del marco principal (`<Proyecto> - Vijeo-Frame - [<target> - <panel>]`).
@@ -228,15 +248,18 @@ impl UiInstance {
         self.frame().map(text_of)
     }
 
-    /// Diálogos visibles de la instancia.
+    /// Diálogos visibles de la instancia (un solo `EnumChildWindows` por diálogo).
     pub fn dialogs(&self) -> Vec<UiDialog> {
         self.visible_tops()
             .into_iter()
             .filter(|&h| class_of(h) == "#32770")
-            .map(|h| UiDialog {
-                hwnd: h.0 as isize,
-                info: describe(h),
-                controls: descendants_of(h).into_iter().map(|c| UiControl { id: unsafe { GetDlgCtrlID(c) }, class: class_of(c), text: text_of(c).replace('&', "") }).collect(),
+            .map(|h| {
+                let (info, raw_controls) = describe_with_controls(h);
+                UiDialog {
+                    hwnd: h.0 as isize,
+                    info,
+                    controls: raw_controls.into_iter().map(|(id, class, text)| UiControl { id, class, text }).collect(),
+                }
             })
             .collect()
     }
@@ -289,12 +312,16 @@ impl UiInstance {
     }
 
     pub fn wait_exit(&mut self, timeout: Duration) -> bool {
+        const STEPS_MS: [u64; 4] = [25, 50, 100, 200];
         let t = Instant::now();
+        let mut step = 0usize;
         while self.is_alive() {
             if t.elapsed() >= timeout {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            let ms = STEPS_MS[step.min(STEPS_MS.len() - 1)];
+            step += 1;
+            std::thread::sleep(Duration::from_millis(ms));
         }
         true
     }

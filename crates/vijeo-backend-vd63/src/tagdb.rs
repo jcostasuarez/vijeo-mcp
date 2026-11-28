@@ -17,8 +17,9 @@
 //!              de su carpeta (el de la raíz, el que lista las carpetas de primer nivel).
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use serde::{Deserialize, Serialize};
 use vijeo_core::{VariableInfo, VijeoError, VijeoResult};
 
 const EF4: [u8; 4] = [0xEF; 4];
@@ -39,6 +40,8 @@ pub mod prop {
     pub const DESCRIPTION: u32 = 5;
     pub const SHARING: u32 = 6;
     pub const INITIAL: u32 = 8;
+    /// Retentiva (tipo 2, byte 1; verificado contra EZEIZA_SET3.vdz / EZEIZA_SET3_2.vxml).
+    pub const RETENTIVE: u32 = 0x09;
     pub const ALARM: u32 = 0x0A;
     pub const ALARM_MESSAGE: u32 = 0x0B;
     /// Condición de una alarma de BOOL (tipo 12): 2 = When Low; sin ella, When High.
@@ -52,6 +55,13 @@ pub mod prop {
     pub const ALARM_FLAG: u32 = 0x26;
     pub const BYTES: u32 = 0x29;
     pub const ADDRESS: u32 = 0x2B;
+    /// Escalado de datos activo (tipo 2, byte 1; verificado contra Packaging_TempCtrl_HW_M221.vdz/.vxml).
+    pub const DATA_SCALING: u32 = 0x36;
+    /// RawMin / RawMax / ScaledMin / ScaledMax (tipo 5, f64; verificado contra Packaging_TempCtrl_HW_M221.vdz/.vxml).
+    pub const RAW_MIN: u32 = 0x37;
+    pub const RAW_MAX: u32 = 0x38;
+    pub const SCALED_MIN: u32 = 0x39;
+    pub const SCALED_MAX: u32 = 0x3A;
     pub const ALARM_GROUP: u32 = 0x4D;
     pub const LOGGING_GROUP: u32 = 0x4E;
     pub const SCAN_GROUP: u32 = 0x4F;
@@ -237,6 +247,14 @@ pub struct NsNode {
 pub struct NameServer {
     pub nodes: Vec<NsNode>,
     pub counter_at: usize,
+    /// Índice O(1): `entry_id → (índice en nodes, índice en entries)`.
+    id_to_node: HashMap<u32, (usize, usize)>,
+    /// Índice O(1): `group → índice en nodes`.
+    group_to_node: HashMap<u32, usize>,
+}
+
+fn shift_off(off: usize, delta: isize) -> usize {
+    (off as isize + delta) as usize
 }
 
 impl NameServer {
@@ -277,21 +295,62 @@ impl NameServer {
             end = node(b, end, None, 0, &mut nodes)?;
         }
         u32_at(b, end)?;
-        Some(NameServer { nodes, counter_at: end })
+        let mut ns = NameServer { nodes, counter_at: end, id_to_node: HashMap::new(), group_to_node: HashMap::new() };
+        ns.rebuild_maps();
+        Some(ns)
+    }
+
+    fn rebuild_maps(&mut self) {
+        self.id_to_node.clear();
+        self.group_to_node.clear();
+        for (ni, n) in self.nodes.iter().enumerate() {
+            self.group_to_node.entry(n.group).or_insert(ni);
+            for (ei, e) in n.entries.iter().enumerate() {
+                self.id_to_node.entry(e.0).or_insert((ni, ei));
+            }
+        }
+    }
+
+    /// Desplaza los offsets en `NameServer` tras un splice en `pos` con cambio de longitud `delta`,
+    /// actualizando ancestros de `owner_node` y todos los nodos posteriores a `pos`.
+    fn shift_after(&mut self, owner_node: usize, pos: usize, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let mut anc = self.nodes[owner_node].parent;
+        while let Some(p) = anc {
+            self.nodes[p].end = shift_off(self.nodes[p].end, delta);
+            anc = self.nodes[p].parent;
+        }
+        for (ni, n) in self.nodes.iter_mut().enumerate() {
+            if ni == owner_node {
+                continue;
+            }
+            if n.at >= pos {
+                n.at = shift_off(n.at, delta);
+                n.kids_at = shift_off(n.kids_at, delta);
+                n.end = shift_off(n.end, delta);
+                for e in &mut n.entries {
+                    e.2 = shift_off(e.2, delta);
+                }
+            }
+        }
+        self.counter_at = shift_off(self.counter_at, delta);
     }
 
     pub fn name(&self, id: u32) -> Option<&str> {
-        self.nodes.iter().flat_map(|n| &n.entries).find(|e| e.0 == id).map(|e| e.1.as_str())
+        let &(ni, ei) = self.id_to_node.get(&id)?;
+        self.nodes.get(ni)?.entries.get(ei).map(|e| e.1.as_str())
     }
 
     /// Nodo cuyo grupo es `group` (los contenedores de las carpetas).
     pub fn node_of_group(&self, group: u32) -> Option<usize> {
-        self.nodes.iter().position(|n| n.group == group)
+        self.group_to_node.get(&group).copied()
     }
 
     /// Nodo que tiene la entrada `id`.
     pub fn node_with_entry(&self, id: u32) -> Option<usize> {
-        self.nodes.iter().position(|n| n.entries.iter().any(|e| e.0 == id))
+        self.id_to_node.get(&id).map(|&(ni, _)| ni)
     }
 }
 
@@ -343,6 +402,8 @@ pub struct DataType {
     pub name: String,
     /// (índice, nombre, código de tipo) en el orden en que están.
     pub members: Vec<(u32, String, u32)>,
+    /// Propiedades de cada miembro en la definición `4003` (p. ej. `prop::BYTES` en miembros `STRING`), indexadas por índice del miembro.
+    pub member_props: BTreeMap<u32, Vec<Prop>>,
     /// Bytes tras el nombre: los tipos del sistema (`Authorization`) llevan ahí la clave que usan sus instancias.
     pub window: Vec<u8>,
 }
@@ -359,6 +420,10 @@ pub struct TagDb {
     pub list_end: usize,
     pub next_id_at: usize,
     pub types: Vec<DataType>,
+    /// Posición del contador de registros `4003` (`4002 | EF×4 | u32 count`), fin del último `4003` y siguiente clave libre.
+    types_count_at: usize,
+    types_end: usize,
+    next_type_key_at: usize,
     /// Grupos de alarma, registro y escaneo: id → nombre.
     pub groups: BTreeMap<&'static str, BTreeMap<u32, String>>,
     /// Bloques de target que tiene la base (uno por target, en el orden de creación de los targets).
@@ -367,6 +432,13 @@ pub struct TagDb {
     pub active: usize,
     /// Textos del target activo (`LangManagerData`: id → texto) para los mensajes de alarma; vacío si no se cargaron.
     pub messages: BTreeMap<u32, String>,
+    /// Índices O(1) por nombre en minúsculas.
+    var_by_name: HashMap<String, usize>,
+    folder_by_path: HashMap<String, usize>,
+    /// Control de lotes (`batch` / `begin_batch` / `commit_batch`): difiere el reindexado completo al cierre del lote.
+    batch_depth: usize,
+    batch_dirty: bool,
+    batch_snapshot: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 fn bad(what: &str) -> VijeoError {
@@ -388,13 +460,123 @@ impl TagDb {
             list_end: 0,
             next_id_at: 0,
             types: Vec::new(),
+            types_count_at: 0,
+            types_end: 0,
+            next_type_key_at: 0,
             groups: BTreeMap::new(),
             targets: 0,
             active: 0,
             messages: BTreeMap::new(),
+            var_by_name: HashMap::new(),
+            folder_by_path: HashMap::new(),
+            batch_depth: 0,
+            batch_dirty: false,
+            batch_snapshot: None,
         };
         db.index()?;
         Ok(db)
+    }
+
+    /// Inicia una edición por lotes: las mutaciones actualizan offsets e índices en memoria sin reescanear todo
+    /// `TagDatabase` ni `NameServer` en cada paso; [`commit_batch`] valida y reindexa una sola vez al cerrar.
+    pub fn begin_batch(&mut self) {
+        if self.batch_depth == 0 {
+            self.batch_dirty = false;
+            self.batch_snapshot = Some((self.b.clone(), self.ns.clone()));
+        }
+        self.batch_depth += 1;
+    }
+
+    /// Cancela el lote activo restaurando `TagDatabase` y `NameServer` al estado previo.
+    pub fn abort_batch(&mut self) {
+        self.batch_depth = 0;
+        self.batch_dirty = false;
+        if let Some((b, ns)) = self.batch_snapshot.take() {
+            self.b = b;
+            self.ns = ns;
+            let _ = self.index();
+        }
+    }
+
+    /// Cierra un nivel de lote y, al cerrar el más externo, valida/reindexa una sola vez si hubo cambios.
+    pub fn commit_batch(&mut self) -> Result<(), String> {
+        if self.batch_depth == 0 {
+            return Ok(());
+        }
+        self.batch_depth -= 1;
+        if self.batch_depth > 0 {
+            return Ok(());
+        }
+        self.batch_snapshot = None;
+        if self.batch_dirty {
+            self.batch_dirty = false;
+            self.index().map_err(|e| format!("tras el lote, {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Ejecuta `f` dentro de un lote transaccional O(N): si `f` devuelve `Err`, revierte todo; si tiene éxito,
+    /// reindexa y valida una sola vez al terminar.
+    pub fn batch<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, String>) -> Result<R, String> {
+        self.begin_batch();
+        match f(self) {
+            Ok(v) => {
+                self.commit_batch()?;
+                Ok(v)
+            }
+            Err(e) => {
+                self.abort_batch();
+                Err(e)
+            }
+        }
+    }
+
+    fn rebuild_lookup_maps(&mut self) {
+        self.var_by_name.clear();
+        for (i, v) in self.vars.iter().enumerate() {
+            if !v.system {
+                self.var_by_name.insert(v.name.to_ascii_lowercase(), i);
+            }
+        }
+        self.folder_by_path.clear();
+        for (i, f) in self.folders.iter().enumerate() {
+            self.folder_by_path.insert(f.path.to_ascii_lowercase(), i);
+        }
+    }
+
+    /// Desplaza todos los offsets cacheados sobre `self.b` >= `at` tras un `splice` de cambio neto `delta`.
+    fn shift_b(&mut self, at: usize, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let sh = |x: &mut usize| {
+            if *x >= at {
+                *x = shift_off(*x, delta);
+            }
+        };
+        sh(&mut self.folder_header);
+        sh(&mut self.folders_end);
+        sh(&mut self.count_at);
+        sh(&mut self.list_end);
+        sh(&mut self.next_id_at);
+        sh(&mut self.types_count_at);
+        sh(&mut self.types_end);
+        sh(&mut self.next_type_key_at);
+        for f in &mut self.folders {
+            sh(&mut f.at);
+        }
+        for v in &mut self.vars {
+            if v.at >= at {
+                v.at = shift_off(v.at, delta);
+                v.props_end = shift_off(v.props_end, delta);
+                v.end = shift_off(v.end, delta);
+            } else if v.end > at {
+                if v.props_end >= at {
+                    v.props_end = shift_off(v.props_end, delta);
+                }
+                v.end = shift_off(v.end, delta);
+            }
+        }
     }
 
     /// Pasa a leer y editar el bloque del target `index` (0 = el primero creado).
@@ -510,8 +692,13 @@ impl TagDb {
         }
         self.folders = folders;
         self.vars = vars;
-        self.types = data_types(b, blocks[0]);
+        let (types, tc_at, t_end, next_k_at) = data_types(b, blocks[0]);
+        self.types = types;
+        self.types_count_at = tc_at;
+        self.types_end = t_end;
+        self.next_type_key_at = next_k_at;
         self.groups = groups(b, k);
+        self.rebuild_lookup_maps();
         Ok(())
     }
 
@@ -614,6 +801,9 @@ impl TagDb {
         put("LoggingGroup", self.group("logging", int(prop::LOGGING_GROUP)));
         put("NoOfBytes", int(prop::BYTES).map(|n| n.to_string()));
         put("Sharing", int(prop::SHARING).map(|s| if s == 2 { "Read Only".to_owned() } else { s.to_string() }));
+        if int(prop::RETENTIVE).is_some_and(|v| v != 0) {
+            put("Retentive", Some("Enabled".into()));
+        }
         if indirect {
             put("Reference", get(props, prop::INDIRECT_ADDRESS).map(Prop::display));
         }
@@ -699,25 +889,44 @@ pub fn simple_type(code: u32) -> Option<&'static str> {
     })
 }
 
-/// Tipos estructurados (4003, clase 5): `u32 5 | u32 caracteres | nombre | relleno | u32 clave | u32 siguiente índice |
-/// u32 n | n × (u32 índice | u32 caracteres | nombre | u32 tipo | 8 bytes 0) | u32 n | n × índice | MARK`.
-fn data_types(b: &[u8], limit: usize) -> Vec<DataType> {
+const CLS_TYPE_TABLE: u32 = 4002;
+
+/// Tipos estructurados (`4003`, clase 5) dentro de `4002 | EF×4 | u32 n | n × 4003 … | u32 siguiente clave | MARK`.
+/// Cada miembro: `u32 índice | u32 caracteres | nombre | u32 tipo | u32 0 | props (u32 n_props + props)`
+/// (p.ej. `prop::BYTES` en miembros `STRING`, verificado en `TEWdgtVal` de `Compact_Hardwired_M221.vdz`).
+/// Devuelve `(tipos, offset del contador 4002, offset fin del último 4003, offset de la siguiente clave libre)`.
+fn data_types(b: &[u8], limit: usize) -> (Vec<DataType>, usize, usize, usize) {
     let mut out = Vec::new();
-    let starts = find_all(&b[..limit.min(b.len())], &class_header(CLS_TYPE));
+    let bound = limit.min(b.len());
+    let types_count_at = find_from(b, &class_header(CLS_TYPE_TABLE), 0)
+        .filter(|&p| p + 12 <= bound)
+        .map(|p| p + 8)
+        .unwrap_or(0);
+    let starts = find_all(&b[..bound], &class_header(CLS_TYPE));
+    let mut last_end = 0usize;
     for (k, &s) in starts.iter().enumerate() {
-        let next = starts.get(k + 1).copied().unwrap_or(limit).min(b.len());
+        let next = starts.get(k + 1).copied().unwrap_or(bound).min(b.len());
         let p = s + 8;
         let (Some(kind), Some(n)) = (u32_at(b, p), u32_at(b, p + 4)) else { continue };
         if !(kind == 5 || kind == 6) || !(1..64).contains(&n) {
+            if let Some(m) = find_from(&b[..next], &MARK, p) {
+                last_end = last_end.max(m + 4);
+            }
             continue;
         }
         let Some(name) = b.get(p + 8..p + 8 + 2 * n as usize).and_then(utf16) else { continue };
         let mut q = p + 8 + 2 * n as usize;
-        while b.get(q) == Some(&0) {
-            q += 1;
+        // Tras el nombre van 1 byte de bandera (0 en UDT con nombre, 1 en Structure anónimo) + 8 bytes 0.
+        if b.get(q) == Some(&1) && b.get(q + 1..q + 9) == Some(&[0u8; 8][..]) {
+            q += 9;
+        } else {
+            while b.get(q) == Some(&0) {
+                q += 1;
+            }
         }
         let (Some(key), Some(_next), Some(count)) = (u32_at(b, q), u32_at(b, q + 4), u32_at(b, q + 8)) else { continue };
         let mut members = Vec::new();
+        let mut member_props = BTreeMap::new();
         let mut m = q + 12;
         let mut ok = count < 1024;
         for _ in 0..count.min(1024) {
@@ -729,21 +938,40 @@ fn data_types(b: &[u8], limit: usize) -> Vec<DataType> {
                 ok = false;
                 break;
             };
-            let Some(code) = u32_at(b, m + 8 + 2 * len as usize) else {
+            let after_name = m + 8 + 2 * len as usize;
+            let Some(code) = u32_at(b, after_name) else {
+                ok = false;
+                break;
+            };
+            // u32 tipo | u32 0 | props (u32 n_props + props)
+            let Some((mprops, mend)) = parse_props(b, after_name + 8) else {
                 ok = false;
                 break;
             };
             members.push((idx, mname, code));
-            m += 20 + 2 * len as usize;
+            if !mprops.is_empty() {
+                member_props.insert(idx, mprops);
+            }
+            m = mend;
         }
-        if ok && kind == 5 && u32_at(b, m) == Some(count) && b.get(m + 4 + 4 * count as usize..m + 8 + 4 * count as usize) == Some(&MARK[..]) {
-            out.push(DataType { key, name, members, window: b[q..(q + 400).min(next).max(q)].to_vec() });
+        let mark_at = m + 4 + 4 * count as usize;
+        if ok && kind == 5 && u32_at(b, m) == Some(count) && b.get(mark_at..mark_at + 4) == Some(&MARK[..]) {
+            last_end = last_end.max(mark_at + 4);
+            out.push(DataType { key, name, members, member_props, window: b[q..(q + 400).min(next).max(q)].to_vec() });
         } else if kind == 6 || !ok {
+            if let Some(mk) = find_from(&b[..next], &MARK, q) {
+                last_end = last_end.max(mk + 4);
+            }
             // Tipos de sistema: sólo el nombre con su clave.
-            out.push(DataType { key, name, members: Vec::new(), window: b[q..(q + 400).min(next).max(q)].to_vec() });
+            out.push(DataType { key, name, members: Vec::new(), member_props: BTreeMap::new(), window: b[q..(q + 400).min(next).max(q)].to_vec() });
         }
     }
-    out
+    let (types_end, next_key_at) = if last_end > 0 && b.get(last_end + 4..last_end + 8) == Some(&MARK[..]) {
+        (last_end, last_end)
+    } else {
+        (0, 0)
+    };
+    (out, types_count_at, types_end, next_key_at)
 }
 
 /// Grupos de alarma (0x4D), registro (0x4E) y escaneo (0x4F) del bloque 4010: secciones `u32 id | 12 bytes 0`
@@ -829,14 +1057,79 @@ const ALARM_PROPS: [u32; 6] = [prop::ALARM, prop::ALARM_MESSAGE, prop::ALARM_TRI
 /// Tipos que se pueden crear y su código.
 pub const CREATABLE_TYPES: [(&str, u32); 8] = [("BOOL", 0), ("INT", 8), ("UINT", 9), ("DINT", 10), ("UDINT", 11), ("Integer", 7), ("REAL", 2), ("STRING", 3)];
 
+/// Rango de entrada (`0x14` activo, `0x15` min f64, `0x16` max f64) de una variable numérica.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputRangeSpec {
+    pub enabled: bool,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Escalado de datos (`0x36` activo, `0x37`..`0x3A` f64) de una variable numérica externa.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DataScalingSpec {
+    pub enabled: bool,
+    pub raw_min: f64,
+    pub raw_max: f64,
+    pub scaled_min: f64,
+    pub scaled_max: f64,
+}
+
+/// Ajustes escalares adicionales verificados en 6.3 (`Sharing`, `Retentive`, `InputRange`, `DataScaling`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtraSettings {
+    /// `"None"` o `"Read Only"` (`prop::SHARING` 0x06, tipo 8 = 2; `"Read Write"` no verificado en corpus).
+    #[serde(default)]
+    pub sharing: Option<String>,
+    /// Retentiva (`prop::RETENTIVE` 0x09, tipo 2 = 1; sólo variables Internal).
+    #[serde(default)]
+    pub retentive: Option<bool>,
+    /// Rango de entrada (sólo variables numéricas).
+    #[serde(default)]
+    pub input_range: Option<InputRangeSpec>,
+    /// Escalado de datos (sólo variables numéricas External).
+    #[serde(default)]
+    pub data_scaling: Option<DataScalingSpec>,
+}
+
+/// Especificación de un miembro al crear un tipo de datos estructurado (`4003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberSpec {
+    pub name: String,
+    pub data_type: String,
+    /// Bytes de un miembro `STRING` (por defecto 20).
+    #[serde(default)]
+    pub string_bytes: Option<u32>,
+}
+
+/// Opciones de importación masiva desde CSV de Vijeo (`import_csv` / `import_csv_bytes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvImportOptions {
+    #[serde(default)]
+    pub replace_existing: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Resumen de importación CSV offline sobre `TagDb`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvImportReport {
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: Vec<String>,
+    pub folders_created: usize,
+    pub warnings: Vec<String>,
+}
+
 /// Propiedades que dicen qué es la variable o cómo se configura: al tomar otra variable del mismo tipo como plantilla,
 /// sólo se copian las demás (formato, límites por defecto…).
-const SETTING_PROPS: [u32; 20] = [
+const SETTING_PROPS: [u32; 26] = [
     prop::TYPE,
     prop::NAME,
     prop::DESCRIPTION,
     prop::SHARING,
     prop::INITIAL,
+    prop::RETENTIVE,
     prop::ALARM,
     prop::ALARM_MESSAGE,
     prop::INPUT_RANGE,
@@ -847,6 +1140,11 @@ const SETTING_PROPS: [u32; 20] = [
     prop::ALARM_SEVERITY,
     prop::BYTES,
     prop::ADDRESS,
+    prop::DATA_SCALING,
+    prop::RAW_MIN,
+    prop::RAW_MAX,
+    prop::SCALED_MIN,
+    prop::SCALED_MAX,
     prop::ALARM_GROUP,
     prop::LOGGING_GROUP,
     prop::SCAN_GROUP,
@@ -861,15 +1159,55 @@ impl TagDb {
     }
 
     fn reindex(&mut self) -> Result<(), String> {
+        if self.batch_depth > 0 {
+            self.batch_dirty = true;
+            return Ok(());
+        }
         self.index().map_err(|e| format!("tras el cambio, {e}"))
     }
 
     pub fn find_var(&self, name: &str) -> Option<&Var> {
-        self.vars.iter().find(|v| !v.system && v.name.eq_ignore_ascii_case(name))
+        let &i = self.var_by_name.get(&name.to_ascii_lowercase())?;
+        self.vars.get(i)
     }
 
     pub fn find_folder(&self, path: &str) -> Option<&Folder> {
-        self.folders.iter().find(|f| f.path.eq_ignore_ascii_case(path))
+        let &i = self.folder_by_path.get(&path.to_ascii_lowercase())?;
+        self.folders.get(i)
+    }
+
+    /// Reemplaza las propiedades de una variable de primer nivel y actualiza sus offsets en memoria.
+    fn replace_var_props(&mut self, var_id: u32, props: Vec<Prop>) -> Result<(), String> {
+        let idx = self.vars.iter().position(|v| v.id == var_id).ok_or("variable no encontrada")?;
+        let (at, props_end) = (self.vars[idx].at, self.vars[idx].props_end);
+        let enc = encode_props(&props);
+        let old_len = props_end - (at + 12);
+        let delta = enc.len() as isize - old_len as isize;
+        splice(&mut self.b, at + 12, props_end, &enc);
+        self.shift_b(props_end, delta);
+        self.vars[idx].props = props;
+        Ok(())
+    }
+
+    /// Recalcula las rutas de carpetas y nombres completos de variables tras renombrar/mover una carpeta.
+    fn refresh_paths(&mut self) {
+        let paths: Vec<String> = self.folders.iter().map(|f| folder_path(&self.folders, f.id)).collect();
+        for (f, p) in self.folders.iter_mut().zip(paths) {
+            f.path = p;
+        }
+        for v in &mut self.vars {
+            let short = get(&v.props, prop::NAME)
+                .and_then(Prop::int)
+                .and_then(|id| self.names.name(id))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("#{}", v.id));
+            let parent = get(&v.props, prop::PARENT).and_then(Prop::int).unwrap_or(0);
+            v.name = match self.folders.iter().find(|f| f.id == parent) {
+                Some(f) => format!("{}.{short}", f.path),
+                None => short,
+            };
+        }
+        self.rebuild_lookup_maps();
     }
 
     fn group_id(&self, kind: &str, name: &str) -> Result<u32, String> {
@@ -919,21 +1257,35 @@ impl TagDb {
         let mut entry = id.to_le_bytes().to_vec();
         entry.extend((text.len() as u32).to_le_bytes());
         entry.extend(text);
+        let delta = entry.len() as isize;
+        let entry_len = entry.len();
         self.ns.splice(kids_at..kids_at, entry);
         let n = u16_at(&self.ns, at + 8).unwrap_or_default() + 1;
         put_u16(&mut self.ns, at + 8, n);
-        self.names = NameServer::parse(&self.ns).ok_or("NameServer quedó ilegible")?;
+        let ei = self.names.nodes[node].entries.len();
+        self.names.nodes[node].entries.push((id, name.to_owned(), kids_at, entry_len));
+        self.names.nodes[node].kids_at = shift_off(self.names.nodes[node].kids_at, delta);
+        self.names.nodes[node].end = shift_off(self.names.nodes[node].end, delta);
+        self.names.id_to_node.insert(id, (node, ei));
+        self.names.shift_after(node, kids_at, delta);
         Ok(())
     }
 
     fn ns_remove_entry(&mut self, id: u32) -> Result<(), String> {
-        let node = self.names.node_with_entry(id).ok_or_else(|| format!("el nombre {id} no está en NameServer"))?;
+        let (node, ei) = self.names.id_to_node.remove(&id).ok_or_else(|| format!("el nombre {id} no está en NameServer"))?;
         let at = self.names.nodes[node].at;
-        let &(_, _, pos, size) = self.names.nodes[node].entries.iter().find(|e| e.0 == id).unwrap();
+        let (_, _, pos, size) = self.names.nodes[node].entries.remove(ei);
+        let delta = -(size as isize);
         self.ns.drain(pos..pos + size);
         let n = u16_at(&self.ns, at + 8).unwrap_or_default() - 1;
         put_u16(&mut self.ns, at + 8, n);
-        self.names = NameServer::parse(&self.ns).ok_or("NameServer quedó ilegible")?;
+        for (i, e) in self.names.nodes[node].entries.iter_mut().enumerate().skip(ei) {
+            e.2 = shift_off(e.2, delta);
+            self.names.id_to_node.insert(e.0, (node, i));
+        }
+        self.names.nodes[node].kids_at = shift_off(self.names.nodes[node].kids_at, delta);
+        self.names.nodes[node].end = shift_off(self.names.nodes[node].end, delta);
+        self.names.shift_after(node, pos, delta);
         Ok(())
     }
 
@@ -950,10 +1302,23 @@ impl TagDb {
         let mut node = 1u16.to_le_bytes().to_vec();
         node.extend(group.to_le_bytes());
         node.extend([0u8; 6]); // tipo 0, 0 nombres, 0 hijos
+        let delta = node.len() as isize;
         self.ns.splice(end..end, node);
         let kids = u16_at(&self.ns, kids_at).unwrap_or_default() + 1;
         put_u16(&mut self.ns, kids_at, kids);
-        self.names = NameServer::parse(&self.ns).ok_or("NameServer quedó ilegible")?;
+        self.names.nodes[parent].end = shift_off(self.names.nodes[parent].end, delta);
+        self.names.shift_after(parent, end, delta);
+        let new_idx = self.names.nodes.len();
+        self.names.nodes.push(NsNode {
+            at: end,
+            group,
+            kind: 0,
+            entries: Vec::new(),
+            kids_at: end + 10,
+            end: end + 12,
+            parent: Some(parent),
+        });
+        self.names.group_to_node.insert(group, new_idx);
         Ok(())
     }
 
@@ -1010,6 +1375,14 @@ impl TagDb {
         put_u32(&mut self.b, header, id);
         let n = u32_at(&self.b, header + 4).unwrap_or_default() + 1;
         put_u32(&mut self.b, header + 4, n);
+        self.shift_b(at, rec.len() as isize);
+        let f_idx = self.folders.len();
+        let full_path = match parent_path {
+            Some(p) => format!("{p}.{short}"),
+            None => short.to_owned(),
+        };
+        self.folder_by_path.insert(full_path.to_ascii_lowercase(), f_idx);
+        self.folders.push(Folder { id, at, parent, container, name_id, name: short.to_owned(), path: full_path });
         self.ns_add_entry(node, name_id, short)?;
         self.ns_add_container(container)?;
         self.reindex()?;
@@ -1033,6 +1406,9 @@ impl TagDb {
         let header = self.folder_header;
         let n = u32_at(&self.b, header + 4).unwrap_or_default() - 1;
         put_u32(&mut self.b, header + 4, n);
+        self.folders.retain(|x| x.id != f.id);
+        self.shift_b(f.at + 1, -40);
+        self.rebuild_lookup_maps();
         self.ns_remove_entry(f.name_id)?;
         self.ns_remove_container(f.container)?;
         self.reindex()
@@ -1101,18 +1477,40 @@ impl TagDb {
             props.push(initial(ty_name, "0")?);
         }
         let id = u32_at(&self.b, self.next_id_at).unwrap_or_default();
+        let enc_props = encode_props(&props);
         let mut rec = id.to_le_bytes().to_vec();
         rec.extend(class_header(CLS_VAR));
-        rec.extend(encode_props(&props));
+        let props_len = enc_props.len();
+        rec.extend(enc_props);
         rec.extend([0u8; 8]); // sin dinámicas, sin hijos
         rec.extend(MARK);
         let at = self.list_end;
+        let rec_len = rec.len();
         splice(&mut self.b, at, at, &rec);
-        let next_at = self.next_id_at + rec.len();
+        let next_at = self.next_id_at + rec_len;
         put_u32(&mut self.b, next_at, id + 1);
         let count_at = self.count_at;
         let n = u32_at(&self.b, count_at).unwrap_or_default() + 1;
         put_u32(&mut self.b, count_at, n);
+        self.shift_b(at, rec_len as isize);
+        let full_name = match folder_path {
+            Some(p) => {
+                let fp = self.find_folder(p).map(|f| f.path.as_str()).unwrap_or(p);
+                format!("{fp}.{short}")
+            }
+            None => short.to_owned(),
+        };
+        let v_idx = self.vars.len();
+        self.var_by_name.insert(full_name.to_ascii_lowercase(), v_idx);
+        self.vars.push(Var {
+            id,
+            at,
+            end: at + rec_len,
+            props,
+            props_end: at + 12 + props_len,
+            name: full_name,
+            system: false,
+        });
         self.ns_add_entry(node, name_id, short)?;
         self.reindex()
     }
@@ -1128,7 +1526,7 @@ impl TagDb {
             let ty = self.data_type_name(get(&v.props, prop::TYPE).and_then(Prop::int));
             let mut props = v.props.clone();
             self.apply(&mut props, &ty, s)?;
-            splice(&mut self.b, v.at + 12, v.props_end, &encode_props(&props));
+            self.replace_var_props(v.id, props)?;
             return self.reindex();
         }
         let (inst, member) = name.rsplit_once('.').ok_or_else(|| format!("no hay ninguna variable «{name}»"))?;
@@ -1146,7 +1544,10 @@ impl TagDb {
         }
         let only = Settings { description: s.description.clone(), initial_value: s.initial_value.clone(), ..Default::default() };
         self.apply(&mut props, &ety, &only)?;
-        splice(&mut self.b, e.at + 12, e.props_end, &encode_props(&props));
+        let enc = encode_props(&props);
+        let delta = enc.len() as isize - (e.props_end - (e.at + 12)) as isize;
+        splice(&mut self.b, e.at + 12, e.props_end, &enc);
+        self.shift_b(e.props_end, delta);
         self.reindex()
     }
 
@@ -1169,6 +1570,11 @@ impl TagDb {
         }
         let name_id = get(&v.props, prop::NAME).and_then(Prop::int).ok_or("variable sin nombre")?;
         self.ns_set_entry(name_id, new_leaf)?;
+        if let Some(idx) = self.vars.iter().position(|x| x.id == v.id) {
+            self.var_by_name.remove(&self.vars[idx].name.to_ascii_lowercase());
+            self.vars[idx].name = full.clone();
+            self.var_by_name.insert(full.to_ascii_lowercase(), idx);
+        }
         self.reindex()?;
         Ok(full)
     }
@@ -1191,6 +1597,10 @@ impl TagDb {
             return Err(format!("ya hay una variable o carpeta «{full}»"));
         }
         self.ns_set_entry(f.name_id, new_leaf)?;
+        if let Some(fo) = self.folders.iter_mut().find(|x| x.id == f.id) {
+            fo.name = new_leaf.to_owned();
+        }
+        self.refresh_paths();
         self.reindex()?;
         Ok(full)
     }
@@ -1249,10 +1659,15 @@ impl TagDb {
         if dest != 0 {
             props.push(Prop::u32_value(prop::PARENT, 0x15, dest));
         }
-        splice(&mut self.b, v.at + 12, v.props_end, &encode_props(&props));
+        self.replace_var_props(v.id, props)?;
         self.ns_remove_entry(name_id)?;
         let node = self.container_of(dest)?;
         self.ns_add_entry(node, name_id, &leaf)?;
+        if let Some(idx) = self.vars.iter().position(|x| x.id == v.id) {
+            self.var_by_name.remove(&self.vars[idx].name.to_ascii_lowercase());
+            self.vars[idx].name = full.clone();
+            self.var_by_name.insert(full.to_ascii_lowercase(), idx);
+        }
         self.reindex()?;
         Ok(full)
     }
@@ -1286,6 +1701,10 @@ impl TagDb {
         self.ns_remove_entry(f.name_id)?;
         let node = self.container_of(dest)?;
         self.ns_add_entry(node, f.name_id, &f.name)?;
+        if let Some(fo) = self.folders.iter_mut().find(|x| x.id == f.id) {
+            fo.parent = dest;
+        }
+        self.refresh_paths();
         self.reindex()?;
         Ok(full)
     }
@@ -1306,17 +1725,29 @@ impl TagDb {
         out
     }
 
-    /// Cambia el texto de la entrada `id` de `NameServer` (en su sitio, con el mismo id).
+    /// Cambia el texto de la entrada `id` de `NameServer` (en su sitio, con el mismo id), actualizando offsets en memoria.
     fn ns_set_entry(&mut self, id: u32, name: &str) -> Result<(), String> {
-        let node = self.names.node_with_entry(id).ok_or_else(|| format!("el nombre {id} no está en NameServer"))?;
-        let &(_, _, pos, size) = self.names.nodes[node].entries.iter().find(|e| e.0 == id).unwrap();
+        let &(node, ei) = self.names.id_to_node.get(&id).ok_or_else(|| format!("el nombre {id} no está en NameServer"))?;
+        let (_, _, pos, size) = self.names.nodes[node].entries[ei];
         let mut text = utf16_bytes(name);
         text.extend([0, 0]);
         let mut entry = id.to_le_bytes().to_vec();
         entry.extend((text.len() as u32).to_le_bytes());
         entry.extend(text);
+        let new_size = entry.len();
+        let delta = new_size as isize - size as isize;
         self.ns.splice(pos..pos + size, entry);
-        self.names = NameServer::parse(&self.ns).ok_or("NameServer quedó ilegible")?;
+        let e = &mut self.names.nodes[node].entries[ei];
+        e.1 = name.to_owned();
+        e.3 = new_size;
+        if delta != 0 {
+            for e in self.names.nodes[node].entries.iter_mut().skip(ei + 1) {
+                e.2 = shift_off(e.2, delta);
+            }
+            self.names.nodes[node].kids_at = shift_off(self.names.nodes[node].kids_at, delta);
+            self.names.nodes[node].end = shift_off(self.names.nodes[node].end, delta);
+            self.names.shift_after(node, pos, delta);
+        }
         Ok(())
     }
 
@@ -1441,7 +1872,7 @@ impl TagDb {
             None => {}
         }
         self.messages = lang.texts();
-        splice(&mut self.b, v.at + 12, v.props_end, &encode_props(&props));
+        self.replace_var_props(v.id, props)?;
         self.reindex()?;
         Ok(if done.is_empty() { "sin cambios".into() } else { done.join(", ") })
     }
@@ -1463,17 +1894,21 @@ impl TagDb {
             lang.remove(id)?;
         }
         self.messages = lang.texts();
-        splice(&mut self.b, v.at + 12, v.props_end, &encode_props(&props));
+        self.replace_var_props(v.id, props)?;
         self.reindex()
     }
 
     pub fn delete_variable(&mut self, name: &str) -> Result<(), String> {
         let v = self.find_var(name.trim()).cloned().ok_or_else(|| format!("no hay ninguna variable «{name}» (los elementos se borran con su instancia)"))?;
         let name_id = get(&v.props, prop::NAME).and_then(Prop::int).ok_or("variable sin nombre")?;
+        let delta = -((v.end - v.at) as isize);
         splice(&mut self.b, v.at, v.end, &[]);
         let count_at = self.count_at;
         let n = u32_at(&self.b, count_at).unwrap_or_default() - 1;
         put_u32(&mut self.b, count_at, n);
+        self.vars.retain(|x| x.id != v.id);
+        self.shift_b(v.at + 1, delta);
+        self.rebuild_lookup_maps();
         self.ns_remove_entry(name_id)?;
         self.reindex()
     }
@@ -1546,6 +1981,930 @@ impl TagDb {
         }
         Ok(())
     }
+
+    // ---------- propiedades escalares extendidas ----------
+
+    fn apply_extra(&self, props: &mut Vec<Prop>, ty: &str, extra: &ExtraSettings) -> Result<(), String> {
+        let external = get(props, prop::SCAN_GROUP).is_some();
+        let numeric = matches!(ty, "INT" | "UINT" | "DINT" | "UDINT" | "Integer" | "REAL");
+        if let Some(sh) = &extra.sharing {
+            match sh.trim().to_ascii_lowercase().replace(['_', '-'], " ").as_str() {
+                "" | "none" => props.retain(|p| p.id != prop::SHARING),
+                "read only" | "readonly" => set(props, Prop::u32_value(prop::SHARING, 8, 2)),
+                other => return Err(format!("sharing «{other}»: sólo None o Read Only están verificados offline")),
+            }
+        }
+        if let Some(ret) = extra.retentive {
+            if ret {
+                if external {
+                    return Err("retentive sólo aplica a variables Internal".into());
+                }
+                set(props, Prop::byte_value(prop::RETENTIVE, 1));
+            } else {
+                props.retain(|p| p.id != prop::RETENTIVE);
+            }
+        }
+        if let Some(ir) = &extra.input_range {
+            if !numeric {
+                return Err(format!("input_range sólo aplica a variables numéricas (no a {ty})"));
+            }
+            if ir.enabled {
+                if !ir.min.is_finite() || !ir.max.is_finite() || ir.min > ir.max {
+                    return Err(format!("input_range no válido: min={} max={}", ir.min, ir.max));
+                }
+                set(props, Prop::byte_value(prop::INPUT_RANGE, 1));
+                set(props, Prop::double_value(prop::MIN, ir.min));
+                set(props, Prop::double_value(prop::MAX, ir.max));
+            } else {
+                props.retain(|p| ![prop::INPUT_RANGE, prop::MIN, prop::MAX].contains(&p.id));
+            }
+        }
+        if let Some(ds) = &extra.data_scaling {
+            if !numeric || !external {
+                return Err(format!("data_scaling sólo aplica a variables numéricas External (no a {ty} {})", if external { "External" } else { "Internal" }));
+            }
+            if ds.enabled {
+                if ![ds.raw_min, ds.raw_max, ds.scaled_min, ds.scaled_max].iter().all(|v| v.is_finite()) {
+                    return Err("data_scaling: todos los límites deben ser números finitos".into());
+                }
+                set(props, Prop::byte_value(prop::DATA_SCALING, 1));
+                set(props, Prop::double_value(prop::RAW_MIN, ds.raw_min));
+                set(props, Prop::double_value(prop::RAW_MAX, ds.raw_max));
+                set(props, Prop::double_value(prop::SCALED_MIN, ds.scaled_min));
+                set(props, Prop::double_value(prop::SCALED_MAX, ds.scaled_max));
+            } else {
+                props.retain(|p| ![prop::DATA_SCALING, prop::RAW_MIN, prop::RAW_MAX, prop::SCALED_MIN, prop::SCALED_MAX].contains(&p.id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cambia ajustes escalares adicionales (`sharing`, `retentive`, `input_range`, `data_scaling`) de una variable.
+    pub fn set_extra_settings(&mut self, name: &str, extra: &ExtraSettings) -> Result<(), String> {
+        let v = self.find_var(name.trim()).cloned().ok_or_else(|| format!("no hay ninguna variable «{}»", name.trim()))?;
+        if get(&v.props, prop::INDIRECT).is_some() {
+            return Err(format!("«{}» es una referencia indirecta", v.name));
+        }
+        let ty = self.data_type_name(get(&v.props, prop::TYPE).and_then(Prop::int));
+        let mut props = v.props.clone();
+        self.apply_extra(&mut props, &ty, extra)?;
+        self.replace_var_props(v.id, props)?;
+        self.reindex()
+    }
+
+    /// Crea una variable simple con [`Settings`] y [`ExtraSettings`].
+    pub fn add_variable_ext(&mut self, name: &str, data_type: &str, s: &Settings, extra: &ExtraSettings) -> Result<(), String> {
+        self.batch(|db| {
+            db.add_variable(name, data_type, s)?;
+            if extra.sharing.is_some() || extra.retentive.is_some() || extra.input_range.is_some() || extra.data_scaling.is_some() {
+                db.set_extra_settings(name, extra)?;
+            }
+            Ok(())
+        })
+    }
+
+    // ---------- tipos de datos (UDT 4003) e instancias de estructura (4005) ----------
+
+    /// Crea un tipo de datos estructurado (`4003`, clase 5, verificado contra `TEWdgtVal`/`TEWdgtConf` de 6.3).
+    /// Devuelve la clave (`key`) asignada al tipo.
+    pub fn add_data_type(&mut self, name: &str, members: &[MemberSpec]) -> Result<u32, String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() >= 64 || name.contains('.') {
+            return Err(format!("nombre de tipo de datos no válido: «{name}»"));
+        }
+        if members.is_empty() || members.len() >= 1024 {
+            return Err("un tipo de datos estructurado necesita entre 1 y 1023 miembros".into());
+        }
+        if self.types.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+            return Err(format!("ya existe el tipo de datos «{name}»"));
+        }
+        if self.types_count_at == 0 || self.types_end == 0 || self.next_type_key_at == 0 {
+            return Err("no se localizó la tabla de tipos (4002/4003) en TagDatabase".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut encoded_members = Vec::new();
+        let mut parsed_members = Vec::with_capacity(members.len());
+        let mut parsed_member_props = BTreeMap::new();
+        for (idx0, m) in members.iter().enumerate() {
+            let mname = m.name.trim();
+            if mname.is_empty() || mname.contains('.') {
+                return Err(format!("nombre de miembro no válido: «{mname}»"));
+            }
+            if !seen.insert(mname.to_ascii_lowercase()) {
+                return Err(format!("miembro duplicado «{mname}» en el tipo «{name}»"));
+            }
+            // En registros 4003, BOOL es 1 (en variables 4005 BOOL omite prop::TYPE).
+            let code = match m.data_type.trim().to_ascii_uppercase().as_str() {
+                "BOOL" => 1u32,
+                "REAL" => 2,
+                "STRING" => 3,
+                "INTEGER" => 7,
+                "INT" => 8,
+                "UINT" => 9,
+                "DINT" => 10,
+                "UDINT" => 11,
+                other => return Err(format!("tipo de miembro «{other}» no admitido en UDT (BOOL/INT/UINT/DINT/UDINT/Integer/REAL/STRING)")),
+            };
+            let idx = (idx0 as u32) + 1;
+            let mut mprops = Vec::new();
+            if code == 3 {
+                let bytes = m.string_bytes.unwrap_or(20);
+                if !(1..=1024).contains(&bytes) {
+                    return Err(format!("string_bytes de «{mname}» fuera de rango (1..=1024)"));
+                }
+                mprops.push(Prop::u32_value(prop::BYTES, 3, bytes));
+            } else if m.string_bytes.is_some() {
+                return Err(format!("string_bytes en «{mname}» sólo vale para STRING"));
+            }
+            encoded_members.extend(idx.to_le_bytes());
+            encoded_members.extend((mname.encode_utf16().count() as u32).to_le_bytes());
+            encoded_members.extend(utf16_bytes(mname));
+            encoded_members.extend(code.to_le_bytes());
+            encoded_members.extend(0u32.to_le_bytes());
+            encoded_members.extend(encode_props(&mprops));
+            parsed_members.push((idx, mname.to_owned(), code));
+            if !mprops.is_empty() {
+                parsed_member_props.insert(idx, mprops);
+            }
+        }
+        let key = u32_at(&self.b, self.next_type_key_at).ok_or("siguiente clave de tipo no legible")?;
+        let count = members.len() as u32;
+        let mut rec = Vec::new();
+        rec.extend(class_header(CLS_TYPE));
+        rec.extend(5u32.to_le_bytes()); // kind = 5 (StructureType)
+        rec.extend((name.encode_utf16().count() as u32).to_le_bytes());
+        rec.extend(utf16_bytes(name));
+        rec.extend([0u8; 9]); // flag 0 (UDT nombrado) + 8 bytes 0
+        rec.extend(key.to_le_bytes());
+        rec.extend((count + 1).to_le_bytes()); // next_member_index
+        rec.extend(count.to_le_bytes());
+        rec.extend(encoded_members);
+        rec.extend(count.to_le_bytes());
+        for i in 1..=count {
+            rec.extend(i.to_le_bytes());
+        }
+        rec.extend(MARK);
+
+        let at = self.types_end;
+        let rec_len = rec.len();
+        splice(&mut self.b, at, at, &rec);
+        let tc = u32_at(&self.b, self.types_count_at).unwrap_or_default() + 1;
+        put_u32(&mut self.b, self.types_count_at, tc);
+        put_u32(&mut self.b, self.next_type_key_at + rec_len, key + 1);
+        self.shift_b(at, rec_len as isize);
+        self.types.push(DataType { key, name: name.to_owned(), members: parsed_members, member_props: parsed_member_props, window: Vec::new() });
+        self.reindex()?;
+        Ok(key)
+    }
+
+    /// Crea una instancia de un tipo de datos estructurado existente (`4005` con un hijo `4005` por miembro).
+    /// `s` fija `source`, `scan_group`, `description` y `logging_group` de la instancia; `member_settings` fija
+    /// `address`, `description`, `initial_value` o `string_bytes` por nombre de miembro.
+    pub fn add_structure_variable(
+        &mut self,
+        name: &str,
+        type_name: &str,
+        s: &Settings,
+        member_settings: &BTreeMap<String, Settings>,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        let udt = self
+            .types
+            .iter()
+            .find(|t| !t.members.is_empty() && t.name.eq_ignore_ascii_case(type_name.trim()))
+            .cloned()
+            .ok_or_else(|| format!("no existe el tipo estructurado «{}»", type_name.trim()))?;
+        if self.find_var(name).is_some() || self.find_folder(name).is_some() {
+            return Err(format!("ya existe «{name}»"));
+        }
+        for mk in member_settings.keys() {
+            if !udt.members.iter().any(|m| m.1.eq_ignore_ascii_case(mk.trim())) {
+                return Err(format!("el tipo «{}» no tiene el miembro «{mk}»", udt.name));
+            }
+        }
+        let (folder_path, short) = match name.rsplit_once('.') {
+            Some((p, sh)) => (Some(p), sh),
+            None => (None, name),
+        };
+        let folder = match folder_path {
+            Some(p) => {
+                self.add_folder(p)?;
+                self.find_folder(p).map(|f| f.id).unwrap_or(0)
+            }
+            None => 0,
+        };
+        let node = self.container_of(folder)?;
+        if self.taken(node, short) {
+            return Err(format!("ya existe «{name}»"));
+        }
+        let external = match s.source.as_deref().map(str::trim) {
+            Some(x) if x.eq_ignore_ascii_case("External") => true,
+            Some(x) if x.eq_ignore_ascii_case("Internal") => false,
+            Some(x) => return Err(format!("source «{x}»: Internal o External")),
+            None => s.scan_group.is_some(),
+        };
+        let name_id = self.new_name_id();
+        let mut props = Vec::new();
+        props.push(Prop::u32_value(prop::TYPE, 1, udt.key));
+        props.push(Prop::u32_value(prop::NAME, 0x10, name_id));
+        if folder != 0 {
+            props.push(Prop::u32_value(prop::PARENT, 0x15, folder));
+        }
+        if let Some(d) = &s.description {
+            set_text(&mut props, prop::DESCRIPTION, d);
+        }
+        if external {
+            if let Some(g) = &s.scan_group {
+                let gid = self.group_id("scan", g)?;
+                set(&mut props, Prop::u32_value(prop::SCAN_GROUP, 0x14, gid));
+            } else {
+                let scan = self.groups.get("scan").cloned().unwrap_or_default();
+                match scan.len() {
+                    1 => set(&mut props, Prop::u32_value(prop::SCAN_GROUP, 0x14, *scan.keys().next().unwrap())),
+                    0 => return Err("el proyecto no tiene grupos de escaneo".into()),
+                    _ => return Err(format!("indica scan_group (hay: {})", scan.values().cloned().collect::<Vec<_>>().join(", "))),
+                }
+            }
+            set(&mut props, Prop::u32_value(prop::EXTERNAL, 7, 1));
+        }
+        if let Some(lg) = &s.logging_group {
+            if !lg.trim().is_empty() {
+                let lid = self.group_id("logging", lg)?;
+                set(&mut props, Prop::u32_value(prop::LOGGING_GROUP, 0x14, lid));
+            }
+        }
+
+        // Construir hijos (un 4005 por miembro del UDT).
+        let mut children_bytes = Vec::new();
+        for &(midx, ref mname, mcode) in &udt.members {
+            let mty = self.data_type_name(Some(mcode));
+            let mut mprops = udt.member_props.get(&midx).cloned().unwrap_or_default();
+            let ms = member_settings.iter().find(|(k, _)| k.eq_ignore_ascii_case(mname)).map(|(_, v)| v);
+            if let Some(ms) = ms {
+                if let Some(d) = &ms.description {
+                    set_text(&mut mprops, prop::DESCRIPTION, d);
+                }
+                if let Some(a) = &ms.address {
+                    set_text(&mut mprops, prop::ADDRESS, a);
+                }
+                if let Some(iv) = ms.initial_value.as_deref().map(str::trim) {
+                    if !iv.is_empty() {
+                        if external {
+                            return Err(format!("initial_value en «{name}.{mname}» es sólo de variables Internal"));
+                        }
+                        set(&mut mprops, initial(&mty, iv)?);
+                    }
+                }
+                if let Some(nb) = ms.string_bytes {
+                    if mty != "STRING" {
+                        return Err(format!("string_bytes en «{name}.{mname}» es sólo de STRING"));
+                    }
+                    set(&mut mprops, Prop::u32_value(prop::BYTES, 3, nb));
+                }
+            }
+            if !external && !matches!(mty.as_str(), "BOOL" | "STRING") && get(&mprops, prop::INITIAL).is_none() {
+                mprops.push(initial(&mty, "0")?);
+            }
+            children_bytes.extend(midx.to_le_bytes());
+            children_bytes.extend(class_header(CLS_VAR));
+            children_bytes.extend(encode_props(&mprops));
+            children_bytes.extend([0u8; 8]); // sin dinámicas, sin hijos
+            children_bytes.extend(MARK);
+        }
+
+        let id = u32_at(&self.b, self.next_id_at).unwrap_or_default();
+        let enc_props = encode_props(&props);
+        let props_len = enc_props.len();
+        let mut rec = id.to_le_bytes().to_vec();
+        rec.extend(class_header(CLS_VAR));
+        rec.extend(enc_props);
+        rec.extend(0u32.to_le_bytes()); // ndyn = 0
+        rec.extend((udt.members.len() as u32).to_le_bytes());
+        rec.extend(children_bytes);
+        rec.extend(MARK);
+
+        let at = self.list_end;
+        let rec_len = rec.len();
+        splice(&mut self.b, at, at, &rec);
+        let next_at = self.next_id_at + rec_len;
+        put_u32(&mut self.b, next_at, id + 1);
+        let count_at = self.count_at;
+        let n = u32_at(&self.b, count_at).unwrap_or_default() + 1;
+        put_u32(&mut self.b, count_at, n);
+        self.shift_b(at, rec_len as isize);
+        let full_name = match folder_path {
+            Some(p) => {
+                let fp = self.find_folder(p).map(|f| f.path.as_str()).unwrap_or(p);
+                format!("{fp}.{short}")
+            }
+            None => short.to_owned(),
+        };
+        let v_idx = self.vars.len();
+        self.var_by_name.insert(full_name.to_ascii_lowercase(), v_idx);
+        self.vars.push(Var {
+            id,
+            at,
+            end: at + rec_len,
+            props,
+            props_end: at + 12 + props_len,
+            name: full_name,
+            system: false,
+        });
+        self.ns_add_entry(node, name_id, short)?;
+        self.reindex()
+    }
+
+    // ---------- grupos de alarmas (4010 sección 0x4D) ----------
+
+    /// Lista los grupos de alarmas del target activo `(id, nombre)` leídos del bloque `4010`.
+    pub fn alarm_groups(&self) -> Vec<(u32, String)> {
+        self.groups.get("alarm").map(|m| m.iter().map(|(&id, n)| (id, n.clone())).collect()).unwrap_or_default()
+    }
+
+    /// Renombra un grupo de alarmas existente en el bloque `4010` (`0x4D`) y en `NameServer`.
+    /// Nota: crear grupos de alarmas nuevos requiere también serializar el stream `Alarms/AlarmUnits` del target
+    /// (formato aún no verificado en Ghidra), y al renombrar conviene actualizar igualmente la etiqueta en `AlarmUnits`
+    /// si el proyecto la usa. Devuelve el `id` del grupo renombrado.
+    pub fn rename_alarm_group(&mut self, old_name: &str, new_name: &str) -> Result<u32, String> {
+        let old_name = old_name.trim();
+        let new_name = new_name.trim();
+        if new_name.is_empty() || new_name.eq_ignore_ascii_case("None") || new_name.chars().any(char::is_control) {
+            return Err(format!("nombre de grupo de alarmas no válido: «{new_name}»"));
+        }
+        let target_id = self.group_id("alarm", old_name)?;
+        if self.groups.get("alarm").is_some_and(|m| m.iter().any(|(&id, n)| id != target_id && n.eq_ignore_ascii_case(new_name))) {
+            return Err(format!("ya existe un grupo de alarmas «{new_name}»"));
+        }
+        let k = self.active;
+        let g0 = *find_all(&self.b, &class_header(CLS_GROUPS)).get(k).ok_or("no se encontró el bloque 4010")?;
+        let g1 = *find_all(&self.b, &class_header(CLS_FOLDERS)).get(k).ok_or("no se encontró el bloque 4011")?;
+        if g1 <= g0 {
+            return Err("bloque 4010/4011 inválido".into());
+        }
+        // Recorrer la sección 0x4D dentro de b[g0..g1]: `4010 | EF×4 | u32 next_id | u32 3 | u32 0x4D | u32 count | entries...`
+        let sec_start = (g0 + 8..g1.saturating_sub(20))
+            .find(|&p| u32_at(&self.b, p) == Some(0x4D) && self.b.get(p + 8..p + 20) == Some(&[0u8; 12][..]))
+            .ok_or("no se encontró la sección de grupos de alarmas (0x4D) en 4010")?;
+        let count = u32_at(&self.b, sec_start + 4).ok_or("contador de sección 0x4D ilegible")?;
+        let mut p = sec_start + 8;
+        let mut found: Option<(usize, usize, u32)> = None;
+        for _ in 0..count {
+            let id = u32_at(&self.b, p).ok_or("entrada 0x4D truncada")?;
+            let name_id = u32_at(&self.b, p + 4).ok_or("entrada 0x4D truncada")?;
+            let chars = u32_at(&self.b, p + 8).ok_or("entrada 0x4D truncada")? as usize;
+            let entry_end = p + 12 + 2 * chars;
+            if entry_end > g1 {
+                return Err("entrada 0x4D fuera de límites".into());
+            }
+            if id == target_id {
+                found = Some((p + 8, entry_end, name_id));
+                break;
+            }
+            p = entry_end;
+        }
+        let (str_start, str_end, name_id) = found.ok_or_else(|| format!("no se encontró el grupo {target_id} en la sección 0x4D"))?;
+        let mut repl = (new_name.encode_utf16().count() as u32).to_le_bytes().to_vec();
+        repl.extend(utf16_bytes(new_name));
+        let delta = repl.len() as isize - (str_end - str_start) as isize;
+        splice(&mut self.b, str_start, str_end, &repl);
+        self.shift_b(str_end, delta);
+        if name_id != 0 && name_id != u32::MAX && self.names.node_with_entry(name_id).is_some() {
+            self.ns_set_entry(name_id, new_name)?;
+        }
+        if let Some(m) = self.groups.get_mut("alarm") {
+            m.insert(target_id, new_name.to_owned());
+        }
+        self.reindex()?;
+        Ok(target_id)
+    }
+
+    // ---------- variables indirectas (0x5F / 0x60 + bloque ndyn=3 CExpression) ----------
+
+    /// Construye la referencia `{F,2:1.<fid>,Carpeta}.{T,2:1.<vid>,Var}` de una variable del target activo.
+    pub fn tag_link(&self, name: &str) -> Result<(u32, String, String), String> {
+        let v = self.find_var(name.trim()).ok_or_else(|| format!("no hay ninguna variable «{}»", name.trim()))?;
+        let parent = get(&v.props, prop::PARENT).and_then(Prop::int).unwrap_or(0);
+        let leaf = v.name.rsplit('.').next().unwrap_or(&v.name);
+        let mut parts: Vec<String> = self.ancestors(parent).into_iter().map(|(fid, fnm)| format!("{{F,2:1.{fid},{fnm}}}")).collect();
+        parts.push(format!("{{T,2:1.{},{leaf}}}", v.id));
+        Ok((v.id, v.name.clone(), parts.join(".")))
+    }
+
+    /// Crea una variable indirecta (`prop::INDIRECT = 1`, `prop::INDIRECT_ADDRESS = template`, y el bloque `ndyn = 3`
+    /// de `CExpression` verificado byte a byte contra `wRefComErrorCode`/`dwOperErrorCode` de `Compact_Modbus SL_M221_Book.vdz`).
+    pub fn add_indirect_variable(
+        &mut self,
+        name: &str,
+        data_type: &str,
+        template: &str,
+        param_var: &str,
+        description: Option<&str>,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        let template = template.trim();
+        if !template.contains("%s") {
+            return Err("la plantilla indirecta debe contener «%s» (p. ej. Carpeta.%s.Variable)".into());
+        }
+        let (_, param_full, param_raw) = self.tag_link(param_var)?;
+        let (ty_name, code) = CREATABLE_TYPES
+            .iter()
+            .find(|(t, _)| t.eq_ignore_ascii_case(data_type.trim()))
+            .copied()
+            .ok_or_else(|| format!("tipo «{data_type}» no admitido (hay: {})", CREATABLE_TYPES.map(|t| t.0).join(", ")))?;
+        if self.find_var(name).is_some() || self.find_folder(name).is_some() {
+            return Err(format!("ya existe «{name}»"));
+        }
+        let (folder_path, short) = match name.rsplit_once('.') {
+            Some((p, sh)) => (Some(p), sh),
+            None => (None, name),
+        };
+        let folder = match folder_path {
+            Some(p) => {
+                self.add_folder(p)?;
+                self.find_folder(p).map(|f| f.id).unwrap_or(0)
+            }
+            None => 0,
+        };
+        let node = self.container_of(folder)?;
+        if self.taken(node, short) {
+            return Err(format!("ya existe «{name}»"));
+        }
+        let mut props = self.template(code, false);
+        let name_id = self.new_name_id();
+        props.push(Prop::u32_value(prop::NAME, 0x10, name_id));
+        if code != 0 {
+            props.push(Prop::u32_value(prop::TYPE, 1, code));
+        }
+        if folder != 0 {
+            props.push(Prop::u32_value(prop::PARENT, 0x15, folder));
+        }
+        if let Some(d) = description {
+            set_text(&mut props, prop::DESCRIPTION, d);
+        }
+        if !matches!(ty_name, "BOOL" | "STRING") && get(&props, prop::INITIAL).is_none() {
+            props.push(initial(ty_name, "0")?);
+        }
+        set(&mut props, Prop::byte_value(prop::INDIRECT, 1));
+        set(&mut props, indirect_template_prop(template));
+
+        let dyn_bytes = build_indirect_dyn(&param_raw, &param_full);
+        let id = u32_at(&self.b, self.next_id_at).unwrap_or_default();
+        let enc_props = encode_props(&props);
+        let props_len = enc_props.len();
+        let mut rec = id.to_le_bytes().to_vec();
+        rec.extend(class_header(CLS_VAR));
+        rec.extend(enc_props);
+        rec.extend(dyn_bytes);
+        rec.extend(0u32.to_le_bytes()); // n_children = 0
+        rec.extend(MARK);
+
+        let at = self.list_end;
+        let rec_len = rec.len();
+        splice(&mut self.b, at, at, &rec);
+        let next_at = self.next_id_at + rec_len;
+        put_u32(&mut self.b, next_at, id + 1);
+        let count_at = self.count_at;
+        let n = u32_at(&self.b, count_at).unwrap_or_default() + 1;
+        put_u32(&mut self.b, count_at, n);
+        self.shift_b(at, rec_len as isize);
+        let full_name = match folder_path {
+            Some(p) => {
+                let fp = self.find_folder(p).map(|f| f.path.as_str()).unwrap_or(p);
+                format!("{fp}.{short}")
+            }
+            None => short.to_owned(),
+        };
+        let v_idx = self.vars.len();
+        self.var_by_name.insert(full_name.to_ascii_lowercase(), v_idx);
+        self.vars.push(Var {
+            id,
+            at,
+            end: at + rec_len,
+            props,
+            props_end: at + 12 + props_len,
+            name: full_name,
+            system: false,
+        });
+        self.ns_add_entry(node, name_id, short)?;
+        self.reindex()
+    }
+
+    /// Actualiza la plantilla (`prop::INDIRECT_ADDRESS` `0x60`, tipo `0x17`) de una variable indirecta existente,
+    /// conservando su bloque dinámico `ndyn`.
+    pub fn set_indirect_template(&mut self, name: &str, template: &str) -> Result<(), String> {
+        let template = template.trim();
+        if !template.contains("%s") {
+            return Err("la plantilla indirecta debe contener «%s»".into());
+        }
+        let v = self.find_var(name.trim()).cloned().ok_or_else(|| format!("no hay ninguna variable «{}»", name.trim()))?;
+        if get(&v.props, prop::INDIRECT).is_none() {
+            return Err(format!("«{}» no es una variable indirecta", v.name));
+        }
+        let mut props = v.props.clone();
+        set(&mut props, indirect_template_prop(template));
+        self.replace_var_props(v.id, props)?;
+        self.reindex()
+    }
+
+    /// Reescribe de forma segura las plantillas (`0x60`) de las variables indirectas cuya parte fija apunta a `old_path`
+    /// (al renombrar o mover una carpeta o variable). Devuelve `(variable_indirecta, plantilla_vieja, plantilla_nueva)`.
+    pub fn rewrite_indirect_templates(&mut self, old_path: &str, new_path: &str, is_folder: bool) -> Result<Vec<(String, String, String)>, String> {
+        let old_path = old_path.trim().trim_matches('.');
+        let new_path = new_path.trim().trim_matches('.');
+        let old_lower = old_path.to_ascii_lowercase();
+        let mut edits: Vec<(u32, String, String, String)> = Vec::new();
+        for v in &self.vars {
+            let Some(tmpl) = get(&v.props, prop::INDIRECT_ADDRESS).and_then(Prop::text) else { continue };
+            let updated = if is_folder {
+                let prefix = format!("{old_lower}.");
+                if tmpl.to_ascii_lowercase().starts_with(&prefix) {
+                    let rest = &tmpl[old_path.len()..]; // empieza por '.'
+                    Some(if new_path.is_empty() { rest.trim_start_matches('.').to_owned() } else { format!("{new_path}{rest}") })
+                } else {
+                    None
+                }
+            } else {
+                // Para una variable hoja: `Carpeta.%s.Viejo` → `Carpeta.%s.Nuevo` si coincide la hoja tras el último '.'.
+                let old_leaf = old_path.rsplit('.').next().unwrap_or(old_path);
+                let new_leaf = new_path.rsplit('.').next().unwrap_or(new_path);
+                let old_dir = old_path.rsplit_once('.').map(|(d, _)| d);
+                let new_dir = new_path.rsplit_once('.').map(|(d, _)| d);
+                if old_dir == new_dir {
+                    let suffix = format!(".{}", old_leaf.to_ascii_lowercase());
+                    if tmpl.to_ascii_lowercase().ends_with(&suffix) {
+                        let head = &tmpl[..tmpl.len() - old_leaf.len()];
+                        Some(format!("{head}{new_leaf}"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(new_tmpl) = updated {
+                if new_tmpl != tmpl {
+                    edits.push((v.id, v.name.clone(), tmpl, new_tmpl));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(edits.len());
+        self.batch(|db| {
+            for (vid, vname, old_t, new_t) in edits {
+                let mut props = db.vars.iter().find(|v| v.id == vid).ok_or("variable indirecta desaparecida")?.props.clone();
+                set(&mut props, indirect_template_prop(&new_t));
+                db.replace_var_props(vid, props)?;
+                out.push((vname, old_t, new_t));
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    // ---------- importación masiva desde CSV (formato Export/Import Variables de Vijeo 6.3) ----------
+
+    /// Importa variables y carpetas desde los bytes de un CSV de Vijeo (UTF-16 LE con BOM, UTF-8 con/sin BOM, o OEM/Latin-1).
+    pub fn import_csv_bytes(
+        &mut self,
+        bytes: &[u8],
+        lang: Option<&mut crate::langdb::LangTable>,
+        opts: &CsvImportOptions,
+    ) -> Result<CsvImportReport, String> {
+        let text = decode_csv_bytes(bytes);
+        self.import_csv(&text, lang, opts)
+    }
+
+    /// Importa masivamente carpetas y variables desde el texto de un CSV de Vijeo (`varcsv.rs` / Export Variables 6.3)
+    /// dentro de un lote transaccional O(N). Si `opts.dry_run`, valida todo y descarta los cambios al terminar.
+    pub fn import_csv(
+        &mut self,
+        csv_text: &str,
+        mut lang: Option<&mut crate::langdb::LangTable>,
+        opts: &CsvImportOptions,
+    ) -> Result<CsvImportReport, String> {
+        let parsed = parse_vijeo_csv(csv_text)?;
+        let mut report = CsvImportReport::default();
+
+        let run = |db: &mut TagDb, lang: &mut Option<&mut crate::langdb::LangTable>, report: &mut CsvImportReport| -> Result<(), String> {
+            for folder in &parsed.folders {
+                if db.add_folder(folder)? {
+                    report.folders_created += 1;
+                }
+            }
+            for row in &parsed.rows {
+                let exists = db.find_var(&row.name).is_some();
+                if exists && !opts.replace_existing {
+                    report.skipped.push(row.name.clone());
+                    continue;
+                }
+                if exists {
+                    db.set_variable(&row.name, &row.settings)?;
+                    if row.has_extra() {
+                        db.set_extra_settings(&row.name, &row.extra)?;
+                    }
+                    report.updated += 1;
+                } else {
+                    db.add_variable(&row.name, &row.data_type, &row.settings)?;
+                    if row.has_extra() {
+                        db.set_extra_settings(&row.name, &row.extra)?;
+                    }
+                    report.added += 1;
+                }
+                if let Some(alarm) = &row.alarm {
+                    if row.data_type.eq_ignore_ascii_case("BOOL") {
+                        match lang.as_deref_mut() {
+                            Some(t) => {
+                                db.set_alarm(&row.name, alarm, t)?;
+                            }
+                            None => report.warnings.push(format!("{}: alarma omitida (sin tabla de textos LangTable)", row.name)),
+                        }
+                    } else {
+                        report.warnings.push(format!(
+                            "{}: alarma numérica ({}) no soportada offline sin fixture verificado; variable importada sin alarma",
+                            row.name, row.data_type
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        self.begin_batch();
+        if let Some(t) = lang.as_deref_mut() {
+            if let Err(e) = t.begin_batch() {
+                self.abort_batch();
+                return Err(e);
+            }
+        }
+        let res = run(self, &mut lang, &mut report);
+        if res.is_err() || opts.dry_run {
+            self.abort_batch();
+            if let Some(t) = lang.as_deref_mut() {
+                t.abort_batch();
+            }
+            return res.map(|()| report);
+        }
+        if let Some(t) = lang.as_deref_mut() {
+            if let Err(e) = t.commit_batch() {
+                self.abort_batch();
+                return Err(e);
+            }
+        }
+        self.commit_batch()?;
+        Ok(report)
+    }
+}
+
+/// Propiedad `0x60` (`INDIRECT_ADDRESS`, tipo `0x17`): `u32 chars | UTF-16`.
+fn indirect_template_prop(template: &str) -> Prop {
+    let mut raw = (template.encode_utf16().count() as u32).to_le_bytes().to_vec();
+    raw.extend(utf16_bytes(template));
+    Prop { id: prop::INDIRECT_ADDRESS, ty: 0x17, raw }
+}
+
+/// Bloque `ndyn = 3` de una variable indirecta (idéntico byte a byte al de `wRefComErrorCode`/`dwOperErrorCode` en 6.3).
+fn build_indirect_dyn(param_raw: &str, param_full: &str) -> Vec<u8> {
+    use crate::widgets::bin::Writer;
+    use crate::widgets::expr::Expr;
+
+    let tagdb_name = format!("TagDB.{param_full}");
+    let param_expr = Expr {
+        raw: param_raw.to_owned(),
+        compiled: tagdb_name.clone(),
+        compiled2: tagdb_name.clone(),
+        kind: 0,
+        l24: 0x0410,
+        l28: 0x2002,
+        l2c: 2,
+        lists: [
+            format!("{param_full}\n"),
+            format!("{tagdb_name}\n"),
+            String::new(),
+            format!("{tagdb_name}\n"),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        l30: 0x10,
+        flags: 0x24,
+        placeholders: Vec::new(),
+    };
+    let empty_expr = Expr {
+        raw: String::new(),
+        compiled: String::new(),
+        compiled2: String::new(),
+        kind: 0xFFFF,
+        l24: 0x0416,
+        l28: 0x2002,
+        l2c: 0x20,
+        lists: Default::default(),
+        l30: 0x20,
+        flags: 0x54,
+        placeholders: Vec::new(),
+    };
+
+    let mut w = Writer::new();
+    w.u32(3); // ndyn = 3
+    w.u32(0x1C5);
+    param_expr.write(&mut w);
+    w.u32(0x57);
+    empty_expr.write(&mut w);
+    w.u32(0x57);
+    empty_expr.write(&mut w);
+    w.u32(0); // cierre del bloque ndyn antes de n_children(0) + MARK (verificado en wRefComErrorCode y dwOperErrorCode)
+    w.o
+}
+
+fn decode_csv_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    }
+}
+
+struct CsvVarRow {
+    name: String,
+    data_type: String,
+    settings: Settings,
+    extra: ExtraSettings,
+    alarm: Option<AlarmSettings>,
+}
+
+impl CsvVarRow {
+    fn has_extra(&self) -> bool {
+        self.extra.sharing.is_some() || self.extra.retentive.is_some() || self.extra.input_range.is_some() || self.extra.data_scaling.is_some()
+    }
+}
+
+struct ParsedCsv {
+    folders: Vec<String>,
+    rows: Vec<CsvVarRow>,
+}
+
+fn split_csv_line(line: &str, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn parse_vijeo_csv(text: &str) -> Result<ParsedCsv, String> {
+    let mut lines = text.lines().enumerate().peekable();
+    // Saltar línea de versión `'5.1.0, Vijeo-Designer ...` si está presente.
+    while let Some(&(_, l)) = lines.peek() {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('\'') {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let Some((_, header_line)) = lines.next() else {
+        return Err("CSV vacío".into());
+    };
+    let delim = if header_line.matches(';').count() > header_line.matches(',').count() { ';' } else { ',' };
+    let headers: Vec<String> = split_csv_line(header_line, delim).into_iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    let col = |names: &[&str]| headers.iter().position(|h| names.iter().any(|n| h == n));
+
+    let c_type = col(&["type"]).ok_or("falta la columna Type en la cabecera CSV")?;
+    let c_name = col(&["name"]).ok_or("falta la columna Name en la cabecera CSV")?;
+    let c_dt = col(&["data type"]).ok_or("falta la columna Data Type en la cabecera CSV")?;
+    let c_src = col(&["data source"]);
+    let c_desc = col(&["description"]);
+    let c_init = col(&["initial value"]);
+    let c_bytes = col(&["numofbytes"]);
+    let c_sharing = col(&["data sharing"]);
+    let c_alarm = col(&["alarm"]);
+    let c_alarm_msg = col(&["alarm message"]);
+    let c_trigger = col(&["trigger condition"]);
+    let c_alarm_grp = col(&["alarm group"]);
+    let c_sev = col(&["severity"]);
+    let c_scan = col(&["scan group"]);
+    let c_addr = col(&["device address"]);
+    let c_bit = col(&["bit number"]);
+    let c_ir = col(&["inputrange"]);
+    let c_min = col(&["min"]);
+    let c_max = col(&["max"]);
+    let c_ds = col(&["datascaling"]);
+    let c_rmin = col(&["rawmin"]);
+    let c_rmax = col(&["rawmax"]);
+    let c_smin = col(&["scaledmin"]);
+    let c_smax = col(&["scaledmax"]);
+    let c_ret = col(&["retentive"]);
+    let c_log = col(&["logginggroup"]);
+
+    let mut folders = Vec::new();
+    let mut rows = Vec::new();
+    for (line_idx, raw_line) in lines {
+        let line_no = line_idx + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let fields = split_csv_line(raw_line, delim);
+        let get_f = |c: Option<usize>| -> Option<&str> { c.and_then(|i| fields.get(i)).map(|s| s.trim()).filter(|s| !s.is_empty()) };
+        let kind = fields.get(c_type).map(|s| s.trim()).unwrap_or("");
+        let name = fields.get(c_name).map(|s| s.trim()).unwrap_or("");
+        if kind.eq_ignore_ascii_case("Folder") {
+            if !name.is_empty() {
+                folders.push(name.to_owned());
+            }
+            continue;
+        }
+        if !kind.eq_ignore_ascii_case("Variable") {
+            continue;
+        }
+        if name.is_empty() {
+            return Err(format!("línea {line_no}: variable sin nombre"));
+        }
+        let data_type = get_f(Some(c_dt)).ok_or_else(|| format!("línea {line_no}: «{name}» sin Data Type"))?.to_owned();
+        let source = get_f(c_src).map(str::to_owned);
+        let external = source.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("External"));
+        let address = match (get_f(c_addr), get_f(c_bit)) {
+            (Some(a), Some(b)) if !a.contains(':') => Some(format!("{a}:{b}")),
+            (Some(a), _) => Some(a.to_owned()),
+            (None, _) => None,
+        };
+        let string_bytes = match get_f(c_bytes) {
+            Some(s) => Some(s.parse::<u32>().map_err(|_| format!("línea {line_no}: NumofBytes «{s}» no válido"))?),
+            None => None,
+        };
+        let settings = Settings {
+            source,
+            scan_group: get_f(c_scan).map(str::to_owned),
+            address,
+            description: get_f(c_desc).map(str::to_owned),
+            initial_value: if external { None } else { get_f(c_init).map(str::to_owned) },
+            logging_group: get_f(c_log).map(str::to_owned),
+            string_bytes,
+        };
+        let sharing = get_f(c_sharing).filter(|s| !s.eq_ignore_ascii_case("None")).map(str::to_owned);
+        let retentive = get_f(c_ret).and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "enable" | "enabled" | "true" | "1" => Some(true),
+            _ => None,
+        });
+        let input_range = if get_f(c_ir).is_some_and(|s| s.eq_ignore_ascii_case("Enable") || s.eq_ignore_ascii_case("Enabled")) {
+            let min = get_f(c_min).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let max = get_f(c_max).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            Some(InputRangeSpec { enabled: true, min, max })
+        } else {
+            None
+        };
+        let data_scaling = if get_f(c_ds).is_some_and(|s| s.eq_ignore_ascii_case("Enable") || s.eq_ignore_ascii_case("Enabled")) {
+            let pf = |c| get_f(c).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            Some(DataScalingSpec { enabled: true, raw_min: pf(c_rmin), raw_max: pf(c_rmax), scaled_min: pf(c_smin), scaled_max: pf(c_smax) })
+        } else {
+            None
+        };
+        let extra = ExtraSettings { sharing, retentive, input_range, data_scaling };
+        let alarm = if get_f(c_alarm).is_some_and(|s| s.eq_ignore_ascii_case("Enable") || s.eq_ignore_ascii_case("Enabled")) {
+            let severity = match get_f(c_sev) {
+                Some(s) => Some(s.parse::<u32>().map_err(|_| format!("línea {line_no}: Severity «{s}» no válida"))?),
+                None => None,
+            };
+            Some(AlarmSettings {
+                enabled: Some(true),
+                message: get_f(c_alarm_msg).map(str::to_owned),
+                trigger: get_f(c_trigger).map(str::to_owned),
+                severity,
+                group: get_f(c_alarm_grp).map(str::to_owned),
+            })
+        } else {
+            None
+        };
+        rows.push(CsvVarRow { name: name.to_owned(), data_type, settings, extra, alarm });
+    }
+    Ok(ParsedCsv { folders, rows })
 }
 
 fn group_label(kind: &str) -> &'static str {
@@ -1946,5 +3305,199 @@ mod tests {
             assert_eq!(again.groups, other_groups);
             assert!(again.variables(names[1 - k], true, false).iter().all(|v| v.description.as_deref() != Some("cambiada")));
         }
+    }
+
+    /// Lote transaccional O(N): crea 100 variables + carpetas + cambios + borrados sin reindexado O(N²), más rollback.
+    #[test]
+    fn batch_edits_and_rollback() {
+        let Some(mut db) = modbus() else { return };
+        let snap_b = db.b.clone();
+        let snap_ns = db.ns.clone();
+        // Rollback si falla dentro del lote.
+        let err = db.batch(|d| {
+            d.add_folder("BatchTmp")?;
+            d.add_variable("BatchTmp.V1", "INT", &Settings::default())?;
+            Err::<(), String>("error forzado".into())
+        });
+        assert!(err.is_err());
+        assert_eq!((&db.b, &db.ns), (&snap_b, &snap_ns));
+        assert!(db.find_var("BatchTmp.V1").is_none());
+
+        // Lote con muchas operaciones seguidas.
+        db.batch(|d| {
+            d.add_folder("Lote.Sub")?;
+            for i in 0..80 {
+                d.add_variable(&format!("Lote.Sub.Var{i}"), "INT", &Settings { initial_value: Some(i.to_string()), ..Default::default() })?;
+            }
+            d.set_variable("Lote.Sub.Var10", &Settings { description: Some("editada".into()), ..Default::default() })?;
+            d.rename_variable("Lote.Sub.Var20", "Var20Ren")?;
+            d.move_variable("Lote.Sub.Var30", "Lote")?;
+            d.delete_variable("Lote.Sub.Var5")?;
+            Ok(())
+        })
+        .unwrap();
+
+        let (b, ns) = db.into_streams();
+        let again = TagDb::parse(b, ns).unwrap();
+        assert!(again.find_var("Lote.Sub.Var5").is_none());
+        assert_eq!(find(&again.variables("H", false, false), "Lote.Sub.Var10").description.as_deref(), Some("editada"));
+        assert!(again.find_var("Lote.Sub.Var20Ren").is_some());
+        assert!(again.find_var("Lote.Var30").is_some());
+        assert!(again.find_var("Lote.Sub.Var79").is_some());
+    }
+
+    /// Propiedades escalares adicionales: Sharing (Read Only), Retentive, InputRange y DataScaling.
+    #[test]
+    fn extra_scalar_properties_round_trip() {
+        let Some(mut db) = modbus() else { return };
+        let extra_int = ExtraSettings {
+            sharing: Some("Read Only".into()),
+            retentive: Some(true),
+            input_range: Some(InputRangeSpec { enabled: true, min: -10.5, max: 250.5 }),
+            data_scaling: None,
+        };
+        db.add_variable_ext("McpExtInt", "REAL", &Settings { initial_value: Some("1.25".into()), ..Default::default() }, &extra_int).unwrap();
+        let extra_scale = ExtraSettings {
+            sharing: Some("Read Only".into()),
+            retentive: None,
+            input_range: None,
+            data_scaling: Some(DataScalingSpec { enabled: true, raw_min: 0.0, raw_max: 1000.0, scaled_min: 0.0, scaled_max: 100.0 }),
+        };
+        db.add_variable_ext("McpExtScale", "INT", &Settings { source: Some("External".into()), address: Some("%MW555".into()), ..Default::default() }, &extra_scale).unwrap();
+        // Retentive en External se rechaza.
+        assert!(db.set_extra_settings("McpExtScale", &ExtraSettings { retentive: Some(true), ..Default::default() }).is_err());
+
+        let (b, ns) = db.into_streams();
+        let again = TagDb::parse(b, ns).unwrap();
+        let all = again.variables("H", false, false);
+        let vi = find(&all, "McpExtInt");
+        assert_eq!(vi.extra.get("Sharing").map(String::as_str), Some("Read Only"));
+        assert_eq!(vi.extra.get("Retentive").map(String::as_str), Some("Enabled"));
+        assert_eq!(vi.extra.get("InputRange").map(String::as_str), Some("-10.5..250.5"));
+        let vs = again.find_var("McpExtScale").unwrap();
+        assert_eq!(get(&vs.props, prop::DATA_SCALING).and_then(Prop::int), Some(1));
+        assert_eq!(get(&vs.props, prop::RAW_MAX).and_then(Prop::double), Some(1000.0));
+        assert_eq!(get(&vs.props, prop::SCALED_MAX).and_then(Prop::double), Some(100.0));
+    }
+
+    /// Parseo de UDTs con miembros STRING (propiedades en 4003), creación de UDT nuevo e instancia de estructura.
+    #[test]
+    fn udt_and_structure_instance_round_trip() {
+        let Some(mut db) = modbus() else { return };
+        // Verificar también que Hardwired parsea TEWdgtVal con sus 3 miembros (incluyendo STRING con prop::BYTES).
+        let hw = std::path::Path::new(MODBUS).with_file_name("Compact_Hardwired_M221.vdz");
+        if hw.is_file() {
+            let mut c = crate::swx::open_vdz(&hw).unwrap();
+            let hdb = TagDb::parse(crate::swx::stream(&mut c, "/Services/TagDatabase").unwrap(), crate::swx::stream(&mut c, "/Services/NameServer").unwrap()).unwrap();
+            let te = hdb.types.iter().find(|t| t.name == "TEWdgtVal").expect("TEWdgtVal debe parsearse con sus 3 miembros");
+            assert_eq!(te.members.len(), 3);
+            assert_eq!(te.members[1].1, "sDateRst");
+            assert_eq!(te.member_props[&2][0].int(), Some(80));
+        }
+
+        let key = db
+            .add_data_type(
+                "McpBomba",
+                &[
+                    MemberSpec { name: "Marcha".into(), data_type: "BOOL".into(), string_bytes: None },
+                    MemberSpec { name: "Velocidad".into(), data_type: "REAL".into(), string_bytes: None },
+                    MemberSpec { name: "Etiqueta".into(), data_type: "STRING".into(), string_bytes: Some(32) },
+                ],
+            )
+            .unwrap();
+        assert!(key > 100);
+        let mut mset = BTreeMap::new();
+        mset.insert("Marcha".into(), Settings { address: Some("%M400".into()), description: Some("Run".into()), ..Default::default() });
+        mset.insert("Velocidad".into(), Settings { address: Some("%MF402".into()), ..Default::default() });
+        db.add_structure_variable(
+            "Bombas.B1",
+            "McpBomba",
+            &Settings { source: Some("External".into()), description: Some("Bomba 1".into()), ..Default::default() },
+            &mset,
+        )
+        .unwrap();
+
+        let (b, ns) = db.into_streams();
+        let again = TagDb::parse(b, ns).unwrap();
+        let ty = again.types.iter().find(|t| t.name == "McpBomba").unwrap();
+        assert_eq!(ty.key, key);
+        assert_eq!(ty.members.len(), 3);
+        let all = again.variables("H", true, false);
+        assert_eq!(find(&all, "Bombas.B1").data_type, "McpBomba");
+        let m1 = find(&all, "Bombas.B1.Marcha");
+        assert_eq!((m1.data_type.as_str(), m1.source.as_str(), m1.address.as_deref(), m1.description.as_deref()), ("BOOL", "External", Some("%M400"), Some("Run")));
+        assert_eq!(find(&all, "Bombas.B1.Velocidad").address.as_deref(), Some("%MF402"));
+        assert_eq!(find(&all, "Bombas.B1.Etiqueta").extra.get("NoOfBytes").map(String::as_str), Some("32"));
+    }
+
+    /// Variables indirectas: el bloque `ndyn = 3` generado coincide byte a byte con `wRefComErrorCode` de Vijeo 6.3,
+    /// y la creación / edición / reescritura de plantillas hace round-trip limpio.
+    #[test]
+    fn indirect_variables_and_template_rewrite() {
+        let Some(mut db) = modbus() else { return };
+        // Comparar byte a byte el bloque ndyn generado contra el real de `wRefComErrorCode` (vid=310).
+        let orig = db.find_var("wRefComErrorCode").unwrap().clone();
+        let orig_dyn = &db.b[orig.props_end..orig.end - 8]; // antes de n_children(4) + MARK(4)
+        let (_, pfull, praw) = db.tag_link("sRefStringForComErrCodes").unwrap();
+        assert_eq!(build_indirect_dyn(&praw, &pfull), orig_dyn, "bloque ndyn de variable indirecta idéntico byte a byte a Vijeo 6.3");
+
+        db.add_indirect_variable("McpInd", "UINT", "MyController.%s.wComErrorCode", "sRefStringForComErrCodes", Some("Indirecta prueba")).unwrap();
+        db.set_indirect_template("McpInd", "MyController.Sub.%s.wComErrorCode").unwrap();
+        let rewritten = db.rewrite_indirect_templates("MyController", "Plc1", true).unwrap();
+        assert!(rewritten.iter().any(|(n, _, new_t)| n == "wRefComErrorCode" && new_t == "Plc1.%s.wComErrorCode"));
+        assert!(rewritten.iter().any(|(n, _, new_t)| n == "McpInd" && new_t == "Plc1.Sub.%s.wComErrorCode"));
+
+        let (b, ns) = db.into_streams();
+        let again = TagDb::parse(b, ns).unwrap();
+        let all = again.variables("H", false, false);
+        assert_eq!(find(&all, "McpInd").extra.get("Reference").map(String::as_str), Some("Plc1.Sub.%s.wComErrorCode"));
+        assert_eq!(find(&all, "wRefComErrorCode").extra.get("Reference").map(String::as_str), Some("Plc1.%s.wComErrorCode"));
+    }
+
+    /// Renombrar grupo de alarmas en bloque 4010 + NameServer.
+    #[test]
+    fn renames_alarm_group_in_4010_and_nameserver() {
+        let Some(mut db) = modbus() else { return };
+        let before_groups = db.alarm_groups();
+        assert!(before_groups.iter().any(|(_, n)| n == "Motor1"));
+        let id = db.rename_alarm_group("Motor1", "MotorPrincipal").unwrap();
+        let (b, ns) = db.into_streams();
+        let again = TagDb::parse(b, ns).unwrap();
+        assert_eq!(again.groups["alarm"].get(&id).map(String::as_str), Some("MotorPrincipal"));
+        assert!(!again.groups["alarm"].values().any(|n| n == "Motor1"));
+    }
+
+    /// Importación masiva desde CSV generado por `varcsv::build` (incluidas carpetas, bits, alarmas BOOL, Sharing y Retentive).
+    #[test]
+    fn imports_csv_generated_by_varcsv() {
+        let Some((mut db, mut lang)) = alarm_project() else { return };
+        let specs: Vec<vijeo_core::VariableSpec> = serde_json::from_value(serde_json::json!([
+            { "name": "Csv.Run", "data_type": "BOOL", "source": "Internal", "initial_value": "On", "retentive": true, "description": "Marcha", "alarm": { "message": "Paro CSV", "trigger": "when low", "severity": 3, "group": "AlarmGroup1" } },
+            { "name": "Csv.Count", "data_type": "INT", "source": "Internal", "initial_value": "42", "sharing": "Read Only" },
+            { "name": "Csv.Msg", "data_type": "STRING", "source": "Internal", "string_length": 24, "initial_value": "hola" },
+            { "name": "AlHigh", "data_type": "BOOL", "source": "Internal", "description": "no sobreescribir" }
+        ]))
+        .unwrap();
+        let csv = crate::varcsv::build(&specs, "Language1", "6.3.0").unwrap();
+        // Dry-run no toca nada.
+        let snap = (db.b.clone(), lang.b.clone());
+        let dry = db.import_csv(&csv.text, Some(&mut lang), &CsvImportOptions { replace_existing: false, dry_run: true }).unwrap();
+        assert_eq!((dry.added, dry.skipped.len(), dry.folders_created), (3, 1, 1));
+        assert_eq!((&db.b, &lang.b), (&snap.0, &snap.1));
+
+        // Import real desde bytes UTF-16LE con BOM.
+        let (utf16_bytes, _) = crate::varcsv::encode(&csv.text, true);
+        let rep = db.import_csv_bytes(&utf16_bytes, Some(&mut lang), &CsvImportOptions { replace_existing: false, dry_run: false }).unwrap();
+        assert_eq!((rep.added, rep.updated, rep.skipped.len()), (3, 0, 1));
+        let again = reread(db, &lang);
+        let all = again.variables("H", false, false);
+        let run = find(&all, "Csv.Run");
+        assert_eq!(run.extra.get("Retentive").map(String::as_str), Some("Enabled"));
+        assert_eq!(run.extra.get("AlarmMessage").map(String::as_str), Some("Paro CSV"));
+        assert_eq!(run.extra.get("AlarmTriggerCondition").map(String::as_str), Some("When Low"));
+        assert_eq!(run.extra.get("AlarmSeverity").map(String::as_str), Some("3"));
+        assert_eq!(run.extra.get("AlarmGroup").map(String::as_str), Some("AlarmGroup1"));
+        assert_eq!(find(&all, "Csv.Count").extra.get("Sharing").map(String::as_str), Some("Read Only"));
+        assert_eq!(find(&all, "Csv.Msg").extra.get("NoOfBytes").map(String::as_str), Some("24"));
     }
 }

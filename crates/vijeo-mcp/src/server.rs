@@ -5,13 +5,21 @@ use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{tool, tool_handler, tool_router, Json, ServerHandler};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, ListResourcesResult, PaginatedRequestParams, ProgressNotificationParam,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, Json, RoleServer, ServerHandler};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use vijeo_core::*;
 
 type ToolResult<T> = Result<Json<T>, CallToolResult>;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Qué capacidad necesita cada herramienta; las no soportadas no aparecen en `tools/list`.
 const TOOL_CAPS: &[(&str, Capability)] = &[
@@ -39,12 +47,24 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("target_config_set", Capability::ConfigEdit),
     ("vdz_variable_list", Capability::OfflineVariables),
     ("vdz_variable_edit", Capability::OfflineVariables),
+    ("vdz_variables_import", Capability::OfflineVariables),
+    ("vdz_cross_references", Capability::OfflineVariables),
+    ("vdz_panel_list", Capability::OfflineVariables),
+    ("vdz_panel_objects", Capability::OfflineVariables),
+    ("vdz_action_list", Capability::OfflineVariables),
+    ("vdz_panel_report", Capability::OfflineVariables),
+    ("vdz_validate", Capability::OfflineVariables),
+    ("vdz_panel_create", Capability::OfflineVariables),
+    ("vdz_panel_clone", Capability::OfflineVariables),
+    ("vdz_panel_rename", Capability::OfflineVariables),
+    ("vdz_panel_delete", Capability::OfflineVariables),
+    ("vdz_panel_folder_create", Capability::OfflineVariables),
+    ("vdz_panel_edit", Capability::OfflineVariables),
+    ("vdz_panel_insert", Capability::OfflineVariables),
     ("project_export_xml", Capability::Reports),
     ("panel_report", Capability::Reports),
     ("action_list", Capability::Reports),
     ("variable_lookup", Capability::VariableLookup),
-    ("vdz_cross_references", Capability::OfflineVariables),
-    ("vdz_panel_list", Capability::OfflineVariables),
     ("script_lint", Capability::ScriptLint),
     ("project_goto", Capability::PanelOpen),
     ("panel_create", Capability::PanelCreate),
@@ -62,82 +82,21 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
 ];
 
 const INSTRUCTIONS: &str = "\
-Controla Vijeo-Designer (editor de pantallas HMI de Schneider Electric) a través de su interfaz, como lo haría \
-un usuario (menús, asistentes y Navigator), sin la API COM.
-Flujo: project_open (un .vdz existente) o project_new → devuelven `project` (id) → target_*/vdz_panel_list/\
-project_build/variable_* → project_save → project_close.
-- Cada proyecto abierto es un proceso Vijeo-Frame.exe con ventana visible que trabaja sobre una copia \
-(Vijeo-Manager\\MCP_TMP_*, se borra al cerrar); abrir tarda unos 10-30 s. El .vdz sólo cambia con project_save \
-(y con target_config_set, que no abre Vijeo).
-- Sólo se trabaja con .vdz y nunca dentro del workspace Vijeo-Manager ni de otras carpetas protegidas.
-- Un proyecto creado o guardado con el MCP es un .vdz en la ruta indicada: **no sale en la lista de proyectos de \
-Vijeo** (que es Vijeo-Manager) hasta abrirlo. Al terminar, dile al usuario la ruta del .vdz; si quiere verlo en \
-Vijeo, project_show_in_vijeo lo abre en una ventana suya (Vijeo lo importa a su lista).
-- Ficheros .vdz sin abrir Vijeo: vdz_copy copia (con otro nombre de proyecto, por defecto el del fichero nuevo), \
-vdz_rename renombra el fichero y/o el nombre del proyecto, vdz_delete lo manda a la Papelera (pide confirmación al \
-usuario antes). Ninguna toca Vijeo-Manager ni proyectos abiertos en el MCP.
-- Los modelos HMI se eligen con catalog_list_models (sólo los `creatable` se pueden crear; `probe` indica que \
-se comprobó creando el target en esta instalación); project_new exige el primer target.
-- project_build/target_build devuelven el texto de cada error y warning (con `path` compilan una copia de un \
-.vdz sin abrirlo); target_config lee drivers, equipos e IP del target de un proyecto abierto o de cualquier .vdz.
-- target_config_set cambia en un .vdz, sin abrir Vijeo, la IP/máscara/puerta de descarga del HMI y la IP, \
-puerto y unit ID (Modbus TCP) de sus equipos. No escribe sobre proyectos abiertos: project_save + project_close \
-antes, y project_build con `path` después para comprobarlo. La puerta de enlace tiene que ser de la red que Vijeo \
-valida (en los modelos con `dual_ethernet`, la de la ETH2, que no se cambia).
-- Variables sin abrir Vijeo (modo rápido, en un instante): vdz_variable_list las lee de un .vdz (o de un proyecto \
-abierto con `project`, incluido lo no guardado) y vdz_variable_edit crea, cambia, renombra (también en las pantallas, \
-acciones y scripts que las usan) y borra variables y carpetas en un \
-.vdz (internas y externas, con dirección, grupo de escaneo, valor inicial, descripción). Para cambios de variables es \
-lo preferible a abrir el proyecto e importar un CSV. Como target_config_set, no escribe sobre proyectos abiertos en el \
-MCP; después, project_build con `path`. Cada target tiene sus variables: con varios, vdz_variable_list da todas (cada \
-una con su `target`) o las de `target`, y vdz_variable_edit pide `target`. También las alarmas de las BOOL \
-(mensaje, activa, When High/When Low, severidad, grupo: `alarm` en add/set, op delete_alarm); las de límites de los \
-numéricos, estructuras y tipos de datos todavía no. vdz_cross_references dice, también sin Vijeo (de un .vdz o de un proyecto abierto), dónde se usa cada \
-variable (pantalla y objeto, acciones, alarmas, otras variables), cuáles no se usan y qué enlaces de las pantallas \
-apuntan a variables que ya no existen. vdz_panel_list lista, también sin Vijeo, las pantallas (paneles base con sus \
-carpetas, maestros y ventanas emergentes) con su número y su `panel_ref` para project_goto y las de pantallas.
-- panel_report, action_list y variable_lookup leen el XML \
-del proyecto (Export Project, unos segundos la primera vez; se reutiliza mientras el proyecto no cambie). \
-Necesitan SupportsXMLImportExport=1 en el registro de Vijeo.
-- project_export_xml escribe el XML completo del proyecto (.vxml, public.xsd: pantallas, objetos, animaciones, \
-acciones, variables, alarmas…) con sus imágenes. No hay herramienta para importarlo.
-- equipment_add añade un equipo de comunicación a un target abierto: con `driver` = nombre de un driver que ya \
-tiene (target_config) se añade a él; si no, se crea con New Driver (`driver` como lo muestra Vijeo: `Modbus TCP`, \
-`Modbus (RTU)`…; si no está, el error lista los disponibles). Nombre, y en equipos de red IP y Unit ID; el driver \
-nuevo queda con su configuración por defecto. Luego project_save.
-- panel_create crea un panel base vacío en un target (con el nombre pedido; Vijeo le da el siguiente PanelID) y lo \
-deja abierto, o con kind=popup una ventana emergente nueva (con su panel dentro); luego panel_insert le pone objetos \
-(un botón con open_popup abre la ventana). panel_rename renombra un panel base o una ventana emergente \
-(kind=popup; su número no cambia y las acciones siguen valiendo); panel_delete la borra, negándose si alguna \
-acción, el panel inicial u otra propiedad la usa (lista dónde; con force la borra igual).
-- Pantallas (paneles base de un proyecto abierto), con el portapapeles de Vijeo como Copiar/Pegar: panel_objects \
-lista los objetos (ruta Grupo/Objeto, tipo, posición absoluta, textos y variables; de los smart objects, sus \
-propiedades); panel_edit renombra, mueve, redimensiona, cambia textos, sustituye variables (Vijeo las vuelve a \
-enlazar por nombre), borra objetos y cambia animaciones, acciones de botones, colores y propiedades de smart objects \
-(dry_run para probar); panel_insert crea objetos desde cero (`create`: botones con acciones —bits, palabras, \
-scripts (compilados con el compilador de Vijeo: un error vuelve con su línea y columna), \
-cambiar de panel, abrir y cerrar ventanas emergentes—, lámparas, displays \
-numéricos y de texto, textos, rectángulos, elipses y líneas, con animaciones de visibilidad, parpadeo, color, relleno \
-y posición) o añade piezas de la Toolchest (toolchest_list, sin Vijeo; los smart objects —fecha, hora…— con sus \
-`properties`) u objetos copiados de otro panel. Las variables tienen que existir en el target (se comprueban en el \
-XML). Usan el portapapeles de Windows: el texto que tuviera se devuelve al terminar, el resto se pierde. Después: \
-project_build para comprobar (un smart object sin sus variables da el error 4336) y project_save.
-- script_lint revisa los scripts del proyecto (o un texto con `script`, antes de pegarlo en Vijeo) con el \
-compilador de scripts de Vijeo y reglas propias: sintaxis y tipos con línea y columna, variables inexistentes o con \
-otras mayúsculas, métodos. Un script que usa objetos que el MCP aún no describe al compilador (ventanas emergentes, \
-sonidos, recetas, campos de Sys…) sale con `compiles` ausente y `compiler_note`: ese sólo pasa las reglas propias. \
-project_build no compila las fuentes de los scripts de acción, así que no los valida. project_goto abre un panel base en la ventana de Vijeo. \
-variables_import importa en un target abierto un CSV de variables (de variables_generate_csv o de Export \
-Variables) o directamente una lista de variables (como en variables_generate_csv), sin reemplazar las que ya existen \
-salvo con replace_existing; luego project_save.
-- Sin abrir Vijeo: xml_validate valida un .vxml contra el public.xsd de la instalación (los exports de Vijeo \
-tampoco validan del todo: compara con uno); variables_generate_csv escribe un CSV para Variables › Import \
-Variables (verificado importándolo en Vijeo; rechaza las palabras reservadas, que harían fallar la importación \
-entera; con `project` comprueba nombres repetidos, grupos de escaneo e idioma; no importa: eso es variables_import); data_convert \
-convierte recetas .rcp y registros .dat a CSV y CSV a .rcp con DataConverter.exe (ficheros ya descargados del HMI).
-- Si Vijeo abre un diálogo desconocido o se cuelga, la operación falla (error modal_dialog/timeout/\
-server_crashed) y el proyecto puede quedar inservible: guarda a menudo.
-- No hay ninguna herramienta que actúe sobre HMIs reales (descarga).";
+Controla Vijeo-Designer (HMI Schneider Electric) sin COM: combina edición rápida offline directa sobre `.vdz` y automatización de UI cuando hace falta.
+
+Reglas clave:
+- Prefiere herramientas offline (`vdz_*`, `target_config*`, `script_lint` y `variable_lookup` con `path`) siempre que baste: tardan milisegundos y no lanzan Vijeo.
+- No escribas sobre un `.vdz` que esté abierto con `project_open` (`project_save` + `project_close` antes), ni trabajes dentro de `Vijeo-Manager` o carpetas protegidas.
+- Flujo UI (cuando necesitas editar objetos de pantallas, añadir equipos o compilar un proyecto abierto): `project_open` / `project_new` → `project` (id) → operaciones → `project_save` → `project_close`.
+- Los `.vdz` creados/guardados con el MCP no salen en la lista de Vijeo-Manager hasta abrirlos con `project_show_in_vijeo`. Al terminar, indica al usuario la ruta del `.vdz`.
+- Antes de compilar (`project_build` / `target_build`), puedes pasar `vdz_validate` (estático, offline). `project_build` no compila fuentes de scripts de acción: usa `script_lint` o `vdz_validate`.
+- En `vdz_variable_list` y `vdz_cross_references`, usa filtros (`folder`, `data_type`, `has_alarm`, `only_unused`, `only_broken`) y paginación (`limit`/`offset`) en proyectos grandes. En `panel_edit`/`panel_insert`, usa `defer_save: true` y `return_objects: false` al encadenar cambios.
+- Sin herramientas de descarga a HMIs reales. Pide confirmación al usuario antes de `vdz_delete`.
+
+Guías detalladas disponibles como recursos MCP (`resources/read`):
+- `vijeo://guide/offline-tools`: paneles offline, `vdz_validate`, `target_config_set` extendido.
+- `vijeo://guide/variables-and-scripts`: `vdz_variable_edit` (UDT, estructuras, indirectas, alarmas, escalado), `vdz_variables_import`, `script_lint`.
+- `vijeo://guide/panels-and-ui`: flujo UI, `panel_edit`/`panel_insert`, Toolchest y compilación.";
 
 pub struct State {
     pub registry: BackendRegistry,
@@ -153,8 +112,37 @@ pub struct VijeoServer {
     tool_router: ToolRouter<Self>,
 }
 
+#[derive(Serialize)]
+struct StructuredError {
+    code: &'static str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
+}
+
+fn recovery_hint(e: &VijeoError) -> Option<&'static str> {
+    match e {
+        VijeoError::NotInstalled(_) => Some("Comprueba con vijeo_installations las versiones instaladas."),
+        VijeoError::Timeout { .. } => Some("Revisa el estado con project_info o vijeo_status, o cierra el proyecto con discard=true."),
+        VijeoError::ModalDialog { .. } => Some("Cierra el diálogo en la ventana de Vijeo o reinicia el proyecto con project_close(discard=true)."),
+        VijeoError::ProjectNotFound(_) => Some("Consulta los proyectos abiertos con vijeo_status o ábrelo con project_open."),
+        VijeoError::TargetNotFound(_) => Some("Consulta los targets disponibles con target_list o target_config."),
+        VijeoError::Limit(_) => Some("Cierra proyectos abiertos con project_close antes de abrir uno nuevo."),
+        VijeoError::Refused(_) => Some("Usa una ruta .vdz fuera de Vijeo-Manager y cierra el proyecto en el MCP si está abierto."),
+        VijeoError::ServerCrashed { .. } => Some("El proyecto abierto se perdió; vuelve a abrir el .vdz con project_open."),
+        _ => None,
+    }
+}
+
 fn error_result(e: &VijeoError) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(format!("[{}] {e}", e.code()))])
+    let report = e.to_report();
+    let payload = StructuredError {
+        code: report.code,
+        message: format!("[{}] {}", report.code, report.message),
+        hint: recovery_hint(e),
+    };
+    let text = serde_json::to_string(&payload).unwrap_or(payload.message);
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 // ---------- parámetros ----------
@@ -285,27 +273,45 @@ pub struct ExportXmlParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzVariableListParams {
-    /// Ruta absoluta del .vdz (sólo se lee; no hace falta abrirlo en Vijeo). Indica `path` o `project`.
+    /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Proyecto abierto en el MCP: se leen sus variables como están ahora en Vijeo, aunque no se hayan guardado en el .vdz.
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
     pub project: Option<u32>,
-    /// Sólo este target (por defecto, todos; cada variable dice el suyo).
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de leer (por defecto `false`, más rápido).
+    #[serde(default)]
+    pub sync_from_ui: Option<bool>,
+    /// Sólo este target (por defecto, todos).
     #[serde(default)]
     pub target: Option<String>,
     /// Texto a buscar en nombre o descripción (sin distinguir mayúsculas).
     #[serde(default)]
     pub text: Option<String>,
-    /// Internal / External.
+    /// `Internal` o `External`.
     #[serde(default)]
     pub source: Option<String>,
+    /// Carpeta de variables (`MyController.Energy`); incluye subcarpetas.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Tipo de dato (`BOOL`, `INT`, `REAL`, `STRING`…; sin distinguir mayúsculas).
+    #[serde(default)]
+    pub data_type: Option<String>,
+    /// Filtrar por presencia de alarma (`true` sólo con alarma, `false` sólo sin alarma).
+    #[serde(default)]
+    pub has_alarm: Option<bool>,
     /// Incluir los miembros de las variables estructuradas (`Instancia.Miembro`).
     #[serde(default)]
     pub include_elements: bool,
-    /// Incluir las variables de sistema (las que empiezan por «_»).
+    /// Incluir las variables de sistema (`_…`).
     #[serde(default)]
     pub include_system: bool,
+    /// Máximo de variables a devolver (paginación).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Desplazamiento inicial (paginación, por defecto 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -333,34 +339,84 @@ pub struct ReportTargetParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct BuildParams {
-    /// Proyecto abierto: compila su estado actual, aunque no esté guardado en el .vdz. Indica `project` o `path`.
+pub struct VdzTargetFileParams {
+    /// Ruta absoluta del .vdz (offline).
+    pub path: PathBuf,
+    /// Sólo este target (por defecto, todos).
     #[serde(default)]
-    pub project: Option<u32>,
-    /// Ruta absoluta de un .vdz: compila una copia en una instancia de Vijeo aparte y la descarta; el fichero no
-    /// se modifica. Tarda más (abrir, compilar y cerrar).
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzPanelObjectsParams {
+    /// Ruta absoluta del .vdz (offline).
+    pub path: PathBuf,
+    /// Target (opcional si el proyecto sólo tiene uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Grupo de paneles: `base`, `master` o `popup` (opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel (`BP:\Carpeta\Panel`, `Carpeta\Panel`, `Ventana\Panel` o nombre único).
+    pub panel: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzValidateParams {
+    /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Con `project`, si es `true` guarda la copia de trabajo antes de validar (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
+    /// Sólo este target (por defecto, todos).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Informar variables sin usar (por defecto `true`).
+    #[serde(default = "default_true")]
+    pub include_unused: bool,
+    /// Compilar/revisar scripts con `script_lint` (por defecto `true`).
+    #[serde(default = "default_true")]
+    pub include_scripts: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BuildParams {
+    /// Proyecto abierto. Indica `project` o `path`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Ruta absoluta de un .vdz: compila una copia aparte y la descarta.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Incluir la salida cruda `output` completa. Por defecto se omite cuando `messages` se parsea bien (ahorra tokens).
+    #[serde(default)]
+    pub include_output: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TargetBuildParams {
-    /// Proyecto abierto. Indica `project` o `path`. Compila todo el proyecto y devuelve sólo los mensajes del target.
+    /// Proyecto abierto. Indica `project` o `path`.
     #[serde(default)]
     pub project: Option<u32>,
-    /// Ruta absoluta de un .vdz: compila una copia de todo el proyecto y devuelve sólo los mensajes de este target.
+    /// Ruta absoluta de un .vdz. Indica `project` o `path`.
     #[serde(default)]
     pub path: Option<PathBuf>,
     /// Nombre del target (sin distinguir mayúsculas).
     pub target: String,
+    /// Incluir la salida cruda `output` completa. Por defecto se omite cuando `messages` se parsea bien.
+    #[serde(default)]
+    pub include_output: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TargetConfigParams {
-    /// Proyecto abierto (se lee su copia de trabajo, con los cambios aún no guardados en el .vdz). Indica `project` o `path`.
+    /// Proyecto abierto. Indica `project` o `path`.
     #[serde(default)]
     pub project: Option<u32>,
-    /// Ruta absoluta de un .vdz cualquiera, que se lee sin abrir Vijeo. Indica `project` o `path`.
+    /// Ruta absoluta de un .vdz (offline). Indica `project` o `path`.
     #[serde(default)]
     pub path: Option<PathBuf>,
     /// Sólo este target (por defecto, todos).
@@ -370,32 +426,36 @@ pub struct TargetConfigParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TargetConfigSetParams {
-    /// Ruta absoluta del .vdz que se cambia (se lee sin abrir Vijeo). El fichero que se escribe no puede estar
-    /// abierto con project_open.
+    /// Ruta absoluta del .vdz (offline; no puede estar abierto con project_open).
     pub path: PathBuf,
-    /// Guardar el resultado en otro .vdz (ruta absoluta). Sin él, se reescribe `path`.
+    /// Guardar en otro .vdz (ruta absoluta). Sin él, reescribe `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar save_as si ya existe.
+    /// Reemplazar `save_as` si ya existe.
     #[serde(default)]
     pub overwrite: bool,
     /// Sólo calcular los cambios, sin escribir nada.
     #[serde(default)]
     pub dry_run: bool,
-    /// Target a cambiar (sin distinguir mayúsculas); puede faltar si el proyecto sólo tiene uno.
+    /// Target a cambiar (opcional si el proyecto sólo tiene uno).
     #[serde(default)]
     pub target: Option<String>,
     #[serde(flatten)]
-    pub changes: TargetConfigChanges,
+    pub changes: ExtendedTargetConfigChanges,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScriptLintParams {
-    pub project: u32,
+    /// Proyecto abierto. Indica `project` o `path`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Ruta absoluta de un .vdz (offline). Indica `project` o `path`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
     /// Sólo este target (por defecto, todos). Obligatorio con `script` si hay varios.
     #[serde(default)]
     pub target: Option<String>,
-    /// Revisar este código (un script aún no puesto en el proyecto) en vez de los scripts del proyecto.
+    /// Revisar este código en vez de los scripts del proyecto.
     #[serde(default)]
     pub script: Option<String>,
     /// Incluir también los scripts sin problemas en la lista.
@@ -463,8 +523,15 @@ pub struct XmlValidateParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VariableLookupParams {
-    pub project: u32,
-    pub target: String,
+    /// Proyecto abierto. Indica `project` o `path`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Ruta absoluta de un .vdz (offline). Indica `project` o `path`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Target (obligatorio con `project`; opcional con `path` si sólo hay uno).
+    #[serde(default)]
+    pub target: Option<String>,
     /// Nombre completo de la variable (p.ej. MyController.Alarms.xAlarmEStop_1).
     pub name: String,
 }
@@ -531,12 +598,15 @@ pub struct ScreensOut {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzPanelListParams {
-    /// Ruta absoluta del .vdz (sólo se lee; no hace falta abrirlo en Vijeo). Indica `path` o `project`.
+    /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Proyecto abierto en el MCP: se lee como está ahora en Vijeo, aunque no se haya guardado en el .vdz.
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
     pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de leer (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: Option<bool>,
     /// Sólo este target (por defecto, todos).
     #[serde(default)]
     pub target: Option<String>,
@@ -548,6 +618,9 @@ pub struct VdzPanelListParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct VariablesOut {
     pub count: usize,
+    pub total: usize,
+    pub returned: usize,
+    pub truncated: bool,
     pub variables: Vec<VariableInfo>,
 }
 
@@ -571,8 +644,12 @@ pub struct ActionsOut {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct XrefOut {
-    /// Variables que se usan en algún sitio.
+    /// Variables devueltas en `references`.
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     pub references: Vec<CrossReference>,
     /// Variables que no aparecen en ningún panel, acción, alarma… (`Target/Variable`).
     pub unused: Vec<String>,
@@ -582,21 +659,36 @@ pub struct XrefOut {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzCrossReferencesParams {
-    /// Ruta absoluta del .vdz (sólo se lee; no hace falta abrirlo en Vijeo). Indica `path` o `project`.
+    /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Proyecto abierto en el MCP: se lee como está ahora en Vijeo, aunque no se haya guardado en el .vdz.
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
     pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de leer (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: Option<bool>,
     /// Sólo este target (por defecto, todos).
     #[serde(default)]
     pub target: Option<String>,
     /// Sólo las variables cuyo nombre contiene este texto (sin distinguir mayúsculas).
     #[serde(default)]
     pub variable: Option<String>,
-    /// Incluir las variables de sistema (las que empiezan por «_»).
+    /// Incluir las variables de sistema (`_…`).
     #[serde(default)]
     pub include_system: bool,
+    /// Devolver sólo `unused` (omite `references` y `broken`).
+    #[serde(default)]
+    pub only_unused: bool,
+    /// Devolver sólo `broken` (omite `references` y `unused`).
+    #[serde(default)]
+    pub only_broken: bool,
+    /// Máximo de elementos a devolver (paginación).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Desplazamiento inicial (paginación, por defecto 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -653,6 +745,75 @@ impl VijeoServer {
             Err(e) => Err(error_result(&VijeoError::Internal(format!("tarea abortada: {e}")))),
         }
     }
+
+    /// Como `blocking`, pero si el cliente envía `progressToken` en `_meta`, reenvía
+    /// `vijeo_core::report_progress` como notificaciones MCP `notifications/progress`.
+    async fn blocking_with_progress<T, F>(&self, ctx: RequestContext<RoleServer>, f: F) -> ToolResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Backend) -> VijeoResult<T> + Send + 'static,
+    {
+        let Some(token) = ctx.meta.get_progress_token() else {
+            return self.blocking(f).await;
+        };
+        let Some(b) = self.state.backend.clone() else {
+            let msg = self.state.backend_error.clone().unwrap_or_else(|| "no hay backend".into());
+            return Err(error_result(&VijeoError::NotInstalled(msg)));
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, String)>();
+        let peer = ctx.peer.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some((progress, total, message)) = rx.recv().await {
+                let mut param = ProgressNotificationParam::new(token.clone(), progress as f64);
+                if total > 0 {
+                    param = param.with_total(total as f64);
+                }
+                if !message.is_empty() {
+                    param = param.with_message(message);
+                }
+                let _ = peer.notify_progress(param).await;
+            }
+        });
+        let res = tokio::task::spawn_blocking(move || {
+            let cb: ProgressCallback = Arc::new(move |progress, total, msg| {
+                let _ = tx.send((progress, total, msg.to_owned()));
+            });
+            vijeo_core::with_progress(cb, || f(b.as_ref()))
+        })
+        .await;
+        let _ = forwarder.await;
+        match res {
+            Ok(Ok(v)) => Ok(Json(v)),
+            Ok(Err(e)) => {
+                tracing::warn!("{e}");
+                Err(error_result(&e))
+            }
+            Err(e) => Err(error_result(&VijeoError::Internal(format!("tarea abortada: {e}")))),
+        }
+    }
+}
+
+fn trim_build_output(mut res: BuildResult, include_output: Option<bool>) -> BuildResult {
+    let keep = match include_output {
+        Some(v) => v,
+        None => res.messages.is_empty() && (res.errors > 0 || res.output_note.is_some()),
+    };
+    if !keep {
+        res.output.clear();
+    }
+    res
+}
+
+fn paginate<T>(items: Vec<T>, offset: Option<usize>, limit: Option<usize>) -> (Vec<T>, usize, bool) {
+    let total = items.len();
+    let start = offset.unwrap_or(0).min(total);
+    let iter = items.into_iter().skip(start);
+    let out: Vec<T> = match limit {
+        Some(n) => iter.take(n).collect(),
+        None => iter.collect(),
+    };
+    let truncated = start + out.len() < total;
+    (out, total, truncated)
 }
 
 fn ops<'a, T: ?Sized>(o: Option<&'a T>, cap: Capability, b: &dyn Backend) -> VijeoResult<&'a T> {
@@ -726,10 +887,10 @@ impl VijeoServer {
         .await
     }
 
-    /// Crea un proyecto nuevo con su primer target (asistente New Project), lo guarda en `save_as` (.vdz) y lo deja abierto.
+    /// Crea un proyecto nuevo con su primer target, lo guarda en `save_as` (.vdz) y lo deja abierto.
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
-    async fn project_new(&self, Parameters(p): Parameters<ProjectNewParams>) -> ToolResult<ProjectInfo> {
-        self.blocking(move |b| {
+    async fn project_new(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<ProjectNewParams>) -> ToolResult<ProjectInfo> {
+        self.blocking_with_progress(ctx, move |b| {
             let sel = ModelSelector { model: p.target.model, display: p.target.display };
             ops(b.projects(), Capability::ProjectLifecycle, b)?.new_project(&p.name, &p.save_as, p.overwrite, &p.target.name, &sel)
         })
@@ -737,10 +898,9 @@ impl VijeoServer {
     }
 
     /// Abre un proyecto .vdz en una instancia nueva de Vijeo y devuelve su id.
-    /// No modifica el .vdz, pero lanza Vijeo y crea una copia de trabajo en Vijeo-Manager.
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
-    async fn project_open(&self, Parameters(p): Parameters<ProjectOpenParams>) -> ToolResult<ProjectInfo> {
-        self.blocking(move |b| ops(b.projects(), Capability::ProjectLifecycle, b)?.open(&p.path)).await
+    async fn project_open(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<ProjectOpenParams>) -> ToolResult<ProjectInfo> {
+        self.blocking_with_progress(ctx, move |b| ops(b.projects(), Capability::ProjectLifecycle, b)?.open(&p.path)).await
     }
 
     /// Abre un .vdz en una ventana de Vijeo para el usuario, como el doble clic: Vijeo lo importa a su lista de
@@ -781,8 +941,8 @@ impl VijeoServer {
 
     /// Guarda el proyecto en su ruta o en `save_as`. Sobrescribe el .vdz de destino.
     #[tool(annotations(destructive_hint = true, open_world_hint = false))]
-    async fn project_save(&self, Parameters(p): Parameters<ProjectSaveParams>) -> ToolResult<ProjectInfo> {
-        self.blocking(move |b| ops(b.projects(), Capability::ProjectLifecycle, b)?.save(ProjectId(p.project), p.save_as.as_deref(), p.overwrite)).await
+    async fn project_save(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<ProjectSaveParams>) -> ToolResult<ProjectInfo> {
+        self.blocking_with_progress(ctx, move |b| ops(b.projects(), Capability::ProjectLifecycle, b)?.save(ProjectId(p.project), p.save_as.as_deref(), p.overwrite)).await
     }
 
     /// Cierra el proyecto y su instancia de Vijeo. Falla si hay cambios sin guardar salvo con `discard=true`.
@@ -833,17 +993,14 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.targets(), Capability::TargetManage, b)?.rename(ProjectId(p.project), &p.target, &p.new_name)).await
     }
 
-    /// Pantallas leídas directamente del proyecto (en un instante, sin el XML de Vijeo): de un .vdz sin abrirlo (`path`)
-    /// o de un proyecto abierto (`project`, con lo que tenga sin guardar). Paneles base con sus carpetas (`panel_ref`
-    /// `BP:\Carpeta\Panel`, la ruta de project_goto y de las herramientas de pantallas), paneles maestros y ventanas
-    /// emergentes, cada uno con su número (PanelID; WindowID de la ventana) y su nº de objetos. Lo mismo que el XML de
-    /// Vijeo (comprobado en los ejemplos).
+    /// Lista pantallas (base con carpetas, maestros y popups) directamente del `.vdz` (`path`) o de un proyecto abierto (`project`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_panel_list(&self, Parameters(p): Parameters<VdzPanelListParams>) -> ToolResult<ScreensOut> {
         self.blocking(move |b| {
             let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let sync = p.sync_from_ui.unwrap_or(false);
             let all = match (p.project, &p.path) {
-                (Some(id), None) => cfg.project_screens(ProjectId(id), p.target.as_deref())?,
+                (Some(id), None) => cfg.project_screens_sync(ProjectId(id), p.target.as_deref(), sync)?,
                 (None, Some(path)) => cfg.file_screens(path, p.target.as_deref())?,
                 _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
             };
@@ -857,41 +1014,135 @@ impl VijeoServer {
         .await
     }
 
-    /// Compila todo el proyecto (abierto o un .vdz por ruta). Devuelve nº de errores y warnings y el texto de cada uno (ventana de salida de Vijeo).
-    #[tool(annotations(destructive_hint = false, open_world_hint = false))]
-    async fn project_build(&self, Parameters(p): Parameters<BuildParams>) -> ToolResult<BuildResult> {
+    /// Lee los objetos de un panel base, maestro o popup directamente de un `.vdz` sin abrir Vijeo.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_panel_objects(&self, Parameters(p): Parameters<VdzPanelObjectsParams>) -> ToolResult<PanelObjectsResult> {
         self.blocking(move |b| {
-            let ops = ops(b.build(), Capability::Build, b)?;
+            ops(b.config(), Capability::OfflineVariables, b)?.file_panel_objects(&p.path, p.target.as_deref(), p.group.as_deref(), &p.panel)
+        })
+        .await
+    }
+
+    /// Lista acciones globales de un `.vdz` directamente sin abrir Vijeo ni exportar XML.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_action_list(&self, Parameters(p): Parameters<VdzTargetFileParams>) -> ToolResult<ActionsOut> {
+        self.blocking(move |b| {
+            let actions = ops(b.config(), Capability::OfflineVariables, b)?.file_actions(&p.path, p.target.as_deref())?;
+            Ok(ActionsOut { count: actions.len(), actions })
+        })
+        .await
+    }
+
+    /// Informe de paneles y sus acciones leído directamente de un `.vdz` sin abrir Vijeo ni exportar XML.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_panel_report(&self, Parameters(p): Parameters<VdzTargetFileParams>) -> ToolResult<PanelReportsOut> {
+        self.blocking(move |b| {
+            let panels = ops(b.config(), Capability::OfflineVariables, b)?.file_panel_reports(&p.path, p.target.as_deref())?;
+            Ok(PanelReportsOut { count: panels.len(), panels })
+        })
+        .await
+    }
+
+    /// Validador estático offline previo a compilación (`path` o `project`): enlaces rotos, acciones, variables y scripts.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_validate(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzValidateParams>) -> ToolResult<ValidationReport> {
+        self.blocking_with_progress(ctx, move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let opts = ValidateOptions { target: p.target, include_unused: p.include_unused, include_scripts: p.include_scripts };
             match (p.project, &p.path) {
-                (Some(id), None) => ops.build_project(ProjectId(id)),
-                (None, Some(path)) => ops.build_file(path, None),
+                (Some(id), None) => cfg.validate_project(ProjectId(id), &opts, p.sync_from_ui),
+                (None, Some(path)) => cfg.validate_vdz(path, &opts),
                 _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
             }
         })
         .await
     }
 
-    /// Compila un target (de un proyecto abierto, o de un .vdz por ruta). Devuelve nº de errores y warnings y el texto de cada uno (ventana de salida de Vijeo).
+    /// Crea un panel base vacío en un `.vdz` sin abrir Vijeo (opcionalmente dentro de `folder`).
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_create(&self, Parameters(p): Parameters<VdzPanelCreateRequest>) -> ToolResult<VdzPanelCreateResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_create(&p)).await
+    }
+
+    /// Clona un panel base en un `.vdz` sin abrir Vijeo (con `empty: true` lo vacía).
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_clone(&self, Parameters(p): Parameters<VdzPanelCloneRequest>) -> ToolResult<VdzPanelCreateResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_clone(&p)).await
+    }
+
+    /// Renombra un panel o ventana emergente directamente en un `.vdz` sin abrir Vijeo.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_rename(&self, Parameters(p): Parameters<VdzPanelRenameRequest>) -> ToolResult<VdzPanelRenameResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_rename(&p)).await
+    }
+
+    /// Borra un panel o ventana emergente directamente en un `.vdz` sin abrir Vijeo (rechaza si tiene referencias salvo `force`).
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_delete(&self, Parameters(p): Parameters<VdzPanelDeleteRequest>) -> ToolResult<VdzPanelDeleteResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_delete(&p)).await
+    }
+
+    /// Crea una carpeta de paneles base en un `.vdz` sin abrir Vijeo.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_folder_create(&self, Parameters(p): Parameters<VdzPanelFolderCreateRequest>) -> ToolResult<VdzPanelFolderResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_folder_create(&p)).await
+    }
+
+    /// Edita objetos de un panel base, maestro o popup directamente en un `.vdz` sin abrir Vijeo. Soporta `dry_run` y `return_objects`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_edit(&self, Parameters(p): Parameters<VdzPanelEditRequest>) -> ToolResult<VdzPanelEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_edit(&p)).await
+    }
+
+    /// Inserta objetos (`create` o `from_panel` + `object`) en un panel directamente en un `.vdz` sin abrir Vijeo. Soporta `dry_run` y `return_objects`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_insert(&self, Parameters(p): Parameters<VdzPanelInsertRequest>) -> ToolResult<VdzPanelInsertResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_insert(&p)).await
+    }
+
+    /// Importa variables masivamente desde CSV (`csv` / `csv_text`) o `variables` directamente en un `.vdz`, sin abrir Vijeo.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzVariablesImportRequest>) -> ToolResult<VdzVariablesImportResult> {
+        self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_variables_import(&p)).await
+    }
+
+    /// Compila todo el proyecto (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo).
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
-    async fn target_build(&self, Parameters(p): Parameters<TargetBuildParams>) -> ToolResult<BuildResult> {
-        self.blocking(move |b| {
+    async fn project_build(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<BuildParams>) -> ToolResult<BuildResult> {
+        self.blocking_with_progress(ctx, move |b| {
             let ops = ops(b.build(), Capability::Build, b)?;
-            match (p.project, &p.path) {
-                (Some(id), None) => ops.build_target(ProjectId(id), &p.target),
-                (None, Some(path)) => ops.build_file(path, Some(&p.target)),
-                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
-            }
+            let res = match (p.project, &p.path) {
+                (Some(id), None) => ops.build_project(ProjectId(id))?,
+                (None, Some(path)) => ops.build_file(path, None)?,
+                _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            };
+            Ok(trim_build_output(res, p.include_output))
         })
         .await
     }
 
-    /// Contenido actual de la ventana de salida (Feedback Zone) de la instancia del proyecto: errores y warnings de la última compilación.
+    /// Compila un target (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo).
+    #[tool(annotations(destructive_hint = false, open_world_hint = false))]
+    async fn target_build(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<TargetBuildParams>) -> ToolResult<BuildResult> {
+        self.blocking_with_progress(ctx, move |b| {
+            let ops = ops(b.build(), Capability::Build, b)?;
+            let res = match (p.project, &p.path) {
+                (Some(id), None) => ops.build_target(ProjectId(id), &p.target)?,
+                (None, Some(path)) => ops.build_file(path, Some(&p.target))?,
+                _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            };
+            Ok(trim_build_output(res, p.include_output))
+        })
+        .await
+    }
+
+    /// Contenido actual de la ventana de salida (Feedback Zone) de la instancia del proyecto.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn project_messages(&self, Parameters(p): Parameters<ProjectParam>) -> ToolResult<FeedbackLog> {
         self.blocking(move |b| ops(b.build(), Capability::Build, b)?.feedback(ProjectId(p.project))).await
     }
 
-    /// Drivers de comunicación, equipos (IP, puerto, unit ID, parámetros) y propiedades de descarga de cada target, leídos del .vdz.
+    /// Drivers, equipos y propiedades de descarga de cada target (`project` o `path`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn target_config(&self, Parameters(p): Parameters<TargetConfigParams>) -> ToolResult<ProjectConfig> {
         self.blocking(move |b| {
@@ -905,67 +1156,70 @@ impl VijeoServer {
         .await
     }
 
-    /// Cambia en un .vdz, sin abrir Vijeo, la IP, máscara y puerta de enlace de descarga del HMI y la IP, puerto y
-    /// unit ID (sólo Modbus TCP) de sus equipos. Devuelve cada cambio (antes/después) y el target tal como queda;
-    /// el fichero se relee y sólo se reemplaza si quedó como se esperaba.
+    /// Edita offline en un `.vdz`: ETH1 (`download`), ETH2 (`eth2`), propiedades/renombre del target (`props`), ajustes de driver (`drivers`) y equipos (`equipment`, incl. serie/IEC/backup). Soporta `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn target_config_set(&self, Parameters(p): Parameters<TargetConfigSetParams>) -> ToolResult<ConfigEditResult> {
         self.blocking(move |b| {
-            ops(b.config(), Capability::ConfigEdit, b)?.edit_file_config(&p.path, p.target.as_deref(), &p.changes, p.save_as.as_deref(), p.overwrite, p.dry_run)
+            ops(b.config(), Capability::ConfigEdit, b)?.edit_file_config_extended(&p.path, p.target.as_deref(), &p.changes, p.save_as.as_deref(), p.overwrite, p.dry_run)
         })
         .await
     }
 
-    /// Exporta el proyecto abierto como XML (Export Project): <dir>\<proyecto>.vxml (public.xsd: targets, paneles con sus
-    /// objetos, animaciones y acciones, variables, alarmas…) y <dir>\<proyecto>\ con las imágenes.
+    /// Exporta el proyecto abierto como XML (`<dir>\<proyecto>.vxml` + carpeta de imágenes).
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
-    async fn project_export_xml(&self, Parameters(p): Parameters<ExportXmlParams>) -> ToolResult<XmlExportResult> {
-        self.blocking(move |b| ops(b.reports(), Capability::Reports, b)?.export_xml(ProjectId(p.project), &p.dir, p.overwrite)).await
+    async fn project_export_xml(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<ExportXmlParams>) -> ToolResult<XmlExportResult> {
+        self.blocking_with_progress(ctx, move |b| ops(b.reports(), Capability::Reports, b)?.export_xml(ProjectId(p.project), &p.dir, p.overwrite)).await
     }
 
-    /// Variables leídas directamente de la base de variables (en un instante, sin el XML de Vijeo): de un .vdz sin
-    /// abrirlo (`path`) o de un proyecto abierto (`project`, con lo que tenga sin guardar). Nombre con carpetas, target,
-    /// tipo, origen, dirección, descripción y, en `extra`, grupo de escaneo, valor inicial, bytes de las STRING, grupos de
-    /// alarma y registro y la alarma (Alarm Enabled/Disabled, AlarmMessage, AlarmTriggerCondition, AlarmSeverity,
-    /// AlarmGroup). Lo mismo que exporta Vijeo en el XML (comprobado variable por variable).
+    /// Lista variables directamente del `.vdz` (`path`) o proyecto abierto (`project`), con filtros (`folder`, `data_type`, `has_alarm`, `source`, `text`) y paginación (`limit`/`offset`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_variable_list(&self, Parameters(p): Parameters<VdzVariableListParams>) -> ToolResult<VariablesOut> {
         self.blocking(move |b| {
             let text = p.text.as_deref().map(str::to_lowercase);
+            let folder_prefix = p.folder.as_deref().map(|f| {
+                let trimmed = f.trim().trim_end_matches('.');
+                format!("{}.", trimmed.to_lowercase())
+            });
             let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
-            let (target, elements, system) = (p.target.as_deref(), p.include_elements, p.include_system);
+            let (target, elements, system, sync) = (p.target.as_deref(), p.include_elements, p.include_system, p.sync_from_ui.unwrap_or(false));
             let all = match (p.project, &p.path) {
-                (Some(id), None) => cfg.project_variables(ProjectId(id), target, elements, system)?,
+                (Some(id), None) => cfg.project_variables_sync(ProjectId(id), target, elements, system, sync)?,
                 (None, Some(path)) => cfg.file_variables(path, target, elements, system)?,
                 _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
             };
-            let variables: Vec<VariableInfo> = all
+            let filtered: Vec<VariableInfo> = all
                 .into_iter()
                 .filter(|v| p.source.as_deref().is_none_or(|s| v.source.eq_ignore_ascii_case(s)))
+                .filter(|v| p.data_type.as_deref().is_none_or(|dt| v.data_type.eq_ignore_ascii_case(dt)))
+                .filter(|v| {
+                    folder_prefix.as_deref().is_none_or(|pref| v.name.to_lowercase().starts_with(pref))
+                })
+                .filter(|v| {
+                    p.has_alarm.is_none_or(|want| {
+                        let has = v.extra.contains_key("Alarm") || v.extra.contains_key("AlarmMessage");
+                        has == want
+                    })
+                })
                 .filter(|v| {
                     text.as_deref().is_none_or(|t| {
                         v.name.to_lowercase().contains(t) || v.description.as_deref().is_some_and(|d| d.to_lowercase().contains(t))
                     })
                 })
                 .collect();
-            Ok(VariablesOut { count: variables.len(), variables })
+            let (variables, total, truncated) = paginate(filtered, p.offset, p.limit);
+            let returned = variables.len();
+            Ok(VariablesOut { count: returned, total, returned, truncated, variables })
         })
         .await
     }
 
-    /// Crea, cambia y borra variables y carpetas directamente en un .vdz, sin abrir Vijeo (en menos de un segundo).
-    /// Operaciones (`op`): add (name `Carpeta.Nombre`, data_type BOOL/INT/UINT/DINT/UDINT/Integer/REAL/STRING, y
-    /// source, scan_group, address, description, initial_value, logging_group, string_bytes y, en BOOL, alarm: {message,
-    /// enabled, trigger when high|when low, severity 1-999, group}; al crearla hace falta message), set (los mismos ajustes,
-    /// también address/description de un miembro `Instancia.Miembro`), delete (se niega si pantallas, acciones, alarmas u
-    /// otras variables la usan, y dice dónde, como vdz_cross_references; con force la borra igual), rename (name `Carpeta.Viejo`, new_name sólo el nombre nuevo, en la misma carpeta: lo cambia también en pantallas, acciones, scripts y alarmas, y comprueba que quedan los mismos usos; se niega si una referencia indirecta puede llevar a ella), rename_folder (path `A.Vieja`, new_name: lo mismo para la carpeta y todo lo que contiene), move (name `A.Var`, to `B.C` o vacío para la raíz, que se crea si falta: la misma variable en otra carpeta, también donde se usa), move_folder (path `A.Sub`, to: igual con una carpeta y todo lo que contiene), delete_alarm (name: quita la alarma y su mensaje), add_folder, delete_folder (vacía). Se aplican en orden; si una falla no se escribe nada. El
-    /// fichero se relee y sólo se reemplaza si quedó como se esperaba. Después: project_build con `path` para comprobar.
+    /// Edita variables y carpetas offline en un `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, `alarm`), `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `rename_alarm_group`. Ver recurso `vijeo://guide/variables-and-scripts`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_variable_edit(&self, Parameters(p): Parameters<VariablesEditRequest>) -> ToolResult<VariablesEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.edit_file_variables(&p)).await
     }
 
-    /// Paneles base, maestros y ventanas emergentes de cada target con sus acciones de panel, leídos del XML del proyecto.
+    /// Paneles base, maestros y ventanas emergentes con sus acciones, leídos del XML del proyecto abierto.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn panel_report(&self, Parameters(p): Parameters<ReportTargetParams>) -> ToolResult<PanelReportsOut> {
         self.blocking(move |b| {
@@ -975,7 +1229,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Acciones globales (disparador, descripción, enclavamiento, script u operaciones), leídas del XML del proyecto.
+    /// Acciones globales leídas del XML del proyecto abierto.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn action_list(&self, Parameters(p): Parameters<ReportTargetParams>) -> ToolResult<ActionsOut> {
         self.blocking(move |b| {
@@ -985,44 +1239,90 @@ impl VijeoServer {
         .await
     }
 
-    /// Comprueba si existe una variable en un target (nombre completo, sin distinguir mayúsculas) y su tipo.
+    /// Comprueba si existe una variable y su tipo en un proyecto abierto (`project`) o directamente en un `.vdz` (`path`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn variable_lookup(&self, Parameters(p): Parameters<VariableLookupParams>) -> ToolResult<VariableLookup> {
-        self.blocking(move |b| ops(b.variables(), Capability::VariableLookup, b)?.lookup(ProjectId(p.project), &p.target, &p.name)).await
+        self.blocking(move |b| {
+            let vars = ops(b.variables(), Capability::VariableLookup, b)?;
+            match (p.project, &p.path) {
+                (Some(id), None) => {
+                    let target = p.target.as_deref().ok_or_else(|| VijeoError::invalid("target", "obligatorio con project"))?;
+                    vars.lookup(ProjectId(id), target, &p.name)
+                }
+                (None, Some(path)) => vars.file_lookup(path, p.target.as_deref(), &p.name),
+                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            }
+        })
+        .await
     }
 
-    /// Dónde se usa cada variable, leído directamente del proyecto (en un instante, sin el XML de Vijeo): de un .vdz sin
-    /// abrirlo (`path`) o de un proyecto abierto (`project`, con lo que tenga sin guardar). Pantallas con el objeto
-    /// (`Panel «Start» › Switch «Switch1»`, ventanas emergentes, paneles maestros), acciones globales, alarmas y otras
-    /// variables (referencias indirectas); qué variables no se usan y qué enlaces de las pantallas apuntan a variables
-    /// que ya no existen. Lo mismo que se ve en el XML de Vijeo (comprobado objeto por objeto).
+    /// Referencias cruzadas de variables (`path` o `project`), variables sin usar (`only_unused`) y enlaces rotos (`only_broken`), con paginación (`limit`/`offset`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_cross_references(&self, Parameters(p): Parameters<VdzCrossReferencesParams>) -> ToolResult<XrefOut> {
         self.blocking(move |b| {
+            if p.only_unused && p.only_broken {
+                return Err(VijeoError::invalid("only_unused/only_broken", "indica como mucho uno de los dos"));
+            }
             let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
-            let (target, system) = (p.target.as_deref(), p.include_system);
+            let (target, system, sync) = (p.target.as_deref(), p.include_system, p.sync_from_ui.unwrap_or(false));
             let usage = match (p.project, &p.path) {
-                (Some(id), None) => cfg.project_usage(ProjectId(id), target, system)?,
+                (Some(id), None) => cfg.project_usage_sync(ProjectId(id), target, system, sync)?,
                 (None, Some(path)) => cfg.file_usage(path, target, system)?,
                 _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
             };
             let text = p.variable.as_deref().map(str::to_lowercase);
             let wanted = |name: &str| text.as_deref().is_none_or(|t| name.to_lowercase().contains(t));
-            let (references, unused): (Vec<CrossReference>, Vec<CrossReference>) =
+            let (references, unused_refs): (Vec<CrossReference>, Vec<CrossReference>) =
                 usage.references.into_iter().filter(|r| wanted(&r.variable)).partition(|r| !r.references.is_empty());
-            let broken: Vec<BrokenLink> = usage.broken.into_iter().filter(|l| wanted(&l.name)).collect();
-            Ok(XrefOut { count: references.len(), references, unused: unused.into_iter().map(|r| format!("{}/{}", r.target, r.variable)).collect(), broken })
+            let unused_all: Vec<String> = unused_refs.into_iter().map(|r| format!("{}/{}", r.target, r.variable)).collect();
+            let broken_all: Vec<BrokenLink> = usage.broken.into_iter().filter(|l| wanted(&l.name)).collect();
+            let paginated = p.limit.is_some() || p.offset.is_some();
+
+            if p.only_unused {
+                let (unused, total, truncated) = paginate(unused_all, p.offset, p.limit);
+                return Ok(XrefOut {
+                    count: 0,
+                    total: paginated.then_some(total),
+                    truncated: paginated.then_some(truncated),
+                    references: Vec::new(),
+                    unused,
+                    broken: Vec::new(),
+                });
+            }
+            if p.only_broken {
+                let (broken, total, truncated) = paginate(broken_all, p.offset, p.limit);
+                return Ok(XrefOut {
+                    count: 0,
+                    total: paginated.then_some(total),
+                    truncated: paginated.then_some(truncated),
+                    references: Vec::new(),
+                    unused: Vec::new(),
+                    broken,
+                });
+            }
+            let (references, total, truncated) = paginate(references, p.offset, p.limit);
+            Ok(XrefOut {
+                count: references.len(),
+                total: paginated.then_some(total),
+                truncated: paginated.then_some(truncated),
+                references,
+                unused: unused_all,
+                broken: broken_all,
+            })
         })
         .await
     }
 
-    /// Revisa los scripts del proyecto (o el código de `script`) con el compilador de scripts de Vijeo (ScriptEngine.dll)
-    /// y con reglas propias: errores de sintaxis y de tipos con línea y columna, variables que no existen o con otras
-    /// mayúsculas, métodos que no son de la API, variables usadas sin getIntValue()…
+    /// Revisa scripts de un proyecto abierto (`project`) o de un `.vdz` offline (`path`), o un fragmento `script`, con el compilador de Vijeo y reglas estáticas.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn script_lint(&self, Parameters(p): Parameters<ScriptLintParams>) -> ToolResult<ScriptLintOut> {
         self.blocking(move |b| {
-            let all = ops(b.reports(), Capability::ScriptLint, b)?.lint_scripts(ProjectId(p.project), p.target.as_deref(), p.script.as_deref())?;
+            let reports = ops(b.reports(), Capability::ScriptLint, b)?;
+            let all = match (p.project, &p.path) {
+                (Some(id), None) => reports.lint_scripts(ProjectId(id), p.target.as_deref(), p.script.as_deref())?,
+                (None, Some(path)) => reports.lint_file_scripts(path, p.target.as_deref(), p.script.as_deref())?,
+                _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            };
             let count = |s| all.iter().flat_map(|l| &l.issues).filter(|i| i.severity == s).count();
             let (errors, warnings) = (count(MessageSeverity::Error), count(MessageSeverity::Warning));
             let scripts_checked = all.len();
@@ -1087,59 +1387,37 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.files(), Capability::VariableCsv, b)?.variables_csv(&p)).await
     }
 
-    /// Importa variables en un target del proyecto abierto con Variables › Import Variables: un CSV (`csv`, de
-    /// variables_generate_csv o de Export Variables) o la lista `variables` (como en variables_generate_csv, se genera
-    /// el CSV). Las que ya existen se conservan salvo con `replace_existing`. Devuelve lo que dice Vijeo; el .vdz no
-    /// cambia hasta project_save.
+    /// Importa variables en un target del proyecto abierto (CSV o `variables`). Prefiere `vdz_variables_import` para modo offline.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn variables_import(&self, Parameters(p): Parameters<VariableImportRequest>) -> ToolResult<VariableImportResult> {
-        self.blocking(move |b| ops(b.variables(), Capability::VariableImport, b)?.import_csv(&p)).await
+    async fn variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VariableImportRequest>) -> ToolResult<VariableImportResult> {
+        self.blocking_with_progress(ctx, move |b| ops(b.variables(), Capability::VariableImport, b)?.import_csv(&p)).await
     }
 
-    /// Objetos de un panel base del proyecto abierto (Select All + Copy en su editor): ruta para panel_edit
-    /// (`Grupo/Objeto`), tipo, posición y tamaño absolutos en el panel, textos (etiquetas…) y variables, con los
-    /// objetos de cada grupo. Los smart objects (`SmartObject`: fecha, hora, login… de la Toolchest) traen el id de
-    /// la pieza y sus `properties` (id, tipo, valor y, en los combos, las opciones). No cambia el proyecto; usa el
-    /// portapapeles de Windows y devuelve el texto que tenía.
+    /// Objetos de un panel base del proyecto abierto (vía portapapeles de Vijeo). Para leer offline sin abrir Vijeo, usa `vdz_panel_objects`.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn panel_objects(&self, Parameters(p): Parameters<GotoParams>) -> ToolResult<PanelObjectsResult> {
         self.blocking(move |b| ops(b.panels(), Capability::PanelObjects, b)?.objects(ProjectId(p.project), &p.target, &p.panel)).await
     }
 
-    /// Edita los objetos de un panel base: rename, move, move_to, resize, set_text (un texto entero), replace (dentro
-    /// de todas las cadenas, también variables: Vijeo las vuelve a enlazar por nombre), delete, animate (visibilidad,
-    /// parpadeo, color, relleno, posición), remove_animations, set_actions (botones), set_colors y set_properties
-    /// (smart objects: variables, colores, combos, números; las variables tienen que existir). Se comprueban antes
-    /// de tocar nada; luego se cortan todos los objetos, se editan y se pegan, y se comprueba el resultado (si el panel
-    /// quedara vacío, se vuelve a pegar el original). Con dry_run sólo devuelve cómo quedaría. Luego project_save.
+    /// Edita objetos de un panel base (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`). Soporta `dry_run`, `defer_save` y `return_objects`. Ver `vijeo://guide/panels-and-ui`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_edit(&self, Parameters(p): Parameters<PanelEditRequest>) -> ToolResult<PanelChangeResult> {
         self.blocking(move |b| ops(b.panels(), Capability::PanelObjects, b)?.edit(&p)).await
     }
 
-    /// Añade a un panel base objetos nuevos (`create`: switch, lamp, numeric_display, string_display, text, rectangle,
-    /// ellipse, line; colores RRGGBB; variables con su ruta completa, que tienen que existir), piezas de la Toolchest
-    /// (`toolchest`: id de toolchest_list; si es un smart object, `properties` {id: valor} con sus variables, colores
-    /// y opciones, como set_properties de panel_edit) u objetos copiados de otro panel base del mismo target
-    /// (`from_panel` + `object`), con su esquina superior izquierda en x, y; opcionalmente con otro nombre,
-    /// `animations`, `visibility` y (salvo con `create`) sustituciones de texto o variables. Sin `name`, los nuevos se
-    /// llaman como en Vijeo (`Switch01`…). Devuelve los objetos del panel después y avisa si Vijeo cambió algún
-    /// nombre (no admite repetidos) o posición. Luego project_build (un smart object sin sus variables da el error
-    /// 4336) y project_save.
+    /// Inserta objetos en un panel base (`create`, `toolchest` o `from_panel` + `object`). Soporta `defer_save` y `return_objects`. Ver `vijeo://guide/panels-and-ui`.
     #[tool(annotations(destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertRequest>) -> ToolResult<PanelChangeResult> {
         self.blocking(move |b| ops(b.panels(), Capability::PanelObjects, b)?.insert(&p)).await
     }
 
-    /// Toolchest de la instalación, sin abrir Vijeo: sin filtros, sus bibliotecas; con `library` o `text`, sus piezas
-    /// (id para panel_insert, nombre, tipos de objeto y tamaño).
+    /// Toolchest de la instalación (offline): sin filtros lista bibliotecas; con `library` o `text` lista piezas.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn toolchest_list(&self, Parameters(f): Parameters<ToolchestFilter>) -> ToolResult<ToolchestResult> {
         self.blocking(move |b| ops(b.panels(), Capability::Toolchest, b)?.toolchest(&f)).await
     }
 
-    /// Convierte con DataConverter.exe recetas (.rcp) y registros de datos (.dat) descargados del HMI a CSV/TXT, o un
-    /// CSV a .rcp validándolo contra las recetas originales. Devuelve los ficheros escritos y la salida del programa.
+    /// Convierte con DataConverter.exe recetas (`.rcp`) y registros (`.dat`) a CSV/TXT, o CSV a `.rcp`.
     #[tool(annotations(destructive_hint = true, open_world_hint = false))]
     async fn data_convert(&self, Parameters(p): Parameters<DataConvertRequest>) -> ToolResult<DataConvertResult> {
         self.blocking(move |b| ops(b.files(), Capability::DataConvert, b)?.convert_data(&p)).await
@@ -1149,9 +1427,25 @@ impl VijeoServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for VijeoServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(Implementation::new("vijeo-mcp", env!("CARGO_PKG_VERSION")).with_title("Vijeo-Designer"))
             .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(crate::resources::list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        crate::resources::read_resource(&request.uri).map(ReadResourceResponse::from)
     }
 }
 

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,6 +7,35 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::*;
+
+/// Callback opcional de progreso para operaciones largas (`progress`, `total`, `message`).
+pub type ProgressCallback = Arc<dyn Fn(u64, u64, &str) + Send + Sync>;
+
+thread_local! {
+    static PROGRESS_CB: RefCell<Option<ProgressCallback>> = const { RefCell::new(None) };
+}
+
+/// Ejecuta `f` en el hilo actual con un callback de progreso activo (restaura el anterior al salir).
+pub fn with_progress<R>(cb: ProgressCallback, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<ProgressCallback>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROGRESS_CB.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = PROGRESS_CB.with(|cell| cell.borrow_mut().replace(cb));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Notifica progreso al callback activo del hilo actual, si lo hay.
+pub fn report_progress(progress: u64, total: u64, message: &str) {
+    PROGRESS_CB.with(|cell| {
+        if let Some(cb) = cell.borrow().as_ref() {
+            cb(progress, total, message);
+        }
+    });
+}
 
 /// Configuración común a todos los backends (viene de la línea de comandos del MCP).
 #[derive(Debug, Clone)]
@@ -194,6 +224,82 @@ pub trait ConfigOps: Send + Sync {
     fn project_screens(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>>;
     /// Crea, cambia y borra variables y carpetas directamente en un `.vdz`, sin Vijeo.
     fn edit_file_variables(&self, req: &VariablesEditRequest) -> VijeoResult<VariablesEditResult>;
+    /// Variante de `project_variables` con control explícito de `sync_from_ui` (`false` evita el `Ctrl+S` de 2–8s).
+    fn project_variables_sync(&self, p: ProjectId, target: Option<&str>, elements: bool, system: bool, _sync_from_ui: bool) -> VijeoResult<Vec<VariableInfo>> {
+        self.project_variables(p, target, elements, system)
+    }
+    /// Variante de `project_usage` con control explícito de `sync_from_ui`.
+    fn project_usage_sync(&self, p: ProjectId, target: Option<&str>, system: bool, _sync_from_ui: bool) -> VijeoResult<VariableUsage> {
+        self.project_usage(p, target, system)
+    }
+    /// Variante de `project_screens` con control explícito de `sync_from_ui`.
+    fn project_screens_sync(&self, p: ProjectId, target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<ScreenInfo>> {
+        self.project_screens(p, target)
+    }
+    /// Edición extendida de configuración de un target (ETH1, ETH2, propiedades/renombre, `DriverConfig`, equipos).
+    fn edit_file_config_extended(
+        &self,
+        _vdz: &Path,
+        _target: Option<&str>,
+        _changes: &ExtendedTargetConfigChanges,
+        _save_as: Option<&Path>,
+        _overwrite: bool,
+        _dry_run: bool,
+    ) -> VijeoResult<ConfigEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::ConfigEdit, version: String::new(), reason: "edit_file_config_extended no soportado".into() })
+    }
+    /// Objetos de un panel (base, popup o maestro) leídos offline del `.vdz`.
+    fn file_panel_objects(&self, _vdz: &Path, _target: Option<&str>, _group: Option<&str>, _panel: &str) -> VijeoResult<PanelObjectsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_panel_objects no soportado".into() })
+    }
+    /// Acciones globales de un `.vdz` leídas offline del `.SwxCF`.
+    fn file_actions(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_actions no soportado".into() })
+    }
+    /// Informe de paneles y sus acciones leído offline del `.vdz`.
+    fn file_panel_reports(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_panel_reports no soportado".into() })
+    }
+    /// Validación estática offline previa a compilación de un `.vdz`.
+    fn validate_vdz(&self, _vdz: &Path, _opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_vdz no soportado".into() })
+    }
+    /// Validación estática offline sobre la copia de trabajo de un proyecto abierto.
+    fn validate_project(&self, _p: ProjectId, _opts: &ValidateOptions, _sync_from_ui: bool) -> VijeoResult<ValidationReport> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_project no soportado".into() })
+    }
+    /// Crea un panel base vacío en un `.vdz` sin abrir Vijeo.
+    fn vdz_panel_create(&self, _req: &VdzPanelCreateRequest) -> VijeoResult<VdzPanelCreateResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_create no soportado".into() })
+    }
+    /// Clona un panel base en un `.vdz` sin abrir Vijeo.
+    fn vdz_panel_clone(&self, _req: &VdzPanelCloneRequest) -> VijeoResult<VdzPanelCreateResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_clone no soportado".into() })
+    }
+    /// Renombra un panel o ventana emergente en un `.vdz` sin abrir Vijeo.
+    fn vdz_panel_rename(&self, _req: &VdzPanelRenameRequest) -> VijeoResult<VdzPanelRenameResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_rename no soportado".into() })
+    }
+    /// Borra un panel o ventana emergente en un `.vdz` sin abrir Vijeo.
+    fn vdz_panel_delete(&self, _req: &VdzPanelDeleteRequest) -> VijeoResult<VdzPanelDeleteResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_delete no soportado".into() })
+    }
+    /// Crea una carpeta de paneles base en un `.vdz` sin abrir Vijeo.
+    fn vdz_panel_folder_create(&self, _req: &VdzPanelFolderCreateRequest) -> VijeoResult<VdzPanelFolderResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_folder_create no soportado".into() })
+    }
+    /// Importa variables masivamente desde CSV o lista estructurada directamente en un `.vdz`, sin abrir Vijeo.
+    fn vdz_variables_import(&self, _req: &VdzVariablesImportRequest) -> VijeoResult<VdzVariablesImportResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_variables_import no soportado".into() })
+    }
+    /// Edita objetos de un panel (base, popup o maestro) directamente en un `.vdz`, sin abrir Vijeo ni portapapeles.
+    fn vdz_panel_edit(&self, _req: &VdzPanelEditRequest) -> VijeoResult<VdzPanelEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_edit no soportado".into() })
+    }
+    /// Inserta objetos (creados o copiados de otro panel) directamente en un `.vdz`, sin abrir Vijeo ni portapapeles.
+    fn vdz_panel_insert(&self, _req: &VdzPanelInsertRequest) -> VijeoResult<VdzPanelInsertResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_insert no soportado".into() })
+    }
 }
 
 /// Lecturas del proyecto abierto a partir de su XML (Export Project).
@@ -206,6 +312,10 @@ pub trait ReportOps: Send + Sync {
     fn actions(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<ActionInfo>>;
     /// Revisa los scripts del proyecto o, con `script`, ese texto contra las variables del target.
     fn lint_scripts(&self, p: ProjectId, target: Option<&str>, script: Option<&str>) -> VijeoResult<Vec<ScriptLint>>;
+    /// Revisa los scripts de un `.vdz` offline (sin abrir Vijeo) o, con `script`, ese texto contra las variables del target.
+    fn lint_file_scripts(&self, _vdz: &Path, _target: Option<&str>, _script: Option<&str>) -> VijeoResult<Vec<ScriptLint>> {
+        Err(VijeoError::Unsupported { capability: Capability::ScriptLint, version: String::new(), reason: "lint_file_scripts no soportado".into() })
+    }
 }
 
 /// Ficheros que se tratan sin abrir Vijeo (con herramientas o datos de la instalación).
@@ -238,6 +348,10 @@ pub trait PanelOps: Send + Sync {
 
 pub trait VariableOps: Send + Sync {
     fn lookup(&self, p: ProjectId, target: &str, name: &str) -> VijeoResult<VariableLookup>;
+    /// Existencia y tipo de una variable en un `.vdz`, sin abrir Vijeo.
+    fn file_lookup(&self, _vdz: &Path, _target: Option<&str>, _name: &str) -> VijeoResult<VariableLookup> {
+        Err(VijeoError::Unsupported { capability: Capability::VariableLookup, version: String::new(), reason: "file_lookup no soportado".into() })
+    }
     /// Import Variables de un CSV (o de las variables de la petición) en un target del proyecto abierto.
     fn import_csv(&self, req: &VariableImportRequest) -> VijeoResult<VariableImportResult>;
 }

@@ -51,13 +51,14 @@ fn stream_label(path: &str) -> String {
 
 /// Busca los usos en los streams de un target (rutas con `/`, de `swx::all_streams` filtradas al target).
 pub fn scan(db: &TagDb, streams: &[(String, Vec<u8>)]) -> Usage {
-    let streams: BTreeMap<String, Vec<u8>> = streams.iter().map(|(p, b)| (p.replace('\\', "/"), b.clone())).collect();
+    // Referencias sin clonar los buffers de cada stream.
+    let stream_refs: BTreeMap<String, &[u8]> = streams.iter().map(|(p, b)| (p.replace('\\', "/"), b.as_slice())).collect();
     // Nombres que se pueden citar: variables de primer nivel y miembros de las instancias de estructura.
     let rows = db.variables("", true, true);
     let names: BTreeSet<&str> = rows.iter().map(|v| v.name.as_str()).collect();
     let by_id: BTreeMap<u32, &str> = db.vars.iter().map(|v| (v.id, v.name.as_str())).collect();
-    // Almacén de cada panel → cómo se llama en los sitios (`Folder «F» › Panel «P»`).
-    let panels: Vec<(String, String)> = crate::screens::screens(&streams).into_iter().map(|s| (format!("{}/", s.dir), s.label())).collect();
+    // Almacén de cada panel → cómo se llama en los sitios (`Folder «F» › Panel «P»`), sin parsear GraphicalObject.
+    let panels: Vec<(String, String)> = crate::screens::screen_metadata(&stream_refs).into_iter().map(|s| (format!("{}/", s.dir), s.label())).collect();
     let panel_of = |path: &str| panels.iter().find(|(d, _)| path.starts_with(d.as_str())).map(|(_, l)| l.clone());
     let mut u = Usage::default();
 
@@ -97,7 +98,7 @@ pub fn scan(db: &TagDb, streams: &[(String, Vec<u8>)]) -> Usage {
         }
     };
 
-    for (path, b) in &streams {
+    for (path, b) in &stream_refs {
         if path.ends_with("/TagDatabase") || path.ends_with("/NameServer") || path.ends_with("/WindowObject") || path.ends_with("/StatusFlags") {
             continue;
         }
@@ -106,7 +107,8 @@ pub fn scan(db: &TagDb, streams: &[(String, Vec<u8>)]) -> Usage {
                 look(&strings_in(b, 0), &stream_label(path), &mut u);
                 continue;
             };
-            match PanelObjects::parse(b) {
+            // Parseo rápido (una sola vez por panel, sin verificar ida y vuelta en sólo lectura).
+            match PanelObjects::parse_fast(b) {
                 Ok(p) => {
                     fn go(n: &Node, prefix: &str, out: &mut Vec<(String, Vec<String>)>) {
                         let here = format!("{prefix} › {} «{}»", n.kind(), n.name());

@@ -30,6 +30,16 @@ pub fn cache_file(dir: &Path, inst: &Installation) -> PathBuf {
     dir.join(format!("models-{}.json", inst.product_version))
 }
 
+/// Fichero de caché en disco para el catálogo descifrado (`TargetInfo\*.dat`) de `inst`.
+pub fn catalog_cache_file(dir: &Path, inst: &Installation) -> PathBuf {
+    dir.join(format!("catalog-{}.json", inst.product_version))
+}
+
+/// Fichero de caché en disco para los metadatos de la Toolchest de `inst`.
+pub fn toolchest_cache_file(dir: &Path, inst: &Installation) -> PathBuf {
+    dir.join(format!("toolchest-{}.json", inst.product_version))
+}
+
 /// Huella de los catálogos de la instalación.
 pub fn catalog_stamp(frame_dir: &Path) -> String {
     let Ok(rd) = std::fs::read_dir(frame_dir.join("TargetInfo")) else { return String::new() };
@@ -46,7 +56,7 @@ pub fn catalog_stamp(frame_dir: &Path) -> String {
     parts.join(";")
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
 }
 

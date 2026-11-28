@@ -27,7 +27,7 @@ pub fn package_vdz(project_dir: &Path, stored: &str, name: &str, dest: &Path) ->
     }
     let file = std::fs::File::create(dest).map_err(|e| VijeoError::io(dest, e))?;
     let mut zw = zip::ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(1));
     let io = |e: std::io::Error| VijeoError::io(dest, e);
     let zerr = |e: zip::result::ZipError| VijeoError::io(dest, e);
     zw.start_file(format!("{name}.SwxCF"), opts).map_err(zerr)?;
@@ -76,7 +76,7 @@ pub fn replace_swx(src: &Path, dest: &Path, swx: &[u8]) -> VijeoResult<()> {
     let mut za = zip::ZipArchive::new(std::fs::File::open(src).map_err(|e| VijeoError::io(src, e))?).map_err(zerr(src))?;
     let is_swx = |n: &str| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf");
     let mut zw = zip::ZipWriter::new(std::fs::File::create(dest).map_err(|e| VijeoError::io(dest, e))?);
-    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(1));
     let mut replaced = false;
     for i in 0..za.len() {
         let f = za.by_index_raw(i).map_err(zerr(src))?;
@@ -133,6 +133,83 @@ pub fn remove_temp_project(workspace: &Path, name: &str) -> VijeoResult<()> {
     Err(VijeoError::io(&dir, last.map(|e| e.to_string()).unwrap_or_default()))
 }
 
+type Cfb = cfb::CompoundFile<std::io::Cursor<Vec<u8>>>;
+
+/// Lee únicamente los bytes de `<proyecto>.SwxCF` de un `.vdz`.
+#[allow(dead_code)]
+pub fn read_swx_bytes(vdz: &Path) -> VijeoResult<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(vdz).map_err(|e| VijeoError::io(vdz, e))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| VijeoError::io(vdz, format!("no es un .vdz válido: {e}")))?;
+    let name = zip
+        .file_names()
+        .find(|n| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf"))
+        .map(str::to_owned)
+        .ok_or_else(|| VijeoError::io(vdz, "el .vdz no contiene ningún .SwxCF"))?;
+    let mut buf = Vec::new();
+    zip.by_name(&name).and_then(|mut f| f.read_to_end(&mut buf).map_err(Into::into)).map_err(|e| VijeoError::io(vdz, e))?;
+    Ok(buf)
+}
+
+/// Lee sólo los streams bajo el almacén `prefix` (p.ej. `/Targets/Target 1`) cuyas rutas normalizadas con `/`
+/// cumplan `predicate`. Evita recorrer y leer los demás almacenes del `.SwxCF`.
+pub fn streams_under_matching<F>(cfb: &mut Cfb, prefix: &str, predicate: F) -> Vec<(String, Vec<u8>)>
+where
+    F: Fn(&str) -> bool,
+{
+    let Ok(walk) = cfb.walk_storage(prefix) else { return Vec::new() };
+    let paths: Vec<String> = walk
+        .filter(|e| e.is_stream())
+        .map(|e| e.path().to_string_lossy().replace('\\', "/"))
+        .filter(|p| predicate(p))
+        .collect();
+    paths.into_iter().filter_map(|p| crate::swx::stream(cfb, &p).map(|b| (p, b))).collect()
+}
+
+/// Lee todos los streams bajo `prefix` (rutas normalizadas con `/`).
+pub fn streams_under(cfb: &mut Cfb, prefix: &str) -> Vec<(String, Vec<u8>)> {
+    streams_under_matching(cfb, prefix, |_| true)
+}
+
+/// Lee sólo los streams del target `target_index` (más los compartidos de raíz, excluyendo el resto de targets)
+/// cuyas rutas normalizadas con `/` cumplan `predicate`.
+#[allow(dead_code)]
+pub fn target_streams_matching<F>(cfb: &mut Cfb, target_index: usize, predicate: F) -> Vec<(String, Vec<u8>)>
+where
+    F: Fn(&str) -> bool,
+{
+    let others: Vec<String> = crate::swx::target_storages(cfb)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| *i != target_index)
+        .map(|(_, s)| format!("/Targets/{s}/"))
+        .collect();
+    let paths: Vec<String> = cfb
+        .walk()
+        .filter(|e| e.is_stream())
+        .map(|e| e.path().to_string_lossy().replace('\\', "/"))
+        .filter(|p| !others.iter().any(|o| p.starts_with(o.as_str())) && predicate(p))
+        .collect();
+    paths.into_iter().filter_map(|p| crate::swx::stream(cfb, &p).map(|b| (p, b))).collect()
+}
+
+/// Streams de metadatos y objetos de pantallas de un target (`WindowList`, `FolderList`, `WindowEditorProperties`,
+/// `WindowObject`, `PopupWindows`, `PageListProperties` y opcionalmente `GraphicalObject`). Omite imágenes,
+/// miniaturas JPEG, tablas de símbolos y los demás targets.
+pub fn target_screen_streams(cfb: &mut Cfb, target_index: usize, include_graphical: bool) -> Vec<(String, Vec<u8>)> {
+    let Some(storage) = crate::swx::target_storages(cfb).into_iter().nth(target_index) else { return Vec::new() };
+    let base = format!("/Targets/{storage}");
+    streams_under_matching(cfb, &base, |p| {
+        let in_screens = p.contains("/WindowList/") || p.contains("/PopupWindowList/");
+        if !in_screens {
+            return false;
+        }
+        let name = p.rsplit('/').next().unwrap_or("");
+        matches!(name, "WindowList" | "FolderList" | "WindowEditorProperties" | "WindowObject" | "PopupWindows" | "PageListProperties")
+            || (include_graphical && name == "GraphicalObject")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,7 +240,7 @@ mod tests {
         let (src, dest) = (dir.join("src.vdz"), dir.join("dest.vdz"));
         let write = |path: &Path, entries: &[(&str, &[u8])]| {
             let mut zw = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
-            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(1));
             for (n, data) in entries {
                 if n.ends_with('/') {
                     zw.add_directory(*n, opts).unwrap();
@@ -185,6 +262,84 @@ mod tests {
         // Sin .SwxCF en la raíz no es un proyecto.
         write(&src, &[("sub/x.SwxCF", b"cfb")]);
         assert!(copy_with_project_name(&src, &dest, "MCP_TMP_B1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_swx_and_selective_stream_readers() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        let dir = std::env::temp_dir().join(format!("vijeo-mcp-vdz-sel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("proj.vdz");
+        let dst = dir.join("proj_out.vdz");
+
+        // Construir un CFB sintético con 2 targets y streams de pantallas + basura grande.
+        let mut cfb = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        for st in [
+            "/Targets",
+            "/Targets/Target 1",
+            "/Targets/Target 1/Component 1",
+            "/Targets/Target 1/Component 1/WindowList",
+            "/Targets/Target 1/Component 1/WindowList/BasePanelsList",
+            "/Targets/Target 1/Component 1/WindowList/BasePanelsList/Panel0",
+            "/Targets/Target 1/Component 1/WindowList/BasePanelsList/JpegList1",
+            "/Targets/Target 2",
+            "/Targets/Target 2/Component 1",
+            "/Targets/Target 2/Component 1/WindowList",
+            "/Targets/Target 2/Component 1/WindowList/BasePanelsList",
+            "/Services",
+        ] {
+            cfb.create_storage(st).unwrap();
+        }
+        let put = |c: &mut Cfb, p: &str, data: &[u8]| c.create_stream(p).unwrap().write_all(data).unwrap();
+        put(&mut cfb, "/Services/TagDatabase", b"tags");
+        put(&mut cfb, "/Targets/Target 1/Component 1/WindowList/BasePanelsList/WindowList", b"wl1");
+        put(&mut cfb, "/Targets/Target 1/Component 1/WindowList/BasePanelsList/Panel0/WindowObject", b"wo1");
+        put(&mut cfb, "/Targets/Target 1/Component 1/WindowList/BasePanelsList/Panel0/GraphicalObject", b"go1");
+        put(&mut cfb, "/Targets/Target 1/Component 1/WindowList/BasePanelsList/JpegList1/JpegImageData", &[0xAA; 1024]);
+        put(&mut cfb, "/Targets/Target 2/Component 1/WindowList/BasePanelsList/WindowList", b"wl2");
+        cfb.flush().unwrap();
+        let swx_bytes = cfb.into_inner().into_inner();
+
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&src).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(1));
+            zw.start_file("Demo.SwxCF", opts).unwrap();
+            zw.write_all(&swx_bytes).unwrap();
+            zw.add_directory("DataFilesBackup/", opts).unwrap();
+            zw.finish().unwrap();
+        }
+
+        // read_swx_bytes + replace_swx (Deflate nivel 1)
+        assert_eq!(read_swx_bytes(&src).unwrap(), swx_bytes);
+        replace_swx(&src, &dst, &swx_bytes).unwrap();
+        assert_eq!(read_swx_bytes(&dst).unwrap(), swx_bytes);
+
+        // Lectores selectivos
+        let mut reopened = cfb::CompoundFile::open(Cursor::new(swx_bytes)).unwrap();
+        let meta_only = target_screen_streams(&mut reopened, 0, false);
+        let meta_paths: Vec<&str> = meta_only.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(meta_paths.contains(&"/Targets/Target 1/Component 1/WindowList/BasePanelsList/WindowList"));
+        assert!(meta_paths.contains(&"/Targets/Target 1/Component 1/WindowList/BasePanelsList/Panel0/WindowObject"));
+        assert!(!meta_paths.iter().any(|p| p.ends_with("GraphicalObject")));
+        assert!(!meta_paths.iter().any(|p| p.contains("JpegImageData")));
+        assert!(!meta_paths.iter().any(|p| p.contains("Target 2")));
+
+        let with_go = target_screen_streams(&mut reopened, 0, true);
+        assert!(with_go.iter().any(|(p, _)| p.ends_with("GraphicalObject")));
+        assert!(!with_go.iter().any(|(p, _)| p.contains("JpegImageData")));
+
+        let matched = target_streams_matching(&mut reopened, 0, |p| p.ends_with("TagDatabase") || p.ends_with("WindowList"));
+        let mpaths: Vec<&str> = matched.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(mpaths.contains(&"/Services/TagDatabase"));
+        assert!(mpaths.contains(&"/Targets/Target 1/Component 1/WindowList/BasePanelsList/WindowList"));
+        assert!(!mpaths.iter().any(|p| p.contains("Target 2")));
+
+        let under_t2 = streams_under(&mut reopened, "/Targets/Target 2");
+        assert_eq!(under_t2.len(), 1);
+        assert_eq!(under_t2[0].1, b"wl2");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

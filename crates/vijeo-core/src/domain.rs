@@ -552,6 +552,38 @@ fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Str
     })
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Rango de entrada (`0x14` activo, `0x15` min f64, `0x16` max f64) de una variable numérica.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InputRangeSpec {
+    pub enabled: bool,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Escalado de datos (`0x36` activo, `0x37`..`0x3A` f64) de una variable numérica externa.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DataScalingSpec {
+    pub enabled: bool,
+    pub raw_min: f64,
+    pub raw_max: f64,
+    pub scaled_min: f64,
+    pub scaled_max: f64,
+}
+
+/// Miembro de un tipo de datos estructurado (UDT) en `vdz_variable_edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DataTypeMemberSpec {
+    pub name: String,
+    pub data_type: String,
+    /// Bytes de un miembro `STRING` (por defecto 20).
+    #[serde(default)]
+    pub string_bytes: Option<u32>,
+}
+
 /// Ajustes de una variable en `vdz_variable_edit`. Lo que falta no se toca; un texto vacío lo quita.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct VariableSettings {
@@ -580,6 +612,18 @@ pub struct VariableSettings {
     /// `delete_alarm`.
     #[serde(default)]
     pub alarm: Option<AlarmSettings>,
+    /// Compartir la variable: `"None"` o `"Read Only"`.
+    #[serde(default)]
+    pub sharing: Option<String>,
+    /// Retentiva (sólo variables Internal).
+    #[serde(default)]
+    pub retentive: Option<bool>,
+    /// Rango de entrada (sólo variables numéricas).
+    #[serde(default)]
+    pub input_range: Option<InputRangeSpec>,
+    /// Escalado de datos (sólo variables numéricas External).
+    #[serde(default)]
+    pub data_scaling: Option<DataScalingSpec>,
 }
 
 /// Alarma de una variable BOOL en `vdz_variable_edit`. Lo que falta no se toca; al crearla: activa, `When High`,
@@ -648,6 +692,30 @@ pub enum VariableEdit {
     AddFolder { path: String },
     /// Borra una carpeta vacía.
     DeleteFolder { path: String },
+    /// Crea un tipo de datos estructurado (UDT) con sus miembros.
+    AddDataType { name: String, members: Vec<DataTypeMemberSpec> },
+    /// Crea una instancia de un tipo de datos estructurado existente.
+    AddStructureVariable {
+        name: String,
+        data_type: String,
+        #[serde(flatten)]
+        settings: VariableSettings,
+        #[serde(default)]
+        member_settings: std::collections::BTreeMap<String, VariableSettings>,
+    },
+    /// Crea una variable indirecta (plantilla con `%s` y variable parámetro).
+    AddIndirect {
+        name: String,
+        data_type: String,
+        template: String,
+        param_var: String,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Cambia la plantilla (`%s`) de una variable indirecta existente.
+    SetIndirectTemplate { name: String, template: String },
+    /// Renombra un grupo de alarmas existente.
+    RenameAlarmGroup { old_name: String, new_name: String },
 }
 
 /// Petición de `vdz_variable_edit`: variables y carpetas cambiadas directamente en un `.vdz`, sin Vijeo.
@@ -1187,6 +1255,12 @@ pub struct PanelEditRequest {
     /// Sólo comprobar: copia los objetos, aplica las operaciones y devuelve el resultado sin tocar el panel.
     #[serde(default)]
     pub dry_run: bool,
+    /// Si es `true`, omite el `Ctrl+S` inmediato en Vijeo para encadenar varias ediciones sin pausas (recuerda guardar al final).
+    #[serde(default)]
+    pub defer_save: bool,
+    /// Si es `false`, omite la lista completa de objetos del panel en la respuesta para ahorrar tokens.
+    #[serde(default = "default_true")]
+    pub return_objects: bool,
 }
 
 /// Sustitución dentro de las cadenas de un objeto insertado (etiquetas, textos, variables).
@@ -1607,6 +1681,12 @@ pub struct PanelInsertRequest {
     /// Panel base de destino (como en project_goto).
     pub panel: String,
     pub items: Vec<PanelInsertItem>,
+    /// Si es `true`, omite el `Ctrl+S` inmediato en Vijeo para encadenar varias inserciones sin pausas.
+    #[serde(default)]
+    pub defer_save: bool,
+    /// Si es `false`, omite la lista completa de objetos del panel en la respuesta para ahorrar tokens.
+    #[serde(default = "default_true")]
+    pub return_objects: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -1663,6 +1743,401 @@ pub struct ToolchestResult {
     pub libraries: Vec<ToolchestLibrary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<ToolchestPart>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------- configuración extendida de target
+
+/// Cambios en la segunda Ethernet (ETH2) de modelos dual-Ethernet (HMIG2U, HMIG3U, HMIG3X).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct Eth2ConfigChanges {
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    #[serde(default)]
+    pub subnet_mask: Option<String>,
+    #[serde(default)]
+    pub default_gateway: Option<String>,
+}
+
+/// Cambios en propiedades del target (`PrimaryTarget\Document` y renombrado en `NameServer`).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct TargetPropsConfigChanges {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub download_path: Option<String>,
+    #[serde(default)]
+    pub serial_port: Option<String>,
+    #[serde(default)]
+    pub baud_rate: Option<u32>,
+    #[serde(default)]
+    pub new_name: Option<String>,
+}
+
+/// Cambios en `DriverConfig` (`Clave=Valor`) de un driver: `Some(v)` fija/añade, `None` quita la clave.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct DriverConfigChange {
+    pub driver: String,
+    pub settings: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// Cambios extendidos en `ProtocolConfig` de un equipo (Modbus TCP extendido, modo IEC y equipos serie).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ExtendedEquipmentConfigChanges {
+    pub name: String,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub unit_id: Option<u8>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub secondary_ip: Option<String>,
+    #[serde(default)]
+    pub frame_length: Option<u16>,
+    #[serde(default)]
+    pub uses_iec_syntax: Option<bool>,
+    #[serde(default)]
+    pub word_order: Option<u8>,
+    #[serde(default)]
+    pub byte_order: Option<u8>,
+    #[serde(default)]
+    pub iec_address_mode: Option<i32>,
+    #[serde(default)]
+    pub slave_address: Option<u8>,
+}
+
+/// Cambios extendidos de `target_config_set`: ETH1, ETH2, propiedades/renombre de target, `DriverConfig` y equipos.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ExtendedTargetConfigChanges {
+    #[serde(default)]
+    pub download: Option<DownloadChanges>,
+    #[serde(default)]
+    pub eth2: Option<Eth2ConfigChanges>,
+    #[serde(default)]
+    pub props: Option<TargetPropsConfigChanges>,
+    #[serde(default)]
+    pub drivers: Vec<DriverConfigChange>,
+    #[serde(default)]
+    pub equipment: Vec<ExtendedEquipmentConfigChanges>,
+}
+
+// ---------------------------------------------------------------- validación estática offline (.vdz / .SwxCF)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationDiagnostic {
+    pub severity: DiagnosticSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<u32>,
+    pub rule: String,
+    pub target: String,
+    pub location: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub errors: usize,
+    pub warnings: usize,
+    pub info: usize,
+    pub targets_checked: Vec<String>,
+    pub diagnostics: Vec<ValidationDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidateOptions {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_unused: bool,
+    #[serde(default = "default_true")]
+    pub include_scripts: bool,
+}
+
+impl Default for ValidateOptions {
+    fn default() -> Self {
+        Self { target: None, include_unused: true, include_scripts: true }
+    }
+}
+
+// ---------------------------------------------------------------- ciclo de vida offline de paneles (.vdz)
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelCreateRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelCloneRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    pub source_panel: String,
+    pub new_name: String,
+    #[serde(default)]
+    pub dest_folder: Option<String>,
+    #[serde(default)]
+    pub empty: bool,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelRenameRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `Base Panels`, `Master Panels` o `Popup Windows` (opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    pub panel: String,
+    pub new_name: String,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelDeleteRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    pub panel: String,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelFolderCreateRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    pub folder: String,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzPanelCreateResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub panel_path: String,
+    pub name: String,
+    pub id: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzPanelRenameResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub old_path: String,
+    pub panel_path: String,
+    pub name: String,
+    pub id: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzPanelDeleteResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub panel_path: String,
+    pub name: String,
+    pub id: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dangling_references: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzPanelFolderResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub folder: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------- importación CSV offline de variables (.vdz)
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzVariablesImportRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Ruta absoluta de un CSV de variables de Vijeo.
+    #[serde(default)]
+    pub csv: Option<PathBuf>,
+    /// Contenido CSV en texto plano (alternativa a `csv` y `variables`).
+    #[serde(default)]
+    pub csv_text: Option<String>,
+    /// Variables estructuradas (alternativa a `csv` y `csv_text`).
+    #[serde(default)]
+    pub variables: Option<Vec<VariableSpec>>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub replace_existing: bool,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzVariablesImportResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub added: usize,
+    pub updated: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    pub folders_created: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------- edición e inserción offline de objetos en paneles (.vdz)
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelEditRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `Base Panels`, `Master Panels` o `Popup Windows` (opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    pub panel: String,
+    /// Operaciones de edición, en orden.
+    #[serde(alias = "ops")]
+    pub operations: Vec<PanelEditOp>,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Si es `false`, omite la lista completa de objetos del panel en la respuesta.
+    #[serde(default = "default_true")]
+    pub return_objects: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzPanelEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub panel: String,
+    pub applied: bool,
+    pub changes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<PanelObject>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelInsertRequest {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `Base Panels`, `Master Panels` o `Popup Windows` (opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    pub panel: String,
+    pub items: Vec<PanelInsertItem>,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Si es `false`, omite la lista completa de objetos del panel en la respuesta.
+    #[serde(default = "default_true")]
+    pub return_objects: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzPanelInsertResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub panel: String,
+    pub applied: bool,
+    pub changes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<PanelObject>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

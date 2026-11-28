@@ -3,24 +3,41 @@
 //! La acción de script (`CNativeAction` 0x5A) guarda dos cadenas: la fuente y el Java compilado (`end:{…}`). Al pegar,
 //! Vijeo vuelve a enlazar los nombres de la fuente pero no genera el Java, y Build All no compila la fuente: con el
 //! Java vacío el botón no haría nada en el HMI (docs `objetos/switch.md` §3.2). El Java lo genera `ScriptEngine.dll`
-//! (servidor COM de 32 bits, `PDSLValidate::Validate`), que pregunta por cada nombre a un `IObjectMethodValidate`. El
-//! de Vijeo necesita el proyecto abierto, así que `script_compile.ps1` (C# compilado al vuelo en el PowerShell de 32
-//! bits) responde con lo que sale del XML del proyecto: variables con su tipo, carpetas, el objeto `Sys` y `Math`.
-//! Con el script de los ejemplos (DateAndTime) el resultado es idéntico byte a byte al que guardó Vijeo.
+//! (servidor COM de 32 bits, `PDSLValidate::Validate`), que pregunta por cada nombre a un `IObjectMethodValidate`.
+//!
+//! Para evitar el arranque en frío de PowerShell 32 bits + `csc.exe` (`Add-Type`, ~1,5-4 s) en cada llamada, el módulo
+//! mantiene un worker persistente de 32 bits atado al proceso (`tie_child`) comunicándose por NDJSON en stdin/stdout,
+//! y cachea la DLL del puente C# en `%LOCALAPPDATA%\vijeo-mcp` indexada por hash del fuente (so `csc.exe` corre a lo
+//! sumo una sola vez entre reinicios del MCP).
 
-use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vijeo_core::{VijeoError, VijeoResult};
 
 const SCRIPT: &str = include_str!("script_compile.ps1");
 const TIMEOUT: Duration = Duration::from_secs(120);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Tipo de una variable para el compilador: `BOOL`, `INTEGER`, `REAL`, `STRING` o `BaseTag` (instancia de estructura).
 pub type Symbol = (String, String);
+
+/// Objeto del proyecto conocido por el compilador: `(nombre, tipo_script)` como `("Popup1", "LPopupWindow")`,
+/// `("AlarmGrp1", "LAlarmGroup")`, `("Recipe1", "LRecipe")`, `("Panel1", "LPanel")`, `("PLC1", "LProtocol")`.
+pub type ObjectSymbol = (String, String);
+
+/// Lote de scripts a compilar contra un conjunto de variables y objetos (p. ej. un target).
+#[derive(Debug, Clone)]
+pub struct CompileBatch<'a> {
+    pub symbols: &'a [Symbol],
+    pub objects: &'a [ObjectSymbol],
+    pub scripts: &'a [String],
+}
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Message {
@@ -41,9 +58,31 @@ pub struct Compiled {
 }
 
 #[derive(Serialize)]
-struct Input<'a> {
+struct WireBatch<'a> {
     symbols: &'a [Symbol],
+    objects: &'a [ObjectSymbol],
     scripts: &'a [String],
+}
+
+#[derive(Serialize)]
+struct WireRequest<'a> {
+    batches: Vec<WireBatch<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ReadyMsg {
+    ready: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireResponse {
+    ok: bool,
+    #[serde(default)]
+    batches: Vec<Vec<Compiled>>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 /// La fuente como la guarda Vijeo: saltos de línea `\r\n`.
@@ -51,7 +90,7 @@ pub fn normalize(src: &str) -> String {
     src.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-/// Tipo del compilador para un tipo de variable del XML (`None`: no se puede usar en un script desde el MCP).
+/// Tipo del compilador para un tipo de variable del XML/TagDb (`None`: no se puede usar en un script desde el MCP).
 pub fn symbol_type(data_type: &str) -> Option<&'static str> {
     Some(match data_type.to_ascii_uppercase().as_str() {
         "BOOL" => "BOOL",
@@ -62,23 +101,113 @@ pub fn symbol_type(data_type: &str) -> Option<&'static str> {
     })
 }
 
+/// Si la instalación en `frame_dir` tiene `ScriptEngine.dll`.
+pub fn is_available(frame_dir: &Path) -> bool {
+    frame_dir.join("ScriptEngine.dll").is_file()
+}
+
+/// Extrae los símbolos del compilador (`Symbol`) directamente de `TagDb` (sin exportar `.vxml`).
+/// Incluye variables simples, variables de sistema (`_CurPanelID`…), instancias de estructura (`BaseTag`) y
+/// sus miembros con el tipo resuelto desde `db.types` o desde los elementos hijos.
+pub fn symbols_from_tagdb(db: &crate::tagdb::TagDb) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    for v in &db.vars {
+        let code = v.props.iter().find(|p| p.id == crate::tagdb::prop::TYPE).and_then(crate::tagdb::Prop::int);
+        let struct_ty = code.and_then(|c| db.types.iter().find(|t| t.key == c));
+        if let Some(ty) = struct_ty.filter(|t| !t.members.is_empty()) {
+            out.push((v.name.clone(), "BaseTag".to_owned()));
+            for (_, mname, mcode) in &ty.members {
+                let mtype = db.data_type_name(Some(*mcode));
+                if let Some(st) = symbol_type(&mtype) {
+                    out.push((format!("{}.{mname}", v.name), st.to_owned()));
+                }
+            }
+            continue;
+        }
+        let dtype = db.data_type_name(code);
+        if let Some(st) = symbol_type(&dtype) {
+            out.push((v.name.clone(), st.to_owned()));
+            continue;
+        }
+        // Instancia de estructura de sistema (p. ej. `Authorization`, sin miembros declarados en `db.types`):
+        // se miran los elementos reales almacenados en la variable.
+        let elems = db.elements(v);
+        if !elems.is_empty() {
+            out.push((v.name.clone(), "BaseTag".to_owned()));
+            for e in elems {
+                let ename = e
+                    .props
+                    .iter()
+                    .find(|p| p.id == crate::tagdb::prop::NAME)
+                    .and_then(crate::tagdb::Prop::int)
+                    .and_then(|id| db.names.name(id))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| e.index.to_string());
+                let ecode = e.props.iter().find(|p| p.id == crate::tagdb::prop::TYPE).and_then(crate::tagdb::Prop::int);
+                let etype = db.data_type_name(ecode);
+                if let Some(st) = symbol_type(&etype) {
+                    out.push((format!("{}.{ename}", v.name), st.to_owned()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// PowerShell de 32 bits: ScriptEngine.dll es un servidor COM en proceso de 32 bits.
-fn powershell32() -> std::path::PathBuf {
+fn powershell32() -> PathBuf {
     let windir = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).unwrap_or_else(|| "C:\\Windows".into());
     Path::new(&windir).join("SysWOW64").join("WindowsPowerShell").join("v1.0").join("powershell.exe")
 }
 
-/// Compila `scripts` con las variables `symbols`. `frame_dir` es la carpeta `Vijeo-Frame` de la instalación (de ahí
-/// sale `MathMethodDefine.xml`). Los errores de compilación no son un error de la llamada: van en cada resultado.
-pub fn compile(frame_dir: &Path, symbols: &[Symbol], scripts: &[String]) -> VijeoResult<Vec<Compiled>> {
-    if scripts.is_empty() {
-        return Ok(Vec::new());
+/// Carpeta de caché estable (`%LOCALAPPDATA%\vijeo-mcp`, o temporal si no existe la variable).
+fn cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("vijeo-mcp")
+}
+
+/// Hash determinista de 128 bits (dos FNV-1a de 64 bits con semillas distintas) para versionar caché de script y DLL.
+fn content_hash(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in bytes {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_add(0x9e);
+        h2 = h2.wrapping_mul(0x100000001b3);
     }
-    let dir = std::env::temp_dir().join("vijeo-mcp").join(format!("script-{}-{}", std::process::id(), unique()));
+    format!("{h1:016x}{h2:016x}")
+}
+
+/// Escribe `script_compile.ps1` (con BOM UTF-8 para PS 5.1) en la carpeta de caché de forma atómica y devuelve su ruta
+/// junto con la ruta de la DLL C# cacheada.
+fn cached_artifacts() -> VijeoResult<(PathBuf, PathBuf)> {
+    let dir = cache_dir();
     std::fs::create_dir_all(&dir).map_err(|e| VijeoError::Internal(format!("no se pudo crear {}: {e}", dir.display())))?;
-    let result = run(&dir, frame_dir, symbols, scripts);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    let body = SCRIPT.trim_start_matches('\u{feff}');
+    let hash = content_hash(body.as_bytes());
+    let ps1 = dir.join(format!("script_compile_{hash}.ps1"));
+    let dll = dir.join(format!("script_bridge_{hash}.dll"));
+    if !ps1.is_file() {
+        let tmp = dir.join(format!("script_compile_{hash}.{}.{}.tmp", std::process::id(), unique()));
+        let io = |e: std::io::Error| VijeoError::Internal(format!("escribir {}: {e}", tmp.display()));
+        let mut f = std::fs::File::create(&tmp).map_err(io)?;
+        f.write_all(b"\xEF\xBB\xBF").map_err(io)?;
+        f.write_all(body.as_bytes()).map_err(io)?;
+        drop(f);
+        if std::fs::rename(&tmp, &ps1).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !ps1.is_file() {
+                let mut f = std::fs::File::create(&ps1).map_err(io)?;
+                f.write_all(b"\xEF\xBB\xBF").map_err(io)?;
+                f.write_all(body.as_bytes()).map_err(io)?;
+            }
+        }
+    }
+    Ok((ps1, dll))
 }
 
 fn unique() -> u32 {
@@ -87,63 +216,249 @@ fn unique() -> u32 {
     N.fetch_add(1, Ordering::Relaxed)
 }
 
-fn run(dir: &Path, frame_dir: &Path, symbols: &[Symbol], scripts: &[String]) -> VijeoResult<Vec<Compiled>> {
-    let io = |e: std::io::Error| VijeoError::Internal(format!("compilar scripts: {e}"));
-    // PowerShell 5.1 lee como ANSI un .ps1 sin BOM.
-    let ps1 = dir.join("script_compile.ps1");
-    let mut f = std::fs::File::create(&ps1).map_err(io)?;
-    f.write_all(b"\xEF\xBB\xBF").map_err(io)?;
-    f.write_all(SCRIPT.as_bytes()).map_err(io)?;
-    drop(f);
-    let input = dir.join("in.json");
-    let json = serde_json::to_vec(&Input { symbols, scripts }).map_err(|e| VijeoError::Internal(e.to_string()))?;
-    std::fs::write(&input, json).map_err(io)?;
+struct ScriptWorker {
+    frame_dir: PathBuf,
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<std::io::Result<String>>,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+}
 
-    let mut child = Command::new(powershell32())
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&ps1)
-        .env("VIJEO_MCP_SCRIPT_IN", &input)
-        .env("VIJEO_MCP_MATH_XML", frame_dir.join("MathMethodDefine.xml"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar el PowerShell de 32 bits para compilar scripts: {e}")))?;
-    let mut out = child.stdout.take().expect("stdout");
-    let mut err = child.stderr.take().expect("stderr");
-    let out_t = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = err.read_to_end(&mut b);
-        b
-    });
-    let start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(io)? {
-            break s;
+impl ScriptWorker {
+    fn spawn(frame_dir: &Path) -> VijeoResult<Self> {
+        let (ps1, dll) = cached_artifacts()?;
+        let mut child = Command::new(powershell32())
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&ps1)
+            .env("VIJEO_MCP_MATH_XML", frame_dir.join("MathMethodDefine.xml"))
+            .env("VIJEO_MCP_BRIDGE_DLL", &dll)
+            .env_remove("VIJEO_MCP_SCRIPT_IN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar el PowerShell de 32 bits para compilar scripts: {e}")))?;
+        vijeo_ui::process::tie_child(&child);
+
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_buf = Arc::clone(&stderr_lines);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(mut g) = stderr_buf.lock() {
+                    if g.len() >= 16 {
+                        g.remove(0);
+                    }
+                    g.push(t.to_owned());
+                }
+            }
+        });
+
+        let mut worker = ScriptWorker { frame_dir: frame_dir.to_path_buf(), child, stdin, rx, stderr_lines };
+        // Esperar saludo de arranque `{"ready":true}`.
+        match worker.rx.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(Ok(line)) => {
+                let trimmed = line.trim().trim_start_matches('\u{feff}');
+                match serde_json::from_str::<ReadyMsg>(trimmed) {
+                    Ok(m) if m.ready => Ok(worker),
+                    Ok(m) => {
+                        let why = m.error.unwrap_or_else(|| worker.last_stderr());
+                        worker.kill();
+                        Err(VijeoError::Internal(format!("el compilador de scripts de Vijeo (ScriptEngine.dll) falló al iniciar: {why}")))
+                    }
+                    Err(e) => {
+                        let why = worker.last_stderr();
+                        worker.kill();
+                        Err(VijeoError::Internal(format!("respuesta inicial inesperada del compilador de scripts: {e} ({why})")))
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                worker.kill();
+                Err(VijeoError::Internal(format!("error leyendo del compilador de scripts al iniciar: {e}")))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                worker.kill();
+                Err(VijeoError::Timeout { op: "iniciar compilador de scripts".into(), ms: STARTUP_TIMEOUT.as_millis() as u64 })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let why = worker.last_stderr();
+                worker.kill();
+                Err(VijeoError::Internal(format!("el compilador de scripts de Vijeo (ScriptEngine.dll) terminó al iniciar: {why}")))
+            }
         }
-        if start.elapsed() >= TIMEOUT {
-            let _ = child.kill();
-            return Err(VijeoError::Timeout { op: "compilar scripts".into(), ms: TIMEOUT.as_millis() as u64 });
+    }
+
+    fn last_stderr(&self) -> String {
+        self.stderr_lines
+            .lock()
+            .ok()
+            .and_then(|g| g.last().cloned())
+            .unwrap_or_else(|| "sin salida".to_owned())
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn request(&mut self, json_line: &[u8]) -> Result<WireResponse, WorkerError> {
+        if let Err(e) = self.stdin.write_all(json_line).and_then(|()| self.stdin.write_all(b"\n")).and_then(|()| self.stdin.flush()) {
+            return Err(WorkerError::Dead(format!("escribir petición: {e}")));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        match self.rx.recv_timeout(TIMEOUT) {
+            Ok(Ok(line)) => {
+                let trimmed = line.trim().trim_start_matches('\u{feff}');
+                serde_json::from_str::<WireResponse>(trimmed)
+                    .map_err(|e| WorkerError::Protocol(format!("resultado del compilador no reconocido: {e}")))
+            }
+            Ok(Err(e)) => Err(WorkerError::Dead(format!("leer respuesta: {e}"))),
+            Err(RecvTimeoutError::Timeout) => Err(WorkerError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(WorkerError::Dead(self.last_stderr())),
+        }
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum WorkerError {
+    Dead(String),
+    Protocol(String),
+    Timeout,
+}
+
+static WORKER: Mutex<Option<ScriptWorker>> = Mutex::new(None);
+
+/// Cierra el worker persistente de compilación de scripts (si está activo).
+pub fn shutdown_worker() {
+    if let Ok(mut slot) = WORKER.lock() {
+        if let Some(mut w) = slot.take() {
+            drop(w.stdin);
+            // Dar un breve margen para salida limpia por EOF antes de forzar kill.
+            let _ = w.rx.recv_timeout(Duration::from_millis(500));
+            if matches!(w.child.try_wait(), Ok(None)) {
+                let _ = w.child.kill();
+            }
+            let _ = w.child.wait();
+        }
+    }
+}
+
+/// Compila varios lotes (p. ej. múltiples targets) en una sola ida y vuelta al worker persistente de 32 bits.
+pub fn compile_batch(frame_dir: &Path, batches: &[CompileBatch<'_>]) -> VijeoResult<Vec<Vec<Compiled>>> {
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if batches.iter().all(|b| b.scripts.is_empty()) {
+        return Ok(vec![Vec::new(); batches.len()]);
+    }
+    let req = WireRequest {
+        batches: batches.iter().map(|b| WireBatch { symbols: b.symbols, objects: b.objects, scripts: b.scripts }).collect(),
     };
-    let stdout = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
-    let json = stdout.trim().trim_start_matches('\u{feff}');
-    if !status.success() || json.is_empty() {
-        let why = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("sin salida").to_owned();
-        return Err(VijeoError::Internal(format!("el compilador de scripts de Vijeo (ScriptEngine.dll) falló: {why}")));
+    let payload = serde_json::to_vec(&req).map_err(|e| VijeoError::Internal(e.to_string()))?;
+
+    let mut slot = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        let reuse = slot.as_mut().is_some_and(|w| w.frame_dir == frame_dir && w.is_alive());
+        let need_spawn = !reuse;
+        if need_spawn {
+            if let Some(mut old) = slot.take() {
+                old.kill();
+            }
+            *slot = Some(ScriptWorker::spawn(frame_dir)?);
+        }
+        let worker = slot.as_mut().expect("worker recién creado");
+        match worker.request(&payload) {
+            Ok(resp) => {
+                if !resp.ok {
+                    let why = resp.error.unwrap_or_else(|| "error desconocido".to_owned());
+                    return Err(VijeoError::Internal(format!("el compilador de scripts de Vijeo (ScriptEngine.dll) falló: {why}")));
+                }
+                if resp.batches.len() != batches.len() {
+                    return Err(VijeoError::Internal(format!("el compilador devolvió {} lotes para {} pedidos", resp.batches.len(), batches.len())));
+                }
+                for (i, (got, want)) in resp.batches.iter().zip(batches).enumerate() {
+                    if got.len() != want.scripts.len() {
+                        return Err(VijeoError::Internal(format!(
+                            "el compilador devolvió {} resultados para {} scripts en el lote {i}",
+                            got.len(),
+                            want.scripts.len()
+                        )));
+                    }
+                }
+                return Ok(resp.batches);
+            }
+            Err(WorkerError::Timeout) => {
+                if let Some(mut w) = slot.take() {
+                    w.kill();
+                }
+                return Err(VijeoError::Timeout { op: "compilar scripts".into(), ms: TIMEOUT.as_millis() as u64 });
+            }
+            Err(WorkerError::Protocol(msg)) => {
+                if let Some(mut w) = slot.take() {
+                    w.kill();
+                }
+                return Err(VijeoError::Internal(msg));
+            }
+            Err(WorkerError::Dead(why)) => {
+                if let Some(mut w) = slot.take() {
+                    w.kill();
+                }
+                if attempt == 0 && !need_spawn {
+                    // El worker había muerto entre llamadas: reintentar una vez con worker fresco.
+                    continue;
+                }
+                return Err(VijeoError::Internal(format!("el compilador de scripts de Vijeo (ScriptEngine.dll) falló: {why}")));
+            }
+        }
     }
-    let out: Vec<Compiled> = serde_json::from_str(json).map_err(|e| VijeoError::Internal(format!("resultado del compilador no reconocido: {e}")))?;
-    if out.len() != scripts.len() {
-        return Err(VijeoError::Internal(format!("el compilador devolvió {} resultados para {} scripts", out.len(), scripts.len())));
+    unreachable!()
+}
+
+/// Compila `scripts` con las variables `symbols` y objetos tipados `objects` (`LPopupWindow`, `LAlarmGroup`, `LRecipe`…).
+pub fn compile_with_objects(frame_dir: &Path, symbols: &[Symbol], objects: &[ObjectSymbol], scripts: &[String]) -> VijeoResult<Vec<Compiled>> {
+    if scripts.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    let batch = [CompileBatch { symbols, objects, scripts }];
+    let mut out = compile_batch(frame_dir, &batch)?;
+    Ok(out.pop().unwrap_or_default())
+}
+
+/// Compila `scripts` con las variables `symbols`. `frame_dir` es la carpeta `Vijeo-Frame` de la instalación (de ahí
+/// sale `MathMethodDefine.xml`). Los errores de compilación no son un error de la llamada: van en cada resultado.
+pub fn compile(frame_dir: &Path, symbols: &[Symbol], scripts: &[String]) -> VijeoResult<Vec<Compiled>> {
+    compile_with_objects(frame_dir, symbols, &[], scripts)
 }
 
 /// Texto de los errores de un script para el usuario: `línea L, columna C: mensaje (código)`.
@@ -154,6 +469,7 @@ pub fn describe(errors: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn normalizes_and_maps_types() {
@@ -163,12 +479,20 @@ mod tests {
         assert_eq!(symbol_type("TEWdgtVal"), None);
     }
 
+    #[test]
+    fn hash_is_stable_and_distinct() {
+        assert_eq!(content_hash(b"abc"), content_hash(b"abc"));
+        assert_ne!(content_hash(b"abc"), content_hash(b"abd"));
+        assert_eq!(content_hash(b"abc").len(), 32);
+    }
+
     /// Con la instalación de Vijeo 6.3 (sin abrir Vijeo): el script de DateAndTime de los ejemplos sale idéntico al
-    /// Java que guardó Vijeo en el portapapeles del corpus; un nombre que no existe es un error con su posición.
+    /// Java que guardó Vijeo en el portapapeles del corpus; un nombre que no existe es un error con su posición;
+    /// y la segunda llamada reutiliza el worker caliente en milisegundos.
     #[test]
     fn compiles_like_vijeo() {
         let frame = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame");
-        if !frame.join("ScriptEngine.dll").is_file() {
+        if !is_available(frame) {
             eprintln!("sin Vijeo 6.3: se omite");
             return;
         }
@@ -190,14 +514,32 @@ mod tests {
         assert!(c.starts_with("end:{int n =0;") && c.contains("CgpScriptWatchdog.checkExecution();") && c.contains("TagDB.sName.write("), "{c}");
         assert!(r[2].compiled.is_none());
         assert_eq!((r[2].errors[0].code, r[2].errors[0].line, r[2].errors[0].column), (8020, 1, 9), "{:?}", r[2].errors);
+
+        // Segunda llamada: el worker ya está caliente y compile_batch soporta múltiples lotes.
+        let t0 = Instant::now();
+        let b1_scripts = vec!["sName.write(\"ok\");".to_owned()];
+        let b2_scripts = vec!["Pump.rSpeed.write((float)Math.PI);".to_owned()];
+        let batched = compile_batch(
+            frame,
+            &[
+                CompileBatch { symbols: &vars, objects: &[], scripts: &b1_scripts },
+                CompileBatch { symbols: &vars, objects: &[], scripts: &b2_scripts },
+            ],
+        )
+        .unwrap();
+        let warm_ms = t0.elapsed().as_millis();
+        assert_eq!(batched.len(), 2);
+        assert!(batched[0][0].compiled.is_some(), "{:?}", batched[0][0].errors);
+        assert!(batched[1][0].compiled.is_some(), "{:?}", batched[1][0].errors);
+        eprintln!("script warm compile_batch (2 targets): {warm_ms} ms");
     }
 
-    /// String/StringBuffer de Java con el compilador de Vijeo, y cómo los junta `lint::merge_compiler` con la revisión
-    /// propia: errores reales, scripts que no se pueden comprobar (objetos que el MCP aún no describe) y cascadas.
+    /// String/StringBuffer, API de Vijeo (Sys, Sound, Popup, Alarm, Recipe, TextFile, Integer, System)
+    /// y cómo los junta `lint::merge_compiler` con la revisión propia.
     #[test]
     fn strings_and_lint_merge() {
         let frame = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame");
-        if !frame.join("ScriptEngine.dll").is_file() {
+        if !is_available(frame) {
             eprintln!("sin Vijeo 6.3: se omite");
             return;
         }
@@ -206,9 +548,15 @@ mod tests {
         for (n, t) in [("Var", "INT"), ("F.Speed", "REAL"), ("S", "STRING"), ("B", "BOOL")] {
             ctx.add_variable(n, t);
         }
-        ctx.add_object("Popup1");
+        ctx.add_typed_object("Popup1", "LPopupWindow");
+        ctx.add_typed_object("AlarmGrp1", "LAlarmGroup");
+        ctx.add_typed_object("Recipe1", "LRecipe");
+        // Objeto sin tipo conocido por el compilador (debe quedar como "sin comprobar" = None).
+        ctx.add_object("UnknownWidget1");
+        let objs = ctx.compiler_objects();
+
         // (script, compila: Some(true) / Some(false) / None = no se comprueba, línea del primer error del compilador)
-        let cases: [(&str, Option<bool>, Option<u32>); 19] = [
+        let cases: [(&str, Option<bool>, Option<u32>); 24] = [
             ("String s = \"abc\";\nint n = s.length();\nVar.write(n);", Some(true), None),
             ("String t = S.getStringValue();\nif (t.equals(\"a\")) { Var.write(1); }", Some(true), None),
             ("StringBuffer sb = new StringBuffer();\nsb.append(\"x\");\nsb.append(3);\nS.write(sb.toString());", Some(true), None),
@@ -224,14 +572,21 @@ mod tests {
             ("try { Var.write(1); } catch (Exception e) { }", Some(false), Some(1)),
             // La revisión propia ya da el error (mejor explicado) en esa línea: el del compilador no se repite.
             ("Var.write(Var + 1);", Some(false), None),
-            ("Popup1.show();", None, None),
-            ("int x = Sys.getInfoInt(Sys.INFO_CPU_LOAD);", None, None),
-            ("int n = Integer.parseInt(\"12\");\nVar.write(n);", None, None),
-            ("TextFile f = new TextFile(\"a\");", None, None),
+            // Nuevas APIs de Vijeo y Java descritas al compilador: ahora compilan en vez de quedar "sin comprobar".
+            ("Popup1.show();\nPopup1.move(10, 20);\nPopup1.close();", Some(true), None),
+            ("Sound.play(\"beep.wav\");\nSound.stop();", Some(true), None),
+            ("AlarmGrp1.ackAll(0);\nVar.write(AlarmGrp1.getCurrent());", Some(true), None),
+            ("Recipe1.sendRecipe(1);", Some(true), None),
+            ("int x = Sys.getInfoInt(Sys.INFO_CPU_LOAD);\nS.write(Sys.getInfoString(Sys.IP_ADDRESS_1));\nVar.write(x);", Some(true), None),
+            ("int n = Integer.parseInt(\"12\");\nVar.write(n);", Some(true), None),
+            ("int rc = TextFile.open(\"a.txt\");\nif (rc == TextFile.FILE_OPEN_SUCCESS) { S.write(TextFile.readLn()); TextFile.close(); }", Some(true), None),
+            ("long t = System.currentTimeMillis();", Some(true), None),
+            // Objeto sin tipo conocido por el compilador: sigue quedando "sin comprobar".
+            ("UnknownWidget1.customMethod();", None, None),
             ("Foo.write(1);", Some(false), None),
         ];
         let srcs: Vec<String> = cases.iter().map(|c| normalize(c.0)).collect();
-        let r = compile(frame, &syms, &srcs).unwrap();
+        let r = compile_with_objects(frame, &syms, &objs, &srcs).unwrap();
         for ((src, compiles, first_line), c) in cases.iter().zip(&r) {
             let own = crate::lint::lint(src, &ctx);
             let check = crate::lint::merge_compiler(&own, c, &ctx);
@@ -246,7 +601,30 @@ mod tests {
             }
         }
         // «Foo» no existe: la revisión propia ya lo dice en la línea 1, así que el compilador no lo repite.
-        assert!(crate::lint::merge_compiler(&crate::lint::lint(cases[18].0, &ctx), &r[18], &ctx).issues.is_empty());
+        assert!(crate::lint::merge_compiler(&crate::lint::lint(cases[23].0, &ctx), &r[23], &ctx).issues.is_empty());
+    }
+
+    /// Verifica `symbols_from_tagdb` contra un `.vdz` del corpus si existe.
+    #[test]
+    fn symbols_from_tagdb_reads_corpus_vdz() {
+        let vdz = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !vdz.is_file() {
+            eprintln!("sin corpus McpCarpetas.vdz: se omite");
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&vdz).unwrap();
+        let tdb = crate::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap();
+        let ns = crate::swx::stream(&mut cfb, "/Services/NameServer").unwrap();
+        let db = crate::tagdb::TagDb::parse(tdb, ns).unwrap();
+        let syms = symbols_from_tagdb(&db);
+        assert!(!syms.is_empty(), "McpCarpetas debería tener símbolos");
+        assert!(syms.iter().all(|(n, t)| !n.is_empty() && matches!(t.as_str(), "BOOL" | "INTEGER" | "REAL" | "STRING" | "BaseTag")), "{syms:?}");
+        let ctx = crate::lint::Context::from_tagdb(&db);
+        let first_int = syms.iter().find(|(_, t)| t == "INTEGER").map(|(n, _)| n.as_str());
+        if let Some(vname) = first_int {
+            let outcome = crate::lint::lint_script_offline(&format!("{vname}.write(1);"), &ctx, &syms, None);
+            assert!(outcome.issues.is_empty(), "{vname}: {:?}", outcome.issues);
+        }
     }
 
     /// Compila los scripts de los .vxml de `VIJEO_MCP_XML_DIR` (por defecto, el corpus de docs) e imprime los que fallan.

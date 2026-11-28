@@ -1,20 +1,39 @@
 //! Validación de un XML contra el `public.xsd` de la instalación, sin Vijeo.
 //!
 //! Se valida con `System.Xml` de .NET (XSD 1.0) desde Windows PowerShell, que está en todo Windows: no hay
-//! en Rust un validador XSD completo. El script (`xsd_validate.ps1`) va incrustado y se lanza con
-//! `-EncodedCommand`; las rutas van en variables de entorno, así que nunca forman parte del código.
+//! en Rust un validador XSD completo. Para evitar relanzar PowerShell y recompilar `public.xsd` en cada
+//! llamada, el script (`xsd_validate.ps1`, incrustado con `-EncodedCommand`) corre como un worker persistente
+//! atado al proceso (`tie_child`), comunicándose por NDJSON en stdin/stdout y cacheando el `XmlSchemaSet`
+//! compilado en memoria por ruta, fecha de modificación y tamaño.
 //! `public.xsd` 6.3 no es XSD 1.0 válido en dos sitios: el script los corrige en memoria y lo dice (`relaxed`).
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vijeo_core::{MessageSeverity, VijeoError, VijeoResult, XmlIssue, XmlIssueGroup, XmlValidation};
 
 const SCRIPT: &str = include_str!("xsd_validate.ps1");
 const TIMEOUT: Duration = Duration::from_secs(120);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Serialize)]
+struct WireRequest<'a> {
+    xml: &'a str,
+    xsd: &'a str,
+    max: usize,
+}
+
+#[derive(Deserialize)]
+struct ReadyMsg {
+    ready: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct RawIssue {
@@ -37,8 +56,15 @@ struct RawGroup {
 
 #[derive(Deserialize)]
 struct Raw {
+    #[serde(default = "default_true")]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
     errors: usize,
+    #[serde(default)]
     warnings: usize,
+    #[serde(default)]
     fatal: Option<String>,
     #[serde(default)]
     relaxed: Vec<String>,
@@ -46,6 +72,10 @@ struct Raw {
     issues: Vec<RawIssue>,
     #[serde(default)]
     summary: Vec<RawGroup>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn severity(s: &str) -> MessageSeverity {
@@ -73,57 +103,214 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// `-EncodedCommand` espera el script en UTF-16 LE y base64.
+/// `-EncodedCommand` espera el script en UTF-16 LE y base64 (sin BOM inicial).
 fn encoded_command(script: &str) -> String {
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let clean = script.trim_start_matches('\u{feff}');
+    let utf16: Vec<u8> = clean.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64(&utf16)
+}
+
+struct XsdWorker {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<std::io::Result<String>>,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl XsdWorker {
+    fn spawn() -> VijeoResult<Self> {
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded_command(SCRIPT)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar powershell.exe para validar el XML: {e}")))?;
+        vijeo_ui::process::tie_child(&child);
+
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_buf = Arc::clone(&stderr_lines);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(mut g) = stderr_buf.lock() {
+                    if g.len() >= 16 {
+                        g.remove(0);
+                    }
+                    g.push(t.to_owned());
+                }
+            }
+        });
+
+        let mut worker = XsdWorker { child, stdin, rx, stderr_lines };
+        match worker.rx.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(Ok(line)) => {
+                let trimmed = line.trim().trim_start_matches('\u{feff}');
+                match serde_json::from_str::<ReadyMsg>(trimmed) {
+                    Ok(m) if m.ready => Ok(worker),
+                    Ok(m) => {
+                        let why = m.error.unwrap_or_else(|| worker.last_stderr());
+                        worker.kill();
+                        Err(VijeoError::Internal(format!("el validador XSD (System.Xml) falló al iniciar: {why}")))
+                    }
+                    Err(e) => {
+                        let why = worker.last_stderr();
+                        worker.kill();
+                        Err(VijeoError::Internal(format!("respuesta inicial inesperada del validador XSD: {e} ({why})")))
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                worker.kill();
+                Err(VijeoError::Internal(format!("error leyendo del validador XSD al iniciar: {e}")))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                worker.kill();
+                Err(VijeoError::Timeout { op: "iniciar validador XSD".into(), ms: STARTUP_TIMEOUT.as_millis() as u64 })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let why = worker.last_stderr();
+                worker.kill();
+                Err(VijeoError::Internal(format!("la validación con System.Xml terminó al iniciar: {why}")))
+            }
+        }
+    }
+
+    fn last_stderr(&self) -> String {
+        self.stderr_lines
+            .lock()
+            .ok()
+            .and_then(|g| g.last().cloned())
+            .unwrap_or_else(|| "sin salida".to_owned())
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn request(&mut self, json_line: &[u8]) -> Result<Raw, WorkerError> {
+        if let Err(e) = self.stdin.write_all(json_line).and_then(|()| self.stdin.write_all(b"\n")).and_then(|()| self.stdin.flush()) {
+            return Err(WorkerError::Dead(format!("escribir petición: {e}")));
+        }
+        match self.rx.recv_timeout(TIMEOUT) {
+            Ok(Ok(line)) => {
+                let trimmed = line.trim().trim_start_matches('\u{feff}');
+                serde_json::from_str::<Raw>(trimmed)
+                    .map_err(|e| WorkerError::Protocol(format!("resultado de la validación no reconocido: {e}")))
+            }
+            Ok(Err(e)) => Err(WorkerError::Dead(format!("leer respuesta: {e}"))),
+            Err(RecvTimeoutError::Timeout) => Err(WorkerError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(WorkerError::Dead(self.last_stderr())),
+        }
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum WorkerError {
+    Dead(String),
+    Protocol(String),
+    Timeout,
+}
+
+static WORKER: Mutex<Option<XsdWorker>> = Mutex::new(None);
+
+/// Cierra el worker persistente de validación XSD (si está activo).
+#[allow(dead_code)]
+pub fn shutdown_worker() {
+    if let Ok(mut slot) = WORKER.lock() {
+        if let Some(mut w) = slot.take() {
+            drop(w.stdin);
+            let _ = w.rx.recv_timeout(Duration::from_millis(500));
+            if matches!(w.child.try_wait(), Ok(None)) {
+                let _ = w.child.kill();
+            }
+            let _ = w.child.wait();
+        }
+    }
 }
 
 /// Valida `xml` contra `xsd`. Los errores de validación no son un error de la llamada: van en el resultado.
 pub fn validate(xml: &Path, xsd: &Path, max_issues: usize) -> VijeoResult<XmlValidation> {
-    let mut child = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded_command(SCRIPT)])
-        .env("VJ_XSD", xsd)
-        .env("VJ_XML", xml)
-        .env("VJ_MAX", max_issues.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar powershell.exe para validar el XML: {e}")))?;
-    // La salida se lee en otros hilos: con mucho texto, el proceso se bloquearía al llenar la tubería.
-    let mut out = child.stdout.take().expect("stdout");
-    let mut err = child.stderr.take().expect("stderr");
-    let out_t = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = err.read_to_end(&mut b);
-        b
-    });
-    let start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| VijeoError::Internal(format!("powershell.exe: {e}")))? {
-            break s;
+    let xml_s = xml.to_string_lossy();
+    let xsd_s = xsd.to_string_lossy();
+    let payload = serde_json::to_vec(&WireRequest { xml: &xml_s, xsd: &xsd_s, max: max_issues })
+        .map_err(|e| VijeoError::Internal(e.to_string()))?;
+
+    let mut slot = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..2 {
+        let reuse = slot.as_mut().is_some_and(XsdWorker::is_alive);
+        let need_spawn = !reuse;
+        if need_spawn {
+            if let Some(mut old) = slot.take() {
+                old.kill();
+            }
+            *slot = Some(XsdWorker::spawn()?);
         }
-        if start.elapsed() >= TIMEOUT {
-            let _ = child.kill();
-            return Err(VijeoError::Timeout { op: "validar el XML".into(), ms: TIMEOUT.as_millis() as u64 });
+        let worker = slot.as_mut().expect("worker recién creado");
+        match worker.request(&payload) {
+            Ok(raw) => {
+                if !raw.ok {
+                    let why = raw.error.unwrap_or_else(|| "error desconocido".to_owned());
+                    return Err(VijeoError::Internal(format!("la validación con System.Xml falló: {why}")));
+                }
+                return Ok(to_validation(raw, xml, xsd));
+            }
+            Err(WorkerError::Timeout) => {
+                if let Some(mut w) = slot.take() {
+                    w.kill();
+                }
+                return Err(VijeoError::Timeout { op: "validar el XML".into(), ms: TIMEOUT.as_millis() as u64 });
+            }
+            Err(WorkerError::Protocol(msg)) => {
+                if let Some(mut w) = slot.take() {
+                    w.kill();
+                }
+                return Err(VijeoError::Internal(msg));
+            }
+            Err(WorkerError::Dead(why)) => {
+                if let Some(mut w) = slot.take() {
+                    w.kill();
+                }
+                if attempt == 0 && !need_spawn {
+                    continue;
+                }
+                return Err(VijeoError::Internal(format!("la validación con System.Xml falló: {why}")));
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let stdout = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
-    let json = stdout.trim().trim_start_matches('\u{feff}');
-    if !status.success() || json.is_empty() {
-        let why = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("sin salida").to_owned();
-        return Err(VijeoError::Internal(format!("la validación con System.Xml falló: {why}")));
     }
-    let raw: Raw = serde_json::from_str(json).map_err(|e| VijeoError::Internal(format!("resultado de la validación no reconocido: {e}")))?;
-    Ok(to_validation(raw, xml, xsd))
+    unreachable!()
 }
 
 fn to_validation(raw: Raw, xml: &Path, xsd: &Path) -> XmlValidation {
@@ -153,6 +340,7 @@ fn to_validation(raw: Raw, xml: &Path, xsd: &Path) -> XmlValidation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn base64_matches_rfc4648() {
@@ -190,7 +378,9 @@ mod tests {
 
         let r = validate(&ok, &xsd, 10).unwrap();
         assert!(r.valid && r.errors == 0, "{r:?}");
+        let t0 = Instant::now();
         let r = validate(&bad, &xsd, 2).unwrap();
+        let warm_ms = t0.elapsed().as_millis();
         assert!(!r.valid);
         assert_eq!(r.errors, 4, "{r:?}");
         assert_eq!(r.issues.len(), 2);
@@ -199,6 +389,28 @@ mod tests {
         assert!(r.summary.iter().map(|g| g.count).sum::<usize>() == 4);
         let r = validate(&broken, &xsd, 10).unwrap();
         assert!(!r.valid && r.fatal.is_some(), "{r:?}");
+        eprintln!("xsd warm validate: {warm_ms} ms");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_real_public_xsd_cached() {
+        let public_xsd = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame\XML\public.xsd");
+        let sample_xml = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/xml/McpAlarmas.vxml");
+        if !public_xsd.is_file() || !sample_xml.is_file() {
+            eprintln!("sin public.xsd o corpus McpAlarmas.vxml: se omite");
+            return;
+        }
+        let t0 = Instant::now();
+        let r1 = validate(&sample_xml, public_xsd, 20).unwrap();
+        let cold_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        let r2 = validate(&sample_xml, public_xsd, 20).unwrap();
+        let warm_ms = t1.elapsed().as_millis();
+        assert_eq!(r1.errors, r2.errors);
+        assert_eq!(r1.warnings, r2.warnings);
+        assert!(!r1.notes.is_empty(), "public.xsd debería reportar parches en memoria");
+        assert_eq!(r1.notes, r2.notes);
+        eprintln!("public.xsd validate: 1st={cold_ms} ms, 2nd(cached)={warm_ms} ms");
     }
 }

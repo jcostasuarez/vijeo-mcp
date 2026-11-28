@@ -10,16 +10,19 @@
 //! - `float x = 0.5;` sin `(float)` y decimales escritos como `.5`.
 //!
 //! Los objetos del proyecto que no son variables (equipos, grupos de alarmas, ventanas emergentes…) se
-//! reconocen por su nombre y no se revisan.
+//! reconocen por su nombre y no se revisan como variables; los que llevan tipo de script (`LPopupWindow`,
+//! `LAlarmGroup`, `LRecipe`, `LPanel`, `LProtocol`, `LVideo`) se pasan al compilador de Vijeo.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use vijeo_core::{MessageSeverity, ScriptIssue};
 
-/// Métodos de las variables (ayuda §18.9.1.6).
-pub const VARIABLE_METHODS: [&str; 20] = [
+/// Métodos de las variables (ayuda §18.9.1.6 + tabla de ScriptEngine).
+pub const VARIABLE_METHODS: [&str; 22] = [
     "ack",
     "add",
+    "continueDisplay",
     "enableScaling",
     "flushToStorage",
     "getIntValue",
@@ -35,16 +38,21 @@ pub const VARIABLE_METHODS: [&str; 20] = [
     "setLabel",
     "setMinMaxValues",
     "toString",
+    "trigger",
     "write",
     "X",
     "XW",
 ];
 
-/// Métodos de `Sys` (ayuda §18.9.1, System Methods).
-const SYS_METHODS: [&str; 19] = [
+/// Métodos de `Sys` (ayuda §18.9.1, System Methods + tabla de ScriptEngine).
+const SYS_METHODS: [&str; 27] = [
     "beep",
     "clearAllDataLoggingInMemory",
     "clearBiometricSwitch",
+    "computeMD5byData",
+    "computeMD5byString",
+    "controllerStart",
+    "controllerStop",
     "createProcess",
     "dataLoggingFlushAll",
     "exitRuntime",
@@ -53,6 +61,7 @@ const SYS_METHODS: [&str; 19] = [
     "getInfoString",
     "getLastFieldRequested",
     "getLastFieldUpdated",
+    "getTemperature",
     "isPlatform",
     "login",
     "logout",
@@ -60,7 +69,46 @@ const SYS_METHODS: [&str; 19] = [
     "setDate",
     "setTargetIPAddress",
     "setTime",
+    "systemWindowShow",
     "validateUser",
+    "vibrationOff",
+    "vibrationOn",
+];
+
+/// Constantes de `Sys` (`CgpSystemConst` / `MathMethodDefine.xml`). Además se aceptan `Sys.INFO_*`.
+const SYS_FIELDS: [&str; 32] = [
+    "HMI",
+    "PROEVIEW",
+    "WEBGATE",
+    "IP_ADDRESS_1",
+    "IP_ADDRESS_2",
+    "SUBNET_MASK",
+    "SUBNET_MASK_1",
+    "SUBNET_MASK_2",
+    "DEFAULT_GTWY",
+    "DEFAULT_GTWY_1",
+    "DEFAULT_GTWY_2",
+    "MAC_ADDRESS_1",
+    "MAC_ADDRESS_2",
+    "DNS_ADDRESS_1",
+    "DNS_ADDRESS_2",
+    "BUILD_NUM",
+    "VERSION_NUM",
+    "PROJECT_NAME",
+    "TARGET_NAME",
+    "TARGET_TYPE",
+    "TOTAL_DRAM_USAGE",
+    "FREE_KBYTE_MAIN",
+    "FREE_KBYTE_SECONDARY",
+    "FREE_KBYTE_OPTIONAL",
+    "APPLICATION_BUILD_DATE",
+    "APPLICATION_BUILD_TIME",
+    "HMI_APPLICATION_CHECKSUM",
+    "STATION_NUMBER",
+    "DRAM",
+    "MAIN",
+    "SECONDARY",
+    "OPTIONAL",
 ];
 
 const INTEGER_TYPES: [&str; 5] = ["INT", "UINT", "DINT", "UDINT", "Integer"];
@@ -105,6 +153,8 @@ pub struct Context {
     folders: BTreeSet<String>,
     /// Otros nombres del target (paneles, objetos, equipos, grupos de alarmas…), en minúsculas.
     objects: BTreeSet<String>,
+    /// Objetos del target con tipo de ScriptEngine (`nombre` → `LPopupWindow`, `LAlarmGroup`, `LRecipe`…).
+    typed_objects: BTreeMap<String, String>,
 }
 
 impl Context {
@@ -119,6 +169,60 @@ impl Context {
 
     pub fn add_object(&mut self, name: &str) {
         self.objects.insert(name.to_lowercase());
+    }
+
+    /// Registra un objeto del target con su tipo en `ScriptEngine.dll` (`LPopupWindow`, `LAlarmGroup`, `LAlarm`,
+    /// `LRecipe`, `LPanel`, `LProtocol`, `LVideo`), para que el compilador pueda comprobar sus llamadas.
+    pub fn add_typed_object(&mut self, name: &str, script_type: &str) {
+        self.objects.insert(name.to_lowercase());
+        self.typed_objects.insert(name.to_owned(), script_type.to_owned());
+    }
+
+    /// Lista de objetos tipados del contexto lista para pasar a `script::compile_with_objects` / `compile_batch`.
+    pub fn compiler_objects(&self) -> Vec<crate::script::ObjectSymbol> {
+        self.typed_objects.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Construye un contexto de revisión directamente desde `TagDb` (sin exportar `.vxml`):
+    /// incluye variables (simples, de sistema y miembros de estructura) y los grupos de alarmas (`LAlarmGroup`).
+    pub fn from_tagdb(db: &crate::tagdb::TagDb) -> Self {
+        let mut ctx = Self::default();
+        for v in &db.vars {
+            let code = v.props.iter().find(|p| p.id == crate::tagdb::prop::TYPE).and_then(crate::tagdb::Prop::int);
+            let dtype = db.data_type_name(code);
+            ctx.add_variable(&v.name, &dtype);
+            let struct_ty = code.and_then(|c| db.types.iter().find(|t| t.key == c));
+            if let Some(ty) = struct_ty.filter(|t| !t.members.is_empty()) {
+                for (_, mname, mcode) in &ty.members {
+                    let mtype = db.data_type_name(Some(*mcode));
+                    ctx.add_variable(&format!("{}.{mname}", v.name), &mtype);
+                }
+            } else {
+                for e in db.elements(v) {
+                    let ename = e
+                        .props
+                        .iter()
+                        .find(|p| p.id == crate::tagdb::prop::NAME)
+                        .and_then(crate::tagdb::Prop::int)
+                        .and_then(|id| db.names.name(id))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| e.index.to_string());
+                    let ecode = e.props.iter().find(|p| p.id == crate::tagdb::prop::TYPE).and_then(crate::tagdb::Prop::int);
+                    let etype = db.data_type_name(ecode);
+                    ctx.add_variable(&format!("{}.{ename}", v.name), &etype);
+                }
+            }
+        }
+        if let Some(alarm_groups) = db.groups.get("alarm") {
+            for name in alarm_groups.values() {
+                ctx.add_typed_object(name, "LAlarmGroup");
+            }
+        }
+        ctx
+    }
+
+    fn has_typed_object(&self, name: &str) -> bool {
+        self.typed_objects.contains_key(name) || self.typed_objects.keys().any(|k| k.eq_ignore_ascii_case(name))
     }
 
     /// La variable con el nombre más parecido (distancia de edición pequeña), para sugerirla.
@@ -425,9 +529,8 @@ fn check_float_literals(toks: &[Tok], out: &mut Out) {
     }
 }
 
-/// Clases y objetos del runtime que el compilador del MCP (`script.rs`) todavía no conoce: si un script los usa, sus
-/// errores no son fiables («Undeclared…» y errores en cascada, incluso «Syntax error» con `new TextFile(…)`).
-const NOT_COMPILABLE: [&str; 13] = ["Integer", "Float", "Double", "Long", "Short", "Byte", "Boolean", "Character", "Object", "DiagBuffer", "Sound", "TextFile", "System"];
+/// Clases del runtime que el compilador del MCP (`script.rs`) todavía no describe al motor.
+const NOT_COMPILABLE: [&str; 2] = ["Object", "Thread"];
 
 /// Resultado del compilador de Vijeo para un script, para `script_lint`.
 pub struct CompilerCheck {
@@ -439,10 +542,18 @@ pub struct CompilerCheck {
     pub issues: Vec<ScriptIssue>,
 }
 
+/// Resultado completo de revisar un script offline (reglas propias en Rust + compilador si está disponible).
+#[derive(Debug, Clone)]
+pub struct LintOutcome {
+    pub compiles: Option<bool>,
+    pub compiler_note: Option<String>,
+    pub issues: Vec<ScriptIssue>,
+}
+
 /// Junta el resultado del compilador (`compiled`) con la revisión propia (`own`) de un script.
 ///
-/// - Si el script usa nombres que el compilador del MCP no conoce (objetos del proyecto que no son variables, campos de
-///   `Sys`, clases como `Integer` o `TextFile`), el resultado no es fiable: no se da ningún error suyo.
+/// - Si el script usa nombres que el compilador del MCP no conoce (objetos del proyecto sin tipo conocido,
+///   clases no descritas), el resultado no es fiable: no se da ningún error suyo.
 /// - Si no, de cada línea se da el primer error del compilador (los siguientes suelen ser cascada: «Foo», «Foo.write»,
 ///   «write»…), salvo que la revisión propia ya tenga un error en esa línea, y todos sus warnings.
 pub fn merge_compiler(own: &[ScriptIssue], compiled: &crate::script::Compiled, ctx: &Context) -> CompilerCheck {
@@ -452,7 +563,7 @@ pub fn merge_compiler(own: &[ScriptIssue], compiled: &crate::script::Compiled, c
         return CompilerCheck {
             compiles: None,
             note: Some(format!(
-                "no se compiló: usa {}, que el compilador del MCP todavía no conoce (objetos del proyecto que no son variables, campos de Sys, clases como Integer o TextFile); revisado sólo con las reglas propias",
+                "no se compiló: usa {}, que el compilador del MCP todavía no conoce (objetos del proyecto sin tipo descrito); revisado sólo con las reglas propias",
                 names.join(", ")
             )),
             issues: Vec::new(),
@@ -479,6 +590,61 @@ pub fn merge_compiler(own: &[ScriptIssue], compiled: &crate::script::Compiled, c
     CompilerCheck { compiles: Some(compiles), note: None, issues }
 }
 
+/// Revisa una lista de scripts en modo offline: siempre ejecuta `lint::lint` (Rust puro) y, si `frame_dir` tiene
+/// `ScriptEngine.dll`, los compila en una sola llamada al worker persistente (pasando `symbols` y los objetos tipados
+/// de `ctx`). Si `frame_dir` es `None` o no tiene `ScriptEngine.dll`, funciona en modo Rust puro sin fallar.
+pub fn lint_scripts_offline(
+    scripts: &[String],
+    ctx: &Context,
+    symbols: &[crate::script::Symbol],
+    frame_dir: Option<&Path>,
+) -> Vec<LintOutcome> {
+    if scripts.is_empty() {
+        return Vec::new();
+    }
+    let compiled_res = match frame_dir.filter(|d| crate::script::is_available(d)) {
+        Some(dir) => {
+            let sources: Vec<String> = scripts.iter().map(|s| crate::script::normalize(s)).collect();
+            let objs = ctx.compiler_objects();
+            Some(crate::script::compile_with_objects(dir, symbols, &objs, &sources))
+        }
+        None => None,
+    };
+    scripts
+        .iter()
+        .enumerate()
+        .map(|(i, code)| {
+            let mut issues = lint(code, ctx);
+            let (compiles, compiler_note) = match &compiled_res {
+                Some(Ok(results)) => {
+                    let check = merge_compiler(&issues, &results[i], ctx);
+                    issues.extend(check.issues);
+                    issues.sort_by_key(|x| (x.line, x.column));
+                    (check.compiles, check.note)
+                }
+                Some(Err(e)) => (None, Some(format!("no se pudo usar el compilador de Vijeo: {e}"))),
+                None => (None, Some("revisado sólo con las reglas estáticas en Rust (sin ScriptEngine.dll)".to_owned())),
+            };
+            LintOutcome { compiles, compiler_note, issues }
+        })
+        .collect()
+}
+
+/// Versión para un solo script de [`lint_scripts_offline`].
+pub fn lint_script_offline(
+    src: &str,
+    ctx: &Context,
+    symbols: &[crate::script::Symbol],
+    frame_dir: Option<&Path>,
+) -> LintOutcome {
+    let list = [src.to_owned()];
+    lint_scripts_offline(&list, ctx, symbols, frame_dir).pop().unwrap_or(LintOutcome {
+        compiles: None,
+        compiler_note: None,
+        issues: Vec::new(),
+    })
+}
+
 /// Lo que va entre comillas en un mensaje del compilador (`Undeclared method "write"`).
 fn quoted(msg: &str) -> Option<String> {
     let a = msg.find('"')?;
@@ -487,15 +653,18 @@ fn quoted(msg: &str) -> Option<String> {
 }
 
 /// Si un nombre que el compilador no encontró es un error de verdad: no lo es si es (o empieza por) un objeto del
-/// proyecto que no es variable, una clase que el compilador del MCP no conoce o un campo de `Sys` (`Sys.INFO_…`).
+/// proyecto que no está descrito con tipo al compilador o una clase no descrita.
 fn compilable(name: &str, ctx: &Context) -> bool {
     let root = name.split('.').next().unwrap_or(name);
     if NOT_COMPILABLE.contains(&root) {
         return false;
     }
     if root == "Sys" {
-        let rest = &name[root.len()..];
-        return rest.is_empty() || SYS_METHODS.contains(&rest.trim_start_matches('.'));
+        let rest = name[root.len()..].trim_start_matches('.');
+        return rest.is_empty() || SYS_METHODS.contains(&rest) || SYS_FIELDS.contains(&rest) || rest.starts_with("INFO_");
+    }
+    if ctx.has_typed_object(root) {
+        return true;
     }
     let lower = root.to_lowercase();
     let is_var = ctx.lower.contains_key(&lower) || ctx.folders.contains(&lower);
@@ -598,7 +767,7 @@ mod tests {
             c.add_variable(n, t);
         }
         c.add_object("ModbusEquipment01");
-        c.add_object("PopupWindow1");
+        c.add_typed_object("PopupWindow1", "LPopupWindow");
         c
     }
 
@@ -620,6 +789,8 @@ Temp.write(Math.sin(90));
 ModbusEquipment01.openConfig();
 PopupWindow1.open();
 Sys.setTime(Ctl.Sec.getIntValue());
+Sys.vibrationOn();
+Sys.getInfoString(Sys.IP_ADDRESS_1);
 Auth.UserName.getStringValue();
 HMI_Local_SET.XW(3, true);
 "#;
@@ -664,5 +835,15 @@ HMI_Local_SET.XW(3, true);
         let mut c = ctx();
         c.add_variable("Arr", "INT");
         assert!(lint("int k = 2;\nArr[k].write(Arr[0].getIntValue());", &c).is_empty());
+    }
+
+    #[test]
+    fn offline_lint_falls_back_to_pure_rust_without_script_engine() {
+        let c = ctx();
+        let r = lint_script_offline("HMI_Local_SEt.write(1);", &c, &[], None);
+        assert_eq!(r.compiles, None);
+        assert!(r.compiler_note.as_deref().is_some_and(|n| n.contains("Rust")));
+        assert_eq!(r.issues.len(), 1);
+        assert!(r.issues[0].message.contains("HMI_Local_SET"));
     }
 }

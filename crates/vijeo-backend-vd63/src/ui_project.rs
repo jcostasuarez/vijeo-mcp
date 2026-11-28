@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use vijeo_ui::clipboard;
-use vijeo_ui::feedback::feedback_lines;
+use vijeo_ui::feedback::{feedback_lines, FeedbackReader};
 use vijeo_ui::tree::{RemoteTree, TreeItem};
 use vijeo_ui::ui::{UiDialog, UiInstance};
 use vijeo_core::{FeedbackLog, VijeoError, VijeoResult};
@@ -93,7 +93,39 @@ const NAVIGATOR_FILL: Duration = Duration::from_secs(15);
 /// Lo que puede tardar el editor en mostrar un panel tras abrirlo en el Navigator.
 const OPEN_PANEL_TIMEOUT: Duration = Duration::from_secs(15);
 
-const POLL: Duration = Duration::from_millis(500);
+/// Intervalos de sondeo adaptativo: rápidos al principio (25 ms) y suben hasta 300 ms en esperas largas.
+const POLL_STEPS_MS: [u64; 5] = [25, 50, 100, 200, 300];
+
+struct Backoff(usize);
+
+impl Backoff {
+    fn new() -> Self {
+        Self(0)
+    }
+
+    fn sleep(&mut self) {
+        let ms = POLL_STEPS_MS[self.0.min(POLL_STEPS_MS.len() - 1)];
+        self.0 = self.0.saturating_add(1);
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// Espera a que un combo o lista se actualice tras seleccionar su filtro padre; si conserva los mismos
+/// elementos (p.ej. ya estaba elegido ese valor), sale tras `unchanged_grace` sin agotar `max`.
+fn wait_items_update(before: &[String], max: Duration, unchanged_grace: Duration, mut read: impl FnMut() -> Vec<String>) -> Vec<String> {
+    let start = Instant::now();
+    let mut backoff = Backoff::new();
+    loop {
+        let items = read();
+        if !items.is_empty() && items != before {
+            return items;
+        }
+        if start.elapsed() >= max || (!items.is_empty() && items == before && start.elapsed() >= unchanged_grace) {
+            return items;
+        }
+        backoff.sleep();
+    }
+}
 /// La salida tiene que quedarse quieta este tiempo, con el resumen ya escrito, para dar la compilación por acabada.
 const SETTLE: Duration = Duration::from_secs(2);
 /// Lo mismo si el último resumen no se reconoce como el de la compilación (otro idioma, o el de validación).
@@ -206,13 +238,19 @@ pub struct UiProject {
 impl UiProject {
     /// Abre una copia de `vdz` con el nombre temporal `temp` (que no debe existir en `workspace`).
     pub fn open(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts) -> VijeoResult<Self> {
+        Self::open_inner(frame_dir, workspace, vdz, work, temp, t, true)
+    }
+
+    fn open_inner(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts, save_after_open: bool) -> VijeoResult<Self> {
         let copy = work.join(format!("{temp}.vdz"));
         vdz::copy_with_project_name(vdz, &copy, temp)?;
         let ui = UiInstance::launch(&frame_dir.join("Vijeo-Frame.exe"), [std::ffi::OsStr::new("/Import"), copy.as_os_str()])?;
         let mut p = Self::new(ui, workspace, temp, t);
         p.wait_open()?;
-        // La carpeta tiene ya el proyecto (convertido si hacía falta): se guarda para leer de ahí.
-        p.save()?;
+        if save_after_open {
+            // La carpeta tiene ya el proyecto (convertido si hacía falta): se guarda para leer de ahí.
+            p.save()?;
+        }
         let _ = std::fs::remove_file(&copy);
         Ok(p)
     }
@@ -328,6 +366,7 @@ impl UiProject {
     /// Espera a que `f` devuelva algo, respondiendo los diálogos conocidos mientras tanto.
     fn wait_until<R>(&mut self, op: &str, timeout: Duration, mut f: impl FnMut(&mut Self) -> Option<R>) -> VijeoResult<R> {
         let start = Instant::now();
+        let mut backoff = Backoff::new();
         loop {
             alive(&mut self.ui, op)?;
             if let Some(r) = f(self) {
@@ -337,7 +376,7 @@ impl UiProject {
             if start.elapsed() >= timeout {
                 return Err(VijeoError::Timeout { op: format!("{op} (Vijeo)"), ms: timeout.as_millis() as u64 });
             }
-            std::thread::sleep(POLL);
+            backoff.sleep();
         }
     }
 
@@ -348,19 +387,42 @@ impl UiProject {
 
     fn wait_dialog_for(&mut self, op: &str, timeout: Duration, is: impl Fn(&UiDialog) -> bool) -> VijeoResult<UiDialog> {
         let start = Instant::now();
+        let mut backoff = Backoff::new();
         loop {
             alive(&mut self.ui, op)?;
             if self.ui.dialogs().iter().any(&is) {
                 // Los controles se terminan de crear justo después de que el diálogo se haga visible.
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(100));
                 return self.ui.dialogs().into_iter().find(|d| is(d)).ok_or_else(|| VijeoError::Internal(format!("el diálogo de {op} se cerró solo")));
             }
             self.handle_dialogs(&is)?;
             if start.elapsed() >= timeout {
                 return Err(VijeoError::Timeout { op: format!("{op}: Vijeo no abrió el diálogo"), ms: timeout.as_millis() as u64 });
             }
-            std::thread::sleep(POLL);
+            backoff.sleep();
         }
+    }
+
+    /// Espera tras renombrar un nodo en el Navigator: devuelve un `MessageBox` si Vijeo rechazó el nombre,
+    /// o `None` en cuanto el nodo refleja el nombre esperado y pasa un breve margen sin avisos (máx. 800 ms).
+    fn wait_after_rename(&self, tree: &RemoteTree, item: TreeItem, accepted: impl Fn(&str) -> bool) -> Option<UiDialog> {
+        let start = Instant::now();
+        let mut backoff = Backoff::new();
+        let mut ok_since: Option<Instant> = None;
+        while start.elapsed() < Duration::from_millis(800) {
+            if let Some(d) = self.ui.dialogs().into_iter().find(|d| d.info.message_box) {
+                return Some(d);
+            }
+            if tree.text(item).is_some_and(|t| accepted(&t)) {
+                if ok_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(200) {
+                    return None;
+                }
+            } else {
+                ok_since = None;
+            }
+            backoff.sleep();
+        }
+        self.ui.dialogs().into_iter().find(|d| d.info.message_box)
     }
 
     /// Hasta que el título del marco es el del proyecto y no queda ningún diálogo con botones.
@@ -410,26 +472,26 @@ impl UiProject {
 
     /// Build All. Devuelve las líneas de la Feedback Zone tal cual (con los marcadores de tipo).
     pub fn build(&mut self) -> VijeoResult<Vec<String>> {
-        let pid = self.pid();
-        let before = feedback_lines(pid).unwrap_or_default();
+        let mut reader = FeedbackReader::new(self.pid());
+        let before = reader.poll().map(|s| s.to_vec()).unwrap_or_default();
         self.command(CMD_BUILD_ALL)?;
         let mut last: Option<(Vec<String>, Instant)> = None;
         // Vijeo vacía la salida al empezar: recompilar sin cambios acaba con las mismas líneas que antes.
         let mut started = false;
         self.wait_until("Build All", self.t.build, |p| {
-            let lines = feedback_lines(pid).unwrap_or_default();
-            started |= lines != before;
+            let lines = reader.poll().unwrap_or(&[]);
+            started |= lines != before.as_slice();
             let busy = !p.ui.dialogs().is_empty();
             // Tras el resumen de validación sigue la generación de código, que puede pasar un rato sin escribir.
-            let settle = match feedback::summary(&lines) {
+            let settle = match feedback::summary(lines) {
                 Some(s) if s.build => Some(SETTLE),
                 Some(_) => Some(UNRECOGNIZED_SETTLE),
                 None => None,
             };
             match &last {
-                Some((prev, since)) if *prev == lines => (started && !busy && settle.is_some_and(|s| since.elapsed() >= s)).then(|| lines.clone()),
+                Some((prev, since)) if prev.as_slice() == lines => (started && !busy && settle.is_some_and(|s| since.elapsed() >= s)).then(|| lines.to_vec()),
                 _ => {
-                    last = Some((lines, Instant::now()));
+                    last = Some((lines.to_vec(), Instant::now()));
                     None
                 }
             }
@@ -495,26 +557,33 @@ impl UiProject {
         let Some(ti) = find_family(&types, &target.family) else {
             return fail(&d, format!("el asistente de Vijeo no ofrece la familia «{}» (ofrece: {})", target.family, types.join(", ")));
         };
+        let before_models = d.combo_items(WIZ_MODEL);
         if !d.select(WIZ_TARGET_TYPE, ti) {
             return fail(&d, "no se pudo elegir la familia en el asistente".into());
         }
-        std::thread::sleep(Duration::from_millis(500));
-        let models = d.combo_items(WIZ_MODEL);
+        let models = wait_items_update(&before_models, Duration::from_millis(500), Duration::from_millis(120), || d.combo_items(WIZ_MODEL));
         let Some(mi) = find_item(&models, &target.model) else {
             return fail(&d, format!("el asistente de Vijeo no ofrece el modelo «{}» en {} (ofrece: {})", target.model, target.family, models.join(", ")));
         };
         if !d.select(WIZ_MODEL, mi) {
             return fail(&d, "no se pudo elegir el modelo en el asistente".into());
         }
-        std::thread::sleep(Duration::from_millis(500));
         if let Some(display) = &target.display {
-            // La pantalla de los modulares es otro combo de la misma página.
-            let Some((id, di)) = d
-                .controls
-                .iter()
-                .filter(|c| c.class.eq_ignore_ascii_case("ComboBox") && ![WIZ_TARGET_TYPE, WIZ_MODEL].contains(&c.id))
-                .find_map(|c| d.combo_items(c.id).iter().position(|x| x.eq_ignore_ascii_case(display)).map(|i| (c.id, i)))
-            else {
+            // La pantalla de los modulares es otro combo de la misma página: espera a que aparezca/actualice.
+            let start = Instant::now();
+            let mut backoff = Backoff::new();
+            let found = loop {
+                let hit = d
+                    .controls
+                    .iter()
+                    .filter(|c| c.class.eq_ignore_ascii_case("ComboBox") && ![WIZ_TARGET_TYPE, WIZ_MODEL].contains(&c.id))
+                    .find_map(|c| d.combo_items(c.id).iter().position(|x| x.eq_ignore_ascii_case(display)).map(|i| (c.id, i)));
+                if hit.is_some() || start.elapsed() >= Duration::from_millis(500) {
+                    break hit;
+                }
+                backoff.sleep();
+            };
+            let Some((id, di)) = found else {
                 return fail(&d, format!("el asistente de Vijeo no ofrece la pantalla «{display}» para {}", target.model));
             };
             if !d.select(id, di) {
@@ -542,6 +611,7 @@ impl UiProject {
     pub fn target_items(&self) -> VijeoResult<Vec<(TreeItem, String)>> {
         let tree = self.tree()?;
         let start = Instant::now();
+        let mut backoff = Backoff::new();
         let root = loop {
             if let Some(r) = tree.root() {
                 break r;
@@ -549,7 +619,7 @@ impl UiProject {
             if start.elapsed() >= NAVIGATOR_FILL {
                 return Err(VijeoError::Internal("el Navigator de Vijeo está vacío".into()));
             }
-            std::thread::sleep(POLL);
+            backoff.sleep();
         };
         Ok(tree.children(root).into_iter().filter_map(|i| tree.text(i).map(|t| (i, t))).collect())
     }
@@ -588,7 +658,7 @@ impl UiProject {
         if !tree.focus(item) {
             return Err(VijeoError::Internal(format!("no se pudo seleccionar «{target} › {node}» en el Navigator")));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(100));
         Ok(())
     }
 
@@ -618,10 +688,10 @@ impl UiProject {
         // La ayuda habla de un aviso final, pero 6.3 sólo escribe en la ventana de salida: `Importing variables
         // from <csv>...`, `<n> variables were imported.` e `Import complete.`, o `Import operation halted. …`
         // (y entonces no importa nada).
-        let pid = self.pid();
+        let mut reader = FeedbackReader::new(self.pid());
         let file = csv.to_string_lossy().to_lowercase();
-        let report = move || -> Option<Vec<String>> {
-            let lines = feedback_lines(pid)?;
+        let mut report = move || -> Option<Vec<String>> {
+            let lines = reader.poll()?;
             let start = lines.iter().rposition(|l| l.to_lowercase().contains("importing variables from") && l.to_lowercase().contains(&file))?;
             let tail: Vec<String> = lines[start..].iter().map(|l| l.trim().to_owned()).collect();
             tail.iter().any(|l| l.contains("Import complete") || l.contains("halted")).then_some(tail)
@@ -643,8 +713,9 @@ impl UiProject {
         self.select_target_node(target, node)?;
         self.command(cmd)?;
         let start = Instant::now();
+        let mut backoff = Backoff::new();
         while self.ui.dialogs().is_empty() && start.elapsed() < DIALOG_TIMEOUT {
-            std::thread::sleep(POLL);
+            backoff.sleep();
         }
         std::thread::sleep(Duration::from_millis(800));
         for d in self.ui.dialogs() {
@@ -678,7 +749,7 @@ impl UiProject {
         if !tree.focus(bp) {
             return Err(VijeoError::Internal(format!("no se pudo seleccionar «{target} › {group}» en el Navigator")));
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
         self.sync_command("crear el panel", if popup { CMD_INSERT } else { CMD_NEW_PANEL })?;
         let (item, label) = self
             .wait_until("crear el panel", self.t.call, |p| {
@@ -691,8 +762,7 @@ impl UiProject {
         if let Some(want) = name.filter(|n| *n != created) {
             let tree = self.tree()?;
             let renamed = tree.rename(item, want);
-            std::thread::sleep(Duration::from_millis(800));
-            let refused = self.ui.dialogs().into_iter().find(|d| d.info.message_box);
+            let refused = self.wait_after_rename(&tree, item, |l| parse_panel_label(l).is_some_and(|(_, n)| n == want));
             let why = match refused {
                 Some(d) => {
                     let text = d.info.text.clone();
@@ -740,8 +810,7 @@ impl UiProject {
         let item = self.screen_item(target, popup, path)?;
         let tree = self.tree()?;
         let ok = tree.rename(item, new);
-        std::thread::sleep(Duration::from_millis(800));
-        if let Some(d) = self.ui.dialogs().into_iter().find(|d| d.info.message_box) {
+        if let Some(d) = self.wait_after_rename(&tree, item, |l| parse_panel_label(l).is_some_and(|(_, n)| n == new)) {
             let text = d.info.text.clone();
             let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
             return Err(VijeoError::invalid("new_name", format!("Vijeo no aceptó «{new}»: {text}")));
@@ -808,8 +877,9 @@ impl UiProject {
         std::thread::sleep(Duration::from_millis(500));
         self.command(cmd)?;
         let start = Instant::now();
+        let mut backoff = Backoff::new();
         while self.ui.dialogs().is_empty() && start.elapsed() < Duration::from_secs(8) {
-            std::thread::sleep(POLL);
+            backoff.sleep();
         }
         std::thread::sleep(Duration::from_millis(800));
         for d in self.ui.dialogs() {
@@ -869,7 +939,7 @@ impl UiProject {
                 if !tree.focus(d) {
                     return Err(VijeoError::Internal(format!("no se pudo seleccionar el driver «{name}» en el Navigator")));
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(100));
                 self.command(CMD_INSERT)?;
                 let dlg = self.wait_dialog("Equipment Selection", |d| d.has_control(EQUIPMENT_LIST) && !d.has_control(NEW_DRIVER_MANUFACTURER))?;
                 choose_equipment(&dlg, spec)?;
@@ -886,7 +956,7 @@ impl UiProject {
                 if !tree.focus(io) {
                     return Err(VijeoError::Internal(format!("no se pudo seleccionar «{IO_MANAGER_NODE}» en el Navigator")));
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(100));
                 self.command(CMD_INSERT)?;
                 let dlg = self.wait_dialog("New Driver", |d| d.has_control(NEW_DRIVER_MANUFACTURER) && d.has_control(NEW_DRIVER_LIST))?;
                 let cancel = |d: &UiDialog, e: VijeoError| {
@@ -895,11 +965,11 @@ impl UiProject {
                 };
                 let makers = dlg.combo_items(NEW_DRIVER_MANUFACTURER);
                 let m = pick(&makers, &spec.manufacturer).map_err(|why| cancel(&dlg, VijeoError::invalid("manufacturer", why)))?;
+                let before_drivers = dlg.list_items(NEW_DRIVER_LIST);
                 if !dlg.select(NEW_DRIVER_MANUFACTURER, m) {
                     return Err(cancel(&dlg, VijeoError::Internal("no se pudo elegir el fabricante en New Driver".into())));
                 }
-                std::thread::sleep(Duration::from_millis(700));
-                let drivers = dlg.list_items(NEW_DRIVER_LIST);
+                let drivers = wait_items_update(&before_drivers, Duration::from_millis(700), Duration::from_millis(150), || dlg.list_items(NEW_DRIVER_LIST));
                 let k = pick(&drivers, &spec.driver).map_err(|why| {
                     cancel(
                         &dlg,
@@ -909,10 +979,11 @@ impl UiProject {
                         ),
                     )
                 })?;
+                let before_equips = dlg.list_items(EQUIPMENT_LIST);
                 if !dlg.list_select(NEW_DRIVER_LIST, k) {
                     return Err(cancel(&dlg, VijeoError::Internal("no se pudo elegir el driver en New Driver".into())));
                 }
-                std::thread::sleep(Duration::from_millis(700));
+                let _ = wait_items_update(&before_equips, Duration::from_millis(700), Duration::from_millis(150), || dlg.list_items(EQUIPMENT_LIST));
                 choose_equipment(&dlg, spec)?;
                 pending = self.auto_equipment_config("crear el driver", spec, &mut configured)?;
                 let (d, eq) = self.wait_until("crear el driver", self.t.call, |p| {
@@ -953,7 +1024,7 @@ impl UiProject {
     fn auto_equipment_config(&mut self, op: &str, spec: &NewEquipment, configured: &mut bool) -> VijeoResult<Option<VijeoError>> {
         let Some(dlg) = self.finish_device_dialogs(op)? else { return Ok(None) };
         let problem = fill_equipment_config(&dlg, spec).err();
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
         dlg.click(IDOK);
         *configured = true;
         self.wait_config_closed(op)?;
@@ -968,12 +1039,13 @@ impl UiProject {
     /// no válido, se cierra el aviso y la configuración (Cancel) y se devuelve el texto como error.
     fn wait_config_closed(&mut self, op: &str) -> VijeoResult<()> {
         let start = Instant::now();
+        let mut backoff = Backoff::new();
         while start.elapsed() < Duration::from_secs(15) {
             let ds = self.ui.dialogs();
             if let Some(m) = ds.iter().find(|d| d.info.message_box && !d.info.title.contains("Configuration")) {
                 let text = m.info.text.clone();
                 let _ = m.click(if m.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(200));
                 for d in self.ui.dialogs().into_iter().filter(|d| d.info.title.contains("Equipment Configuration")) {
                     let _ = d.click(IDCANCEL);
                 }
@@ -982,7 +1054,7 @@ impl UiProject {
             if !ds.iter().any(|d| d.info.title.contains("Equipment Configuration")) {
                 return Ok(());
             }
-            std::thread::sleep(POLL);
+            backoff.sleep();
         }
         Err(VijeoError::Internal(format!("{op}: «Equipment Configuration» no se cerró con OK")))
     }
@@ -1005,14 +1077,14 @@ impl UiProject {
         if !tree.focus(eq) {
             return Err(VijeoError::Internal("no se pudo seleccionar el equipo en el Navigator".into()));
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
         self.command(CMD_EQUIPMENT_CONFIG)?;
         let dlg = self.wait_dialog("Equipment Configuration", |d| d.info.title.contains("Equipment Configuration") || d.has_control(EQUIP_IP))?;
         if let Err(e) = fill_equipment_config(&dlg, spec) {
             let _ = dlg.click(IDCANCEL);
             return Err(e);
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(100));
         dlg.click(IDOK);
         self.wait_config_closed("configurar el equipo")?;
         match self.finish_device_dialogs("configurar el equipo")? {
@@ -1028,8 +1100,7 @@ impl UiProject {
     fn rename_node(&mut self, item: TreeItem, want: &str, field: &str) -> VijeoResult<()> {
         let tree = self.tree()?;
         let ok = tree.rename(item, want);
-        std::thread::sleep(Duration::from_millis(800));
-        if let Some(d) = self.ui.dialogs().into_iter().find(|d| d.info.message_box) {
+        if let Some(d) = self.wait_after_rename(&tree, item, |t| node_name(t) == want) {
             let text = d.info.text.clone();
             let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
             return Err(VijeoError::invalid(field, format!("Vijeo no aceptó «{want}»: {text}")));
@@ -1047,6 +1118,7 @@ impl UiProject {
     fn finish_device_dialogs(&mut self, op: &str) -> VijeoResult<Option<UiDialog>> {
         let start = Instant::now();
         let mut quiet = Instant::now();
+        let mut backoff = Backoff::new();
         while start.elapsed() < self.t.call {
             let ds = self.ui.dialogs();
             if ds.is_empty() {
@@ -1055,6 +1127,7 @@ impl UiProject {
                 }
             } else {
                 quiet = Instant::now();
+                backoff = Backoff::new();
                 for d in ds {
                     if d.info.title.contains("Equipment Configuration") {
                         return Ok(Some(d));
@@ -1069,7 +1142,7 @@ impl UiProject {
                     }
                 }
             }
-            std::thread::sleep(POLL);
+            backoff.sleep();
         }
         Err(VijeoError::Timeout { op: op.to_owned(), ms: self.t.call.as_millis() as u64 })
     }
@@ -1156,7 +1229,7 @@ impl UiProject {
     /// Da el foco al editor del panel abierto: Copy/Cut/Paste van a lo que tiene el foco.
     fn focus_document(&mut self) -> VijeoResult<()> {
         if self.ui.focus_active_document() {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(50));
             Ok(())
         } else {
             Err(VijeoError::Internal("no hay ningún panel abierto en el editor de Vijeo".into()))
@@ -1199,12 +1272,11 @@ impl UiProject {
             return Err(VijeoError::Internal(format!("no se pudo editar el nombre de «{old}» en el Navigator")));
         }
         // Un nombre no válido abre un aviso: se cierra y se informa con su texto.
-        std::thread::sleep(Duration::from_millis(800));
-        self.handle_dialogs(&|_| false)?;
-        if let Some(d) = self.ui.dialogs().into_iter().find(|d| d.info.message_box) {
+        if let Some(d) = self.wait_after_rename(&tree, item, |t| t == new) {
             let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
             return Err(VijeoError::invalid("new_name", format!("Vijeo no aceptó «{new}»: {}", d.info.text)));
         }
+        self.handle_dialogs(&|_| false)?;
         let got = tree.text(item).unwrap_or_default();
         self.save()?;
         Ok(got)
@@ -1229,6 +1301,7 @@ impl UiProject {
         let name = self.temp.clone();
         if self.ui.is_alive() && self.ui.command(CMD_CLOSE_PROJECT) {
             let start = Instant::now();
+            let mut backoff = Backoff::new();
             while self.ui.is_alive() && start.elapsed() < CLOSE_TIMEOUT {
                 // «Do you wish to save the changes you made to <proyecto>?» (Yes/No/Cancel): No. Con historial de
                 // revisiones es el diálogo del comentario, que no es un MessageBox.
@@ -1239,7 +1312,7 @@ impl UiProject {
                 if self.ui.title().is_some_and(|s| !s.contains(&name)) && self.ui.dialogs().is_empty() {
                     break;
                 }
-                std::thread::sleep(POLL);
+                backoff.sleep();
             }
         }
         let closed_project = self.ui.title().is_some_and(|s| !s.contains(&name));
@@ -1323,7 +1396,7 @@ fn choose_equipment(dlg: &UiDialog, spec: &NewEquipment) -> VijeoResult<()> {
         let _ = dlg.click(IDCANCEL);
         return Err(VijeoError::Internal("no se pudo elegir el tipo de equipo".into()));
     }
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(100));
     dlg.click(IDOK);
     Ok(())
 }
@@ -1409,7 +1482,7 @@ pub struct UiBuild {
 
 /// Compila una copia de `vdz` con el nombre temporal `temp` y la cierra sin guardar.
 pub fn build_copy(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts) -> VijeoResult<UiBuild> {
-    let mut p = UiProject::open(frame_dir, workspace, vdz, work, temp, t)?;
+    let mut p = UiProject::open_inner(frame_dir, workspace, vdz, work, temp, t, false)?;
     let lines = p.build();
     let mut notes = p.notes().to_vec();
     notes.extend(p.close());

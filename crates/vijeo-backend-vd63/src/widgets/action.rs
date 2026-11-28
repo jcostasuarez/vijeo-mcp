@@ -193,8 +193,8 @@ impl Action {
     pub fn parse(r: &mut Reader) -> R<Action> {
         let at = r.p;
         let version = r.u32()?;
-        if version != ACTION_VERSION {
-            return Err(format!("CNativeAction versión {version} en {at:#x} (sólo se soporta la 7)"));
+        if !(1..=ACTION_VERSION).contains(&version) {
+            return Err(format!("CNativeAction versión {version} en {at:#x} (sólo se soportan 1..={ACTION_VERSION})"));
         }
         let reserved = r.u32()?;
         let k = r.u32()?;
@@ -202,7 +202,7 @@ impl Action {
             let cond = Expr::parse(r)?;
             let if_true = parse_nested(r)?;
             let if_false = parse_nested(r)?;
-            let internal_id = r.u32()?;
+            let internal_id = if version >= 6 { r.u32()? } else { 0 };
             return Ok(Action { version, reserved, op: Op::Decision { cond, if_true, if_false }, internal_id });
         }
         let (ne, ns) = layout(k).ok_or_else(|| format!("CNativeAction de tipo {k:#x} no soportado en {at:#x}"))?;
@@ -214,7 +214,7 @@ impl Action {
         for _ in 0..ns {
             strings.push(r.bstr()?);
         }
-        let internal_id = r.u32()?;
+        let internal_id = if version >= 6 { r.u32()? } else { 0 };
         Ok(Action { version, reserved, op: Op::from_parts(k, exprs, strings), internal_id })
     }
 
@@ -233,7 +233,9 @@ impl Action {
             write_nested(w, if_true);
             write_nested(w, if_false);
         }
-        w.u32(self.internal_id);
+        if self.version >= 6 {
+            w.u32(self.internal_id);
+        }
     }
 }
 

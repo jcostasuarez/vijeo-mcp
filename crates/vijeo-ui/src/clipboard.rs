@@ -7,6 +7,7 @@
 //! El portapapeles es del usuario: [`TextBackup`] guarda su texto y lo devuelve al terminar (el resto de
 //! formatos de otras aplicaciones no se puede conservar).
 
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
@@ -98,23 +99,58 @@ pub fn clear() -> Result<(), String> {
     unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard: {e}"))
 }
 
-/// Lee el formato `fmt` con el portapapeles OLE (en un hilo STA propio). `None` si no está.
+type OleReply = Result<Option<Vec<u8>>, String>;
+type OleRequest = (u32, mpsc::SyncSender<OleReply>);
+
+/// Hilo STA persistente con OLE inicializado una sola vez para leer el portapapeles OLE sin recrear
+/// hilos ni llamar a `OleInitialize`/`OleUninitialize` en cada lectura.
+fn ole_worker() -> Result<&'static mpsc::Sender<OleRequest>, String> {
+    static WORKER: OnceLock<Result<mpsc::Sender<OleRequest>, String>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<OleRequest>();
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            std::thread::Builder::new()
+                .name("vijeo-ole-clipboard".into())
+                .spawn(move || {
+                    if let Err(e) = unsafe { OleInitialize(None) } {
+                        let _ = ready_tx.send(Err(format!("OleInitialize: {e}")));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok(()));
+                    while let Ok((fmt, reply)) = rx.recv() {
+                        let r = (|| -> OleReply {
+                            let data = unsafe { OleGetClipboard() }.map_err(|e| format!("OleGetClipboard: {e}"))?;
+                            let fe = FORMATETC {
+                                cfFormat: fmt as u16,
+                                ptd: std::ptr::null_mut(),
+                                dwAspect: DVASPECT_CONTENT.0,
+                                lindex: -1,
+                                tymed: TYMED_HGLOBAL.0 as u32,
+                            };
+                            let Ok(mut medium) = (unsafe { data.GetData(&fe) }) else { return Ok(None) };
+                            let bytes = if medium.tymed == TYMED_HGLOBAL.0 as u32 { global_bytes(unsafe { medium.u.hGlobal }) } else { None };
+                            unsafe { ReleaseStgMedium(&mut medium) };
+                            Ok(bytes)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    unsafe { OleUninitialize() };
+                })
+                .map_err(|e| format!("no se pudo crear el hilo STA del portapapeles OLE: {e}"))?;
+            ready_rx.recv().map_err(|_| "el hilo del portapapeles OLE terminó al iniciarse".to_string())??;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Lee el formato `fmt` con el portapapeles OLE (en un hilo STA persistente). `None` si no está.
 pub fn get_ole(fmt: u32) -> Result<Option<Vec<u8>>, String> {
-    std::thread::spawn(move || -> Result<Option<Vec<u8>>, String> {
-        unsafe { OleInitialize(None) }.map_err(|e| format!("OleInitialize: {e}"))?;
-        let r = (|| {
-            let data = unsafe { OleGetClipboard() }.map_err(|e| format!("OleGetClipboard: {e}"))?;
-            let fe = FORMATETC { cfFormat: fmt as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-            let Ok(mut medium) = (unsafe { data.GetData(&fe) }) else { return Ok(None) };
-            let bytes = if medium.tymed == TYMED_HGLOBAL.0 as u32 { global_bytes(unsafe { medium.u.hGlobal }) } else { None };
-            unsafe { ReleaseStgMedium(&mut medium) };
-            Ok(bytes)
-        })();
-        unsafe { OleUninitialize() };
-        r
-    })
-    .join()
-    .map_err(|_| "el hilo del portapapeles OLE terminó con un pánico".to_string())?
+    let tx = ole_worker()?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send((fmt, reply_tx)).map_err(|_| "el hilo del portapapeles OLE ya no responde".to_string())?;
+    reply_rx.recv().map_err(|_| "el hilo del portapapeles OLE terminó inesperadamente".to_string())?
 }
 
 /// Texto Unicode del portapapeles.
@@ -160,5 +196,19 @@ impl TextBackup {
 impl Drop for TextBackup {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_ole_worker_handles_repeated_reads() {
+        let missing = format("vijeo_mcp_test_missing_format_9f3c");
+        assert!(missing != 0);
+        for _ in 0..5 {
+            assert_eq!(get_ole(missing).unwrap(), None);
+        }
     }
 }

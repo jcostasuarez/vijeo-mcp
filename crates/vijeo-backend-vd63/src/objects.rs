@@ -604,11 +604,20 @@ pub type ObjPath = Vec<usize>;
 
 impl Clip {
     /// Lee el compound file del portapapeles, una pieza de la Toolchest (8 bytes + compound file) o el
-    /// stream `ObjectData` suelto.
+    /// stream `ObjectData` suelto, verificando la ida y vuelta byte a byte.
     pub fn from_bytes(raw: &[u8]) -> Result<Clip, String> {
+        Self::from_bytes_inner(raw, true)
+    }
+
+    /// Igual que [`Clip::from_bytes`] sin reserializar para verificar la ida y vuelta (lectura rápida).
+    pub fn from_bytes_fast(raw: &[u8]) -> Result<Clip, String> {
+        Self::from_bytes_inner(raw, false)
+    }
+
+    fn from_bytes_inner(raw: &[u8], verify: bool) -> Result<Clip, String> {
         let raw = if raw.get(8..12) == Some(&CFB_MAGIC) { &raw[8..] } else { raw };
         if !raw.starts_with(&CFB_MAGIC) {
-            return Self::parse(raw, EMPTY_TAGS.to_vec());
+            return if verify { Self::parse(raw, EMPTY_TAGS.to_vec()) } else { Self::parse_fast(raw, EMPTY_TAGS.to_vec()) };
         }
         let mut c = cfb::CompoundFile::open(std::io::Cursor::new(raw)).map_err(|e| format!("no es un compound file válido: {e}"))?;
         if c.is_stream("/ObjectData/WindowObject") {
@@ -623,11 +632,11 @@ impl Clip {
             }
             Err(_) => tags = EMPTY_TAGS.to_vec(),
         }
-        Self::parse(&od, tags)
+        if verify { Self::parse(&od, tags) } else { Self::parse_fast(&od, tags) }
     }
 
-    /// Lee el stream `ObjectData`.
-    pub fn parse(b: &[u8], tags: Vec<u8>) -> Result<Clip, String> {
+    /// Lee el stream `ObjectData` sin verificar la ida y vuelta (más rápido para lecturas de sólo consulta).
+    pub fn parse_fast(b: &[u8], tags: Vec<u8>) -> Result<Clip, String> {
         let x = rd_u32(b, 0).ok_or("ObjectData demasiado corto")? as i32;
         let y = rd_u32(b, 4).ok_or("ObjectData demasiado corto")? as i32;
         if b.get(8 + 16) == Some(&2) {
@@ -644,7 +653,12 @@ impl Clip {
             objects.push(node.complete(b, o, next, list_end));
             o = next;
         }
-        let clip = Clip { anchor: (x, y), objects, tags };
+        Ok(Clip { anchor: (x, y), objects, tags })
+    }
+
+    /// Lee el stream `ObjectData` y comprueba que releerlo reproduce los bytes exactos (rutas de escritura).
+    pub fn parse(b: &[u8], tags: Vec<u8>) -> Result<Clip, String> {
+        let clip = Self::parse_fast(b, tags)?;
         if clip.stream() != b {
             return Err("los objetos leídos no reproducen el stream (formato no reconocido)".into());
         }
@@ -785,7 +799,8 @@ pub struct PanelObjects {
 }
 
 impl PanelObjects {
-    pub fn parse(b: &[u8]) -> Result<PanelObjects, String> {
+    /// Lee `GraphicalObject` sin reserializar para verificar la ida y vuelta (más rápido para lecturas).
+    pub fn parse_fast(b: &[u8]) -> Result<PanelObjects, String> {
         let version = *b.first().ok_or("GraphicalObject vacío")?;
         let mut q = 1;
         let mut objects = Vec::new();
@@ -802,7 +817,12 @@ impl PanelObjects {
             objects.push((junk, node.complete(b, start, end, list_end)));
             q = end;
         }
-        let p = PanelObjects { version, objects, footer: b[q..].to_vec() };
+        Ok(PanelObjects { version, objects, footer: b[q..].to_vec() })
+    }
+
+    /// Lee `GraphicalObject` verificando que reescribirlo reproduce los bytes exactos (rutas de escritura).
+    pub fn parse(b: &[u8]) -> Result<PanelObjects, String> {
+        let p = Self::parse_fast(b)?;
         if p.stream() != b {
             return Err("los objetos leídos no reproducen el stream del panel (formato no reconocido)".into());
         }
@@ -1013,5 +1033,31 @@ mod tests {
         assert!(c.objects[1].rename("").is_err());
         assert!(c.objects[1].set_rect([10, 10, 5, 20]).is_err());
         assert!(c.objects[1].shift(40000, 0).is_err());
+    }
+
+    #[test]
+    fn fast_parsers_match_verified_parsers() {
+        let od = sample();
+        let verified = Clip::parse(&od, EMPTY_TAGS.to_vec()).unwrap();
+        let fast = Clip::parse_fast(&od, EMPTY_TAGS.to_vec()).unwrap();
+        assert_eq!(fast.anchor, verified.anchor);
+        assert_eq!(fast.objects, verified.objects);
+        assert_eq!(fast.tags, verified.tags);
+        let cfb_bytes = verified.to_cfb().unwrap();
+        let fast_cfb = Clip::from_bytes_fast(&cfb_bytes).unwrap();
+        assert_eq!(fast_cfb.objects, verified.objects);
+
+        // PanelObjects::parse_fast vs PanelObjects::parse
+        let panel = PanelObjects {
+            version: 2,
+            objects: verified.objects.iter().map(|n| ([0xCD; 16], n.clone())).collect(),
+            footer: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+        };
+        let raw = panel.stream();
+        let p_ver = PanelObjects::parse(&raw).unwrap();
+        let p_fast = PanelObjects::parse_fast(&raw).unwrap();
+        assert_eq!(p_fast.version, p_ver.version);
+        assert_eq!(p_fast.objects, p_ver.objects);
+        assert_eq!(p_fast.footer, p_ver.footer);
     }
 }

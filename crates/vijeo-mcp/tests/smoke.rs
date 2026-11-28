@@ -102,7 +102,16 @@ fn smoke_list_and_catalog() {
         assert!(names.contains(&t), "falta {t}");
     }
     assert!(names.contains(&"variables_import"));
-    assert!(!names.iter().any(|n| n.starts_with("panel_export") || n.contains("download") || (n.contains("import") && *n != "variables_import")));
+    assert!(names.contains(&"vdz_variables_import"));
+    assert!(!names.iter().any(|n| n.starts_with("panel_export") || n.contains("download") || (n.contains("import") && *n != "variables_import" && *n != "vdz_variables_import")));
+
+    // Recursos MCP (guías de referencia).
+    let res_list = c.request("resources/list", json!({}));
+    let res_uris: Vec<&str> = res_list["result"]["resources"].as_array().unwrap().iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert!(res_uris.contains(&"vijeo://guide/offline-tools"), "{res_list}");
+    assert!(res_uris.contains(&"vijeo://guide/variables-and-scripts"), "{res_list}");
+    let res_read = c.request("resources/read", json!({"uri": "vijeo://guide/offline-tools"}));
+    assert!(res_read["result"]["contents"][0]["text"].as_str().unwrap().contains("vdz_validate"), "{res_read}");
 
     let (err, models) = c.call("catalog_list_models", json!({"creatable": true}));
     assert!(!err, "{models}");
@@ -193,20 +202,62 @@ fn smoke_list_and_catalog() {
         assert!(!err && r["variables"].as_array().unwrap().iter().any(|v| v["name"] == "Mcp.System.xStatManMode"), "{r}");
         let (err, msg) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "move", "name": "MyController.System.xStatManMode", "to": ""}]}));
         assert!(err && msg.as_str().unwrap().contains("placeholder"), "{msg}");
-        // Las carpetas también; la que nombra una referencia indirecta (MyController.%s.wComErrorCode) se niega.
+        // Las carpetas también; renombrar `MyController` actualiza las plantillas de las variables indirectas (`wRefComErrorCode`).
         let (err, r) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "rename_folder", "path": "MyController.Energy", "new_name": "Energia"}]}));
         assert!(!err && r["variables"].as_array().unwrap().iter().any(|v| v["name"] == "MyController.Energia.reTotalEnergy"), "{r}");
-        let (err, msg) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "rename_folder", "path": "MyController", "new_name": "Ctl"}]}));
-        assert!(err && msg.as_str().unwrap().contains("wRefComErrorCode"), "{msg}");
+        let (err, r) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "rename_folder", "path": "MyController", "new_name": "Ctl"}]}));
+        assert!(!err && r["changes"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains("plantilla(s) indirecta(s)")), "{r}");
         // El borrado se niega diciendo dónde se usa (pantalla y objeto).
         let (_, msg) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "delete", "name": "MyController.Energy.reTotalEnergy"}]}));
         assert!(msg.as_str().unwrap().contains("Panel «Energy» › DataDisplay «TotalEnergy»"), "{msg}");
+
+        // Paginación y filtros de vdz_variable_list.
+        let (err, page) = c.call("vdz_variable_list", json!({"path": modbus, "limit": 5, "offset": 2}));
+        assert!(!err && page["total"] == 183 && page["returned"] == 5 && page["count"] == 5 && page["truncated"] == true, "{page}");
+        let (err, by_folder) = c.call("vdz_variable_list", json!({"path": modbus, "folder": "MyController.Energy", "data_type": "REAL"}));
+        assert!(!err && by_folder["count"].as_u64().unwrap() >= 1 && by_folder["variables"].as_array().unwrap().iter().all(|v| v["data_type"] == "REAL"), "{by_folder}");
 
         let (err, x) = c.call("vdz_cross_references", json!({"path": modbus, "variable": "reTotalEnergy"}));
         assert!(!err && x["count"] == 1 && x["broken"].as_array().unwrap().is_empty(), "{x}");
         assert!(x["references"][0]["references"].as_array().unwrap().iter().any(|l| l == "Panel «Energy» › DataDisplay «TotalEnergy»"), "{x}");
         let (err, all) = c.call("vdz_cross_references", json!({"path": modbus}));
         assert!(!err && all["count"].as_u64().unwrap() > 100 && !all["unused"].as_array().unwrap().is_empty(), "{all}");
+        let (err, only_u) = c.call("vdz_cross_references", json!({"path": modbus, "only_unused": true, "limit": 3}));
+        assert!(!err && only_u["references"].as_array().unwrap().is_empty() && only_u["unused"].as_array().unwrap().len() == 3 && only_u["truncated"] == true, "{only_u}");
+
+        // Nuevas herramientas offline: vdz_panel_objects, vdz_action_list, vdz_panel_report, vdz_validate, script_lint(path), variable_lookup(path).
+        let (err, objs) = c.call("vdz_panel_objects", json!({"path": modbus, "panel": "Energy"}));
+        assert!(!err && objs["count"].as_u64().unwrap() > 0, "{objs}");
+        let (err, acts) = c.call("vdz_action_list", json!({"path": modbus}));
+        assert!(!err && acts["actions"].is_array(), "{acts}");
+        let (err, prep) = c.call("vdz_panel_report", json!({"path": modbus}));
+        assert!(!err && prep["count"].as_u64().unwrap() > 0, "{prep}");
+        let (err, val) = c.call("vdz_validate", json!({"path": modbus, "include_scripts": false}));
+        assert!(!err && val["targets_checked"].as_array().unwrap().len() >= 1, "{val}");
+        let (err, lint) = c.call("script_lint", json!({"path": modbus, "script": "int x = 1;"}));
+        assert!(!err && lint["scripts_checked"] == 1 && lint["errors"] == 0, "{lint}");
+        let (err, lk) = c.call("variable_lookup", json!({"path": modbus, "name": "MyController.Energy.reTotalEnergy"}));
+        assert!(!err && lk["exists"] == true && lk["data_type"] == "REAL", "{lk}");
+        let (err, lk_miss) = c.call("variable_lookup", json!({"path": modbus, "name": "NoExisteVar"}));
+        assert!(!err && lk_miss["exists"] == false, "{lk_miss}");
+
+        // Ciclo de vida y edición offline de paneles (dry_run).
+        let (err, pc) = c.call("vdz_panel_create", json!({"path": modbus, "name": "SmokePanel", "dry_run": true}));
+        assert!(!err && pc["written"] == false && pc["name"] == "SmokePanel", "{pc}");
+        let (err, pcl) = c.call("vdz_panel_clone", json!({"path": modbus, "source_panel": "Energy", "new_name": "EnergyCopy", "dry_run": true}));
+        assert!(!err && pcl["written"] == false && pcl["name"] == "EnergyCopy", "{pcl}");
+        let (err, pr) = c.call("vdz_panel_rename", json!({"path": modbus, "panel": "Energy", "new_name": "EnergiaPanel", "dry_run": true}));
+        assert!(!err && pr["written"] == false && pr["name"] == "EnergiaPanel", "{pr}");
+        let (err, pd) = c.call("vdz_panel_delete", json!({"path": modbus, "panel": "Energy", "force": true, "dry_run": true}));
+        assert!(!err && pd["written"] == false, "{pd}");
+        let (err, pf) = c.call("vdz_panel_folder_create", json!({"path": modbus, "folder": "SmokeFolder", "dry_run": true}));
+        assert!(!err && pf["written"] == false && pf["name"] == "SmokeFolder", "{pf}");
+        let (err, pe) = c.call("vdz_panel_edit", json!({"path": modbus, "panel": "Energy", "dry_run": true, "return_objects": false, "operations": [{"op": "move", "object": "TotalEnergy", "dx": 5, "dy": 0}]}));
+        assert!(!err && pe["written"] == false && pe["objects"].as_array().is_none_or(Vec::is_empty) && !pe["changes"].as_array().unwrap().is_empty(), "{pe}");
+        let (err, pi) = c.call("vdz_panel_insert", json!({"path": modbus, "panel": "Energy", "dry_run": true, "return_objects": false, "items": [{"create": {"type": "text", "text": "Hola"}, "x": 10, "y": 10}]}));
+        assert!(!err && pi["written"] == false && pi["objects"].as_array().is_none_or(Vec::is_empty) && !pi["changes"].as_array().unwrap().is_empty(), "{pi}");
+        let (err, vi) = c.call("vdz_variables_import", json!({"path": modbus, "dry_run": true, "variables": [{"name": "SmokeImp.Test1", "data_type": "INT", "initial_value": "7"}]}));
+        assert!(!err && vi["written"] == false && vi["added"] == 1, "{vi}");
     }
     // panel_list (del XML de Vijeo) se quitó: vdz_panel_list hace lo mismo sin Vijeo, con carpetas, maestros y popups.
     if std::path::Path::new(modbus).is_file() {
@@ -285,6 +336,9 @@ fn smoke_list_and_catalog() {
     assert!(err && msg.as_str().unwrap().contains("[refused]"), "{msg}");
     let (err, msg) = c.call("project_info", json!({"project": 99}));
     assert!(err && msg.as_str().unwrap().contains("[project_not_found]"), "{msg}");
+    let parsed_err: Value = serde_json::from_str(msg.as_str().unwrap()).expect("error estructurado JSON");
+    assert_eq!(parsed_err["code"], "project_not_found");
+    assert!(parsed_err["hint"].as_str().is_some(), "{parsed_err}");
     let (err, msg) = c.call("variables_import", json!({"project": 99, "csv": "C:\\x\\v.csv"}));
     assert!(err && msg.as_str().unwrap().contains("[project_not_found]"), "{msg}");
 }

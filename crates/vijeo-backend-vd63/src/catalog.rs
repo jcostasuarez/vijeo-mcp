@@ -7,10 +7,16 @@
 //! Lo que dé `--probe-models` (crear de verdad cada modelo, [`crate::probe`]) manda sobre la regla.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use roxmltree::{Document, Node};
-use vijeo_core::{FamilyInfo, ModelFilter, ModelInfo, ModelProbe, ModelRef, ModelSelector, ProbeOutcome, ResolvedModel, VijeoError, VijeoResult};
+use serde::{Deserialize, Serialize};
+use vijeo_core::{
+    FamilyInfo, Installation, ModelFilter, ModelInfo, ModelProbe, ModelRef, ModelSelector, ProbeOutcome, ResolvedModel, VijeoError, VijeoResult,
+};
+
+const CACHE_SCHEMA_VERSION: u32 = 1;
 
 /// Bits de licencia que se suponen presentes: todos salvo los de productos aparte (p.ej. Easy iPC,
 /// `0x10000000`). Los SCU piden `0x200` y sí se crean.
@@ -338,6 +344,220 @@ impl Catalog {
     pub fn family_name(&self, m: &ModelInfo) -> String {
         m.family_name.clone().or_else(|| self.families.iter().find(|f| f.internal_name == m.family).map(|f| f.name.clone())).unwrap_or_else(|| m.family.clone())
     }
+
+    /// Carga el catálogo usando una caché JSON en disco keyed por `probe::catalog_stamp`. Si la caché no existe,
+    /// está desactualizada o corrupta, descifra `TargetInfo\*.dat` con [`Catalog::load`] y guarda la caché (sin
+    /// fallar si escribirla no es posible).
+    pub fn load_cached(frame_dir: &Path, cache_file: Option<&Path>, product_version: &str) -> VijeoResult<Self> {
+        let stamp = crate::probe::catalog_stamp(frame_dir);
+        if let Some(file) = cache_file {
+            if !stamp.is_empty() {
+                if let Some(cat) = read_catalog_cache(file, frame_dir, product_version, &stamp) {
+                    tracing::debug!(file = %file.display(), models = cat.models.len(), "catálogo HMI cargado desde caché en disco");
+                    return Ok(cat);
+                }
+            }
+        }
+        let cat = Self::load(frame_dir)?;
+        if let Some(file) = cache_file {
+            if !stamp.is_empty() {
+                if let Err(e) = write_catalog_cache(file, frame_dir, product_version, &stamp, &cat) {
+                    tracing::warn!(file = %file.display(), "no se pudo guardar la caché del catálogo: {e}");
+                }
+            }
+        }
+        Ok(cat)
+    }
+
+    /// Variante de [`Catalog::load_cached`] que resuelve el fichero de caché a partir de `inst` y `cache_dir`
+    /// (por defecto `%LOCALAPPDATA%\vijeo-mcp\catalog-<versión>.json`).
+    pub fn load_cached_for(inst: &Installation, cache_dir: Option<&Path>) -> VijeoResult<Self> {
+        let file = cache_dir
+            .map(Path::to_path_buf)
+            .or_else(crate::probe::default_dir)
+            .map(|d| crate::probe::catalog_cache_file(&d, inst));
+        Self::load_cached(&inst.frame_dir, file.as_deref(), &inst.product_version.to_string())
+    }
+}
+
+/// Cargador perezoso del catálogo (hilo-seguro): difiere el descifrado/lectura de `TargetInfo` hasta la primera
+/// consulta, usando caché en disco y aplicando automáticamente la caché de `--probe-models`.
+pub struct LazyCatalog {
+    inst: Installation,
+    cache_dir: Option<PathBuf>,
+    cell: OnceLock<VijeoResult<Catalog>>,
+}
+
+impl LazyCatalog {
+    pub fn new(inst: Installation, cache_dir: Option<PathBuf>) -> Self {
+        Self { inst, cache_dir, cell: OnceLock::new() }
+    }
+
+    /// Devuelve el catálogo, cargándolo (con caché de disco + sondas `--probe-models`) en la primera llamada.
+    pub fn get(&self) -> VijeoResult<&Catalog> {
+        let res = self.cell.get_or_init(|| {
+            let mut cat = Catalog::load_cached_for(&self.inst, self.cache_dir.as_deref())?;
+            let probe_file = self
+                .cache_dir
+                .clone()
+                .or_else(crate::probe::default_dir)
+                .map(|d| crate::probe::cache_file(&d, &self.inst));
+            if let Some(file) = probe_file {
+                let probes = crate::probe::load(&file, &self.inst);
+                if !probes.is_empty() {
+                    cat.apply_probes(&probes);
+                }
+            }
+            Ok(cat)
+        });
+        match res {
+            Ok(cat) => Ok(cat),
+            Err(e) => Err(VijeoError::Internal(e.to_string())),
+        }
+    }
+
+    /// Devuelve el catálogo sólo si ya está cargado en memoria.
+    pub fn get_if_loaded(&self) -> Option<&Catalog> {
+        self.cell.get().and_then(|r| r.as_ref().ok())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedFamily {
+    internal_name: String,
+    name: String,
+    default_model: Option<String>,
+    model_count: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedModel {
+    internal_name: String,
+    name: String,
+    hmi_type: String,
+    family: String,
+    family_name: Option<String>,
+    display_units: Vec<String>,
+    default_display: Option<String>,
+    screen_width: Option<u32>,
+    screen_height: Option<u32>,
+    target_os: Option<String>,
+    download_types: Vec<String>,
+    somachine: bool,
+    dual_ethernet: bool,
+    required_key: u64,
+    creatable: bool,
+    probe: Option<ProbeOutcome>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CatalogCacheFile {
+    schema_version: u32,
+    product_version: String,
+    frame_dir: PathBuf,
+    stamp: String,
+    families: Vec<CachedFamily>,
+    models: Vec<CachedModel>,
+    not_creatable: HashMap<String, String>,
+}
+
+fn read_catalog_cache(file: &Path, frame_dir: &Path, product_version: &str, stamp: &str) -> Option<Catalog> {
+    let text = std::fs::read_to_string(file).ok()?;
+    match serde_json::from_str::<CatalogCacheFile>(&text) {
+        Ok(c)
+            if c.schema_version == CACHE_SCHEMA_VERSION
+                && c.product_version == product_version
+                && crate::probe::same_dir(&c.frame_dir, frame_dir)
+                && c.stamp == stamp =>
+        {
+            Some(Catalog {
+                families: c
+                    .families
+                    .into_iter()
+                    .map(|f| FamilyInfo { internal_name: f.internal_name, name: f.name, default_model: f.default_model, model_count: f.model_count })
+                    .collect(),
+                models: c
+                    .models
+                    .into_iter()
+                    .map(|m| ModelInfo {
+                        internal_name: m.internal_name,
+                        name: m.name,
+                        hmi_type: m.hmi_type,
+                        family: m.family,
+                        family_name: m.family_name,
+                        display_units: m.display_units,
+                        default_display: m.default_display,
+                        screen_width: m.screen_width,
+                        screen_height: m.screen_height,
+                        target_os: m.target_os,
+                        download_types: m.download_types,
+                        somachine: m.somachine,
+                        dual_ethernet: m.dual_ethernet,
+                        required_key: m.required_key,
+                        creatable: m.creatable,
+                        probe: m.probe,
+                    })
+                    .collect(),
+                not_creatable: c.not_creatable,
+            })
+        }
+        Ok(_) => {
+            tracing::debug!(file = %file.display(), "caché de catálogo desactualizada o de otra instalación");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(file = %file.display(), "caché de catálogo corrupta, se recalcula: {e}");
+            None
+        }
+    }
+}
+
+fn write_catalog_cache(file: &Path, frame_dir: &Path, product_version: &str, stamp: &str, cat: &Catalog) -> Result<(), String> {
+    let payload = CatalogCacheFile {
+        schema_version: CACHE_SCHEMA_VERSION,
+        product_version: product_version.to_owned(),
+        frame_dir: frame_dir.to_path_buf(),
+        stamp: stamp.to_owned(),
+        families: cat
+            .families
+            .iter()
+            .map(|f| CachedFamily { internal_name: f.internal_name.clone(), name: f.name.clone(), default_model: f.default_model.clone(), model_count: f.model_count })
+            .collect(),
+        models: cat
+            .models
+            .iter()
+            .map(|m| CachedModel {
+                internal_name: m.internal_name.clone(),
+                name: m.name.clone(),
+                hmi_type: m.hmi_type.clone(),
+                family: m.family.clone(),
+                family_name: m.family_name.clone(),
+                display_units: m.display_units.clone(),
+                default_display: m.default_display.clone(),
+                screen_width: m.screen_width,
+                screen_height: m.screen_height,
+                target_os: m.target_os.clone(),
+                download_types: m.download_types.clone(),
+                somachine: m.somachine,
+                dual_ethernet: m.dual_ethernet,
+                required_key: m.required_key,
+                creatable: m.creatable,
+                probe: m.probe,
+            })
+            .collect(),
+        not_creatable: cat.not_creatable.clone(),
+    };
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// Separa código interno y pantalla de un `hmi_type` (cualquiera de sus formas).
@@ -474,5 +694,49 @@ mod tests {
         assert_eq!(c.filter(&ModelFilter { creatable: Some(true), ..Default::default() }).len(), 3);
         assert_eq!(c.filter(&ModelFilter { family: Some("hmigtu series".into()), ..Default::default() }).len(), 2);
         assert_eq!(c.filter(&ModelFilter { text: Some("dt351".into()), ..Default::default() }).len(), 1);
+    }
+
+    #[test]
+    fn disk_cache_roundtrip_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("vijeo-mcp-catcache-{}", std::process::id()));
+        let frame = dir.join("Vijeo-Frame");
+        let ti = frame.join("TargetInfo");
+        std::fs::create_dir_all(&ti).unwrap();
+        std::fs::write(ti.join("Targets.dat"), b"dummy-dat").unwrap();
+        let stamp = crate::probe::catalog_stamp(&frame);
+        assert!(!stamp.is_empty());
+
+        let cache = dir.join("catalog-6.3.0.103.json");
+        let original = cat();
+        write_catalog_cache(&cache, &frame, "6.3.0.103", &stamp, &original).unwrap();
+
+        // Hit con la misma huella, versión y carpeta.
+        let loaded = Catalog::load_cached(&frame, Some(&cache), "6.3.0.103").unwrap();
+        assert_eq!(loaded.families.len(), original.families.len());
+        assert_eq!(loaded.models.len(), original.models.len());
+        assert_eq!(loaded.by_internal("Model_HMIG3U").unwrap().hmi_type, "Model_HMIG3U:HMIDT651 (1280x800)");
+        assert!(loaded.resolve(&ModelSelector { model: "Easy iPC".into(), display: None }).is_err());
+
+        // Otra versión → miss.
+        assert!(read_catalog_cache(&cache, &frame, "6.3.0.104", &stamp).is_none());
+        // Caché corrupta → None (y load_cached haría fallback a Catalog::load).
+        std::fs::write(&cache, "{corrupt json").unwrap();
+        assert!(read_catalog_cache(&cache, &frame, "6.3.0.103", &stamp).is_none());
+
+        // LazyCatalog con caché válida no requiere .dat descifrables.
+        write_catalog_cache(&cache, &frame, "6.3.0.103", &stamp, &original).unwrap();
+        let inst = Installation { product_version: vijeo_core::Version::parse("6.3.0.103").unwrap(), frame_dir: frame.clone(), registry_key: String::new() };
+        let lazy = LazyCatalog::new(inst, Some(dir.clone()));
+        assert!(lazy.get_if_loaded().is_none());
+        assert_eq!(lazy.get().unwrap().models.len(), original.models.len());
+        assert!(lazy.get_if_loaded().is_some());
+
+        // Cambio en TargetInfo invalida la caché.
+        std::fs::write(ti.join("Targets.dat"), b"changed-dat-content").unwrap();
+        let new_stamp = crate::probe::catalog_stamp(&frame);
+        assert_ne!(new_stamp, stamp);
+        assert!(read_catalog_cache(&cache, &frame, "6.3.0.103", &new_stamp).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

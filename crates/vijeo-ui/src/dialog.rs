@@ -22,7 +22,7 @@ pub(crate) fn class_of(hwnd: HWND) -> String {
 }
 
 pub(crate) fn text_of(hwnd: HWND) -> String {
-    let mut buf = vec![0u16; 2048];
+    let mut buf = [0u16; 2048];
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
@@ -33,18 +33,28 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+struct PidCollector {
+    pid: u32,
+    out: Vec<HWND>,
+}
+
+unsafe extern "system" fn collect_for_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut PidCollector) };
+    let mut p = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut p)) };
+    if p == state.pid {
+        state.out.push(hwnd);
+    }
+    BOOL(1)
+}
+
 /// Ventanas de primer nivel del proceso `pid` (visibles o no).
 pub(crate) fn top_windows_of(pid: u32) -> Vec<HWND> {
-    let mut tops: Vec<HWND> = Vec::new();
+    let mut state = PidCollector { pid, out: Vec::new() };
     unsafe {
-        let _ = EnumWindows(Some(collect), LPARAM(&mut tops as *mut Vec<HWND> as isize));
+        let _ = EnumWindows(Some(collect_for_pid), LPARAM(&mut state as *mut PidCollector as isize));
     }
-    tops.retain(|&h| {
-        let mut p = 0u32;
-        unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
-        p == pid
-    });
-    tops
+    state.out
 }
 
 /// Todas las ventanas descendientes de `hwnd`.
@@ -70,10 +80,13 @@ pub fn message_box_of(pid: u32) -> Option<DialogInfo> {
     dialogs_of(pid).into_iter().find(|d| d.message_box)
 }
 
-pub(crate) fn describe(hwnd: HWND) -> DialogInfo {
+/// Describe un diálogo y recoge todos sus controles `(id, class, text_sin_amp)` en un único recorrido
+/// de `EnumChildWindows` (evita recorrer y leer todos los hijos dos veces en `UiInstance::dialogs`).
+pub(crate) fn describe_with_controls(hwnd: HWND) -> (DialogInfo, Vec<(i32, String, String)>) {
     let children = descendants_of(hwnd);
     let mut texts = Vec::new();
     let mut buttons = Vec::new();
+    let mut controls = Vec::with_capacity(children.len());
     let mut has_msg_static = false;
     let mut has_std_button = false;
     let mut has_other = false;
@@ -96,11 +109,17 @@ pub(crate) fn describe(hwnd: HWND) -> DialogInfo {
         } else if class.to_ascii_lowercase().contains("progress") {
             has_other = true;
         }
+        controls.push((id, class, t.replace('&', "")));
     }
-    DialogInfo {
+    let info = DialogInfo {
         title: text_of(hwnd),
         text: texts.join(" "),
         buttons,
         message_box: has_msg_static && has_std_button && !has_other,
-    }
+    };
+    (info, controls)
+}
+
+pub(crate) fn describe(hwnd: HWND) -> DialogInfo {
+    describe_with_controls(hwnd).0
 }

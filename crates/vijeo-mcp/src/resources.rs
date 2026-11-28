@@ -1,0 +1,134 @@
+//! Recursos MCP (guías de referencia) para mantener `INSTRUCTIONS` y docstrings compactos.
+
+use rmcp::model::{ListResourcesResult, ReadResourceResult, Resource, ResourceContents};
+use rmcp::ErrorData as McpError;
+
+struct Guide {
+    uri: &'static str,
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    content: &'static str,
+}
+
+const GUIDES: &[Guide] = &[
+    Guide {
+        uri: "vijeo://guide/offline-tools",
+        name: "offline-tools",
+        title: "Guía de herramientas offline (.vdz)",
+        description: "Edición, inspección, validación y ciclo de vida de paneles y configuración sin abrir Vijeo-Designer.",
+        content: r#"# Herramientas offline (.vdz)
+
+Las herramientas `vdz_*` y `target_config*` operan directamente sobre el `.vdz` en milisegundos sin abrir Vijeo-Designer.
+No escriben sobre ficheros que estén abiertos en el MCP (`project_save` + `project_close` antes). Después de editar, valida con `vdz_validate` o `project_build` con `path`.
+
+## Inspección y validación
+- `vdz_panel_list`: paneles base (con carpetas y `panel_ref` `BP:\...`), maestros y ventanas emergentes. Con `project` admite `sync_from_ui` (por defecto `false` para evitar pausas de guardado).
+- `vdz_panel_objects`: lee objetos (posición, textos, variables, smart objects) de paneles base, maestros o popups sin abrir Vijeo.
+- `vdz_action_list` / `vdz_panel_report`: acciones globales y acciones de panel directamente desde `.SwxCF`.
+- `vdz_cross_references`: dónde se usa cada variable, variables sin usar (`only_unused`) y enlaces rotos (`only_broken`), con paginación `limit`/`offset`.
+- `vdz_validate`: validación estática previa a compilación (enlaces rotos, acciones, variables, scripts con `include_scripts`, sin usar con `include_unused`).
+- `target_config`: drivers, equipos, IP/máscara/puerta y propiedades de descarga.
+
+## Ciclo de vida de ficheros y paneles offline
+- `vdz_copy` / `vdz_rename` / `vdz_delete` (envía a Papelera; confirmar con el usuario).
+- `vdz_panel_create`: crea un panel base vacío en el `.vdz` (opcionalmente en `folder`).
+- `vdz_panel_clone`: clona un panel base existente (con `empty: true` lo vacía).
+- `vdz_panel_rename`: renombra un panel o popup manteniendo su ID.
+- `vdz_panel_delete`: borra un panel o popup (rechaza si hay referencias salvo `force: true`).
+- `vdz_panel_folder_create`: crea una carpeta de paneles base.
+- `vdz_panel_edit` / `vdz_panel_insert`: editan o insertan objetos (`create`, `from_panel`) en paneles base, maestros o popups directamente en el `.vdz` (con `dry_run` y `return_objects: false`; piezas `toolchest` requieren `panel_insert` online).
+
+## Configuración extendida (`target_config_set`)
+Modifica sin abrir Vijeo:
+- `download`: IP, máscara y puerta de enlace ETH1 (en modelos `dual_ethernet`, la puerta de enlace valida contra ETH2).
+- `eth2`: IP, máscara y puerta de enlace de la segunda Ethernet (HMIG2U/G3U/G3X).
+- `props`: `description`, `download_path`, `serial_port`, `baud_rate`, `new_name` (renombrar target).
+- `drivers`: ajustes clave/valor en `DriverConfig` (`null` elimina la clave).
+- `equipment`: IP, puerto, `unit_id`, `transport`, `secondary_ip`, `frame_length`, `uses_iec_syntax`, `word_order`, `byte_order`, `iec_address_mode`, `slave_address`.
+Usa `dry_run: true` para previsualizar los cambios antes de escribir.
+"#,
+    },
+    Guide {
+        uri: "vijeo://guide/variables-and-scripts",
+        name: "variables-and-scripts",
+        title: "Guía de variables y scripts",
+        description: "Edición de variables, tipos de datos (UDT), estructuras, indirectas, alarmas, importación CSV y linting de scripts.",
+        content: r#"# Variables y scripts
+
+## Lectura y búsqueda
+- `vdz_variable_list`: lee variables de un `.vdz` (`path`) o proyecto abierto (`project`, `sync_from_ui` por defecto `false`).
+  - Filtros: `target`, `text`, `source` (`Internal`/`External`), `folder`, `data_type`, `has_alarm`, `include_elements`, `include_system`.
+  - Paginación: `limit` y `offset` (devuelve `total`, `returned`, `truncated`).
+- `variable_lookup`: comprueba existencia y tipo de una variable en un proyecto abierto (`project`) o directamente en un `.vdz` (`path`).
+
+## Edición offline (`vdz_variable_edit`)
+Preferible a abrir Vijeo e importar CSV. Operaciones (`op`) aplicadas en orden (atómicas; usa `dry_run: true` para comprobar):
+- `add` / `set`: tipos `BOOL`, `INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`, `STRING`. Ajustes: `source`, `scan_group`, `address`, `description`, `initial_value`, `logging_group`, `string_bytes`, `sharing` (`None`/`Read Only`), `retentive`, `input_range` (`{enabled, min, max}`), `data_scaling` (`{enabled, raw_min, raw_max, scaled_min, scaled_max}`), y `alarm` en BOOL (`{enabled, message, trigger, severity, group}`).
+- `delete` (rechaza si está en uso salvo `force: true`), `delete_alarm`.
+- `rename`, `rename_folder`, `move`, `move_folder`: actualizan automáticamente usos en pantallas, acciones, scripts, alarmas y plantillas de variables indirectas.
+- `add_folder`, `delete_folder`.
+- `add_data_type`: crea un tipo estructurado (UDT) con `members`.
+- `add_structure_variable`: instancia un UDT con `settings` y `member_settings`.
+- `add_indirect` / `set_indirect_template`: crea o actualiza variables indirectas (`%s` + `param_var`).
+- `rename_alarm_group`: renombra un grupo de alarmas existente.
+
+## Importación masiva
+- `vdz_variables_import`: importa CSV (`csv` o `csv_text`) o lista `variables` directamente en un `.vdz` sin abrir Vijeo (soporta `replace_existing` y `dry_run`).
+- `variables_generate_csv` / `variables_import`: flujo clásico vía UI de Vijeo.
+
+## Scripts (`script_lint`)
+- Acepta `path` (`.vdz` offline) o `project` (abierto), opcionalmente con `script` para revisar un fragmento suelto.
+- Compila con `ScriptEngine.dll` y aplica reglas estáticas (sintaxis, tipos, mayúsculas de variables, API).
+- `project_build` NO compila fuentes de scripts de acción: usa siempre `script_lint` o `vdz_validate`.
+"#,
+    },
+    Guide {
+        uri: "vijeo://guide/panels-and-ui",
+        name: "panels-and-ui",
+        title: "Guía de edición de pantallas y flujo UI",
+        description: "Proyectos abiertos en Vijeo-Frame, portapapeles de paneles, objetos nuevos, animaciones, Toolchest y compilación.",
+        content: r#"# Edición de pantallas y flujo UI
+
+## Ciclo de proyecto abierto
+1. `project_open` (`.vdz` existente) o `project_new` (con primer target de `catalog_list_models` con `creatable: true`) → devuelve `project` (id).
+2. Cada proyecto abierto corre en su propio `Vijeo-Frame.exe` sobre una copia temporal (`Vijeo-Manager\MCP_TMP_*`, se borra al cerrar).
+3. El `.vdz` sólo cambia con `project_save`. Al terminar, cierra con `project_close`.
+4. Los `.vdz` creados/guardados por el MCP no aparecen en la lista de Vijeo-Manager hasta abrirlos con `project_show_in_vijeo`.
+
+## Edición visual de paneles base (portapapeles de Vijeo)
+- `panel_objects`: lee objetos del panel base abierto (ruta `Grupo/Objeto`, geometría absoluta, textos, variables y `properties` de smart objects).
+- `panel_edit`: `rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`.
+- `panel_insert`: inserta objetos nuevos (`create`: `switch`, `lamp`, `numeric_display`, `string_display`, `text`, `rectangle`, `ellipse`, `line`), piezas de `toolchest_list` (`toolchest` + `properties` en smart objects) o copias de otro panel (`from_panel` + `object`).
+- Eficiencia en ediciones encadenadas: usa `defer_save: true` en pasos intermedios (para evitar pausas de guardado) y `return_objects: false` cuando no necesites la lista completa de objetos en la respuesta.
+- Las variables referenciadas deben existir previamente en el target. Después de editar: `project_build` (un smart object sin variables da error 4336) y `project_save`.
+
+## Compilación y exportación
+- `project_build` / `target_build`: aceptan `project` o `path`. Por defecto omiten el log crudo `output` cuando los `messages` se parsearon correctamente (pasa `include_output: true` para verlo completo).
+- `project_export_xml` / `xml_validate` / `data_convert`: exportación `.vxml`, validación contra `public.xsd` y conversión `.rcp`/`.dat`.
+"#,
+    },
+];
+
+pub fn list_resources() -> ListResourcesResult {
+    let resources = GUIDES
+        .iter()
+        .map(|g| {
+            Resource::new(g.uri, g.name)
+                .with_title(g.title)
+                .with_description(g.description)
+                .with_mime_type("text/markdown")
+                .with_size(g.content.len() as u64)
+        })
+        .collect();
+    ListResourcesResult::with_all_items(resources)
+}
+
+pub fn read_resource(uri: &str) -> Result<ReadResourceResult, McpError> {
+    let Some(g) = GUIDES.iter().find(|g| g.uri == uri) else {
+        return Err(McpError::resource_not_found(format!("recurso no encontrado: {uri}"), None));
+    };
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(g.content, g.uri).with_mime_type("text/markdown"),
+    ]))
+}

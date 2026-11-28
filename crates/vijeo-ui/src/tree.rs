@@ -5,6 +5,7 @@
 //! 6.3 es un proceso de 32 bits. Sólo se usa con instancias lanzadas por el MCP.
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
@@ -42,9 +43,10 @@ fn send(h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
 }
 
 /// Memoria reservada en otro proceso; se libera al soltarla.
+/// Guarda handle y dirección como enteros para poder reutilizarse en `RemoteTree` (`Send + Sync`).
 struct RemoteBuf {
-    process: HANDLE,
-    addr: *mut c_void,
+    process: isize,
+    addr: usize,
 }
 
 impl RemoteBuf {
@@ -55,29 +57,37 @@ impl RemoteBuf {
             let _ = unsafe { CloseHandle(process) };
             return None;
         }
-        Some(Self { process, addr })
+        Some(Self { process: process.0 as isize, addr: addr as usize })
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.process as *mut c_void)
+    }
+
+    fn ptr(&self) -> *mut c_void {
+        self.addr as *mut c_void
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> bool {
-        unsafe { WriteProcessMemory(self.process, self.addr.add(offset), bytes.as_ptr().cast(), bytes.len(), None) }.is_ok()
+        unsafe { WriteProcessMemory(self.handle(), self.ptr().add(offset), bytes.as_ptr().cast(), bytes.len(), None) }.is_ok()
     }
 
     fn read(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        unsafe { ReadProcessMemory(self.process, self.addr.add(offset), buf.as_mut_ptr().cast(), len, None) }.ok()?;
+        unsafe { ReadProcessMemory(self.handle(), self.ptr().add(offset), buf.as_mut_ptr().cast(), len, None) }.ok()?;
         Some(buf)
     }
 
     fn addr32(&self, offset: usize) -> u32 {
-        self.addr as usize as u32 + offset as u32
+        self.addr as u32 + offset as u32
     }
 }
 
 impl Drop for RemoteBuf {
     fn drop(&mut self) {
         unsafe {
-            let _ = VirtualFreeEx(self.process, self.addr, 0, MEM_RELEASE);
-            let _ = CloseHandle(self.process);
+            let _ = VirtualFreeEx(self.handle(), self.ptr(), 0, MEM_RELEASE);
+            let _ = CloseHandle(self.handle());
         }
     }
 }
@@ -86,9 +96,11 @@ impl Drop for RemoteBuf {
 pub type TreeItem = isize;
 
 /// Un `SysTreeView32` de la instancia `pid`, buscado por su id de control (el Navigator de proyecto es 2001).
+/// Reutiliza un único `RemoteBuf` (`OpenProcess` + `VirtualAllocEx`) para leer el texto de todos los nodos.
 pub struct RemoteTree {
     hwnd: isize,
     pid: u32,
+    buf: Mutex<Option<RemoteBuf>>,
 }
 
 impl RemoteTree {
@@ -97,7 +109,7 @@ impl RemoteTree {
             .into_iter()
             .flat_map(descendants_of)
             .find(|&h| class_of(h).eq_ignore_ascii_case("SysTreeView32") && unsafe { GetDlgCtrlID(h) } == ctrl_id)
-            .map(|h| Self { hwnd: h.0 as isize, pid })
+            .map(|h| Self { hwnd: h.0 as isize, pid, buf: Mutex::new(None) })
     }
 
     /// Todos los `SysTreeView32` de la instancia: (id de control, visible, textos de sus raíces). Diagnóstico.
@@ -107,7 +119,7 @@ impl RemoteTree {
             .flat_map(descendants_of)
             .filter(|&h| class_of(h).eq_ignore_ascii_case("SysTreeView32"))
             .map(|h| {
-                let t = Self { hwnd: h.0 as isize, pid };
+                let t = Self { hwnd: h.0 as isize, pid, buf: Mutex::new(None) };
                 let mut roots = Vec::new();
                 let mut cur = t.root();
                 while let Some(r) = cur {
@@ -148,8 +160,13 @@ impl RemoteTree {
     }
 
     pub fn text(&self, item: TreeItem) -> Option<String> {
-        let buf = RemoteBuf::new(self.pid, TVITEM32_LEN + TEXT_CHARS * 2)?;
-        let mut tv = [0u8; TVITEM32_LEN];
+        let mut slot = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(RemoteBuf::new(self.pid, TVITEM32_LEN + TEXT_CHARS * 2)?);
+        }
+        let buf = slot.as_ref().unwrap();
+        // 40 bytes de TVITEMW + 2 bytes NUL al inicio del buffer de texto para no leer restos del nodo anterior.
+        let mut tv = [0u8; TVITEM32_LEN + 2];
         tv[0..4].copy_from_slice(&TVIF_TEXT.to_le_bytes());
         tv[4..8].copy_from_slice(&(item as u32).to_le_bytes());
         tv[16..20].copy_from_slice(&buf.addr32(TVITEM32_LEN).to_le_bytes());

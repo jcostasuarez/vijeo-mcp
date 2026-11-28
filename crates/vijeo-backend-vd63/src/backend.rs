@@ -7,18 +7,107 @@
 //! `.vxml`. El nombre del proyecto es sólo el de la entrada `.SwxCF` del `.vdz`: lo pone el MCP al empaquetar.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vijeo_core::*;
 use vijeo_ui::process;
 
-use crate::catalog::{split_hmi_type, Catalog};
+use crate::catalog::{split_hmi_type, Catalog, LazyCatalog};
 use crate::ui_project::{self, NewEquipment, NewTarget, Timeouts, UiProject};
-use crate::{dataconv, drivers, feedback, langdb, lint, objects, panel_ops, probe, reports, script, screens, swx, tagdb, toolchest, usage, validate, varcsv, vdz, vxml, xsd};
+use crate::{actions, dataconv, drivers, feedback, langdb, lint, objects, panel_ops, probe, reports, script, screens, swx, tagdb, toolchest, usage, validate, varcsv, vdz, vdz_validate, vxml, xsd};
 use crate::widgets::build::{self, RefKind};
+
+/// Caché acotada en memoria de bytes `.SwxCF` (ya descomprimidos de `.vdz` o leídos de disco),
+/// indexada por `(ruta normalizada, tamaño, mtime)`. Evita descomprimir el mismo ZIP varias veces
+/// en lecturas offline consecutivas.
+const SWX_CACHE_CAP: usize = 6;
+
+struct SwxCacheEntry {
+    key: String,
+    size: u64,
+    mtime_nanos: u128,
+    bytes: Arc<Vec<u8>>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct SwxCache {
+    entries: Mutex<Vec<SwxCacheEntry>>,
+    clock: AtomicU64,
+}
+
+impl SwxCache {
+    fn norm_key(path: &Path) -> String {
+        path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+    }
+
+    fn stamp(path: &Path) -> Option<(u64, u128)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        Some((meta.len(), mtime))
+    }
+
+    fn get_or_load(&self, path: &Path, loader: impl FnOnce(&Path) -> VijeoResult<Vec<u8>>) -> VijeoResult<Arc<Vec<u8>>> {
+        let key = Self::norm_key(path);
+        let stamp = Self::stamp(path);
+        if let Some((size, mtime_nanos)) = stamp {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = entries.iter_mut().find(|e| e.key == key && e.size == size && e.mtime_nanos == mtime_nanos) {
+                hit.last_used = self.clock.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit.bytes.clone());
+            }
+        }
+        let bytes = Arc::new(loader(path)?);
+        if let Some((size, mtime_nanos)) = stamp {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+            if let Some(existing) = entries.iter_mut().find(|e| e.key == key) {
+                existing.size = size;
+                existing.mtime_nanos = mtime_nanos;
+                existing.bytes = bytes.clone();
+                existing.last_used = tick;
+            } else {
+                if entries.len() >= SWX_CACHE_CAP {
+                    if let Some((idx, _)) = entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+                        entries.remove(idx);
+                    }
+                }
+                entries.push(SwxCacheEntry { key, size, mtime_nanos, bytes: bytes.clone(), last_used: tick });
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn open_vdz(&self, vdz: &Path) -> VijeoResult<Cfb> {
+        let bytes = self.get_or_load(vdz, vdz::read_swx_bytes)?;
+        cfb::CompoundFile::open(Cursor::new(bytes.as_ref().clone()))
+            .map_err(|e| VijeoError::io(vdz, format!("el .SwxCF dentro del .vdz no es un compound file válido: {e}")))
+    }
+
+    fn open_swx(&self, swx_path: &Path) -> VijeoResult<Cfb> {
+        let bytes = self.get_or_load(swx_path, |p| std::fs::read(p).map_err(|e| VijeoError::io(p, e)))?;
+        cfb::CompoundFile::open(Cursor::new(bytes.as_ref().clone()))
+            .map_err(|e| VijeoError::io(swx_path, format!("no es un compound file válido: {e}")))
+    }
+
+    fn invalidate(&self, path: &Path) {
+        let key = Self::norm_key(path);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|e| e.key != key);
+    }
+}
+
+/// Nombre temporal único junto a `dest` (`<dest>.mcp-tmp-<pid>-<n>`) para evitar colisiones concurrentes.
+fn unique_tmp_path(dest: &Path) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = dest.file_name().unwrap_or_default().to_string_lossy();
+    dest.with_file_name(format!("{base}.mcp-tmp-{}-{n}", std::process::id()))
+}
 
 /// Esquema público del XML de proyecto, relativo a `Vijeo-Frame`.
 const PUBLIC_XSD: &str = r"XML\public.xsd";
@@ -35,23 +124,23 @@ struct Instance {
     pid: u32,
     /// `None` cuando ya se cerró.
     ui: Mutex<Option<UiProject>>,
+    /// Ruta del `.SwxCF` de la copia de trabajo (inmutable durante la vida de la instancia).
+    swx_path: PathBuf,
     /// Carpeta de trabajo propia (exports); se borra al cerrar.
     work: PathBuf,
     path: Mutex<Option<PathBuf>>,
     name: Mutex<String>,
     /// Hay cambios que no están en el `.vdz` (la copia de trabajo se guarda tras cada operación).
     unsaved: AtomicBool,
-    /// Último Export Project: (fecha del `.SwxCF` al exportar, texto del `.vxml`).
-    export: Mutex<Option<(Option<SystemTime>, Arc<String>)>>,
 }
 
 impl Instance {
     fn path(&self) -> Option<PathBuf> {
-        self.path.lock().unwrap().clone()
+        self.path.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn name(&self) -> String {
-        self.name.lock().unwrap().clone()
+        self.name.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn mark_unsaved(&self) {
@@ -90,7 +179,8 @@ struct Slot<'a>(&'a Mutex<Pool>);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().starting -= 1;
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.starting = pool.starting.saturating_sub(1);
     }
 }
 
@@ -99,7 +189,7 @@ pub struct Vd63Backend {
     support: Support,
     cfg: BackendConfig,
     caps: CapabilitySet,
-    catalog: Option<Catalog>,
+    catalog: LazyCatalog,
     drivers: Vec<DriverInfo>,
     /// Fichero de `--probe-models` de esta instalación (`None` sin carpeta de caché).
     probe_cache: Option<PathBuf>,
@@ -109,8 +199,10 @@ pub struct Vd63Backend {
     /// Un arranque a la vez: varias instancias arrancando a la vez se estorban (diálogos, `Vijeo-Manager`).
     launching: Mutex<()>,
     next_id: AtomicU32,
-    /// Bibliotecas de la Toolchest (se leen la primera vez que hacen falta).
-    toolchest: OnceLock<Vec<toolchest::Library>>,
+    /// Índice cacheado de bibliotecas y piezas de la Toolchest (se carga la primera vez que hace falta).
+    toolchest: OnceLock<toolchest::ToolchestIndex>,
+    /// Caché en memoria acotada de `.SwxCF` para evitar descomprimir el mismo `.vdz` en lecturas seguidas.
+    swx_cache: SwxCache,
 }
 
 /// `%PUBLIC%\Documents\Vijeo-Designer <x.y>\Vijeo-Manager`: proyectos reales del usuario.
@@ -189,14 +281,8 @@ impl Vd63Backend {
             return Err(VijeoError::NotInstalled(format!("no está Vijeo-Frame.exe en {}", inst.frame_dir.display())));
         }
         let probe_cache = cfg.cache_dir.clone().or_else(probe::default_dir).map(|d| probe::cache_file(&d, inst));
-        let mut catalog = Catalog::load(&inst.frame_dir);
-        if let (Ok(c), Some(file)) = (&mut catalog, &probe_cache) {
-            let probes = probe::load(file, inst);
-            if !probes.is_empty() {
-                tracing::info!(file = %file.display(), models = probes.len(), "creabilidad de modelos según --probe-models");
-                c.apply_probes(&probes);
-            }
-        }
+        let has_target_info = inst.frame_dir.join("TargetInfo").is_dir();
+        let catalog = LazyCatalog::new(inst.clone(), cfg.cache_dir.clone());
         let workspace = workspace_dir(inst.product_version);
         let mut protected = vec![workspace.clone(), inst.root_dir()];
         protected.extend(cfg.protected_dirs.iter().cloned());
@@ -240,12 +326,13 @@ impl Vd63Backend {
         } else {
             caps.unsupported(Capability::DataConvert, format!("no está {} en la instalación", dataconv::EXE))
         };
-        caps = match &catalog {
-            Ok(_) => caps.supported(Capability::ModelCatalog),
-            Err(e) => caps.unsupported(Capability::ModelCatalog, format!("no se pudo leer TargetInfo: {e}")),
+        caps = if has_target_info {
+            caps.supported(Capability::ModelCatalog)
+        } else {
+            caps.unsupported(Capability::ModelCatalog, "no está la carpeta TargetInfo en la instalación")
         };
         // Sin catálogo no se sabe qué familia y modelo elegir en el asistente.
-        if catalog.is_err() {
+        if !has_target_info {
             caps = caps.unsupported(Capability::TargetManage, "sin catálogo de modelos no se pueden elegir los targets");
         }
         // Se lee del .vdz, sin Vijeo: no depende de que la versión esté verificada.
@@ -267,7 +354,7 @@ impl Vd63Backend {
             support,
             cfg: cfg.clone(),
             caps,
-            catalog: catalog.map_err(|e| tracing::warn!("catálogo no disponible: {e}")).ok(),
+            catalog,
             drivers: drivers.unwrap_or_default(),
             probe_cache,
             workspace,
@@ -276,6 +363,7 @@ impl Vd63Backend {
             launching: Mutex::new(()),
             next_id: AtomicU32::new(1),
             toolchest: OnceLock::new(),
+            swx_cache: SwxCache::default(),
         })
     }
 
@@ -289,7 +377,7 @@ impl Vd63Backend {
 
     fn catalog_ref(&self) -> VijeoResult<&Catalog> {
         self.require(Capability::ModelCatalog)?;
-        self.catalog.as_ref().ok_or_else(|| VijeoError::Internal("catálogo no cargado".into()))
+        self.catalog.get()
     }
 
     fn timeouts(&self) -> Timeouts {
@@ -297,12 +385,12 @@ impl Vd63Backend {
     }
 
     fn get(&self, p: ProjectId) -> VijeoResult<Arc<Instance>> {
-        self.pool.lock().unwrap().map.get(&p).cloned().ok_or(VijeoError::ProjectNotFound(p.0))
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.get(&p).cloned().ok_or(VijeoError::ProjectNotFound(p.0))
     }
 
     /// Reserva una instancia de Vijeo más (`--max-instances`) para `what`.
     fn reserve(&self, what: &str) -> VijeoResult<Slot<'_>> {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let used = pool.map.len() + pool.starting;
         if used >= self.cfg.max_instances {
             return Err(VijeoError::Limit(format!(
@@ -336,46 +424,46 @@ impl Vd63Backend {
                 return Err(e);
             }
         };
+        let swx_path = ui.swx();
         let id = ProjectId(self.next_id.fetch_add(1, Ordering::SeqCst));
         let inst = Arc::new(Instance {
             id,
             pid: ui.pid(),
             ui: Mutex::new(Some(ui)),
+            swx_path,
             work,
             path: Mutex::new(path),
             name: Mutex::new(name),
             unsaved: AtomicBool::new(false),
-            export: Mutex::new(None),
         });
-        self.pool.lock().unwrap().map.insert(id, inst.clone());
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.insert(id, inst.clone());
         tracing::info!(project = %id, pid = inst.pid, "proyecto abierto");
         Ok(inst)
     }
 
     /// Quita el proyecto del pool y cierra su Vijeo.
     fn discard(&self, inst: &Instance) {
-        self.pool.lock().unwrap().map.remove(&inst.id);
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.remove(&inst.id);
+        self.swx_cache.invalidate(&inst.swx_path);
         if let Some(w) = inst.shutdown() {
             tracing::warn!("{w}");
         }
     }
 
     fn hmi_type(&self, model: &str, resolution: Option<&str>) -> String {
-        self.catalog.as_ref().map(|c| c.hmi_type_of(model, resolution)).unwrap_or_else(|| model.to_owned())
+        self.catalog.get().ok().map(|c| c.hmi_type_of(model, resolution)).unwrap_or_else(|| model.to_owned())
     }
 
     fn target_info(&self, t: &TargetConfig) -> TargetInfo {
         let hmi_type = t.hmi_type.clone().unwrap_or_default();
-        let model = self.catalog.as_ref().and_then(|c| c.identify(&hmi_type));
+        let model = self.catalog.get().ok().and_then(|c| c.identify(&hmi_type));
         TargetInfo { name: t.name.clone(), hmi_type, model }
     }
 
     /// Targets de la copia de trabajo (lo último guardado por Vijeo: las operaciones del MCP guardan al terminar).
-    fn read_project(&self, inst: &Instance, op: &str) -> VijeoResult<Vec<TargetConfig>> {
-        let mut targets = inst.with_ui(op, |u| {
-            let mut c = swx::open_swx(&u.swx())?;
-            Ok(swx::read_targets(&mut c, None))
-        })?;
+    fn read_project(&self, inst: &Instance, _op: &str) -> VijeoResult<Vec<TargetConfig>> {
+        let mut c = self.swx_cache.open_swx(&inst.swx_path)?;
+        let mut targets = swx::read_targets(&mut c, None);
         for t in &mut targets {
             t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
         }
@@ -483,6 +571,7 @@ impl Vd63Backend {
         }
         let nt = self.new_target(name, resolved)?;
         inst.with_ui("New Target", |u| u.add_target(&nt))?;
+        self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         match self.check_new_target(inst, &before, name, resolved) {
             Ok(t) => Ok(t),
@@ -541,36 +630,6 @@ impl Vd63Backend {
         }
     }
 
-    /// Texto del `.vxml` del proyecto (Export Project). Se reutiliza mientras la copia de trabajo no cambie
-    /// (las operaciones del MCP la guardan al terminar; lo que se edite a mano en la ventana no cuenta).
-    fn vxml_text(&self, inst: &Instance) -> VijeoResult<Arc<String>> {
-        inst.with_ui("Export Project", |u| {
-            let stamp = std::fs::metadata(u.swx()).and_then(|m| m.modified()).ok();
-            let mut cache = inst.export.lock().unwrap();
-            if let Some((s, text)) = cache.as_ref() {
-                if stamp.is_some() && *s == stamp {
-                    return Ok(text.clone());
-                }
-            }
-            let dir = inst.work.join("export");
-            std::fs::create_dir_all(&dir).map_err(|e| VijeoError::io(&dir, e))?;
-            let out = dir.join("project.vxml");
-            u.export_xml(&out)?;
-            let bytes = std::fs::read(&out).map_err(|e| VijeoError::io(&out, e))?;
-            let text = Arc::new(reports::decode_text(&bytes));
-            *cache = Some((stamp, text.clone()));
-            Ok(text)
-        })
-    }
-
-    /// Aplica `f` a cada target elegido del XML del proyecto.
-    fn from_vxml<T>(&self, p: ProjectId, target: Option<&str>, f: impl Fn(roxmltree::Node) -> Vec<T>) -> VijeoResult<Vec<T>> {
-        let inst = self.get(p)?;
-        let text = self.vxml_text(&inst)?;
-        let doc = vxml::parse(&text)?;
-        Ok(vxml::select_targets(&doc, target)?.into_iter().flat_map(f).collect())
-    }
-
     /// Carpetas temporales que quedaron de procesos que ya no existen: `M5DTemPHolder*` de Vijeo (las borra
     /// en su próximo arranque) y `MCP_TMP_<pid del MCP>_*` del MCP.
     fn orphan_temp_dirs(&self) -> Vec<PathBuf> {
@@ -611,25 +670,28 @@ impl Backend for Vd63Backend {
     }
 
     fn status(&self) -> BackendStatus {
-        let pool = self.pool.lock().unwrap();
-        let mut instances: Vec<InstanceStatus> = pool
-            .map
-            .values()
-            .map(|i| InstanceStatus {
-                project: Some(i.id),
-                project_name: Some(i.name()),
-                pid: Some(i.pid),
-                state: match i.ui.try_lock() {
-                    Err(TryLockError::WouldBlock) => InstanceState::Busy,
-                    Err(TryLockError::Poisoned(_)) => InstanceState::Crashed,
-                    Ok(mut g) => match g.as_mut().map(UiProject::is_alive) {
-                        Some(true) => InstanceState::Ready,
-                        _ => InstanceState::Crashed,
+        let instances = {
+            let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            let mut instances: Vec<InstanceStatus> = pool
+                .map
+                .values()
+                .map(|i| InstanceStatus {
+                    project: Some(i.id),
+                    project_name: Some(i.name()),
+                    pid: Some(i.pid),
+                    state: match i.ui.try_lock() {
+                        Err(TryLockError::WouldBlock) => InstanceState::Busy,
+                        Err(TryLockError::Poisoned(_)) => InstanceState::Crashed,
+                        Ok(mut g) => match g.as_mut().map(UiProject::is_alive) {
+                            Some(true) => InstanceState::Ready,
+                            _ => InstanceState::Crashed,
+                        },
                     },
-                },
-            })
-            .collect();
-        instances.extend((0..pool.starting).map(|_| InstanceStatus { project: None, project_name: None, pid: None, state: InstanceState::Starting }));
+                })
+                .collect();
+            instances.extend((0..pool.starting).map(|_| InstanceStatus { project: None, project_name: None, pid: None, state: InstanceState::Starting }));
+            instances
+        };
         BackendStatus { instances, max_instances: self.cfg.max_instances, orphan_temp_dirs: self.orphan_temp_dirs() }
     }
 
@@ -662,13 +724,16 @@ impl Backend for Vd63Backend {
     }
 
     fn shutdown(&self) -> VijeoResult<()> {
-        let all: Vec<Arc<Instance>> = std::mem::take(&mut self.pool.lock().unwrap().map).into_values().collect();
+        let all: Vec<Arc<Instance>> = std::mem::take(&mut self.pool.lock().unwrap_or_else(|e| e.into_inner()).map).into_values().collect();
         for inst in all {
             tracing::info!(project = %inst.id, "cerrando instancia (sin guardar)");
+            self.swx_cache.invalidate(&inst.swx_path);
             if let Some(w) = inst.shutdown() {
                 tracing::warn!("{w}");
             }
         }
+        script::shutdown_worker();
+        xsd::shutdown_worker();
         Ok(())
     }
 }
@@ -687,16 +752,20 @@ impl ProjectOps for Vd63Backend {
             return Err(VijeoError::invalid("save_as", "la carpeta de destino no existe"));
         }
         let resolved = self.catalog_ref()?.resolve(model)?;
+        report_progress(1, 3, "Creando proyecto en Vijeo-Designer...");
         let inst = self.launch_new(name, target, &resolved)?;
+        report_progress(2, 3, "Empaquetando .vdz...");
         let finish = (|| {
             inst.with_ui("project_save", |u| u.package(&dest, name))?;
-            *inst.path.lock().unwrap() = Some(dest.clone());
+            self.swx_cache.invalidate(&dest);
+            *inst.path.lock().unwrap_or_else(|e| e.into_inner()) = Some(dest.clone());
             Ok(())
         })();
         if let Err(e) = finish {
             self.discard(&inst);
             return Err(e);
         }
+        report_progress(3, 3, "Proyecto creado");
         let mut info = self.info_of(&inst)?;
         info.notes = saved_notes(&dest, name);
         info.notes.push(
@@ -712,10 +781,13 @@ impl ProjectOps for Vd63Backend {
             return Err(VijeoError::invalid("path", format!("{} no existe", path.display())));
         }
         let name = swx::project_name(&path)?;
+        report_progress(1, 3, "Abriendo proyecto en Vijeo-Designer...");
         let (frame, ws, src) = (self.inst.frame_dir.clone(), self.workspace.clone(), path.clone());
         let inst = self.launch(Some(path), name, |work, temp, t| UiProject::open(&frame, &ws, &src, work, temp, t))?;
+        report_progress(2, 3, "Leyendo targets del proyecto...");
         let mut info = self.info_of(&inst)?;
         info.notes = inst.with_ui("project_open", |u| Ok(u.notes().to_vec()))?;
+        report_progress(3, 3, "Proyecto abierto");
         Ok(info)
     }
 
@@ -740,16 +812,20 @@ impl ProjectOps for Vd63Backend {
             return Err(VijeoError::invalid("save_as", format!("la carpeta de {} no existe", dest.display())));
         }
         let name = inst.name();
+        report_progress(1, 2, "Guardando y empaquetando .vdz...");
         inst.with_ui("project_save", |u| {
             // Lo que el usuario haya cambiado a mano en la ventana de Vijeo también se guarda.
             u.save()?;
             u.package(&dest, &name)
         })?;
+        self.swx_cache.invalidate(&inst.swx_path);
+        self.swx_cache.invalidate(&dest);
         let notes = saved_notes(&dest, &name);
-        *inst.path.lock().unwrap() = Some(dest);
+        *inst.path.lock().unwrap_or_else(|e| e.into_inner()) = Some(dest);
         inst.unsaved.store(false, Ordering::SeqCst);
         let mut info = self.info_of(&inst)?;
         info.notes = notes;
+        report_progress(2, 2, "Proyecto guardado");
         Ok(info)
     }
 
@@ -769,7 +845,13 @@ impl ProjectOps for Vd63Backend {
     }
 
     fn list(&self) -> Vec<ProjectSummary> {
-        self.pool.lock().unwrap().map.values().map(|i| ProjectSummary { id: i.id, name: i.name(), path: i.path(), pid: Some(i.pid) }).collect()
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .values()
+            .map(|i| ProjectSummary { id: i.id, name: i.name(), path: i.path(), pid: Some(i.pid) })
+            .collect()
     }
 
     fn rename(&self, p: ProjectId, name: &str) -> VijeoResult<ProjectInfo> {
@@ -778,7 +860,7 @@ impl ProjectOps for Vd63Backend {
         let inst = self.get(p)?;
         // El nombre sólo existe en el .vdz (la entrada .SwxCF): se aplica al guardar.
         if inst.name() != name {
-            *inst.name.lock().unwrap() = name.to_owned();
+            *inst.name.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
             inst.mark_unsaved();
         }
         self.info_of(&inst)
@@ -847,6 +929,7 @@ impl TargetOps for Vd63Backend {
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0);
         inst.with_ui("Delete Target", |u| u.delete_target(&t.name))?;
+        self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         Ok(())
     }
@@ -864,6 +947,7 @@ impl TargetOps for Vd63Backend {
             return Err(VijeoError::invalid("new_name", format!("ya existe un target «{new_name}»")));
         }
         let got = inst.with_ui("Rename Target", |u| u.rename_target(&old.name, new_name))?;
+        self.swx_cache.invalidate(&inst.swx_path);
         if got != new_name {
             return Err(VijeoError::invalid("new_name", format!("Vijeo dejó el nombre «{got}» en vez de «{new_name}»")));
         }
@@ -890,12 +974,13 @@ impl TargetOps for Vd63Backend {
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0).name;
         let popup = kind == PanelKind::Popup;
         if let Some(n) = name {
-            let existing = self.from_vxml(p, Some(&t), vxml::screens)?;
+            let (_, existing) = self.swx_screens_of_target(&inst, &t)?;
             if let Some(s) = existing.iter().find(|s| s.popup == popup && s.name.eq_ignore_ascii_case(n)) {
                 return Err(VijeoError::invalid("name", format!("ya hay {} con ese nombre: {}", kind_label(kind), screen_path(kind, &s.path))));
             }
         }
         let (panel_id, got) = inst.with_ui("crear el panel", |u| u.new_panel(&t, name, popup))?;
+        self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         Ok(CreatedPanel { path: screen_path(kind, &got), name: got, panel_id })
     }
@@ -944,6 +1029,7 @@ impl TargetOps for Vd63Backend {
             unit_id: req.unit_id,
         };
         let (drv, eq) = inst.with_ui("añadir el equipo", |u| u.add_equipment(&t.name, &spec))?;
+        self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let after = select_target(self.targets_of(&inst)?, Some(&t.name))?.remove(0);
         let config = after.drivers.into_iter().find(|d| d.name.eq_ignore_ascii_case(&drv)).ok_or_else(|| VijeoError::Internal(format!("el driver «{drv}» no aparece en la configuración del proyecto")))?;
@@ -961,7 +1047,7 @@ impl TargetOps for Vd63Backend {
         validate::identifier("new_name", new)?;
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0).name;
-        let screens = self.from_vxml(p, Some(&t), vxml::screens)?;
+        let (_, screens) = self.swx_screens_of_target(&inst, &t)?;
         let s = find_screen(&screens, kind, panel)?;
         if s.name == new {
             return Err(VijeoError::invalid("new_name", format!("«{}» ya se llama así", screen_path(kind, &s.path))));
@@ -970,6 +1056,7 @@ impl TargetOps for Vd63Backend {
             return Err(VijeoError::invalid("new_name", format!("ya hay {} con ese nombre: {}", kind_label(kind), screen_path(kind, &o.path))));
         }
         let got = inst.with_ui("renombrar la pantalla", |u| u.rename_screen(&t, s.popup, &s.path, new))?;
+        self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let path = match s.path.rsplit_once('\\') {
             Some((folder, _)) => format!("{folder}\\{got}"),
@@ -986,14 +1073,17 @@ impl TargetOps for Vd63Backend {
         self.require(Capability::PanelManage)?;
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0).name;
-        let screens = self.from_vxml(p, Some(&t), vxml::screens)?;
+        let (target_idx, screens) = self.swx_screens_of_target(&inst, &t)?;
         let s = find_screen(&screens, kind, panel)?;
         let path = screen_path(kind, &s.path);
         if !s.popup && screens.iter().filter(|o| !o.popup).count() == 1 {
             return Err(VijeoError::invalid("panel", format!("«{path}» es el único panel base del target")));
         }
-        let ids = s.panel_ids.clone();
-        let refs = self.from_vxml(p, Some(&t), move |n| vxml::panel_id_references(n, &ids))?;
+        let ids: Vec<u32> = s.panel_ids.iter().filter_map(|id| id.strip_prefix('P').and_then(|n| n.parse::<u32>().ok())).collect();
+        let refs = {
+            let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+            screens::panel_id_references(&mut cfb, target_idx, &ids)
+        };
         if !refs.is_empty() && !force {
             return Err(VijeoError::invalid(
                 "panel",
@@ -1005,6 +1095,7 @@ impl TargetOps for Vd63Backend {
             ));
         }
         inst.with_ui("borrar la pantalla", |u| u.delete_screen(&t, s.popup, &s.path))?;
+        self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let mut notes = Vec::new();
         if !refs.is_empty() {
@@ -1132,13 +1223,85 @@ fn read_clip(raw: Option<Vec<u8>>) -> VijeoResult<Option<objects::Clip>> {
 }
 
 impl Vd63Backend {
-    /// Proyecto, nombre real del target y panel base (buscado en el XML para dar un error claro y usar las
-    /// mayúsculas reales). `field` es el argumento que da el panel, para el error.
+    /// Pantallas del target `target` leídas directamente del `.SwxCF` (sin Export Project `.vxml`),
+    /// en el mismo formato que `vxml::screens` (un `Screen` por panel base y uno por ventana popup).
+    fn swx_screens_of_target(&self, inst: &Instance, target: &str) -> VijeoResult<(usize, Vec<vxml::Screen>)> {
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, Some(target))?;
+        let raw = screens::list_screens(&mut cfb, k, false);
+        let mut out = Vec::new();
+        let mut popups: BTreeMap<String, vxml::Screen> = BTreeMap::new();
+        for s in raw {
+            match s.group {
+                screens::BASE => {
+                    out.push(vxml::Screen {
+                        popup: false,
+                        path: s.path(),
+                        name: s.name.clone(),
+                        number: s.id,
+                        panel_ids: vec![format!("P{}", s.id)],
+                    });
+                }
+                screens::POPUP => {
+                    if let Some((wname, wid)) = &s.window {
+                        let mut parts = s.folders.clone();
+                        parts.push(wname.clone());
+                        let wpath = parts.join("\\");
+                        let key = wpath.to_ascii_lowercase();
+                        let entry = popups.entry(key).or_insert_with(|| vxml::Screen {
+                            popup: true,
+                            path: wpath,
+                            name: wname.clone(),
+                            number: *wid,
+                            panel_ids: Vec::new(),
+                        });
+                        entry.panel_ids.push(format!("P{}", s.id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.extend(popups.into_values());
+        Ok((k, out))
+    }
+
+    /// Todos los `PanelId` (paneles base y popups) del target leídos directamente del `.SwxCF`.
+    fn swx_panel_ids(&self, inst: &Instance, target: &str) -> VijeoResult<Vec<vxml::PanelId>> {
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, Some(target))?;
+        Ok(screens::list_screens(&mut cfb, k, false)
+            .into_iter()
+            .map(|s| vxml::PanelId {
+                group: s.group.to_owned(),
+                path: s.path(),
+                name: s.name.clone(),
+                window: s.window.map(|(w, _)| w).unwrap_or_default(),
+                id: format!("P{}", s.id),
+            })
+            .collect())
+    }
+
+    /// Nombres de todas las variables (incluyendo miembros de estructuras) del target leídos de `TagDatabase`.
+    fn swx_variable_names(&self, inst: &Instance, target: &str) -> VijeoResult<Vec<String>> {
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        let (db, _) = read_tagdb(&mut cfb, Some(target))?;
+        Ok(db.variables(target, true, true).into_iter().map(|v| v.name).collect())
+    }
+
+    /// Proyecto, nombre real del target y panel base (leído del `.SwxCF`, sin Export Project).
+    /// `field` es el argumento que da el panel, para el error.
     fn resolve_panel(&self, p: ProjectId, target: &str, panel: &str, field: &str) -> VijeoResult<(Arc<Instance>, String, PanelRef)> {
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0);
         let want = panel.trim().trim_start_matches("BP:").trim_start_matches("bp:").trim_matches('\\').to_lowercase();
-        let panels = self.from_vxml(p, Some(&t.name), vxml::base_panel_refs)?;
+        let (_, all_screens) = self.swx_screens_of_target(&inst, &t.name)?;
+        let panels: Vec<PanelRef> = all_screens
+            .into_iter()
+            .filter(|s| !s.popup)
+            .map(|s| PanelRef { path: format!("BP:\\{}", s.path) })
+            .collect();
         let found = panels.iter().find(|r| r.path.trim_start_matches("BP:\\").eq_ignore_ascii_case(&want)).or_else(|| {
             // Sólo el nombre, si no hay otro igual en otra carpeta.
             let by_name: Vec<&PanelRef> = panels.iter().filter(|r| r.path.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(&want))).collect();
@@ -1151,28 +1314,33 @@ impl Vd63Backend {
         Ok((inst, t.name, found))
     }
 
-    /// Comprueba en el XML del proyecto que existen `vars` y devuelve los paneles (para «cambiar de panel») si
-    /// `need_panels`. Sin nada que comprobar no exporta el XML.
+    /// Comprueba en el `.SwxCF` del proyecto que existen `vars` y devuelve los paneles (para «cambiar de panel») si
+    /// `need_panels`. Sin exportar `.vxml`.
     fn object_context(&self, p: ProjectId, target: &str, vars: &[String], need_panels: bool) -> VijeoResult<Vec<vxml::PanelId>> {
-        // Las variables del sistema (`_CurPanelID`…) no salen en el XML.
+        let inst = self.get(p)?;
         if vars.iter().any(|v| !v.starts_with('_')) {
-            check_variables(&self.from_vxml(p, Some(target), vxml::variable_names)?, vars, target)?;
+            check_variables(&self.swx_variable_names(&inst, target)?, vars, target)?;
         }
         if need_panels {
-            self.from_vxml(p, Some(target), vxml::panel_ids)
+            self.swx_panel_ids(&inst, target)
         } else {
             Ok(Vec::new())
         }
     }
 
     /// Compila con el compilador de Vijeo los scripts de acción de una operación (fuente normalizada → Java), con las
-    /// variables del target sacadas del XML. Si alguno no compila, nada se toca y se devuelven sus errores.
+    /// variables del target sacadas de `TagDatabase` (sin `.vxml`). Si alguno no compila, nada se toca y se devuelven sus errores.
     fn compile_scripts(&self, p: ProjectId, target: &str, sources: &[String]) -> VijeoResult<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
         if sources.is_empty() {
             return Ok(out);
         }
-        let symbols = self.from_vxml(p, Some(target), vxml::script_symbols)?;
+        let inst = self.get(p)?;
+        let symbols = {
+            let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+            let (db, _) = read_tagdb(&mut cfb, Some(target))?;
+            script::symbols_from_tagdb(&db)
+        };
         let results = script::compile(&self.inst.frame_dir, &symbols, sources)?;
         let mut bad = Vec::new();
         for (i, (src, r)) in sources.iter().zip(results).enumerate() {
@@ -1189,9 +1357,12 @@ impl Vd63Backend {
         Ok(out)
     }
 
-    fn toolchest_libs(&self) -> VijeoResult<&[toolchest::Library]> {
+    fn toolchest_index(&self) -> VijeoResult<&toolchest::ToolchestIndex> {
         self.require(Capability::Toolchest)?;
-        Ok(self.toolchest.get_or_init(|| toolchest::libraries(&self.inst.frame_dir)))
+        Ok(self.toolchest.get_or_init(|| {
+            let cache_file = self.cfg.cache_dir.clone().or_else(probe::default_dir).map(|d| probe::toolchest_cache_file(&d, &self.inst));
+            toolchest::ToolchestIndex::load(&self.inst.frame_dir, cache_file)
+        }))
     }
 }
 
@@ -1207,11 +1378,14 @@ impl PanelOps for Vd63Backend {
         self.require(Capability::PanelObjects)?;
         let (inst, t, found) = self.resolve_panel(p, target, panel, "panel")?;
         let path = panel_path(&found);
-        let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
-        let mut backup = vijeo_ui::clipboard::TextBackup::take();
-        let raw = inst.with_ui("copiar los objetos del panel", |u| u.copy_objects(&t, &path, false));
-        backup.restore();
-        let objects = read_clip(raw?)?.map(|c| panel_ops::to_objects(&c)).unwrap_or_default();
+        let raw = {
+            let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+            let mut backup = vijeo_ui::clipboard::TextBackup::take();
+            let r = inst.with_ui("copiar los objetos del panel", |u| u.copy_objects(&t, &path, false));
+            backup.restore();
+            r
+        };
+        let objects = raw?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.map(|c| panel_ops::to_objects(&c)).unwrap_or_default();
         let mut notes = Vec::new();
         if objects.is_empty() {
             notes.push("el panel no tiene objetos".into());
@@ -1246,51 +1420,60 @@ impl PanelOps for Vd63Backend {
         let compiled = self.compile_scripts(req.project, &t, &sources)?;
         let lookup = |k: RefKind, p: &str| resolve_ref(&ids, &compiled, k, p);
         // Las propiedades de los smart objects sólo se sabe si son variables tras copiar el panel: se comprueban
-        // entonces contra las variables del XML, leídas antes de tocar la interfaz.
-        let known = if panel_ops::has_property_edits(&req.operations) { Some(self.from_vxml(req.project, Some(&t), vxml::variable_names)?) } else { None };
-        let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
-        let mut backup = vijeo_ui::clipboard::TextBackup::take();
+        // contra TagDatabase (.SwxCF), sin exportar .vxml.
+        let known = if panel_ops::has_property_edits(&req.operations) { Some(self.swx_variable_names(&inst, &t)?) } else { None };
         let mut touched = false;
-        let r = inst.with_ui("editar los objetos del panel", |u| {
-            // 1. Copiar y aplicar las operaciones sin tocar el panel: si alguna no vale, no cambia nada.
-            let mut check = read_clip(u.copy_objects(&t, &path, false)?)?.ok_or_else(|| VijeoError::invalid("panel", "el panel no tiene objetos"))?;
-            if let Some(known) = &known {
-                check_variables(known, &panel_ops::edit_property_variables(&check, &req.operations)?, &t)?;
-            }
-            let changes = panel_ops::apply(&mut check, &req.operations, &lookup)?;
-            if req.dry_run {
-                return Ok((false, changes, panel_ops::to_objects(&check), Vec::new()));
-            }
-            // 2. Cortar todo, aplicar las operaciones a lo cortado y pegarlo.
-            touched = true;
-            let cut = u.copy_objects(&t, &path, true)?.ok_or_else(|| VijeoError::Internal("Vijeo no cortó los objetos del panel".into()))?;
-            let original = objects::Clip::from_bytes(&cut).map_err(clip_error)?;
-            let mut edited = original.clone();
-            if let Err(e) = panel_ops::apply(&mut edited, &req.operations, &lookup) {
-                u.paste_objects(&cut)?;
-                return Err(e);
-            }
-            let pasted = edited.to_cfb().map_err(clip_error).and_then(|b| u.paste_objects(&b));
-            // 3. Comprobar lo que quedó; si el panel quedó vacío, se vuelve a pegar el original.
-            let after = u.copy_objects(&t, &path, false)?;
-            let Some(after) = read_clip(after)? else {
-                u.paste_objects(&cut)?;
-                return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo no pegó los objetos editados: se volvió a pegar el contenido original del panel".into())));
-            };
-            pasted?;
-            let warnings = panel_ops::differences(&edited.objects, &after.objects);
-            u.save()?;
-            Ok((true, changes, panel_ops::to_objects(&after), warnings))
-        });
+        let r = {
+            let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+            let mut backup = vijeo_ui::clipboard::TextBackup::take();
+            let res = inst.with_ui("editar los objetos del panel", |u| {
+                // 1. Copiar una vez, validar y aplicar las operaciones en memoria (un solo apply).
+                let orig_bytes = u.copy_objects(&t, &path, false)?.ok_or_else(|| VijeoError::invalid("panel", "el panel no tiene objetos"))?;
+                let mut edited = objects::Clip::from_bytes(&orig_bytes).map_err(clip_error)?;
+                if let Some(known) = &known {
+                    check_variables(known, &panel_ops::edit_property_variables(&edited, &req.operations)?, &t)?;
+                }
+                let changes = panel_ops::apply(&mut edited, &req.operations, &lookup)?;
+                if req.dry_run {
+                    let objs = if req.return_objects { panel_ops::to_objects(&edited) } else { Vec::new() };
+                    return Ok((false, changes, objs, Vec::new()));
+                }
+                let edited_cfb = edited.to_cfb().map_err(clip_error)?;
+                // 2. Cortar todo y pegar directamente el Clip editado (sin segundo apply/parse).
+                touched = true;
+                let cut = u.copy_objects(&t, &path, true)?;
+                let rollback = cut.as_deref().unwrap_or(&orig_bytes);
+                let pasted = u.paste_objects(&edited_cfb);
+                // 3. Comprobar lo que quedó; si el panel quedó vacío, se vuelve a pegar el original.
+                let after = u.copy_objects(&t, &path, false)?;
+                let Some(after) = after.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()? else {
+                    let _ = u.paste_objects(rollback);
+                    return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo no pegó los objetos editados: se volvió a pegar el contenido original del panel".into())));
+                };
+                pasted?;
+                let warnings = panel_ops::differences(&edited.objects, &after.objects);
+                let objs = if req.return_objects { panel_ops::to_objects(&after) } else { Vec::new() };
+                Ok((true, changes, objs, warnings))
+            });
+            backup.restore();
+            res
+        };
         if touched {
             inst.mark_unsaved();
         }
-        backup.restore();
         let (applied, changes, objects, warnings) = r?;
+        if applied && !req.defer_save {
+            inst.with_ui("guardar tras editar el panel", |u| u.save())?;
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
         let mut notes = Vec::new();
         if applied {
             notes.push("Vijeo renumera los ObjectID de los objetos del panel al pegarlos".into());
-            notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+            if req.defer_save {
+                notes.push("defer_save=true: cambios sin Ctrl+S todavía en la copia de trabajo (guarda al terminar con project_save o una edición sin defer_save)".into());
+            } else {
+                notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+            }
         }
         Ok(PanelChangeResult { target: t, panel: found.path, applied, changes, objects, warnings, notes })
     }
@@ -1311,6 +1494,11 @@ impl PanelOps for Vd63Backend {
         let mut sources = Vec::new();
         let mut vars = Vec::new();
         let mut need_panels = false;
+        let tc_libs = if req.items.iter().any(|i| i.toolchest.is_some()) {
+            Some(self.toolchest_index()?.as_libraries())
+        } else {
+            None
+        };
         for (i, item) in req.items.iter().enumerate() {
             let field = format!("items[{i}]");
             vars.extend(panel_ops::insert_variables(item));
@@ -1322,7 +1510,7 @@ impl PanelOps for Vd63Backend {
                     Source::New
                 }
                 (None, Some(id), None, None) => {
-                    let (d, clip) = toolchest::find(self.toolchest_libs()?, id).map_err(|e| VijeoError::invalid(&field, e))?;
+                    let (d, clip) = toolchest::find(tc_libs.as_deref().unwrap_or(&[]), id).map_err(|e| VijeoError::invalid(&field, e))?;
                     vars.extend(panel_ops::insert_property_variables(&clip.objects, &item.properties).map_err(|e| VijeoError::invalid(format!("{field}.properties"), e))?);
                     Source::Part(d.id, clip)
                 }
@@ -1354,91 +1542,103 @@ impl PanelOps for Vd63Backend {
             .collect();
         let compiled = self.compile_scripts(req.project, &t, &scripts)?;
         let lookup = |k: RefKind, p: &str| resolve_ref(&ids, &compiled, k, p);
-        let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
-        let mut backup = vijeo_ui::clipboard::TextBackup::take();
         let mut touched = false;
-        let r = inst.with_ui("insertar objetos en el panel", |u| {
-            let mut slots: Vec<Option<objects::Clip>> = Vec::new();
-            let mut changes: Vec<Option<String>> = Vec::new();
-            let mut copied: Vec<(String, objects::Clip)> = Vec::new();
-            for (i, (item, src)) in req.items.iter().zip(sources).enumerate() {
-                let field = format!("items[{i}]");
-                let (nodes, tags, what) = match src {
-                    Source::New => {
-                        slots.push(None);
-                        changes.push(None);
-                        continue;
-                    }
-                    Source::Part(id, clip) => (clip.objects, clip.tags, format!("pieza {id}")),
-                    Source::Panel(src_path, object) => {
-                        if !copied.iter().any(|(p, _)| *p == src_path) {
-                            let c = read_clip(u.copy_objects(&t, &src_path, false)?)?.ok_or_else(|| VijeoError::invalid(format!("{field}.from_panel"), "el panel no tiene objetos"))?;
-                            copied.push((src_path.clone(), c));
-                        }
-                        let c = &copied.iter().find(|(p, _)| *p == src_path).unwrap().1;
-                        let at = c.resolve(&object).map_err(|e| VijeoError::invalid(format!("{field}.object"), e))?;
-                        (vec![c.node(&at).clone()], c.tags.clone(), format!("«{object}» de {src_path}"))
-                    }
-                };
-                let clip = panel_ops::prepare_insert(nodes, tags, item, &field)?;
-                let names: Vec<String> = clip.objects.iter().map(|n| n.name()).collect();
-                changes.push(Some(format!("{what} insertada como «{}» en ({}, {})", names.join(", "), item.x, item.y)));
-                slots.push(Some(clip));
-            }
-            // Lo que ya hay en el panel (copiado al final: el panel de destino queda activo para pegar).
-            let current = read_clip(u.copy_objects(&t, &path, false)?)?;
-            let before = current.as_ref().map(|c| c.objects.len()).unwrap_or(0);
-            let mut taken: Vec<String> = current.as_ref().map(|c| c.walk().into_iter().map(|(_, p)| p.rsplit('/').next().unwrap_or(&p).to_owned()).collect()).unwrap_or_default();
-            for (i, item) in req.items.iter().enumerate() {
-                if slots[i].is_none() {
+        let r = {
+            let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+            let mut backup = vijeo_ui::clipboard::TextBackup::take();
+            let res = inst.with_ui("insertar objetos en el panel", |u| {
+                let mut slots: Vec<Option<objects::Clip>> = Vec::new();
+                let mut changes: Vec<Option<String>> = Vec::new();
+                let mut copied: Vec<(String, objects::Clip)> = Vec::new();
+                for (i, (item, src)) in req.items.iter().zip(sources).enumerate() {
                     let field = format!("items[{i}]");
-                    let clip = panel_ops::create_insert(item, &field, &lookup, &mut taken)?;
-                    let o = &clip.objects[0];
-                    changes[i] = Some(format!("{} nuevo «{}» en ({}, {})", o.kind(), o.name(), item.x, item.y));
-                    slots[i] = Some(clip);
-                }
-            }
-            let prepared: Vec<objects::Clip> = slots.into_iter().flatten().collect();
-            let changes: Vec<String> = changes.into_iter().flatten().collect();
-            touched = true;
-            // Tras un Copy, Vijeo desplaza cada Paste 5 px más que el anterior (+5, +10…): se compensa.
-            for (i, clip) in prepared.iter().enumerate() {
-                let k = PASTE_STEP * (i as i32 + 1);
-                u.paste_objects(&panel_ops::shifted(clip, -k, -k)?.to_cfb().map_err(clip_error)?)?;
-            }
-            let want: Vec<objects::Node> = prepared.iter().flat_map(|c| c.objects.iter().cloned()).collect();
-            let mut after = read_clip(u.copy_objects(&t, &path, false)?)?.ok_or_else(|| VijeoError::Internal("tras pegar, el panel no tiene objetos".into()))?;
-            let mut notes = Vec::new();
-            if after.objects.len() >= before && !panel_ops::differences(&want, &after.objects[before..]).is_empty() {
-                // Si aún quedó algo fuera de sitio: cortar todo, recolocarlo y pegarlo de una vez (tras un Cut, el
-                // primer Paste no se desplaza).
-                let cut = u.copy_objects(&t, &path, true)?.ok_or_else(|| VijeoError::Internal("Vijeo no cortó los objetos del panel".into()))?;
-                let mut fixed = objects::Clip::from_bytes(&cut).map_err(clip_error)?;
-                if panel_ops::realign(&mut fixed, before, &want)? {
-                    notes.push("Vijeo dejó desplazado lo pegado y se recolocó (cortando y pegando el panel)".to_string());
-                    let pasted = fixed.to_cfb().map_err(clip_error).and_then(|b| u.paste_objects(&b));
-                    match read_clip(u.copy_objects(&t, &path, false)?)? {
-                        Some(c) => after = c,
-                        None => {
-                            u.paste_objects(&cut)?;
-                            return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo no pegó los objetos recolocados: se volvió a pegar lo que había".into())));
+                    let (nodes, tags, what) = match src {
+                        Source::New => {
+                            slots.push(None);
+                            changes.push(None);
+                            continue;
                         }
-                    }
-                    pasted?;
-                } else {
-                    u.paste_objects(&cut)?;
-                    after = read_clip(u.copy_objects(&t, &path, false)?)?.unwrap_or(fixed);
+                        Source::Part(id, clip) => (clip.objects, clip.tags, format!("pieza {id}")),
+                        Source::Panel(src_path, object) => {
+                            if !copied.iter().any(|(p, _)| *p == src_path) {
+                                let c = read_clip(u.copy_objects(&t, &src_path, false)?)?.ok_or_else(|| VijeoError::invalid(format!("{field}.from_panel"), "el panel no tiene objetos"))?;
+                                copied.push((src_path.clone(), c));
+                            }
+                            let c = &copied.iter().find(|(p, _)| *p == src_path).unwrap().1;
+                            let at = c.resolve(&object).map_err(|e| VijeoError::invalid(format!("{field}.object"), e))?;
+                            (vec![c.node(&at).clone()], c.tags.clone(), format!("«{object}» de {src_path}"))
+                        }
+                    };
+                    let clip = panel_ops::prepare_insert(nodes, tags, item, &field)?;
+                    let names: Vec<String> = clip.objects.iter().map(|n| n.name()).collect();
+                    changes.push(Some(format!("{what} insertada como «{}» en ({}, {})", names.join(", "), item.x, item.y)));
+                    slots.push(Some(clip));
                 }
-            }
-            let warnings = if after.objects.len() >= before { panel_ops::differences(&want, &after.objects[before..]) } else { vec!["el panel tiene menos objetos que antes de pegar".into()] };
-            u.save()?;
-            Ok((changes, panel_ops::to_objects(&after), warnings, notes))
-        });
+                // Lo que ya hay en el panel (copiado al final: el panel de destino queda activo para pegar).
+                let current = read_clip(u.copy_objects(&t, &path, false)?)?;
+                let before = current.as_ref().map(|c| c.objects.len()).unwrap_or(0);
+                let mut taken: Vec<String> = current.as_ref().map(|c| c.walk().into_iter().map(|(_, p)| p.rsplit('/').next().unwrap_or(&p).to_owned()).collect()).unwrap_or_default();
+                for (i, item) in req.items.iter().enumerate() {
+                    if slots[i].is_none() {
+                        let field = format!("items[{i}]");
+                        let clip = panel_ops::create_insert(item, &field, &lookup, &mut taken)?;
+                        let o = &clip.objects[0];
+                        changes[i] = Some(format!("{} nuevo «{}» en ({}, {})", o.kind(), o.name(), item.x, item.y));
+                        slots[i] = Some(clip);
+                    }
+                }
+                let prepared: Vec<objects::Clip> = slots.into_iter().flatten().collect();
+                let changes: Vec<String> = changes.into_iter().flatten().collect();
+                touched = true;
+                // Agrupación en un solo Paste cuando todos los clips comparten un DetachedTagSet compatible.
+                if let Some(merged) = merge_clips(&prepared) {
+                    u.paste_objects(&panel_ops::shifted(&merged, -PASTE_STEP, -PASTE_STEP)?.to_cfb().map_err(clip_error)?)?;
+                } else {
+                    // Tras un Copy, Vijeo desplaza cada Paste 5 px más que el anterior (+5, +10…): se compensa.
+                    for (i, clip) in prepared.iter().enumerate() {
+                        let k = PASTE_STEP * (i as i32 + 1);
+                        u.paste_objects(&panel_ops::shifted(clip, -k, -k)?.to_cfb().map_err(clip_error)?)?;
+                    }
+                }
+                let want: Vec<objects::Node> = prepared.iter().flat_map(|c| c.objects.iter().cloned()).collect();
+                let mut after = u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.ok_or_else(|| VijeoError::Internal("tras pegar, el panel no tiene objetos".into()))?;
+                let mut notes = Vec::new();
+                if after.objects.len() >= before && !panel_ops::differences(&want, &after.objects[before..]).is_empty() {
+                    // Si aún quedó algo fuera de sitio: cortar todo, recolocarlo y pegarlo de una vez (tras un Cut, el
+                    // primer Paste no se desplaza).
+                    let cut = u.copy_objects(&t, &path, true)?.ok_or_else(|| VijeoError::Internal("Vijeo no cortó los objetos del panel".into()))?;
+                    let mut fixed = objects::Clip::from_bytes(&cut).map_err(clip_error)?;
+                    if panel_ops::realign(&mut fixed, before, &want)? {
+                        notes.push("Vijeo dejó desplazado lo pegado y se recolocó (cortando y pegando el panel)".to_string());
+                        let pasted = fixed.to_cfb().map_err(clip_error).and_then(|b| u.paste_objects(&b));
+                        match u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()? {
+                            Some(c) => after = c,
+                            None => {
+                                u.paste_objects(&cut)?;
+                                return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo no pegó los objetos recolocados: se volvió a pegar lo que había".into())));
+                            }
+                        }
+                        pasted?;
+                    } else {
+                        u.paste_objects(&cut)?;
+                        after = u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.unwrap_or(fixed);
+                    }
+                }
+                let warnings = if after.objects.len() >= before { panel_ops::differences(&want, &after.objects[before..]) } else { vec!["el panel tiene menos objetos que antes de pegar".into()] };
+                let objs = if req.return_objects { panel_ops::to_objects(&after) } else { Vec::new() };
+                Ok((changes, objs, warnings, notes))
+            });
+            backup.restore();
+            res
+        };
         if touched {
             inst.mark_unsaved();
         }
-        backup.restore();
         let (changes, objects, warnings, mut notes) = r?;
+        if !req.defer_save {
+            inst.with_ui("guardar tras insertar objetos", |u| u.save())?;
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
         if req.items.iter().any(|i| i.toolchest.is_some() && i.properties.is_empty()) {
             notes.push("las piezas de la Toolchest sin `properties` llegan como al arrastrarlas (los smart objects, con las variables vacías): panel_objects muestra sus propiedades y panel_edit set_properties las cambia".into());
         }
@@ -1448,54 +1648,61 @@ impl PanelOps for Vd63Backend {
         if req.items.iter().any(|i| i.create.is_some()) {
             notes.push("los objetos nuevos enlazan sus variables por nombre al pegarlos: project_build confirma que todo compila".into());
         }
-        notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+        if req.defer_save {
+            notes.push("defer_save=true: cambios sin Ctrl+S todavía en la copia de trabajo (guarda al terminar con project_save o una edición sin defer_save)".into());
+        } else {
+            notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+        }
         Ok(PanelChangeResult { target: t, panel: found.path, applied: true, changes, objects, warnings, notes })
     }
 
     fn toolchest(&self, f: &ToolchestFilter) -> VijeoResult<ToolchestResult> {
-        let libs = self.toolchest_libs()?;
-        let lib_f = f.library.as_deref().map(|s| s.trim().replace('/', "\\").to_lowercase()).filter(|s| !s.is_empty());
-        let text_f = f.text.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let idx = self.toolchest_index()?;
+        let lib_f = f.library.as_deref().map(|s| s.trim().replace('/', "\\")).filter(|s| !s.is_empty());
+        let text_f = f.text.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let mut notes = Vec::new();
         if lib_f.is_none() && text_f.is_none() {
             notes.push("indica `library` o `text` para ver las piezas".into());
-            return Ok(ToolchestResult { libraries: libs.iter().map(toolchest::summary).collect(), parts: Vec::new(), notes });
+            return Ok(ToolchestResult { libraries: idx.libraries(), parts: Vec::new(), notes });
         }
-        let (mut parts, mut legacy, mut panels, mut failed) = (Vec::new(), 0, 0, 0);
-        for lib in libs.iter().filter(|l| lib_f.as_deref().is_none_or(|w| l.name.to_lowercase().contains(w))) {
-            for (p, r) in toolchest::read_all(lib) {
-                match r {
-                    Ok(clip) => {
-                        let d = toolchest::describe(lib, &p, &clip);
-                        let hay = format!("{} {} {}", d.library, d.name, d.kinds.join(" ")).to_lowercase();
-                        if text_f.as_deref().is_none_or(|w| hay.contains(w)) {
-                            parts.push(d);
-                        }
-                    }
-                    Err(e) if e == objects::LEGACY => legacy += 1,
-                    Err(e) if e == objects::PANEL => panels += 1,
-                    Err(e) => {
-                        failed += 1;
-                        tracing::warn!(library = %lib.name, part = %p, "pieza de la Toolchest no leída: {e}");
-                    }
-                }
+        let res = idx.search(lib_f.as_deref(), text_f, MAX_TOOLCHEST_PARTS);
+        if res.legacy > 0 {
+            notes.push(format!("{} pieza(s) con un formato antiguo (Image Library y algunas plantillas) no se listan: no se pueden insertar", res.legacy));
+        }
+        if res.panels > 0 {
+            notes.push(format!("{} pieza(s) son paneles enteros: no se listan", res.panels));
+        }
+        if res.failed > 0 {
+            notes.push(format!("{} pieza(s) no se pudieron leer", res.failed));
+        }
+        if res.total_matching > MAX_TOOLCHEST_PARTS {
+            notes.push(format!("hay {} piezas: se muestran las {MAX_TOOLCHEST_PARTS} primeras (afina con library o text)", res.total_matching));
+        }
+        Ok(ToolchestResult { libraries: Vec::new(), parts: res.parts, notes })
+    }
+}
+
+/// Combina varios `Clip` en uno solo para un único Paste cuando comparten un `DetachedTagSet` compatible
+/// (todos vacíos o un único bloque no vacío compartido).
+fn merge_clips(clips: &[objects::Clip]) -> Option<objects::Clip> {
+    if clips.is_empty() {
+        return None;
+    }
+    let mut non_empty_tags: Option<&[u8]> = None;
+    for c in clips {
+        if c.tags.as_slice() != objects::EMPTY_TAGS {
+            match non_empty_tags {
+                None => non_empty_tags = Some(&c.tags),
+                Some(prev) if prev == c.tags.as_slice() => {}
+                Some(_) => return None,
             }
         }
-        if legacy > 0 {
-            notes.push(format!("{legacy} pieza(s) con un formato antiguo (Image Library y algunas plantillas) no se listan: no se pueden insertar"));
-        }
-        if panels > 0 {
-            notes.push(format!("{panels} pieza(s) son paneles enteros: no se listan"));
-        }
-        if failed > 0 {
-            notes.push(format!("{failed} pieza(s) no se pudieron leer"));
-        }
-        if parts.len() > MAX_TOOLCHEST_PARTS {
-            notes.push(format!("hay {} piezas: se muestran las {MAX_TOOLCHEST_PARTS} primeras (afina con library o text)", parts.len()));
-            parts.truncate(MAX_TOOLCHEST_PARTS);
-        }
-        Ok(ToolchestResult { libraries: Vec::new(), parts, notes })
     }
+    let tags = non_empty_tags.map(|b| b.to_vec()).unwrap_or_else(|| objects::EMPTY_TAGS.to_vec());
+    let objects: Vec<objects::Node> = clips.iter().flat_map(|c| c.objects.iter().cloned()).collect();
+    let mut merged = objects::Clip { anchor: (0, 0), objects, tags };
+    merged.reanchor();
+    Some(merged)
 }
 
 impl Vd63Backend {
@@ -1538,23 +1745,16 @@ impl Vd63Backend {
         raw
     }
 
-    /// Variables y grupos de escaneo del target `target` del proyecto `p` (o del único que tenga).
+    /// Variables y grupos de escaneo del target `target` del proyecto `p` (o del único que tenga),
+    /// leídos directamente del `.SwxCF` sin Export Project.
     fn csv_context(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<(Option<String>, Vec<VariableInfo>, Vec<String>)> {
         let inst = self.get(p)?;
-        let text = self.vxml_text(&inst)?;
-        let doc = vxml::parse(&text)?;
-        let ts = vxml::targets(&doc);
-        let t = match target {
-            Some(n) => vxml::select_targets(&doc, Some(n))?.remove(0),
-            None if ts.len() == 1 => ts[0],
-            None => {
-                let names: Vec<String> = ts.iter().map(|t| vxml::target_name(*t)).collect();
-                return Err(VijeoError::invalid("target", format!("el proyecto tiene {} targets ({}): indica cuál", ts.len(), names.join(", "))));
-            }
-        };
-        let name = vxml::target_name(t);
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        let (db, name) = read_tagdb(&mut cfb, target)?;
+        let lang = langdb::load(&mut cfb, db.active).and_then(|(_, r)| r.ok()).and_then(|t| t.language_names().first().map(|s| (*s).to_owned()));
+        let vars = db.variables(&name, true, false);
         let mut groups: Vec<String> = Vec::new();
-        for c in select_target(self.read_project(&inst, "leer los equipos")?, Some(&name))? {
+        for c in select_target(swx::read_targets(&mut cfb, None), Some(&name))? {
             for d in c.drivers {
                 for e in d.equipment {
                     groups.push(e.name.clone());
@@ -1562,7 +1762,7 @@ impl Vd63Backend {
                 }
             }
         }
-        Ok((vxml::first_language(&doc), vxml::variables(t), groups))
+        Ok((lang, vars, groups))
     }
 }
 
@@ -1675,7 +1875,7 @@ impl FileOps for Vd63Backend {
                 g.repeated.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
             ));
         }
-        let tmp = dest.with_file_name(format!("{}.mcp-tmp", dest.file_name().unwrap_or_default().to_string_lossy()));
+        let tmp = unique_tmp_path(&dest);
         std::fs::write(&tmp, &g.bytes).and_then(|_| std::fs::rename(&tmp, &dest)).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             VijeoError::io(&dest, e)
@@ -1717,6 +1917,7 @@ impl FileOps for Vd63Backend {
         let old = swx::project_name(src)?;
         let (name, mut notes) = project_name_for(name, &dest, &old)?;
         write_vdz_copy(src, &dest, &name)?;
+        self.swx_cache.invalidate(&dest);
         notes.extend(self.vijeo_list_note(&name));
         Ok(VdzFileResult { path: dest, name, from: Some(src.to_path_buf()), notes })
     }
@@ -1753,6 +1954,8 @@ impl FileOps for Vd63Backend {
             write_vdz_copy(&src, &dest, &new_name)?;
             std::fs::remove_file(&src).map_err(|e| VijeoError::io(&src, format!("el .vdz se copió a {}, pero no se pudo borrar el original: {e}", dest.display())))?;
         }
+        self.swx_cache.invalidate(&src);
+        self.swx_cache.invalidate(&dest);
         if new_name != old {
             notes.push(format!("nombre de proyecto: «{old}» → «{new_name}»"));
         }
@@ -1767,6 +1970,7 @@ impl FileOps for Vd63Backend {
         self.refuse_open("path", &path)?;
         let name = swx::project_name(&path)?;
         vijeo_ui::process::recycle(&path)?;
+        self.swx_cache.invalidate(&path);
         Ok(VdzFileResult {
             path,
             name,
@@ -1793,7 +1997,7 @@ fn project_name_for(name: Option<&str>, dest: &Path, old: &str) -> VijeoResult<(
 
 /// Escribe `src` con el proyecto `name` en `dest`: al lado, como temporal, y sólo lo pone en su sitio si se relee bien.
 fn write_vdz_copy(src: &Path, dest: &Path, name: &str) -> VijeoResult<()> {
-    let tmp = dest.with_file_name(format!("{}.mcp-tmp", dest.file_name().unwrap_or_default().to_string_lossy()));
+    let tmp = unique_tmp_path(dest);
     let r = (|| {
         vdz::copy_with_project_name(src, &tmp, name)?;
         swx::open_vdz(&tmp)?;
@@ -1812,7 +2016,7 @@ fn write_vdz_copy(src: &Path, dest: &Path, name: &str) -> VijeoResult<()> {
 impl Vd63Backend {
     /// Se niega si `p` está abierto como proyecto en el MCP (su ventana no vería el cambio y lo pisaría al guardar).
     fn refuse_open(&self, field: &str, p: &Path) -> VijeoResult<()> {
-        for i in self.pool.lock().unwrap().map.values() {
+        for i in self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.values() {
             if i.path().is_some_and(|q| same_path(&q, p)) {
                 return Err(VijeoError::Refused(format!("{field}: {} está abierto como proyecto {}: ciérralo antes con project_close", p.display(), i.id)));
             }
@@ -1851,8 +2055,10 @@ impl Vd63Backend {
             select_target(self.targets_of(&inst)?, Some(t))?;
         }
         let t0 = Instant::now();
+        report_progress(1, 2, "Compilando en Vijeo-Designer...");
         // Build All: los mensajes de un target se separan por su sección en la salida.
         let lines = inst.with_ui("Build All", |u| u.build())?;
+        report_progress(2, 2, "Compilación terminada");
         Ok(build_result(&lines, target, t0.elapsed().as_millis() as u64, Vec::new()))
     }
 }
@@ -1871,16 +2077,19 @@ impl BuildOps for Vd63Backend {
         // Se compila una copia: el original sólo se lee y puede estar en cualquier carpeta.
         check_vdz_input("path", vdz)?;
         if let Some(t) = target {
-            select_target(swx::read_targets(&mut swx::open_vdz(vdz)?, None), Some(t))?;
+            select_target(swx::read_targets(&mut self.swx_cache.open_vdz(vdz)?, None), Some(t))?;
         }
         let name = self.temp_name()?;
         let _slot = self.reserve("compilar un .vdz")?;
+        let _one_at_a_time = self.launching.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
+        report_progress(1, 2, "Abriendo copia y compilando en Vijeo-Designer...");
         let b = temp_dir("build").and_then(|work| {
             let r = ui_project::build_copy(&self.inst.frame_dir, &self.workspace, vdz, &work, &name, self.timeouts());
             let _ = std::fs::remove_dir_all(&work);
             r
         })?;
+        report_progress(2, 2, "Compilación terminada");
         Ok(build_result(&b.lines, target, t0.elapsed().as_millis() as u64, b.notes))
     }
 
@@ -1895,15 +2104,14 @@ impl ConfigOps for Vd63Backend {
         self.require(Capability::ProjectConfig)?;
         let inst = self.get(p)?;
         let targets = self.read_project(&inst, "target_config")?;
-        let source = inst.with_ui("target_config", |u| Ok(u.swx()))?;
-        Ok(ProjectConfig { source, unsaved_changes: false, targets: select_target(targets, target)? })
+        Ok(ProjectConfig { source: inst.swx_path.clone(), unsaved_changes: false, targets: select_target(targets, target)? })
     }
 
     fn file_config(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<ProjectConfig> {
         self.require(Capability::ProjectConfig)?;
         // Sólo lectura y sin Vijeo: se admite cualquier .vdz, también fuera de las carpetas de trabajo.
         check_vdz_input("path", vdz)?;
-        let mut cfb = swx::open_vdz(vdz)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
         let mut targets = swx::read_targets(&mut cfb, None);
         for t in &mut targets {
             t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
@@ -1920,41 +2128,41 @@ impl ConfigOps for Vd63Backend {
         overwrite: bool,
         dry_run: bool,
     ) -> VijeoResult<ConfigEditResult> {
+        let ext = ExtendedTargetConfigChanges {
+            download: changes.download.clone(),
+            equipment: changes
+                .equipment
+                .iter()
+                .map(|e| ExtendedEquipmentConfigChanges {
+                    name: e.name.clone(),
+                    driver: e.driver.clone(),
+                    ip_address: e.ip_address.clone(),
+                    port: e.port,
+                    unit_id: e.unit_id,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        self.edit_file_config_extended(vdz, target, &ext, save_as, overwrite, dry_run)
+    }
+
+    fn edit_file_config_extended(
+        &self,
+        vdz: &Path,
+        target: Option<&str>,
+        changes: &ExtendedTargetConfigChanges,
+        save_as: Option<&Path>,
+        overwrite: bool,
+        dry_run: bool,
+    ) -> VijeoResult<ConfigEditResult> {
         self.require(Capability::ConfigEdit)?;
         check_vdz_input("path", vdz)?;
-        if changes.download.is_none() && changes.equipment.is_empty() {
+        if changes.download.is_none() && changes.eth2.is_none() && changes.props.is_none() && changes.drivers.is_empty() && changes.equipment.is_empty() {
             return Err(VijeoError::invalid("download/equipment", "no hay nada que cambiar"));
         }
-        let dest = match save_as {
-            Some(s) => {
-                let d = validate::vdz_path("save_as", s, &self.protected)?;
-                if d.exists() && !same_path(&d, vdz) && !overwrite {
-                    return Err(VijeoError::invalid("save_as", format!("{} ya existe (usa overwrite=true para reemplazarlo)", d.display())));
-                }
-                d
-            }
-            None => validate::vdz_path("path", vdz, &self.protected)?,
-        };
-        if !dest.parent().is_some_and(Path::is_dir) {
-            return Err(VijeoError::invalid("save_as", format!("la carpeta de {} no existe", dest.display())));
-        }
-        // Un proyecto abierto sobre el destino lo pisaría al guardar, y su ventana no vería el cambio.
-        let mut notes = Vec::new();
-        for i in self.pool.lock().unwrap().map.values() {
-            let Some(p) = i.path() else { continue };
-            if same_path(&p, &dest) {
-                return Err(VijeoError::Refused(format!(
-                    "{} está abierto como proyecto {}: guárdalo si hace falta, ciérralo con project_close y vuelve a abrirlo después",
-                    dest.display(),
-                    i.id
-                )));
-            }
-            if same_path(&p, vdz) && i.unsaved.load(Ordering::SeqCst) {
-                notes.push(format!("el proyecto {} (abierto sobre este .vdz) tiene cambios sin guardar que no están en el resultado", i.id));
-            }
-        }
-
-        let mut cfb = swx::open_vdz(vdz)?;
+        let (dest, mut notes) = self.prepare_vdz_write(vdz, save_as, overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
         let targets = swx::read_targets(&mut cfb, None);
         let t = match target {
             Some(n) => select_target(targets.clone(), Some(n))?.remove(0),
@@ -1966,8 +2174,47 @@ impl ConfigOps for Vd63Backend {
         };
         // Los modelos con ETH2 (HMIG2U, HMIG3U, HMIG3X) están todos en el catálogo. Uno que no esté (el
         // HMISTO531_532 de los ejemplos de Machine Expert) se trata como de una sola Ethernet.
-        let dual = t.model.as_deref().and_then(|m| self.catalog.as_ref()?.dual_ethernet(m)).unwrap_or(false);
-        let edit = swx::edit_target(&mut cfb, &t, changes, dual)?;
+        let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
+        let swx_changes = swx::ExtendedTargetChanges {
+            download: changes.download.clone(),
+            eth2: changes.eth2.as_ref().map(|e| swx::Eth2Changes {
+                ip_address: e.ip_address.clone(),
+                subnet_mask: e.subnet_mask.clone(),
+                default_gateway: e.default_gateway.clone(),
+            }),
+            props: changes.props.as_ref().map(|p| swx::TargetPropsChanges {
+                description: p.description.clone(),
+                download_path: p.download_path.clone(),
+                serial_port: p.serial_port.clone(),
+                baud_rate: p.baud_rate,
+                new_name: p.new_name.clone(),
+            }),
+            drivers: changes
+                .drivers
+                .iter()
+                .map(|d| swx::DriverConfigChanges { driver: d.driver.clone(), settings: d.settings.clone() })
+                .collect(),
+            equipment: changes
+                .equipment
+                .iter()
+                .map(|e| swx::ExtendedEquipmentChanges {
+                    name: e.name.clone(),
+                    driver: e.driver.clone(),
+                    ip_address: e.ip_address.clone(),
+                    port: e.port,
+                    unit_id: e.unit_id,
+                    transport: e.transport.clone(),
+                    secondary_ip: e.secondary_ip.clone(),
+                    frame_length: e.frame_length,
+                    uses_iec_syntax: e.uses_iec_syntax,
+                    word_order: e.word_order,
+                    byte_order: e.byte_order,
+                    iec_address_mode: e.iec_address_mode,
+                    slave_address: e.slave_address,
+                })
+                .collect(),
+        };
+        let edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
         let with_hmi_type = |mut t: TargetConfig| {
             t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
             t
@@ -1978,7 +2225,7 @@ impl ConfigOps for Vd63Backend {
         }
 
         // Se escribe al lado del destino y sólo se reemplaza si al releerlo todo es como se esperaba.
-        let tmp = dest.with_file_name(format!("{}.mcp-tmp", dest.file_name().unwrap_or_default().to_string_lossy()));
+        let tmp = unique_tmp_path(&dest);
         let written = (|| {
             vdz::replace_swx(vdz, &tmp, &swx::into_bytes(cfb)?)?;
             let after = swx::read_targets(&mut swx::open_vdz(&tmp)?, None);
@@ -1996,6 +2243,7 @@ impl ConfigOps for Vd63Backend {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        self.swx_cache.invalidate(&dest);
         notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
         Ok(ConfigEditResult { path: dest, written: true, changes: edit.changes, target: with_hmi_type(edit.expected), notes })
     }
@@ -2003,50 +2251,61 @@ impl ConfigOps for Vd63Backend {
     fn file_variables(&self, vdz: &Path, target: Option<&str>, elements: bool, system: bool) -> VijeoResult<Vec<VariableInfo>> {
         self.require(Capability::OfflineVariables)?;
         check_vdz_input("path", vdz)?;
-        variables_of(&mut swx::open_vdz(vdz)?, target, elements, system)
+        variables_of(&mut self.swx_cache.open_vdz(vdz)?, target, elements, system)
     }
 
     fn project_variables(&self, p: ProjectId, target: Option<&str>, elements: bool, system: bool) -> VijeoResult<Vec<VariableInfo>> {
+        self.project_variables_sync(p, target, elements, system, false)
+    }
+
+    fn project_variables_sync(&self, p: ProjectId, target: Option<&str>, elements: bool, system: bool, sync_from_ui: bool) -> VijeoResult<Vec<VariableInfo>> {
         self.require(Capability::OfflineVariables)?;
         let inst = self.get(p)?;
-        // Ctrl+S en Vijeo escribe la copia de trabajo (no el .vdz): así se lee también lo cambiado en la ventana de Vijeo.
-        let swx_path = inst.with_ui("vdz_variable_list", |u| {
-            u.save()?;
-            Ok(u.swx())
-        })?;
-        variables_of(&mut swx::open_swx(&swx_path)?, target, elements, system)
+        if sync_from_ui {
+            inst.with_ui("vdz_variable_list", |u| u.save())?;
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        variables_of(&mut self.swx_cache.open_swx(&inst.swx_path)?, target, elements, system)
     }
 
     fn file_usage(&self, vdz: &Path, target: Option<&str>, system: bool) -> VijeoResult<VariableUsage> {
         self.require(Capability::OfflineVariables)?;
         check_vdz_input("path", vdz)?;
-        usage_of(&mut swx::open_vdz(vdz)?, target, system)
+        usage_of(&mut self.swx_cache.open_vdz(vdz)?, target, system)
     }
 
     fn project_usage(&self, p: ProjectId, target: Option<&str>, system: bool) -> VijeoResult<VariableUsage> {
+        self.project_usage_sync(p, target, system, false)
+    }
+
+    fn project_usage_sync(&self, p: ProjectId, target: Option<&str>, system: bool, sync_from_ui: bool) -> VijeoResult<VariableUsage> {
         self.require(Capability::OfflineVariables)?;
         let inst = self.get(p)?;
-        let swx_path = inst.with_ui("vdz_cross_references", |u| {
-            u.save()?;
-            Ok(u.swx())
-        })?;
-        usage_of(&mut swx::open_swx(&swx_path)?, target, system)
+        if sync_from_ui {
+            inst.with_ui("vdz_cross_references", |u| u.save())?;
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        usage_of(&mut self.swx_cache.open_swx(&inst.swx_path)?, target, system)
     }
 
     fn file_screens(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>> {
         self.require(Capability::OfflineVariables)?;
         check_vdz_input("path", vdz)?;
-        screens_of(&mut swx::open_vdz(vdz)?, target)
+        screens_of(&mut self.swx_cache.open_vdz(vdz)?, target)
     }
 
     fn project_screens(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>> {
+        self.project_screens_sync(p, target, false)
+    }
+
+    fn project_screens_sync(&self, p: ProjectId, target: Option<&str>, sync_from_ui: bool) -> VijeoResult<Vec<ScreenInfo>> {
         self.require(Capability::OfflineVariables)?;
         let inst = self.get(p)?;
-        let swx_path = inst.with_ui("vdz_panel_list", |u| {
-            u.save()?;
-            Ok(u.swx())
-        })?;
-        screens_of(&mut swx::open_swx(&swx_path)?, target)
+        if sync_from_ui {
+            inst.with_ui("vdz_panel_list", |u| u.save())?;
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        screens_of(&mut self.swx_cache.open_swx(&inst.swx_path)?, target)
     }
 
     fn edit_file_variables(&self, req: &VariablesEditRequest) -> VijeoResult<VariablesEditResult> {
@@ -2056,35 +2315,8 @@ impl ConfigOps for Vd63Backend {
         if req.edits.is_empty() {
             return Err(VijeoError::invalid("edits", "no hay nada que cambiar"));
         }
-        let dest = match &req.save_as {
-            Some(s) => {
-                let d = validate::vdz_path("save_as", s, &self.protected)?;
-                if d.exists() && !same_path(&d, vdz) && !req.overwrite {
-                    return Err(VijeoError::invalid("save_as", format!("{} ya existe (usa overwrite=true para reemplazarlo)", d.display())));
-                }
-                d
-            }
-            None => validate::vdz_path("path", vdz, &self.protected)?,
-        };
-        if !dest.parent().is_some_and(Path::is_dir) {
-            return Err(VijeoError::invalid("save_as", format!("la carpeta de {} no existe", dest.display())));
-        }
-        let mut notes = Vec::new();
-        for i in self.pool.lock().unwrap().map.values() {
-            let Some(p) = i.path() else { continue };
-            if same_path(&p, &dest) {
-                return Err(VijeoError::Refused(format!(
-                    "{} está abierto como proyecto {}: guárdalo si hace falta, ciérralo con project_close y vuelve a abrirlo después",
-                    dest.display(),
-                    i.id
-                )));
-            }
-            if same_path(&p, vdz) && i.unsaved.load(Ordering::SeqCst) {
-                notes.push(format!("el proyecto {} (abierto sobre este .vdz) tiene cambios sin guardar que no están en el resultado", i.id));
-            }
-        }
-
-        let mut cfb = swx::open_vdz(vdz)?;
+        let (dest, mut notes) = self.prepare_vdz_write(vdz, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
         let (mut db, target) = read_tagdb(&mut cfb, req.target.as_deref())?;
         let need_streams = req.edits.iter().any(|e| matches!(e, VariableEdit::Delete { force: false, .. } | VariableEdit::Rename { .. } | VariableEdit::RenameFolder { .. } | VariableEdit::Move { .. } | VariableEdit::MoveFolder { .. }));
         let mut streams = if need_streams { target_streams(&mut cfb, db.active) } else { Vec::new() };
@@ -2110,251 +2342,330 @@ impl ConfigOps for Vd63Backend {
             None => (None, None, "el target no tiene tabla de textos (LangManager/LangManagerData): las alarmas no se cambian sin Vijeo".to_owned()),
         };
         let lang_before = lang.as_ref().map(|t| t.b.clone());
-        for (i, e) in req.edits.iter().enumerate() {
-            let field = format!("edits[{i}]");
-            let fail = |m: String| VijeoError::invalid(&field, m);
-            match e {
-                VariableEdit::Add { name, data_type, settings } => {
-                    names(name)?;
-                    db.add_variable(name, data_type, &settings_of(settings)).map_err(fail)?;
-                    let mut line = format!("creada {} ({data_type})", name.trim());
-                    if let Some(a) = &settings.alarm {
+
+        // Modo lote O(N) en TagDb y LangTable + caché de usage::scan para evitar rescaneos redundantes.
+        db.begin_batch();
+        if let Some(t) = lang.as_mut() {
+            let _ = t.begin_batch();
+        }
+        let mut usage_cache: Option<usage::Usage> = None;
+
+        let apply_res: VijeoResult<()> = (|| {
+            for (i, e) in req.edits.iter().enumerate() {
+                let field = format!("edits[{i}]");
+                let fail = |m: String| VijeoError::invalid(&field, m);
+                match e {
+                    VariableEdit::Add { name, data_type, settings } => {
+                        names(name)?;
+                        let extra = extra_settings_of(settings);
+                        if has_extra_settings(&extra) {
+                            db.add_variable_ext(name, data_type, &settings_of(settings), &extra).map_err(fail)?;
+                        } else {
+                            db.add_variable(name, data_type, &settings_of(settings)).map_err(fail)?;
+                        }
+                        let mut line = format!("creada {} ({data_type})", name.trim());
+                        if let Some(a) = &settings.alarm {
+                            let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
+                            line += &format!(", alarma: {}", db.set_alarm(name, &alarm_of(a), t).map_err(fail)?);
+                        }
+                        changes.push(line);
+                        touched.push(name.trim().to_owned());
+                    }
+                    VariableEdit::Set { name, settings } => {
+                        let mut line = format!("cambiada {}", name.trim());
+                        let extra = extra_settings_of(settings);
+                        let has_extra = has_extra_settings(&extra);
+                        if has_plain_settings(settings) || (!has_extra && settings.alarm.is_none()) {
+                            db.set_variable(name, &settings_of(settings)).map_err(fail)?;
+                        }
+                        if has_extra {
+                            db.set_extra_settings(name, &extra).map_err(fail)?;
+                        }
+                        if let Some(a) = &settings.alarm {
+                            let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
+                            line += &format!(", alarma: {}", db.set_alarm(name, &alarm_of(a), t).map_err(fail)?);
+                        }
+                        changes.push(line);
+                        touched.push(name.trim().to_owned());
+                    }
+                    VariableEdit::DeleteAlarm { name } => {
                         let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                        line += &format!(", alarma: {}", db.set_alarm(name, &alarm_of(a), t).map_err(fail)?);
+                        db.delete_alarm(name, t).map_err(fail)?;
+                        changes.push(format!("quitada la alarma de {}", name.trim()));
+                        touched.push(name.trim().to_owned());
                     }
-                    changes.push(line);
-                    touched.push(name.trim().to_owned());
-                }
-                VariableEdit::Set { name, settings } => {
-                    let mut line = format!("cambiada {}", name.trim());
-                    if has_plain_settings(settings) || settings.alarm.is_none() {
-                        db.set_variable(name, &settings_of(settings)).map_err(fail)?;
+                    VariableEdit::Delete { name, force } => {
+                        let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
+                        if !force {
+                            let u = usage_cache.get_or_insert_with(|| usage::scan(&db, &streams));
+                            let used = usage::uses_of(u, &v.name);
+                            if !used.is_empty() {
+                                return Err(fail(format!(
+                                    "«{}» se nombra en {} parte(s) del proyecto ({}): cámbialas antes, o borra con force: true (Vijeo dará error en lo que la use)",
+                                    v.name,
+                                    used.len(),
+                                    used.join("; ")
+                                )));
+                            }
+                        }
+                        let texts = db.alarm_text_ids(&v);
+                        db.delete_variable(&v.name).map_err(fail)?;
+                        // Sus mensajes de alarma salen de la tabla de textos (si nadie más los usa).
+                        let mut line = format!("borrada {}", v.name);
+                        match lang.as_mut() {
+                            Some(t) => {
+                                let gone: Vec<u32> = texts.into_iter().filter(|&id| t.has(id) && !db.text_shared(id, v.id)).collect();
+                                for id in gone {
+                                    t.remove(id).map_err(fail)?;
+                                    line += " (con su mensaje de alarma)";
+                                }
+                                db.messages = t.texts();
+                            }
+                            None if !texts.is_empty() => notes.push(format!("{}: el mensaje de alarma de «{}» queda en la tabla de textos ({lang_missing})", field, v.name)),
+                            None => {}
+                        }
+                        changes.push(line);
                     }
-                    if let Some(a) = &settings.alarm {
-                        let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                        line += &format!(", alarma: {}", db.set_alarm(name, &alarm_of(a), t).map_err(fail)?);
-                    }
-                    changes.push(line);
-                    touched.push(name.trim().to_owned());
-                }
-                VariableEdit::DeleteAlarm { name } => {
-                    let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                    db.delete_alarm(name, t).map_err(fail)?;
-                    changes.push(format!("quitada la alarma de {}", name.trim()));
-                    touched.push(name.trim().to_owned());
-                }
-                VariableEdit::Delete { name, force } => {
-                    let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
-                    if !force {
-                        let used = usage::uses_of(&usage::scan(&db, &streams), &v.name);
-                        if !used.is_empty() {
+                    VariableEdit::Rename { name, new_name } => {
+                        validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
+                        let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
+                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                        let old_uses = usage::uses_of(&before, &v.name);
+                        if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
+                            return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo", v.name)));
+                        }
+                        let new_full = db.rename_variable(&v.name, new_name).map_err(fail)?;
+                        let rewritten_ind = db.rewrite_indirect_templates(&v.name, &new_full, false).map_err(fail)?;
+                        let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_text(s, v.id, &v.name, &new_full)).map_err(fail)?;
+                        // Mismos sitios que antes, ahora con el nombre nuevo, y ninguno con el viejo ni enlaces rotos a ella.
+                        let after = usage::scan(&db, &streams);
+                        let new_uses = usage::uses_of(&after, &new_full);
+                        let left = usage::uses_of(&after, &v.name);
+                        let broken: Vec<&usage::Broken> = after.broken.iter().filter(|b| b.id == v.id).collect();
+                        let mut stale = usage::stale_links(&streams, v.id, new_name.trim());
+                        stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
+                        if new_uses != old_uses || !left.is_empty() || !broken.is_empty() || !stale.is_empty() {
                             return Err(fail(format!(
-                                "«{}» se nombra en {} parte(s) del proyecto ({}): cámbialas antes, o borra con force: true (Vijeo dará error en lo que la use)",
+                                "no se pudo renombrar «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {}): no se escribió nada",
                                 v.name,
-                                used.len(),
-                                used.join("; ")
+                                old_uses.join("; "),
+                                new_uses.join("; "),
+                                left.join("; "),
+                                broken.len()
                             )));
                         }
-                    }
-                    let texts = db.alarm_text_ids(&v);
-                    db.delete_variable(&v.name).map_err(fail)?;
-                    // Sus mensajes de alarma salen de la tabla de textos (si nadie más los usa).
-                    let mut line = format!("borrada {}", v.name);
-                    match lang.as_mut() {
-                        Some(t) => {
-                            let gone: Vec<u32> = texts.into_iter().filter(|&id| t.has(id) && !db.text_shared(id, v.id)).collect();
-                            for id in gone {
-                                t.remove(id).map_err(fail)?;
-                                line += " (con su mensaje de alarma)";
-                            }
-                            db.messages = t.texts();
+                        usage_cache = Some(after);
+                        rewritten.extend(changed);
+                        let mut line = format!("renombrada {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; "));
+                        if !rewritten_ind.is_empty() {
+                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
                         }
-                        None if !texts.is_empty() => notes.push(format!("{}: el mensaje de alarma de «{}» queda en la tabla de textos ({lang_missing})", field, v.name)),
-                        None => {}
+                        changes.push(line);
+                        touched.push(new_full);
                     }
-                    changes.push(line);
-                }
-                VariableEdit::Rename { name, new_name } => {
-                    validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
-                    let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
-                    let before = usage::scan(&db, &streams);
-                    let old_uses = usage::uses_of(&before, &v.name);
-                    if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
-                        return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe las referencias indirectas; cámbiala en Vijeo", v.name)));
+                    VariableEdit::Move { name, to } => {
+                        let to = to.trim().trim_matches('.');
+                        if !to.is_empty() {
+                            names(to)?;
+                        }
+                        let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
+                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                        let old_uses = usage::uses_of(&before, &v.name);
+                        if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
+                            return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo", v.name)));
+                        }
+                        let from = v.name.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
+                        let old_dirs = db.ancestors(from);
+                        let chains_before = usage::chain_errors(&db, &streams);
+                        let new_full = db.move_variable(&v.name, to).map_err(fail)?;
+                        let rewritten_ind = db.rewrite_indirect_templates(&v.name, &new_full, false).map_err(fail)?;
+                        let dest_dir = new_full.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
+                        let new_dirs = db.ancestors(dest_dir);
+                        let changed = usage::try_rename_in_streams(&mut streams, &|s| usage::move_text(s, v.id, &v.name, &new_full, &old_dirs, &new_dirs)).map_err(fail)?;
+                        let after = usage::scan(&db, &streams);
+                        let new_uses = usage::uses_of(&after, &new_full);
+                        let left = usage::uses_of(&after, &v.name);
+                        let broken = after.broken.iter().filter(|b| b.id == v.id).count();
+                        let mut stale = usage::stale_links(&streams, v.id, new_full.rsplit('.').next().unwrap_or(&new_full));
+                        stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
+                        if usage::chain_errors(&db, &streams) > chains_before {
+                            stale.push("cadenas de carpetas que no siguen la jerarquía nueva".into());
+                        }
+                        if new_uses != old_uses || !left.is_empty() || broken > 0 || !stale.is_empty() {
+                            return Err(fail(format!(
+                                "no se pudo mover «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {broken}): no se escribió nada",
+                                v.name,
+                                old_uses.join("; "),
+                                new_uses.join("; "),
+                                left.join("; ")
+                            )));
+                        }
+                        usage_cache = Some(after);
+                        rewritten.extend(changed);
+                        let mut line = format!("movida {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; "));
+                        if !rewritten_ind.is_empty() {
+                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
+                        }
+                        changes.push(line);
+                        touched.push(new_full);
                     }
-                    if let Some((by, t)) = db.indirect_hit(&v.name, false) {
-                        return Err(fail(format!("la referencia indirecta de «{by}» ({t}) puede llevar a «{}»: renombrarla la dejaría sin destino; cámbiala en Vijeo", v.name)));
+                    VariableEdit::RenameFolder { path, new_name } => {
+                        validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
+                        let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
+                        let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
+                            let pre = format!("{p}.");
+                            db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
+                        };
+                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                        let old_vars = inside(&db, &folder.path);
+                        let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
+                        if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
+                            return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo")));
+                        }
+                        let new_path = db.rename_folder(&folder.path, new_name).map_err(fail)?;
+                        let rewritten_ind = db.rewrite_indirect_templates(&folder.path, &new_path, true).map_err(fail)?;
+                        let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_folder_text(s, folder.id, &folder.path, &new_path)).map_err(fail)?;
+                        let after = usage::scan(&db, &streams);
+                        let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
+                        let lost: Vec<String> = old_vars
+                            .iter()
+                            .zip(&old_uses)
+                            .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
+                            .map(|(n, _)| n.clone())
+                            .collect();
+                        let old_link = format!("{{F,2:1.{},{}}}", folder.id, folder.name);
+                        let stale = streams.iter().filter(|(p, _)| !p.ends_with("TagDatabase") && !p.ends_with("NameServer")).any(|(_, b)| objects::strings_in(b, 0).iter().any(|s| s.contains(&old_link)));
+                        let stale = stale || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
+                        let broken = after.broken.len() > before.broken.len() || stale;
+                        if !lost.is_empty() || broken {
+                            return Err(fail(format!(
+                                "no se pudo renombrar la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
+                                folder.path,
+                                if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
+                                if broken { "; quedarían enlaces rotos o con el nombre viejo" } else { "" }
+                            )));
+                        }
+                        usage_cache = Some(after);
+                        let sites: usize = old_uses.iter().map(Vec::len).sum();
+                        rewritten.extend(changed);
+                        let mut line = format!("renombrada la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len());
+                        if !rewritten_ind.is_empty() {
+                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
+                        }
+                        changes.push(line);
+                        touched.extend(old_vars.iter().map(|n| moved(n)));
                     }
-                    let new_full = db.rename_variable(&v.name, new_name).map_err(fail)?;
-                    let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_text(s, v.id, &v.name, &new_full)).map_err(fail)?;
-                    // Mismos sitios que antes, ahora con el nombre nuevo, y ninguno con el viejo ni enlaces rotos a ella.
-                    let after = usage::scan(&db, &streams);
-                    let new_uses = usage::uses_of(&after, &new_full);
-                    let left = usage::uses_of(&after, &v.name);
-                    let broken: Vec<&usage::Broken> = after.broken.iter().filter(|b| b.id == v.id).collect();
-                    let mut stale = usage::stale_links(&streams, v.id, new_name.trim());
-                    stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
-                    if new_uses != old_uses || !left.is_empty() || !broken.is_empty() || !stale.is_empty() {
-                        return Err(fail(format!(
-                            "no se pudo renombrar «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {}): no se escribió nada",
-                            v.name,
-                            old_uses.join("; "),
-                            new_uses.join("; "),
-                            left.join("; "),
-                            broken.len()
-                        )));
+                    VariableEdit::MoveFolder { path, to } => {
+                        let to = to.trim().trim_matches('.');
+                        if !to.is_empty() {
+                            names(to)?;
+                        }
+                        let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
+                        let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
+                            let pre = format!("{p}.");
+                            db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
+                        };
+                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                        let old_vars = inside(&db, &folder.path);
+                        let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
+                        if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
+                            return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo")));
+                        }
+                        let old_dirs = db.ancestors(folder.parent);
+                        let chains_before = usage::chain_errors(&db, &streams);
+                        let new_path = db.move_folder(&folder.path, to).map_err(fail)?;
+                        let rewritten_ind = db.rewrite_indirect_templates(&folder.path, &new_path, true).map_err(fail)?;
+                        let parent = db.find_folder(&new_path).map(|f| f.parent).unwrap_or(0);
+                        let new_dirs = db.ancestors(parent);
+                        let changed =
+                            usage::try_rename_in_streams(&mut streams, &|s| usage::move_folder_text(s, folder.id, &folder.path, &new_path, &old_dirs, &new_dirs)).map_err(fail)?;
+                        let after = usage::scan(&db, &streams);
+                        let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
+                        let lost: Vec<String> = old_vars
+                            .iter()
+                            .zip(&old_uses)
+                            .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
+                            .map(|(n, _)| n.clone())
+                            .collect();
+                        // Ninguna cadena de enlaces que no siga la jerarquía nueva, ni nombres en placeholders con la ruta vieja.
+                        let stale = usage::chain_errors(&db, &streams) > chains_before || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
+                        let broken = after.broken.len() > before.broken.len() || stale;
+                        if !lost.is_empty() || broken {
+                            return Err(fail(format!(
+                                "no se pudo mover la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
+                                folder.path,
+                                if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
+                                if broken { "; quedarían enlaces rotos o con la ruta vieja" } else { "" }
+                            )));
+                        }
+                        usage_cache = Some(after);
+                        let sites: usize = old_uses.iter().map(Vec::len).sum();
+                        rewritten.extend(changed);
+                        let mut line = format!("movida la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len());
+                        if !rewritten_ind.is_empty() {
+                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
+                        }
+                        changes.push(line);
+                        touched.extend(old_vars.iter().map(|n| moved(n)));
                     }
-                    rewritten.extend(changed);
-                    changes.push(format!("renombrada {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; ")));
-                    touched.push(new_full);
-                }
-                VariableEdit::Move { name, to } => {
-                    let to = to.trim().trim_matches('.');
-                    if !to.is_empty() {
-                        names(to)?;
+                    VariableEdit::AddFolder { path } => {
+                        names(path)?;
+                        let created = db.add_folder(path).map_err(fail)?;
+                        changes.push(if created { format!("creada la carpeta {}", path.trim()) } else { format!("la carpeta {} ya existía", path.trim()) });
                     }
-                    let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
-                    let before = usage::scan(&db, &streams);
-                    let old_uses = usage::uses_of(&before, &v.name);
-                    if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
-                        return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe las referencias indirectas; cámbiala en Vijeo", v.name)));
+                    VariableEdit::DeleteFolder { path } => {
+                        db.delete_folder(path).map_err(fail)?;
+                        changes.push(format!("borrada la carpeta {}", path.trim()));
                     }
-                    if let Some((by, t)) = db.indirect_hit(&v.name, false) {
-                        return Err(fail(format!("la referencia indirecta de «{by}» ({t}) puede llevar a «{}»: moverla la dejaría sin destino; cámbiala en Vijeo", v.name)));
+                    VariableEdit::AddDataType { name, members } => {
+                        validate::identifier(&format!("{field}.name"), name.trim())?;
+                        let specs: Vec<tagdb::MemberSpec> = members
+                            .iter()
+                            .map(|m| tagdb::MemberSpec { name: m.name.clone(), data_type: m.data_type.clone(), string_bytes: m.string_bytes })
+                            .collect();
+                        let code = db.add_data_type(name, &specs).map_err(fail)?;
+                        changes.push(format!("creado tipo estructurado {} (código {code}, {} miembro(s))", name.trim(), specs.len()));
                     }
-                    let from = v.name.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
-                    let old_dirs = db.ancestors(from);
-                    let chains_before = usage::chain_errors(&db, &streams);
-                    let new_full = db.move_variable(&v.name, to).map_err(fail)?;
-                    let dest = new_full.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
-                    let new_dirs = db.ancestors(dest);
-                    let changed = usage::try_rename_in_streams(&mut streams, &|s| usage::move_text(s, v.id, &v.name, &new_full, &old_dirs, &new_dirs)).map_err(fail)?;
-                    let after = usage::scan(&db, &streams);
-                    let new_uses = usage::uses_of(&after, &new_full);
-                    let left = usage::uses_of(&after, &v.name);
-                    let broken = after.broken.iter().filter(|b| b.id == v.id).count();
-                    let mut stale = usage::stale_links(&streams, v.id, new_full.rsplit('.').next().unwrap_or(&new_full));
-                    stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
-                    if usage::chain_errors(&db, &streams) > chains_before {
-                        stale.push("cadenas de carpetas que no siguen la jerarquía nueva".into());
+                    VariableEdit::AddStructureVariable { name, data_type, settings, member_settings } => {
+                        names(name)?;
+                        let ms: BTreeMap<String, tagdb::Settings> = member_settings.iter().map(|(k, v)| (k.clone(), settings_of(v))).collect();
+                        db.add_structure_variable(name, data_type, &settings_of(settings), &ms).map_err(fail)?;
+                        changes.push(format!("creada estructura {} ({data_type})", name.trim()));
+                        touched.push(name.trim().to_owned());
                     }
-                    if new_uses != old_uses || !left.is_empty() || broken > 0 || !stale.is_empty() {
-                        return Err(fail(format!(
-                            "no se pudo mover «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {broken}): no se escribió nada",
-                            v.name,
-                            old_uses.join("; "),
-                            new_uses.join("; "),
-                            left.join("; ")
-                        )));
+                    VariableEdit::AddIndirect { name, data_type, template, param_var, description } => {
+                        names(name)?;
+                        db.add_indirect_variable(name, data_type, template, param_var, description.as_deref()).map_err(fail)?;
+                        changes.push(format!("creada variable indirecta {} ({data_type}, plantilla «{template}», parámetro {param_var})", name.trim()));
+                        touched.push(name.trim().to_owned());
                     }
-                    rewritten.extend(changed);
-                    changes.push(format!("movida {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; ")));
-                    touched.push(new_full);
-                }
-                VariableEdit::RenameFolder { path, new_name } => {
-                    validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
-                    let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
-                    let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
-                        let pre = format!("{p}.");
-                        db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
-                    };
-                    let before = usage::scan(&db, &streams);
-                    let old_vars = inside(&db, &folder.path);
-                    let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
-                    if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
-                        return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe las referencias indirectas; cámbiala en Vijeo")));
+                    VariableEdit::SetIndirectTemplate { name, template } => {
+                        db.set_indirect_template(name, template).map_err(fail)?;
+                        changes.push(format!("cambiada plantilla indirecta de {} → «{template}»", name.trim()));
+                        touched.push(name.trim().to_owned());
                     }
-                    if let Some((by, t)) = db.indirect_hit(&folder.path, true) {
-                        return Err(fail(format!("la referencia indirecta de «{by}» ({t}) puede llevar a lo que hay en «{}»: renombrarla la dejaría sin destino; cámbialo en Vijeo", folder.path)));
+                    VariableEdit::RenameAlarmGroup { old_name, new_name } => {
+                        validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
+                        let id = db.rename_alarm_group(old_name, new_name).map_err(fail)?;
+                        changes.push(format!("renombrado grupo de alarmas «{}» → «{}» (id {id})", old_name.trim(), new_name.trim()));
                     }
-                    let new_path = db.rename_folder(&folder.path, new_name).map_err(fail)?;
-                    let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_folder_text(s, folder.id, &folder.path, &new_path)).map_err(fail)?;
-                    let after = usage::scan(&db, &streams);
-                    let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
-                    let lost: Vec<String> = old_vars
-                        .iter()
-                        .zip(&old_uses)
-                        .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
-                        .map(|(n, _)| n.clone())
-                        .collect();
-                    let old_link = format!("{{F,2:1.{},{}}}", folder.id, folder.name);
-                    let stale = streams.iter().filter(|(p, _)| !p.ends_with("TagDatabase") && !p.ends_with("NameServer")).any(|(_, b)| objects::strings_in(b, 0).iter().any(|s| s.contains(&old_link)));
-                    let stale = stale || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
-                    let broken = after.broken.len() > before.broken.len() || stale;
-                    if !lost.is_empty() || broken {
-                        return Err(fail(format!(
-                            "no se pudo renombrar la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
-                            folder.path,
-                            if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
-                            if broken { "; quedarían enlaces rotos o con el nombre viejo" } else { "" }
-                        )));
-                    }
-                    let sites: usize = old_uses.iter().map(Vec::len).sum();
-                    rewritten.extend(changed);
-                    changes.push(format!("renombrada la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len()));
-                    touched.extend(old_vars.iter().map(|n| moved(n)));
-                }
-                VariableEdit::MoveFolder { path, to } => {
-                    let to = to.trim().trim_matches('.');
-                    if !to.is_empty() {
-                        names(to)?;
-                    }
-                    let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
-                    let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
-                        let pre = format!("{p}.");
-                        db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
-                    };
-                    let before = usage::scan(&db, &streams);
-                    let old_vars = inside(&db, &folder.path);
-                    let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
-                    if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
-                        return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe las referencias indirectas; cámbiala en Vijeo")));
-                    }
-                    if let Some((by, t)) = db.indirect_hit(&folder.path, true) {
-                        return Err(fail(format!("la referencia indirecta de «{by}» ({t}) puede llevar a lo que hay en «{}»: moverla la dejaría sin destino; cámbialo en Vijeo", folder.path)));
-                    }
-                    let old_dirs = db.ancestors(folder.parent);
-                    let chains_before = usage::chain_errors(&db, &streams);
-                    let new_path = db.move_folder(&folder.path, to).map_err(fail)?;
-                    let parent = db.find_folder(&new_path).map(|f| f.parent).unwrap_or(0);
-                    let new_dirs = db.ancestors(parent);
-                    let changed =
-                        usage::try_rename_in_streams(&mut streams, &|s| usage::move_folder_text(s, folder.id, &folder.path, &new_path, &old_dirs, &new_dirs)).map_err(fail)?;
-                    let after = usage::scan(&db, &streams);
-                    let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
-                    let lost: Vec<String> = old_vars
-                        .iter()
-                        .zip(&old_uses)
-                        .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
-                        .map(|(n, _)| n.clone())
-                        .collect();
-                    // Ninguna cadena de enlaces que no siga la jerarquía nueva, ni nombres en placeholders con la ruta vieja.
-                    let stale = usage::chain_errors(&db, &streams) > chains_before || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
-                    let broken = after.broken.len() > before.broken.len() || stale;
-                    if !lost.is_empty() || broken {
-                        return Err(fail(format!(
-                            "no se pudo mover la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
-                            folder.path,
-                            if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
-                            if broken { "; quedarían enlaces rotos o con la ruta vieja" } else { "" }
-                        )));
-                    }
-                    let sites: usize = old_uses.iter().map(Vec::len).sum();
-                    rewritten.extend(changed);
-                    changes.push(format!("movida la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len()));
-                    touched.extend(old_vars.iter().map(|n| moved(n)));
-                }
-                VariableEdit::AddFolder { path } => {
-                    names(path)?;
-                    let created = db.add_folder(path).map_err(fail)?;
-                    changes.push(if created { format!("creada la carpeta {}", path.trim()) } else { format!("la carpeta {} ya existía", path.trim()) });
-                }
-                VariableEdit::DeleteFolder { path } => {
-                    db.delete_folder(path).map_err(fail)?;
-                    changes.push(format!("borrada la carpeta {}", path.trim()));
                 }
             }
+            db.commit_batch().map_err(|e| VijeoError::Internal(format!("commit TagDb: {e}")))?;
+            if let Some(t) = lang.as_mut() {
+                t.commit_batch().map_err(|e| VijeoError::Internal(format!("commit LangTable: {e}")))?;
+                db.messages = t.texts();
+            }
+            Ok(())
+        })();
+        if let Err(e) = apply_res {
+            db.abort_batch();
+            if let Some(t) = lang.as_mut() {
+                t.abort_batch();
+            }
+            return Err(e);
         }
+
         let expected = db.variables(&target, true, false);
         let pick = |all: &[VariableInfo]| -> Vec<VariableInfo> { all.iter().filter(|v| touched.iter().any(|t| t.eq_ignore_ascii_case(&v.name))).cloned().collect() };
         if req.dry_run {
@@ -2373,7 +2684,7 @@ impl ConfigOps for Vd63Backend {
             swx::write_stream(&mut cfb, &path.replace('\\', "/"), bytes)?;
         }
         // Se escribe al lado del destino y sólo se reemplaza si al releerlo las variables son las esperadas.
-        let tmp = dest.with_file_name(format!("{}.mcp-tmp", dest.file_name().unwrap_or_default().to_string_lossy()));
+        let tmp = unique_tmp_path(&dest);
         let written = (|| {
             vdz::replace_swx(vdz, &tmp, &swx::into_bytes(cfb)?)?;
             let (again, _) = read_tagdb(&mut swx::open_vdz(&tmp)?, Some(&target))?;
@@ -2391,8 +2702,467 @@ impl ConfigOps for Vd63Backend {
                 return Err(e);
             }
         };
+        self.swx_cache.invalidate(&dest);
         notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta; project_show_in_vijeo lo abre en Vijeo".into());
         Ok(VariablesEditResult { path: dest, written: true, changes, variables: pick(&again.variables(&target, true, false)), notes })
+    }
+
+    fn file_panel_objects(&self, vdz: &Path, target: Option<&str>, group: Option<&str>, panel: &str) -> VijeoResult<PanelObjectsResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, target)?;
+        let res = screens::read_panel_objects(&mut cfb, k, group, panel).map_err(|e| VijeoError::invalid("panel", e))?;
+        let panel_path = if res.screen.group == screens::BASE {
+            format!("BP:\\{}", res.screen.path())
+        } else {
+            res.screen.path()
+        };
+        let mut notes = Vec::new();
+        if res.objects.is_empty() {
+            notes.push("el panel no tiene objetos".into());
+        }
+        Ok(PanelObjectsResult { target: names[k].clone(), panel: panel_path, count: res.count, objects: res.objects, notes })
+    }
+
+    fn file_actions(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        actions_of(&mut cfb, target)
+    }
+
+    fn file_panel_reports(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        panel_reports_of(&mut cfb, target)
+    }
+
+    fn validate_vdz(&self, vdz: &Path, opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        report_progress(1, 2, "Validando proyecto offline...");
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        let vopts = vdz_validate::ValidateOptions {
+            target: opts.target.clone(),
+            include_unused: opts.include_unused,
+            include_scripts: opts.include_scripts,
+        };
+        let rep = vdz_validate::validate_cfb(&mut cfb, self.catalog.get().ok(), &vopts)?;
+        report_progress(2, 2, "Validación completada");
+        Ok(map_validation_report(rep))
+    }
+
+    fn validate_project(&self, p: ProjectId, opts: &ValidateOptions, sync_from_ui: bool) -> VijeoResult<ValidationReport> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(p)?;
+        if sync_from_ui {
+            inst.with_ui("vdz_validate", |u| u.save())?;
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        let vopts = vdz_validate::ValidateOptions {
+            target: opts.target.clone(),
+            include_unused: opts.include_unused,
+            include_scripts: opts.include_scripts,
+        };
+        let rep = vdz_validate::validate_cfb(&mut cfb, self.catalog.get().ok(), &vopts)?;
+        Ok(map_validation_report(rep))
+    }
+
+    fn vdz_panel_create(&self, req: &VdzPanelCreateRequest) -> VijeoResult<VdzPanelCreateResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let created = screens::create_panel(&mut cfb, k, &req.name, req.folder.as_deref()).map_err(|e| VijeoError::invalid("name", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzPanelCreateResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: created.group,
+            panel_path: format!("BP:\\{}", created.path),
+            name: created.name,
+            id: created.id,
+            notes,
+        })
+    }
+
+    fn vdz_panel_clone(&self, req: &VdzPanelCloneRequest) -> VijeoResult<VdzPanelCreateResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let created = screens::clone_panel(&mut cfb, k, &req.source_panel, &req.new_name, req.dest_folder.as_deref(), req.empty)
+            .map_err(|e| VijeoError::invalid("source_panel", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzPanelCreateResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: created.group,
+            panel_path: format!("BP:\\{}", created.path),
+            name: created.name,
+            id: created.id,
+            notes,
+        })
+    }
+
+    fn vdz_panel_rename(&self, req: &VdzPanelRenameRequest) -> VijeoResult<VdzPanelRenameResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let renamed = screens::rename_panel(&mut cfb, k, req.group.as_deref(), &req.panel, &req.new_name).map_err(|e| VijeoError::invalid("panel", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("el PanelID/WindowID no cambia: las acciones que abren el panel siguen valiendo".into());
+            true
+        };
+        Ok(VdzPanelRenameResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: renamed.group,
+            old_path: renamed.old_path,
+            panel_path: renamed.path,
+            name: renamed.name,
+            id: renamed.id,
+            notes,
+        })
+    }
+
+    fn vdz_panel_delete(&self, req: &VdzPanelDeleteRequest) -> VijeoResult<VdzPanelDeleteResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let deleted = screens::delete_panel(&mut cfb, k, req.group.as_deref(), &req.panel, req.force).map_err(|e| VijeoError::invalid("panel", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            if !deleted.dangling_references.is_empty() {
+                notes.push("quedaron referencias colgantes (dangling_references): project_build dará error 2010 en cada una".into());
+            }
+            true
+        };
+        Ok(VdzPanelDeleteResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: deleted.group,
+            panel_path: deleted.path,
+            name: deleted.name,
+            id: deleted.id,
+            dangling_references: deleted.dangling_references,
+            notes,
+        })
+    }
+
+    fn vdz_panel_folder_create(&self, req: &VdzPanelFolderCreateRequest) -> VijeoResult<VdzPanelFolderResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let created = screens::create_folder(&mut cfb, k, &req.folder).map_err(|e| VijeoError::invalid("folder", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            true
+        };
+        Ok(VdzPanelFolderResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            folder: created.path,
+            name: created.name,
+            notes,
+        })
+    }
+
+    fn vdz_variables_import(&self, req: &VdzVariablesImportRequest) -> VijeoResult<VdzVariablesImportResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let sources = usize::from(req.csv.is_some()) + usize::from(req.csv_text.is_some()) + usize::from(req.variables.is_some());
+        if sources != 1 {
+            return Err(VijeoError::invalid("csv", "indica exactamente uno de: csv, csv_text o variables"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        report_progress(1, 3, "Leyendo base de variables...");
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let (mut db, target) = read_tagdb(&mut cfb, req.target.as_deref())?;
+        let lang_loaded = langdb::load(&mut cfb, db.active);
+        let (lang_path, mut lang) = match lang_loaded {
+            Some((p, Ok(t))) => (Some(p), Some(t)),
+            _ => (None, None),
+        };
+        let lang_before = lang.as_ref().map(|t| t.b.clone());
+        let opts = tagdb::CsvImportOptions { replace_existing: req.replace_existing, dry_run: req.dry_run };
+        report_progress(2, 3, "Importando variables en TagDatabase...");
+        let report = if let Some(csv_path) = &req.csv {
+            if !csv_path.is_absolute() || !csv_path.is_file() {
+                return Err(VijeoError::invalid("csv", format!("{} no es la ruta absoluta de un fichero existente", csv_path.display())));
+            }
+            let bytes = std::fs::read(csv_path).map_err(|e| VijeoError::io(csv_path, e))?;
+            db.import_csv_bytes(&bytes, lang.as_mut(), &opts).map_err(|e| VijeoError::invalid("csv", e))?
+        } else if let Some(text) = &req.csv_text {
+            db.import_csv(text, lang.as_mut(), &opts).map_err(|e| VijeoError::invalid("csv_text", e))?
+        } else {
+            let vars = req.variables.as_deref().unwrap_or(&[]);
+            let language = req
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| lang.as_ref().and_then(|t| t.language_names().first().map(|s| (*s).to_owned())))
+                .unwrap_or_else(|| "Idioma1".into());
+            let v = self.inst.product_version;
+            let built = varcsv::build(vars, &language, &format!("{}.{}.{}", v.major, v.minor, v.patch))?;
+            db.import_csv(&built.text, lang.as_mut(), &opts).map_err(|e| VijeoError::invalid("variables", e))?
+        };
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            let (tagdb_bytes, ns_bytes) = db.into_streams();
+            swx::write_stream(&mut cfb, "/Services/TagDatabase", &tagdb_bytes)?;
+            swx::write_stream(&mut cfb, "/Services/NameServer", &ns_bytes)?;
+            if let (Some(p), Some(t)) = (&lang_path, &lang) {
+                if Some(&t.b) != lang_before.as_ref() {
+                    swx::write_stream(&mut cfb, p, &t.b)?;
+                }
+            }
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        report_progress(3, 3, "Importación completada");
+        Ok(VdzVariablesImportResult {
+            path: dest,
+            written,
+            target,
+            added: report.added,
+            updated: report.updated,
+            skipped: report.skipped,
+            folders_created: report.folders_created,
+            warnings: report.warnings,
+            notes,
+        })
+    }
+
+    fn vdz_panel_edit(&self, req: &VdzPanelEditRequest) -> VijeoResult<VdzPanelEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.operations.is_empty() {
+            return Err(VijeoError::invalid("operations", "no hay ninguna operación"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let res = panel_ops::edit_panel_offline_with_frame(
+            &mut cfb,
+            k,
+            req.group.as_deref(),
+            &req.panel,
+            &req.operations,
+            Some(&self.inst.frame_dir),
+            req.dry_run,
+        )
+        .map_err(|e| VijeoError::invalid("operations", e))?;
+        let written = if req.dry_run || !res.applied {
+            if req.dry_run {
+                notes.push("dry_run: no se escribió nada".into());
+            }
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        notes.extend(res.notes);
+        let panel_path = if res.screen.group == screens::BASE {
+            format!("BP:\\{}", res.screen.path())
+        } else {
+            res.screen.path()
+        };
+        let objects = if req.return_objects { res.objects } else { Vec::new() };
+        Ok(VdzPanelEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: res.screen.group.to_owned(),
+            panel: panel_path,
+            applied: res.applied,
+            changes: res.changes,
+            objects,
+            warnings: res.warnings,
+            notes,
+        })
+    }
+
+    fn vdz_panel_insert(&self, req: &VdzPanelInsertRequest) -> VijeoResult<VdzPanelInsertResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.items.is_empty() {
+            return Err(VijeoError::invalid("items", "no hay nada que insertar"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let res = panel_ops::insert_panel_offline(
+            &mut cfb,
+            k,
+            req.group.as_deref(),
+            &req.panel,
+            &req.items,
+            Some(&self.inst.frame_dir),
+            req.dry_run,
+        )
+        .map_err(|e| VijeoError::invalid("items", e))?;
+        let written = if req.dry_run || !res.applied {
+            if req.dry_run {
+                notes.push("dry_run: no se escribió nada".into());
+            }
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        notes.extend(res.notes);
+        let panel_path = if res.screen.group == screens::BASE {
+            format!("BP:\\{}", res.screen.path())
+        } else {
+            res.screen.path()
+        };
+        let objects = if req.return_objects { res.objects } else { Vec::new() };
+        Ok(VdzPanelInsertResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: res.screen.group.to_owned(),
+            panel: panel_path,
+            applied: res.applied,
+            changes: res.changes,
+            objects,
+            warnings: res.warnings,
+            notes,
+        })
+    }
+}
+
+impl Vd63Backend {
+    /// Valida el destino `.vdz` para una escritura offline y comprueba que ningún proyecto abierto lo use.
+    fn prepare_vdz_write(&self, vdz: &Path, save_as: Option<&Path>, overwrite: bool) -> VijeoResult<(PathBuf, Vec<String>)> {
+        let dest = match save_as {
+            Some(s) => {
+                let d = validate::vdz_path("save_as", s, &self.protected)?;
+                if d.exists() && !same_path(&d, vdz) && !overwrite {
+                    return Err(VijeoError::invalid("save_as", format!("{} ya existe (usa overwrite=true para reemplazarlo)", d.display())));
+                }
+                d
+            }
+            None => validate::vdz_path("path", vdz, &self.protected)?,
+        };
+        if !dest.parent().is_some_and(Path::is_dir) {
+            return Err(VijeoError::invalid("save_as", format!("la carpeta de {} no existe", dest.display())));
+        }
+        let mut notes = Vec::new();
+        for i in self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.values() {
+            let Some(p) = i.path() else { continue };
+            if same_path(&p, &dest) {
+                return Err(VijeoError::Refused(format!(
+                    "{} está abierto como proyecto {}: guárdalo si hace falta, ciérralo con project_close y vuelve a abrirlo después",
+                    dest.display(),
+                    i.id
+                )));
+            }
+            if same_path(&p, vdz) && i.unsaved.load(Ordering::SeqCst) {
+                notes.push(format!("el proyecto {} (abierto sobre este .vdz) tiene cambios sin guardar que no están en el resultado", i.id));
+            }
+        }
+        Ok((dest, notes))
+    }
+
+    /// Reemplaza el `.SwxCF` dentro de `src_vdz` escribiendo primero a un temporal único y verificando la relectura.
+    fn write_modified_vdz(&self, src_vdz: &Path, dest: &Path, cfb: Cfb) -> VijeoResult<()> {
+        let tmp = unique_tmp_path(dest);
+        let r = (|| {
+            vdz::replace_swx(src_vdz, &tmp, &swx::into_bytes(cfb)?)?;
+            swx::open_vdz(&tmp)?;
+            std::fs::rename(&tmp, dest).map_err(|e| VijeoError::io(dest, e))
+        })();
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            self.swx_cache.invalidate(dest);
+        }
+        r
+    }
+}
+
+fn map_validation_report(r: vdz_validate::ValidationReport) -> ValidationReport {
+    ValidationReport {
+        valid: r.valid,
+        errors: r.errors,
+        warnings: r.warnings,
+        info: r.info,
+        targets_checked: r.targets_checked,
+        diagnostics: r
+            .diagnostics
+            .into_iter()
+            .map(|d| ValidationDiagnostic {
+                severity: match d.severity {
+                    vdz_validate::DiagnosticSeverity::Error => DiagnosticSeverity::Error,
+                    vdz_validate::DiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
+                    vdz_validate::DiagnosticSeverity::Info => DiagnosticSeverity::Info,
+                },
+                code: d.code,
+                rule: d.rule,
+                target: d.target,
+                location: d.location,
+                message: d.message,
+                hint: d.hint,
+            })
+            .collect(),
+        notes: r.notes,
     }
 }
 
@@ -2426,7 +3196,7 @@ fn variables_of(cfb: &mut Cfb, target: Option<&str>, elements: bool, system: boo
     Ok(out)
 }
 
-/// Pantallas de `target` (sin él, de todos los targets), leídas del `.SwxCF`.
+/// Pantallas de `target` (sin él, de todos los targets), leídas del `.SwxCF` mediante lectura selectiva.
 fn screens_of(cfb: &mut Cfb, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>> {
     let names = swx::target_names(cfb).unwrap_or_default();
     let wanted: Vec<usize> = match target {
@@ -2435,8 +3205,7 @@ fn screens_of(cfb: &mut Cfb, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo
     };
     let mut out = Vec::new();
     for k in wanted {
-        let streams: BTreeMap<String, Vec<u8>> = target_streams(cfb, k).into_iter().map(|(p, b)| (p.replace('\\', "/"), b)).collect();
-        for s in screens::screens(&streams) {
+        for s in screens::list_screens(cfb, k, true) {
             out.push(ScreenInfo {
                 target: names[k].clone(),
                 group: s.group.to_owned(),
@@ -2449,6 +3218,46 @@ fn screens_of(cfb: &mut Cfb, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo
                 objects: s.objects,
             });
         }
+    }
+    Ok(out)
+}
+
+/// Acciones globales de `target` (sin él, de todos los targets), leídas offline del `.SwxCF`.
+fn actions_of(cfb: &mut Cfb, target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
+    let names = swx::target_names(cfb).unwrap_or_default();
+    let wanted: Vec<usize> = match target {
+        Some(t) => vec![target_index(&names, Some(t))?],
+        None => (0..names.len()).collect(),
+    };
+    let mut out = Vec::new();
+    for k in wanted {
+        let streams: BTreeMap<String, Vec<u8>> = vdz::target_streams_matching(cfb, k, |p| p.ends_with("/ActionsManagerStream")).into_iter().collect();
+        let acts = actions::global_actions(&streams, &names[k]).map_err(|e| VijeoError::Internal(format!("error leyendo acciones de «{}»: {e}", names[k])))?;
+        out.extend(acts);
+    }
+    Ok(out)
+}
+
+/// Informe de paneles y sus acciones de `target` (sin él, de todos los targets), leído offline del `.SwxCF`.
+fn panel_reports_of(cfb: &mut Cfb, target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
+    let names = swx::target_names(cfb).unwrap_or_default();
+    let wanted: Vec<usize> = match target {
+        Some(t) => vec![target_index(&names, Some(t))?],
+        None => (0..names.len()).collect(),
+    };
+    let mut out = Vec::new();
+    for k in wanted {
+        let streams: BTreeMap<String, Vec<u8>> = vdz::target_streams_matching(cfb, k, |p| {
+            let in_screens = p.contains("/WindowList/") || p.contains("/PopupWindowList/");
+            if !in_screens {
+                return false;
+            }
+            let name = p.rsplit('/').next().unwrap_or("");
+            matches!(name, "WindowList" | "FolderList" | "WindowEditorProperties" | "WindowObject" | "PopupWindows" | "PageListProperties" | "ActionsManagerStream")
+        })
+        .into_iter()
+        .collect();
+        out.extend(actions::panel_reports(&streams, &names[k]));
     }
     Ok(out)
 }
@@ -2503,10 +3312,9 @@ fn load_messages(cfb: &mut Cfb, db: &mut tagdb::TagDb, k: usize) {
     }
 }
 
-/// Ficheros del `.vdz` donde se buscan los usos de una variable del target `k`: todos menos los de los demás targets.
+/// Ficheros del `.vdz` donde se buscan los usos de una variable del target `k`: filtra antes de leer bytes.
 fn target_streams(cfb: &mut Cfb, k: usize) -> Vec<(String, Vec<u8>)> {
-    let others: Vec<String> = swx::target_storages(cfb).into_iter().enumerate().filter(|(i, _)| *i != k).map(|(_, s)| format!("/Targets/{s}/")).collect();
-    swx::all_streams(cfb).into_iter().filter(|(p, _)| !others.iter().any(|o| p.replace('\\', "/").starts_with(o.as_str()))).collect()
+    vdz::target_streams_matching(cfb, k, |_| true)
 }
 
 fn settings_of(s: &VariableSettings) -> tagdb::Settings {
@@ -2519,6 +3327,25 @@ fn settings_of(s: &VariableSettings) -> tagdb::Settings {
         logging_group: s.logging_group.clone(),
         string_bytes: s.string_bytes,
     }
+}
+
+fn extra_settings_of(s: &VariableSettings) -> tagdb::ExtraSettings {
+    tagdb::ExtraSettings {
+        sharing: s.sharing.clone(),
+        retentive: s.retentive,
+        input_range: s.input_range.as_ref().map(|r| tagdb::InputRangeSpec { enabled: r.enabled, min: r.min, max: r.max }),
+        data_scaling: s.data_scaling.as_ref().map(|d| tagdb::DataScalingSpec {
+            enabled: d.enabled,
+            raw_min: d.raw_min,
+            raw_max: d.raw_max,
+            scaled_min: d.scaled_min,
+            scaled_max: d.scaled_max,
+        }),
+    }
+}
+
+fn has_extra_settings(e: &tagdb::ExtraSettings) -> bool {
+    e.sharing.is_some() || e.retentive.is_some() || e.input_range.is_some() || e.data_scaling.is_some()
 }
 
 fn alarm_of(a: &vijeo_core::AlarmSettings) -> tagdb::AlarmSettings {
@@ -2548,6 +3375,7 @@ impl ReportOps for Vd63Backend {
         if (out.exists() || images_dir.exists()) && !overwrite {
             return Err(VijeoError::invalid("dir", format!("ya existe {} o la carpeta {} (usa overwrite=true)", out.display(), images_dir.display())));
         }
+        report_progress(1, 2, "Exportando proyecto a .vxml...");
         let temp = inst.with_ui("Export Project", |u| {
             u.export_xml(&out)?;
             Ok(u.temp_name().to_owned())
@@ -2559,6 +3387,7 @@ impl ReportOps for Vd63Backend {
         let doc = vxml::parse(&text)?;
         let targets = vxml::targets(&doc);
         let images = std::fs::read_dir(&images_dir).map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().is_file()).count()).unwrap_or(0);
+        report_progress(2, 2, "Exportación completada");
         Ok(XmlExportResult {
             path: out,
             images_dir: images_dir.is_dir().then_some(images_dir),
@@ -2570,45 +3399,114 @@ impl ReportOps for Vd63Backend {
 
     fn panels(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
         self.require(Capability::Reports)?;
-        self.from_vxml(p, target, vxml::panels)
+        let inst = self.get(p)?;
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        panel_reports_of(&mut cfb, target)
     }
 
     fn actions(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
         self.require(Capability::Reports)?;
-        self.from_vxml(p, target, vxml::global_actions)
+        let inst = self.get(p)?;
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        actions_of(&mut cfb, target)
     }
 
     fn lint_scripts(&self, p: ProjectId, target: Option<&str>, script: Option<&str>) -> VijeoResult<Vec<ScriptLint>> {
         self.require(Capability::ScriptLint)?;
         let inst = self.get(p)?;
-        let text = self.vxml_text(&inst)?;
-        let doc = vxml::parse(&text)?;
-        let targets = vxml::select_targets(&doc, target)?;
-        if script.is_some() && targets.len() > 1 {
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        self.lint_cfb_scripts(&mut cfb, target, script)
+    }
+
+    fn lint_file_scripts(&self, vdz: &Path, target: Option<&str>, script: Option<&str>) -> VijeoResult<Vec<ScriptLint>> {
+        self.require(Capability::ScriptLint)?;
+        check_vdz_input("path", vdz)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        self.lint_cfb_scripts(&mut cfb, target, script)
+    }
+}
+
+impl Vd63Backend {
+    /// Revisa scripts directamente desde un `.SwxCF` (offline o copia de trabajo) en un solo lote `compile_batch`.
+    fn lint_cfb_scripts(&self, cfb: &mut Cfb, target: Option<&str>, script: Option<&str>) -> VijeoResult<Vec<ScriptLint>> {
+        let (mut db, names) = open_tagdb(cfb)?;
+        let wanted: Vec<usize> = match target {
+            Some(t) => vec![target_index(&names, Some(t))?],
+            None => (0..names.len()).collect(),
+        };
+        if script.is_some() && wanted.len() > 1 {
             return Err(VijeoError::invalid("target", "el proyecto tiene varios targets: indica contra cuál revisar el script"));
         }
-        let mut out = Vec::new();
-        for t in targets {
-            let ctx = vxml::lint_context(t);
-            let scripts = match script {
-                Some(code) => vec![("script".to_owned(), None, code.to_owned())],
-                None => vxml::scripts(t),
+        let target_cfgs = swx::read_targets(cfb, None);
+
+        struct TargetWork {
+            name: String,
+            ctx: lint::Context,
+            symbols: Vec<script::Symbol>,
+            objects: Vec<script::ObjectSymbol>,
+            locations: Vec<String>,
+            raw_scripts: Vec<String>,
+            norm_scripts: Vec<String>,
+        }
+
+        let mut works = Vec::new();
+        for k in wanted {
+            db.select(k)?;
+            let streams: BTreeMap<String, Vec<u8>> = vdz::target_streams_matching(cfb, k, |p| {
+                let name = p.rsplit('/').next().unwrap_or("");
+                matches!(
+                    name,
+                    "ActionsManagerStream" | "GraphicalObject" | "WindowList" | "FolderList" | "WindowEditorProperties" | "WindowObject" | "PopupWindows" | "PageListProperties"
+                )
+            })
+            .into_iter()
+            .collect();
+            let screen_list = screens::screens(&streams);
+            let tcfg = target_cfgs.iter().find(|t| t.name.eq_ignore_ascii_case(&names[k]));
+            let ctx = vdz_validate::build_lint_context(&db, &screen_list, &streams, tcfg);
+            let symbols = script::symbols_from_tagdb(&db);
+            let objects = ctx.compiler_objects();
+            let (locations, raw_scripts): (Vec<String>, Vec<String>) = match script {
+                Some(code) => (vec!["script".to_owned()], vec![code.to_owned()]),
+                None => actions::extract_scripts(&streams).into_iter().map(|s| (s.location, s.source)).unzip(),
             };
-            // Todos los scripts del target en una sola llamada al compilador de Vijeo (ScriptEngine.dll).
-            let sources: Vec<String> = scripts.iter().map(|s| script::normalize(&s.2)).collect();
-            let compiled = script::compile(&self.inst.frame_dir, &vxml::script_symbols(t), &sources);
-            for (i, (location, script_type, code)) in scripts.into_iter().enumerate() {
-                let mut issues = lint::lint(&code, &ctx);
-                let (compiles, compiler_note) = match &compiled {
-                    Ok(results) => {
-                        let check = lint::merge_compiler(&issues, &results[i], &ctx);
+            let norm_scripts: Vec<String> = raw_scripts.iter().map(|s| script::normalize(s)).collect();
+            works.push(TargetWork { name: names[k].clone(), ctx, symbols, objects, locations, raw_scripts, norm_scripts });
+        }
+
+        let batches: Vec<script::CompileBatch<'_>> = works
+            .iter()
+            .map(|w| script::CompileBatch { symbols: &w.symbols, objects: &w.objects, scripts: &w.norm_scripts })
+            .collect();
+        let compiled_all = if script::is_available(&self.inst.frame_dir) {
+            Some(script::compile_batch(&self.inst.frame_dir, &batches))
+        } else {
+            None
+        };
+
+        let mut out = Vec::new();
+        for (ti, w) in works.into_iter().enumerate() {
+            for (si, (location, code)) in w.locations.into_iter().zip(w.raw_scripts).enumerate() {
+                let mut issues = lint::lint(&code, &w.ctx);
+                let (compiles, compiler_note) = match &compiled_all {
+                    Some(Ok(results)) => {
+                        let check = lint::merge_compiler(&issues, &results[ti][si], &w.ctx);
                         issues.extend(check.issues);
                         issues.sort_by_key(|x| (x.line, x.column));
                         (check.compiles, check.note)
                     }
-                    Err(e) => (None, Some(format!("no se pudo usar el compilador de Vijeo: {e}"))),
+                    Some(Err(e)) => (None, Some(format!("no se pudo usar el compilador de Vijeo: {e}"))),
+                    None => (None, Some("compilador de scripts de Vijeo no disponible en esta instalación (sólo análisis estático)".into())),
                 };
-                out.push(ScriptLint { target: vxml::target_name(t), location, script_type, lines: code.lines().count(), compiles, compiler_note, issues });
+                out.push(ScriptLint {
+                    target: w.name.clone(),
+                    location,
+                    script_type: None,
+                    lines: code.lines().count(),
+                    compiles,
+                    compiler_note,
+                    issues,
+                });
             }
         }
         Ok(out)
@@ -2618,9 +3516,16 @@ impl ReportOps for Vd63Backend {
 impl VariableOps for Vd63Backend {
     fn lookup(&self, p: ProjectId, target: &str, name: &str) -> VijeoResult<VariableLookup> {
         self.require(Capability::VariableLookup)?;
-        let found = self.from_vxml(p, Some(target), |t| vxml::variables(t).into_iter().filter(|v| v.name.eq_ignore_ascii_case(name.trim())).collect())?;
-        let v = found.into_iter().next();
-        Ok(VariableLookup { name: name.to_owned(), exists: v.is_some(), data_type: v.map(|v| v.data_type).filter(|t| !t.is_empty()) })
+        let inst = self.get(p)?;
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        lookup_in_cfb(&mut cfb, Some(target), name)
+    }
+
+    fn file_lookup(&self, vdz: &Path, target: Option<&str>, name: &str) -> VijeoResult<VariableLookup> {
+        self.require(Capability::VariableLookup)?;
+        check_vdz_input("path", vdz)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        lookup_in_cfb(&mut cfb, target, name)
     }
 
     fn import_csv(&self, req: &VariableImportRequest) -> VijeoResult<VariableImportResult> {
@@ -2670,11 +3575,14 @@ impl VariableOps for Vd63Backend {
                 (path, Some(g.variables))
             }
         };
+        report_progress(1, 2, "Importando variables en Vijeo-Designer...");
         let r = inst.with_ui("Import Variables", |u| u.import_variables(&t.name, &csv, req.replace_existing));
+        self.swx_cache.invalidate(&inst.swx_path);
         // Aunque falle, Vijeo puede haber cambiado algo antes de pararse.
         inst.mark_unsaved();
         // Las líneas de la ventana de salida empiezan con caracteres de control (`\u{1}\u{2}`, `\u{1}\u{c}`).
         let feedback: Vec<String> = r?.lines().map(|l| l.trim_start_matches(char::is_control).to_owned()).collect();
+        report_progress(2, 2, "Importación completada");
         let imported = feedback.iter().find_map(|l| l.strip_suffix(" variables were imported.").or_else(|| l.strip_suffix(" variable was imported.")).and_then(|n| n.trim().parse().ok()));
         if let (Some(n), Some(want)) = (imported, expected) {
             if n != want {
@@ -2689,13 +3597,24 @@ impl VariableOps for Vd63Backend {
     }
 }
 
+fn lookup_in_cfb(cfb: &mut Cfb, target: Option<&str>, name: &str) -> VijeoResult<VariableLookup> {
+    let (db, tname) = read_tagdb(cfb, target)?;
+    let want = name.trim();
+    let v = db.variables(&tname, true, true).into_iter().find(|v| v.name.eq_ignore_ascii_case(want));
+    Ok(VariableLookup {
+        name: name.to_owned(),
+        exists: v.is_some(),
+        data_type: v.map(|v| v.data_type).filter(|t| !t.is_empty()),
+    })
+}
+
 impl CatalogOps for Vd63Backend {
     fn families(&self) -> Vec<FamilyInfo> {
-        self.catalog.as_ref().map(|c| c.families.clone()).unwrap_or_default()
+        self.catalog.get().ok().map(|c| c.families.clone()).unwrap_or_default()
     }
 
     fn models(&self, filter: &ModelFilter) -> Vec<ModelInfo> {
-        self.catalog.as_ref().map(|c| c.filter(filter)).unwrap_or_default()
+        self.catalog.get().ok().map(|c| c.filter(filter)).unwrap_or_default()
     }
 
     fn resolve(&self, selector: &ModelSelector) -> VijeoResult<ResolvedModel> {
@@ -2703,7 +3622,7 @@ impl CatalogOps for Vd63Backend {
     }
 
     fn identify(&self, hmi_type: &str) -> Option<ModelRef> {
-        self.catalog.as_ref()?.identify(hmi_type)
+        self.catalog.get().ok()?.identify(hmi_type)
     }
 
     fn drivers(&self, filter: &DriverFilter) -> Vec<DriverInfo> {
@@ -2801,5 +3720,67 @@ mod tests {
     fn display_resolutions() {
         assert_eq!(display_resolution("HMIDT351 (800x480)").as_deref(), Some("800x480"));
         assert_eq!(display_resolution("HMIDT351"), None);
+    }
+
+    #[test]
+    fn unique_tmp_paths_never_collide() {
+        let p = Path::new(r"C:\tmp\demo.vdz");
+        let a = unique_tmp_path(p);
+        let b = unique_tmp_path(p);
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("demo.vdz.mcp-tmp-"));
+    }
+
+    #[test]
+    fn swx_cache_hits_and_invalidates() {
+        let dir = temp_dir("swxcache").unwrap();
+        let file = dir.join("sample.SwxCF");
+        std::fs::write(&file, b"payload-1").unwrap();
+        let cache = SwxCache::default();
+        let mut loads = 0usize;
+        let a = cache
+            .get_or_load(&file, |p| {
+                loads += 1;
+                std::fs::read(p).map_err(|e| VijeoError::io(p, e))
+            })
+            .unwrap();
+        let b = cache
+            .get_or_load(&file, |p| {
+                loads += 1;
+                std::fs::read(p).map_err(|e| VijeoError::io(p, e))
+            })
+            .unwrap();
+        assert_eq!(loads, 1);
+        assert_eq!(a.as_slice(), b"payload-1");
+        assert!(Arc::ptr_eq(&a, &b));
+
+        cache.invalidate(&file);
+        let _c = cache
+            .get_or_load(&file, |p| {
+                loads += 1;
+                std::fs::read(p).map_err(|e| VijeoError::io(p, e))
+            })
+            .unwrap();
+        assert_eq!(loads, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_hook_scopes_per_thread() {
+        let log: Arc<Mutex<Vec<(u64, u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log2 = log.clone();
+        let cb: ProgressCallback = Arc::new(move |p, t, m| {
+            log2.lock().unwrap().push((p, t, m.to_owned()));
+        });
+        report_progress(0, 1, "outside");
+        with_progress(cb, || {
+            report_progress(1, 2, "step1");
+            report_progress(2, 2, "step2");
+        });
+        report_progress(3, 3, "after");
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], (1, 2, "step1".into()));
+        assert_eq!(events[1], (2, 2, "step2".into()));
     }
 }

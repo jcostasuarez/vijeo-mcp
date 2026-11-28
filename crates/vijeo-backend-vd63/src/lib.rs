@@ -1,5 +1,6 @@
 //! Backend de Vijeo-Designer 6.3.
 
+pub mod actions;
 mod backend;
 pub mod catalog;
 mod dataconv;
@@ -21,6 +22,7 @@ pub mod usage;
 mod ui_project;
 mod validate;
 pub mod varcsv;
+pub mod vdz_validate;
 mod vdz;
 pub mod vxml;
 mod xsd;

@@ -120,15 +120,25 @@ pub fn run(exe: &Path, req: &DataConvertRequest, timeout: Duration) -> VijeoResu
         let _ = err.read_to_end(&mut b);
         b
     });
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| VijeoError::Internal(format!("DataConverter: {e}")))? {
-            break s;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wait_t = std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    let status = match rx.recv_timeout(timeout) {
+        Ok(res) => {
+            let _ = wait_t.join();
+            res.map_err(|e| VijeoError::Internal(format!("DataConverter: {e}")))?
         }
-        if t0.elapsed() >= timeout {
-            let _ = child.kill();
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = vijeo_ui::process::kill(pid);
+            let _ = wait_t.join();
             return Err(VijeoError::Timeout { op: "DataConverter".into(), ms: timeout.as_millis() as u64 });
         }
-        std::thread::sleep(Duration::from_millis(100));
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = wait_t.join();
+            return Err(VijeoError::Internal("DataConverter: espera interrumpida inesperadamente".into()));
+        }
     };
     let mut log: Vec<String> = Vec::new();
     for bytes in [out_t.join().unwrap_or_default(), err_t.join().unwrap_or_default()] {

@@ -6,8 +6,6 @@ Combina dos modos complementarios:
 - **Modo offline directo sobre `.vdz` / `.SwxCF` (preferido)**: lee, valida y modifica variables, alarmas, UDTs, indirectas, pantallas (base, popups y maestros), objetos gráficos, acciones, scripts y configuración de red/drivers en milisegundos, sin abrir `Vijeo-Frame.exe` ni tocar el portapapeles de Windows.
 - **Modo online pilotando `Vijeo-Frame.exe`**: abre cada proyecto en su propia instancia de Vijeo-Frame (sin API COM) para compilar (`Build All`), crear proyectos/targets nuevos, añadir equipos/drivers, insertar piezas de la Toolchest o exportar `.vxml`.
 
-La documentación de diseño y de ingeniería inversa se guarda aparte, en local (`docs/`, fuera del repositorio).
-
 ## Compilar
 
 ```bash

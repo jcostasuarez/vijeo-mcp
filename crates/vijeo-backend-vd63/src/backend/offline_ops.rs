@@ -95,45 +95,7 @@ impl ConfigOps for Vd63Backend {
         // Los modelos con ETH2 (HMIG2U, HMIG3U, HMIG3X) están todos en el catálogo. Uno que no esté (el
         // HMISTO531_532 de los ejemplos de Machine Expert) se trata como de una sola Ethernet.
         let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
-        let swx_changes = swx::ExtendedTargetChanges {
-            download: changes.download.clone(),
-            eth2: changes.eth2.as_ref().map(|e| swx::Eth2Changes {
-                ip_address: e.ip_address.clone(),
-                subnet_mask: e.subnet_mask.clone(),
-                default_gateway: e.default_gateway.clone(),
-            }),
-            props: changes.props.as_ref().map(|p| swx::TargetPropsChanges {
-                description: p.description.clone(),
-                download_path: p.download_path.clone(),
-                serial_port: p.serial_port.clone(),
-                baud_rate: p.baud_rate,
-                new_name: p.new_name.clone(),
-            }),
-            drivers: changes
-                .drivers
-                .iter()
-                .map(|d| swx::DriverConfigChanges { driver: d.driver.clone(), settings: d.settings.clone() })
-                .collect(),
-            equipment: changes
-                .equipment
-                .iter()
-                .map(|e| swx::ExtendedEquipmentChanges {
-                    name: e.name.clone(),
-                    driver: e.driver.clone(),
-                    ip_address: e.ip_address.clone(),
-                    port: e.port,
-                    unit_id: e.unit_id,
-                    transport: e.transport.clone(),
-                    secondary_ip: e.secondary_ip.clone(),
-                    frame_length: e.frame_length,
-                    uses_iec_syntax: e.uses_iec_syntax,
-                    word_order: e.word_order,
-                    byte_order: e.byte_order,
-                    iec_address_mode: e.iec_address_mode,
-                    slave_address: e.slave_address,
-                })
-                .collect(),
-        };
+        let swx_changes = swx_changes_from_extended(changes);
         let edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
         let with_hmi_type = |mut t: TargetConfig| {
             t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
@@ -240,371 +202,11 @@ impl ConfigOps for Vd63Backend {
         }
         let (dest, mut notes) = self.prepare_vdz_write(vdz, req.save_as.as_deref(), req.overwrite)?;
         let mut cfb = self.swx_cache.open_vdz(vdz)?;
-        let (mut db, target) = read_tagdb(&mut cfb, req.target.as_deref())?;
-        let need_streams = req.edits.iter().any(|e| matches!(e, VariableEdit::Delete { force: false, .. } | VariableEdit::Rename { .. } | VariableEdit::RenameFolder { .. } | VariableEdit::Move { .. } | VariableEdit::MoveFolder { .. }));
-        let mut streams = if need_streams { target_streams(&mut cfb, db.active) } else { Vec::new() };
-        // Streams que cambian al renombrar (además de TagDatabase y NameServer).
-        let mut rewritten: BTreeSet<String> = BTreeSet::new();
-        let mut changes = Vec::new();
-        let mut touched: Vec<String> = Vec::new();
-        let names = |n: &str| -> VijeoResult<()> {
-            for seg in n.trim().split('.') {
-                validate::identifier("name", seg)?;
-            }
-            Ok(())
-        };
-        // Tabla de textos del target (mensajes de alarma): se carga si alguna operación la necesita.
-        let needs_lang = req.edits.iter().any(|e| {
-            matches!(e, VariableEdit::DeleteAlarm { .. } | VariableEdit::Delete { .. })
-                || matches!(e, VariableEdit::Add { settings, .. } | VariableEdit::Set { settings, .. } if settings.alarm.is_some())
-        });
-        let lang_loaded = if needs_lang { langdb::load(&mut cfb, db.active) } else { None };
-        let (lang_path, mut lang, lang_missing) = match lang_loaded {
-            Some((p, Ok(t))) => (Some(p), Some(t), String::new()),
-            Some((_, Err(e))) => (None, None, e),
-            None => (None, None, "el target no tiene tabla de textos (LangManager/LangManagerData): las alarmas no se cambian sin Vijeo".to_owned()),
-        };
-        let lang_before = lang.as_ref().map(|t| t.b.clone());
-
-        // Modo lote O(N) en TagDb y LangTable + caché de usage::scan para evitar rescaneos redundantes.
-        db.begin_batch();
-        if let Some(t) = lang.as_mut() {
-            let _ = t.begin_batch();
-        }
-        let mut usage_cache: Option<usage::Usage> = None;
-
-        let apply_res: VijeoResult<()> = (|| {
-            for (i, e) in req.edits.iter().enumerate() {
-                let field = format!("edits[{i}]");
-                let fail = |m: String| VijeoError::invalid(&field, m);
-                match e {
-                    VariableEdit::Add { name, data_type, settings } => {
-                        names(name)?;
-                        let extra = extra_settings_of(settings);
-                        if has_extra_settings(&extra) {
-                            db.add_variable_ext(name, data_type, &settings_of(settings), &extra).map_err(fail)?;
-                        } else {
-                            db.add_variable(name, data_type, &settings_of(settings)).map_err(fail)?;
-                        }
-                        let mut line = format!("creada {} ({data_type})", name.trim());
-                        if let Some(a) = &settings.alarm {
-                            let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                            line += &format!(", alarma: {}", apply_alarm(&mut db, name, a, t).map_err(fail)?);
-                        }
-                        changes.push(line);
-                        touched.push(name.trim().to_owned());
-                    }
-                    VariableEdit::Set { name, settings } => {
-                        let mut line = format!("cambiada {}", name.trim());
-                        let extra = extra_settings_of(settings);
-                        let has_extra = has_extra_settings(&extra);
-                        if has_plain_settings(settings) || (!has_extra && settings.alarm.is_none()) {
-                            db.set_variable(name, &settings_of(settings)).map_err(fail)?;
-                        }
-                        if has_extra {
-                            db.set_extra_settings(name, &extra).map_err(fail)?;
-                        }
-                        if let Some(a) = &settings.alarm {
-                            let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                            line += &format!(", alarma: {}", apply_alarm(&mut db, name, a, t).map_err(fail)?);
-                        }
-                        changes.push(line);
-                        touched.push(name.trim().to_owned());
-                    }
-                    VariableEdit::DeleteAlarm { name } => {
-                        let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                        db.delete_alarm(name, t).map_err(fail)?;
-                        changes.push(format!("quitada la alarma de {}", name.trim()));
-                        touched.push(name.trim().to_owned());
-                    }
-                    VariableEdit::Delete { name, force } => {
-                        let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
-                        if !force {
-                            let u = usage_cache.get_or_insert_with(|| usage::scan(&db, &streams));
-                            let used = usage::uses_of(u, &v.name);
-                            if !used.is_empty() {
-                                return Err(fail(format!(
-                                    "«{}» se nombra en {} parte(s) del proyecto ({}): cámbialas antes, o borra con force: true (Vijeo dará error en lo que la use)",
-                                    v.name,
-                                    used.len(),
-                                    used.join("; ")
-                                )));
-                            }
-                        }
-                        let texts = db.alarm_text_ids(&v);
-                        db.delete_variable(&v.name).map_err(fail)?;
-                        // Sus mensajes de alarma salen de la tabla de textos (si nadie más los usa).
-                        let mut line = format!("borrada {}", v.name);
-                        match lang.as_mut() {
-                            Some(t) => {
-                                let gone: Vec<u32> = texts.into_iter().filter(|&id| t.has(id) && !db.text_shared(id, v.id)).collect();
-                                for id in gone {
-                                    t.remove(id).map_err(fail)?;
-                                    line += " (con su mensaje de alarma)";
-                                }
-                                db.messages = t.texts();
-                            }
-                            None if !texts.is_empty() => notes.push(format!("{}: el mensaje de alarma de «{}» queda en la tabla de textos ({lang_missing})", field, v.name)),
-                            None => {}
-                        }
-                        changes.push(line);
-                    }
-                    VariableEdit::Rename { name, new_name } => {
-                        validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
-                        let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
-                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
-                        let old_uses = usage::uses_of(&before, &v.name);
-                        if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
-                            return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo", v.name)));
-                        }
-                        let new_full = db.rename_variable(&v.name, new_name).map_err(fail)?;
-                        let rewritten_ind = db.rewrite_indirect_templates(&v.name, &new_full, false).map_err(fail)?;
-                        let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_text(s, v.id, &v.name, &new_full)).map_err(fail)?;
-                        // Mismos sitios que antes, ahora con el nombre nuevo, y ninguno con el viejo ni enlaces rotos a ella.
-                        let after = usage::scan(&db, &streams);
-                        let new_uses = usage::uses_of(&after, &new_full);
-                        let left = usage::uses_of(&after, &v.name);
-                        let broken: Vec<&usage::Broken> = after.broken.iter().filter(|b| b.id == v.id).collect();
-                        let mut stale = usage::stale_links(&streams, v.id, new_name.trim());
-                        stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
-                        if new_uses != old_uses || !left.is_empty() || !broken.is_empty() || !stale.is_empty() {
-                            return Err(fail(format!(
-                                "no se pudo renombrar «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {}): no se escribió nada",
-                                v.name,
-                                old_uses.join("; "),
-                                new_uses.join("; "),
-                                left.join("; "),
-                                broken.len()
-                            )));
-                        }
-                        usage_cache = Some(after);
-                        rewritten.extend(changed);
-                        let mut line = format!("renombrada {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; "));
-                        if !rewritten_ind.is_empty() {
-                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
-                        }
-                        changes.push(line);
-                        touched.push(new_full);
-                    }
-                    VariableEdit::Move { name, to } => {
-                        let to = to.trim().trim_matches('.');
-                        if !to.is_empty() {
-                            names(to)?;
-                        }
-                        let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
-                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
-                        let old_uses = usage::uses_of(&before, &v.name);
-                        if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
-                            return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo", v.name)));
-                        }
-                        let from = v.name.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
-                        let old_dirs = db.ancestors(from);
-                        let chains_before = usage::chain_errors(&db, &streams);
-                        let new_full = db.move_variable(&v.name, to).map_err(fail)?;
-                        let rewritten_ind = db.rewrite_indirect_templates(&v.name, &new_full, false).map_err(fail)?;
-                        let dest_dir = new_full.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
-                        let new_dirs = db.ancestors(dest_dir);
-                        let changed = usage::try_rename_in_streams(&mut streams, &|s| usage::move_text(s, v.id, &v.name, &new_full, &old_dirs, &new_dirs)).map_err(fail)?;
-                        let after = usage::scan(&db, &streams);
-                        let new_uses = usage::uses_of(&after, &new_full);
-                        let left = usage::uses_of(&after, &v.name);
-                        let broken = after.broken.iter().filter(|b| b.id == v.id).count();
-                        let mut stale = usage::stale_links(&streams, v.id, new_full.rsplit('.').next().unwrap_or(&new_full));
-                        stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
-                        if usage::chain_errors(&db, &streams) > chains_before {
-                            stale.push("cadenas de carpetas que no siguen la jerarquía nueva".into());
-                        }
-                        if new_uses != old_uses || !left.is_empty() || broken > 0 || !stale.is_empty() {
-                            return Err(fail(format!(
-                                "no se pudo mover «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {broken}): no se escribió nada",
-                                v.name,
-                                old_uses.join("; "),
-                                new_uses.join("; "),
-                                left.join("; ")
-                            )));
-                        }
-                        usage_cache = Some(after);
-                        rewritten.extend(changed);
-                        let mut line = format!("movida {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; "));
-                        if !rewritten_ind.is_empty() {
-                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
-                        }
-                        changes.push(line);
-                        touched.push(new_full);
-                    }
-                    VariableEdit::RenameFolder { path, new_name } => {
-                        validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
-                        let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
-                        let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
-                            let pre = format!("{p}.");
-                            db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
-                        };
-                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
-                        let old_vars = inside(&db, &folder.path);
-                        let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
-                        if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
-                            return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo")));
-                        }
-                        let new_path = db.rename_folder(&folder.path, new_name).map_err(fail)?;
-                        let rewritten_ind = db.rewrite_indirect_templates(&folder.path, &new_path, true).map_err(fail)?;
-                        let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_folder_text(s, folder.id, &folder.path, &new_path)).map_err(fail)?;
-                        let after = usage::scan(&db, &streams);
-                        let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
-                        let lost: Vec<String> = old_vars
-                            .iter()
-                            .zip(&old_uses)
-                            .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
-                            .map(|(n, _)| n.clone())
-                            .collect();
-                        let old_link = format!("{{F,2:1.{},{}}}", folder.id, folder.name);
-                        let stale = streams.iter().filter(|(p, _)| !p.ends_with("TagDatabase") && !p.ends_with("NameServer")).any(|(_, b)| objects::strings_in(b, 0).iter().any(|s| s.contains(&old_link)));
-                        let stale = stale || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
-                        let broken = after.broken.len() > before.broken.len() || stale;
-                        if !lost.is_empty() || broken {
-                            return Err(fail(format!(
-                                "no se pudo renombrar la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
-                                folder.path,
-                                if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
-                                if broken { "; quedarían enlaces rotos o con el nombre viejo" } else { "" }
-                            )));
-                        }
-                        usage_cache = Some(after);
-                        let sites: usize = old_uses.iter().map(Vec::len).sum();
-                        rewritten.extend(changed);
-                        let mut line = format!("renombrada la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len());
-                        if !rewritten_ind.is_empty() {
-                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
-                        }
-                        changes.push(line);
-                        touched.extend(old_vars.iter().map(|n| moved(n)));
-                    }
-                    VariableEdit::MoveFolder { path, to } => {
-                        let to = to.trim().trim_matches('.');
-                        if !to.is_empty() {
-                            names(to)?;
-                        }
-                        let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
-                        let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
-                            let pre = format!("{p}.");
-                            db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
-                        };
-                        let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
-                        let old_vars = inside(&db, &folder.path);
-                        let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
-                        if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
-                            return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo")));
-                        }
-                        let old_dirs = db.ancestors(folder.parent);
-                        let chains_before = usage::chain_errors(&db, &streams);
-                        let new_path = db.move_folder(&folder.path, to).map_err(fail)?;
-                        let rewritten_ind = db.rewrite_indirect_templates(&folder.path, &new_path, true).map_err(fail)?;
-                        let parent = db.find_folder(&new_path).map(|f| f.parent).unwrap_or(0);
-                        let new_dirs = db.ancestors(parent);
-                        let changed =
-                            usage::try_rename_in_streams(&mut streams, &|s| usage::move_folder_text(s, folder.id, &folder.path, &new_path, &old_dirs, &new_dirs)).map_err(fail)?;
-                        let after = usage::scan(&db, &streams);
-                        let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
-                        let lost: Vec<String> = old_vars
-                            .iter()
-                            .zip(&old_uses)
-                            .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
-                            .map(|(n, _)| n.clone())
-                            .collect();
-                        // Ninguna cadena de enlaces que no siga la jerarquía nueva, ni nombres en placeholders con la ruta vieja.
-                        let stale = usage::chain_errors(&db, &streams) > chains_before || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
-                        let broken = after.broken.len() > before.broken.len() || stale;
-                        if !lost.is_empty() || broken {
-                            return Err(fail(format!(
-                                "no se pudo mover la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
-                                folder.path,
-                                if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
-                                if broken { "; quedarían enlaces rotos o con la ruta vieja" } else { "" }
-                            )));
-                        }
-                        usage_cache = Some(after);
-                        let sites: usize = old_uses.iter().map(Vec::len).sum();
-                        rewritten.extend(changed);
-                        let mut line = format!("movida la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len());
-                        if !rewritten_ind.is_empty() {
-                            line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
-                        }
-                        changes.push(line);
-                        touched.extend(old_vars.iter().map(|n| moved(n)));
-                    }
-                    VariableEdit::AddFolder { path } => {
-                        names(path)?;
-                        let created = db.add_folder(path).map_err(fail)?;
-                        changes.push(if created { format!("creada la carpeta {}", path.trim()) } else { format!("la carpeta {} ya existía", path.trim()) });
-                    }
-                    VariableEdit::DeleteFolder { path } => {
-                        db.delete_folder(path).map_err(fail)?;
-                        changes.push(format!("borrada la carpeta {}", path.trim()));
-                    }
-                    VariableEdit::AddDataType { name, members } => {
-                        validate::identifier(&format!("{field}.name"), name.trim())?;
-                        let specs: Vec<tagdb::MemberSpec> = members
-                            .iter()
-                            .map(|m| tagdb::MemberSpec { name: m.name.clone(), data_type: m.data_type.clone(), string_bytes: m.string_bytes })
-                            .collect();
-                        let code = db.add_data_type(name, &specs).map_err(fail)?;
-                        changes.push(format!("creado tipo estructurado {} (código {code}, {} miembro(s))", name.trim(), specs.len()));
-                    }
-                    VariableEdit::AddStructureVariable { name, data_type, settings, member_settings } => {
-                        names(name)?;
-                        let ms: BTreeMap<String, tagdb::Settings> = member_settings.iter().map(|(k, v)| (k.clone(), settings_of(v))).collect();
-                        db.add_structure_variable(name, data_type, &settings_of(settings), &ms).map_err(fail)?;
-                        changes.push(format!("creada estructura {} ({data_type})", name.trim()));
-                        touched.push(name.trim().to_owned());
-                    }
-                    VariableEdit::AddIndirect { name, data_type, template, param_var, description } => {
-                        names(name)?;
-                        db.add_indirect_variable(name, data_type, template, param_var, description.as_deref()).map_err(fail)?;
-                        changes.push(format!("creada variable indirecta {} ({data_type}, plantilla «{template}», parámetro {param_var})", name.trim()));
-                        touched.push(name.trim().to_owned());
-                    }
-                    VariableEdit::SetIndirectTemplate { name, template } => {
-                        db.set_indirect_template(name, template).map_err(fail)?;
-                        changes.push(format!("cambiada plantilla indirecta de {} → «{template}»", name.trim()));
-                        touched.push(name.trim().to_owned());
-                    }
-                    VariableEdit::RenameAlarmGroup { old_name, new_name } => {
-                        validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
-                        let id = db.rename_alarm_group(old_name, new_name).map_err(fail)?;
-                        changes.push(format!("renombrado grupo de alarmas «{}» → «{}» (id {id})", old_name.trim(), new_name.trim()));
-                    }
-                }
-            }
-            db.commit_batch().map_err(|e| VijeoError::Internal(format!("commit TagDb: {e}")))?;
-            if let Some(t) = lang.as_mut() {
-                t.commit_batch().map_err(|e| VijeoError::Internal(format!("commit LangTable: {e}")))?;
-                db.messages = t.texts();
-            }
-            Ok(())
-        })();
-        if let Err(e) = apply_res {
-            db.abort_batch();
-            if let Some(t) = lang.as_mut() {
-                t.abort_batch();
-            }
-            return Err(e);
-        }
-
-        let expected = db.variables(&target, true, false);
+        let (target, changes, touched, expected) = apply_variables_on_cfb(&mut cfb, req.target.as_deref(), &req.edits, "edits", &mut notes, !req.dry_run)?;
         let pick = |all: &[VariableInfo]| -> Vec<VariableInfo> { all.iter().filter(|v| touched.iter().any(|t| t.eq_ignore_ascii_case(&v.name))).cloned().collect() };
         if req.dry_run {
             notes.push("dry_run: no se escribió nada".into());
             return Ok(VariablesEditResult { path: dest, written: false, changes, variables: pick(&expected), notes });
-        }
-        let (tagdb_bytes, ns_bytes) = db.into_streams();
-        swx::write_stream(&mut cfb, "/Services/TagDatabase", &tagdb_bytes)?;
-        swx::write_stream(&mut cfb, "/Services/NameServer", &ns_bytes)?;
-        if let (Some(p), Some(t)) = (&lang_path, &lang) {
-            if Some(&t.b) != lang_before.as_ref() {
-                swx::write_stream(&mut cfb, p, &t.b)?;
-            }
-        }
-        for (path, bytes) in streams.iter().filter(|(p, _)| rewritten.contains(p)) {
-            swx::write_stream(&mut cfb, &path.replace('\\', "/"), bytes)?;
         }
         // Se escribe al lado del destino y sólo se reemplaza si al releerlo las variables son las esperadas.
         let tmp = unique_tmp_path(&dest);
@@ -634,19 +236,26 @@ impl ConfigOps for Vd63Backend {
         self.require(Capability::OfflineVariables)?;
         check_vdz_input("path", vdz)?;
         let mut cfb = self.swx_cache.open_vdz(vdz)?;
-        let names = swx::target_names(&mut cfb).unwrap_or_default();
-        let k = target_index(&names, target)?;
-        let res = screens::read_panel_objects(&mut cfb, k, group, panel).map_err(|e| VijeoError::invalid("panel", e))?;
-        let panel_path = if res.screen.group == screens::BASE {
-            format!("BP:\\{}", res.screen.path())
-        } else {
-            res.screen.path()
-        };
-        let mut notes = Vec::new();
-        if res.objects.is_empty() {
-            notes.push("el panel no tiene objetos".into());
+        panel_objects_of(&mut cfb, target, group, panel)
+    }
+
+    fn project_panel_objects_sync(
+        &self,
+        p: ProjectId,
+        target: Option<&str>,
+        group: Option<&str>,
+        panel: &str,
+        sync_from_ui: bool,
+    ) -> VijeoResult<PanelObjectsResult> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(p)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_panel_objects", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
         }
-        Ok(PanelObjectsResult { target: names[k].clone(), panel: panel_path, count: res.count, objects: res.objects, notes })
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        panel_objects_of(&mut cfb, target, group, panel)
     }
 
     fn file_actions(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
@@ -656,10 +265,34 @@ impl ConfigOps for Vd63Backend {
         actions_of(&mut cfb, target)
     }
 
+    fn project_actions_sync(&self, p: ProjectId, target: Option<&str>, sync_from_ui: bool) -> VijeoResult<Vec<ActionInfo>> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(p)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_action_list", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        actions_of(&mut cfb, target)
+    }
+
     fn file_panel_reports(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
         self.require(Capability::OfflineVariables)?;
         check_vdz_input("path", vdz)?;
         let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        panel_reports_of(&mut cfb, target)
+    }
+
+    fn project_panel_reports_sync(&self, p: ProjectId, target: Option<&str>, sync_from_ui: bool) -> VijeoResult<Vec<PanelReport>> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(p)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_panel_report", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         panel_reports_of(&mut cfb, target)
     }
 
@@ -1091,42 +724,8 @@ impl ConfigOps for Vd63Backend {
         let t = select_single_target(targets, req.target.as_deref())?;
 
         let sg_needle = req.scan_group.trim();
-        let drv_filter = req.driver.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let eq_filter = req.equipment.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-        let mut matches: Vec<(String, String, String, String)> = Vec::new();
-        for d in &t.drivers {
-            if let Some(df) = drv_filter {
-                if !d.name.eq_ignore_ascii_case(df) {
-                    continue;
-                }
-            }
-            for e in &d.equipment {
-                if let Some(ef) = eq_filter {
-                    if !e.name.eq_ignore_ascii_case(ef) {
-                        continue;
-                    }
-                }
-                if let Ok(sgs) = swx::read_scan_groups(&mut cfb, &t.storage, &d.storage, &e.storage) {
-                    if sgs.iter().any(|sg| sg.name.eq_ignore_ascii_case(sg_needle)) {
-                        matches.push((d.name.clone(), d.storage.clone(), e.name.clone(), e.storage.clone()));
-                    }
-                }
-            }
-        }
-        let (drv_name, drv_storage, eq_name, eq_storage) = match matches.len() {
-            0 => {
-                return Err(VijeoError::invalid("scan_group", format!("no existe el grupo de escaneo «{sg_needle}» en el target «{}»", t.name)));
-            }
-            1 => matches.remove(0),
-            _ => {
-                let places: Vec<String> = matches.iter().map(|(d, _, e, _)| format!("{d}/{e}")).collect();
-                return Err(VijeoError::invalid(
-                    "scan_group",
-                    format!("el grupo de escaneo «{sg_needle}» aparece en varios equipos ({}): indica driver y/o equipment", places.join(", ")),
-                ));
-            }
-        };
+        let (drv_name, drv_storage, eq_name, eq_storage) =
+            resolve_scan_group_location(&mut cfb, &t, req.driver.as_deref(), req.equipment.as_deref(), sg_needle)?;
 
         let swx_changes = swx::ScanGroupChanges { new_name: req.new_name.clone(), scan_rate_ms: req.scan_rate_ms };
         let changes = swx::edit_scan_group(&mut cfb, &t.storage, &drv_storage, &eq_storage, sg_needle, &swx_changes)?;
@@ -1327,6 +926,407 @@ impl ConfigOps for Vd63Backend {
             notes,
         })
     }
+
+    fn vdz_recipes_edit(&self, req: &VdzRecipesEditRequest) -> VijeoResult<VdzRecipesEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.operations.is_empty() {
+            return Err(VijeoError::invalid("operations", "no hay ninguna operación"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let ops: Vec<subsystems::RecipeEditOp> = req.operations.iter().map(map_recipe_edit_op).collect();
+        let outcome = subsystems::edit_recipes_offline(&mut cfb, k, &ops, req.dry_run)?;
+        let recipes = serde_json::to_value(subsystems::read_recipes(&mut cfb, k)?).unwrap_or_default();
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzRecipesEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            changes: outcome.changes,
+            warnings: outcome.warnings,
+            recipes,
+            notes,
+        })
+    }
+
+    fn vdz_datalogging_edit(&self, req: &VdzDataLoggingEditRequest) -> VijeoResult<VdzDataLoggingEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.operations.is_empty() {
+            return Err(VijeoError::invalid("operations", "no hay ninguna operación"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let ops: Vec<subsystems::DataLogEditOp> = req.operations.iter().map(map_datalog_edit_op).collect();
+        let outcome = subsystems::edit_data_logging_offline(&mut cfb, k, &ops, req.dry_run)?;
+        let data_logging = serde_json::to_value(subsystems::read_data_logging(&mut cfb, k)?).unwrap_or_default();
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzDataLoggingEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            changes: outcome.changes,
+            warnings: outcome.warnings,
+            data_logging,
+            notes,
+        })
+    }
+
+    fn vdz_batch(&self, req: &VdzBatchRequest) -> VijeoResult<VdzBatchResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.steps.is_empty() {
+            return Err(VijeoError::invalid("steps", "no hay ningún paso que ejecutar"));
+        }
+        let (dest, mut warnings) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let total_progress = (req.steps.len() + if req.validate_after { 2 } else { 1 }) as u64;
+        report_progress(0, total_progress, "Abriendo .vdz en memoria...");
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let mut target_name = names[k].clone();
+
+        // Contar errores previos si fail_on_validation_errors está activo para sólo fallar ante errores nuevos.
+        let pre_errors = if req.validate_after && req.fail_on_validation_errors {
+            let vopts = vdz_validate::ValidateOptions {
+                target: Some(target_name.clone()),
+                include_unused: false,
+                include_scripts: true,
+            };
+            vdz_validate::validate_cfb(&mut cfb, self.catalog.get().ok(), &vopts).map(|r| r.errors).unwrap_or(0)
+        } else {
+            0
+        };
+
+        let mut step_summaries = Vec::with_capacity(req.steps.len());
+        for (idx, step) in req.steps.iter().enumerate() {
+            let step_field = format!("steps[{idx}]");
+            report_progress((idx + 1) as u64, total_progress, &format!("Ejecutando paso {}/{}...", idx + 1, req.steps.len()));
+            match step {
+                VdzBatchStep::Variables { operations } => {
+                    if operations.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    }
+                    let (_, changes, _, _) = apply_variables_on_cfb(&mut cfb, Some(&target_name), operations, &format!("{step_field}.operations"), &mut warnings, true)?;
+                    step_summaries.push(format!("variables: {} operación(es) ({})", changes.len(), changes.join("; ")));
+                }
+                VdzBatchStep::Config { changes } => {
+                    if changes.download.is_none() && changes.eth2.is_none() && changes.props.is_none() && changes.drivers.is_empty() && changes.equipment.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "config no tiene cambios"));
+                    }
+                    let targets = swx::read_targets(&mut cfb, None);
+                    let t = select_single_target(targets, Some(&target_name))?;
+                    let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
+                    let swx_changes = swx_changes_from_extended(changes);
+                    let edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
+                    if let Some(new_name) = changes.props.as_ref().and_then(|p| p.new_name.as_deref()) {
+                        let trimmed = new_name.trim();
+                        if !trimmed.is_empty() {
+                            target_name = trimmed.to_owned();
+                        }
+                    }
+                    step_summaries.push(format!("config: {} cambio(s)", edit.changes.len()));
+                }
+                VdzBatchStep::PanelCreate { name, folder } => {
+                    let created = screens::create_panel(&mut cfb, k, name, folder.as_deref())
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    step_summaries.push(format!("panel_create: BP:\\{} (id={})", created.path, created.id));
+                }
+                VdzBatchStep::PanelClone { source_panel, new_name, dest_folder, empty } => {
+                    let created = screens::clone_panel(&mut cfb, k, source_panel, new_name, dest_folder.as_deref(), *empty)
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    step_summaries.push(format!("panel_clone: BP:\\{} (id={})", created.path, created.id));
+                }
+                VdzBatchStep::PanelRename { group, panel, new_name } => {
+                    let renamed = screens::rename_panel(&mut cfb, k, group.as_deref(), panel, new_name)
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    step_summaries.push(format!("panel_rename: {} → {}", renamed.old_path, renamed.path));
+                }
+                VdzBatchStep::PanelDelete { group, panel, force } => {
+                    let deleted = screens::delete_panel(&mut cfb, k, group.as_deref(), panel, *force)
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    if !deleted.dangling_references.is_empty() {
+                        warnings.push(format!("{step_field}: {} referencia(s) colgante(s) al borrar {}", deleted.dangling_references.len(), deleted.path));
+                    }
+                    step_summaries.push(format!("panel_delete: {} (id={})", deleted.path, deleted.id));
+                }
+                VdzBatchStep::PanelFolderCreate { path } => {
+                    let created = screens::create_folder(&mut cfb, k, path)
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    step_summaries.push(format!("panel_folder_create: {}", created.path));
+                }
+                VdzBatchStep::PanelEdit { group, panel, operations } => {
+                    if operations.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    }
+                    let res = panel_ops::edit_panel_offline_with_frame(
+                        &mut cfb,
+                        k,
+                        group.as_deref(),
+                        panel,
+                        operations,
+                        Some(&self.inst.frame_dir),
+                        false,
+                    )
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    warnings.extend(res.warnings);
+                    step_summaries.push(format!("panel_edit ({}): {} cambio(s)", res.screen.path(), res.changes.len()));
+                }
+                VdzBatchStep::PanelInsert { group, panel, items } => {
+                    if items.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "items está vacío"));
+                    }
+                    let res = panel_ops::insert_panel_offline(
+                        &mut cfb,
+                        k,
+                        group.as_deref(),
+                        panel,
+                        items,
+                        Some(&self.inst.frame_dir),
+                        false,
+                    )
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    warnings.extend(res.warnings);
+                    step_summaries.push(format!("panel_insert ({}): {} cambio(s)", res.screen.path(), res.changes.len()));
+                }
+                VdzBatchStep::Actions { operations } => {
+                    if operations.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    }
+                    let ops: Vec<actions::ActionEditOp> = operations.iter().map(map_action_edit_op).collect();
+                    let outcome = actions::edit_actions_offline(&mut cfb, k, &ops, Some(&self.inst.frame_dir), false)
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    warnings.extend(outcome.warnings);
+                    step_summaries.push(format!("actions: {} cambio(s) (global_count={})", outcome.changes.len(), outcome.global_count));
+                }
+                VdzBatchStep::EquipmentAdd { driver, name, ip, port, unit_id, scan_rate_ms } => {
+                    let targets = swx::read_targets(&mut cfb, None);
+                    let t = select_single_target(targets, Some(&target_name))?;
+                    let swx_req = swx::OfflineEquipmentAdd {
+                        driver: driver.clone(),
+                        name: name.clone(),
+                        clone_from: None,
+                        ip_address: ip.clone(),
+                        port: *port,
+                        unit_id: *unit_id,
+                        scan_group_name: None,
+                        scan_rate_ms: *scan_rate_ms,
+                    };
+                    let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
+                    step_summaries.push(format!("equipment_add: {}/{} (SG {})", added.driver, added.equipment.name, added.scan_group.name));
+                }
+                VdzBatchStep::EquipmentRemove { driver, name } => {
+                    let targets = swx::read_targets(&mut cfb, None);
+                    let t = select_single_target(targets, Some(&target_name))?;
+                    let removed = swx::remove_equipment_offline(&mut cfb, &t.storage, driver, name)?;
+                    step_summaries.push(format!("equipment_remove: {}/{}", removed.driver, removed.equipment));
+                }
+                VdzBatchStep::ScanGroupEdit { driver, equipment, scan_group, scan_rate_ms, new_name } => {
+                    let targets = swx::read_targets(&mut cfb, None);
+                    let t = select_single_target(targets, Some(&target_name))?;
+                    let sg_needle = scan_group.trim();
+                    let (_, drv_storage, _, eq_storage) =
+                        resolve_scan_group_location(&mut cfb, &t, driver.as_deref(), equipment.as_deref(), sg_needle)?;
+                    let swx_changes = swx::ScanGroupChanges { new_name: new_name.clone(), scan_rate_ms: *scan_rate_ms };
+                    let changes = swx::edit_scan_group(&mut cfb, &t.storage, &drv_storage, &eq_storage, sg_needle, &swx_changes)?;
+                    step_summaries.push(format!("scan_group_edit ({sg_needle}): {} cambio(s)", changes.len()));
+                }
+                VdzBatchStep::SecurityUsers { operations } => {
+                    if operations.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    }
+                    let mut count = 0usize;
+                    for (oi, op) in operations.iter().enumerate() {
+                        match op {
+                            SecurityUserEditOp::Add { name, password, description, group } => {
+                                subsystems::add_user(&mut cfb, k, name, password, description, group.as_deref())?;
+                                count += 1;
+                            }
+                            SecurityUserEditOp::Set { name, password, description, group } => {
+                                let grp = group.as_ref().map(|g| g.as_deref());
+                                subsystems::set_user(&mut cfb, k, name, password.as_deref(), description.as_deref(), grp)?;
+                                count += 1;
+                            }
+                            SecurityUserEditOp::Remove { name } => {
+                                if !subsystems::remove_user(&mut cfb, k, name)? {
+                                    return Err(VijeoError::invalid(format!("{step_field}.operations[{oi}]"), format!("no existe ningún usuario «{}»", name.trim())));
+                                }
+                                count += 1;
+                            }
+                        }
+                    }
+                    step_summaries.push(format!("security_users: {count} operación(es)"));
+                }
+                VdzBatchStep::Recipes { operations } => {
+                    if operations.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    }
+                    let ops: Vec<subsystems::RecipeEditOp> = operations.iter().map(map_recipe_edit_op).collect();
+                    let outcome = subsystems::edit_recipes_offline(&mut cfb, k, &ops, false)?;
+                    warnings.extend(outcome.warnings);
+                    step_summaries.push(format!("recipes: {} cambio(s)", outcome.changes.len()));
+                }
+                VdzBatchStep::DataLogging { operations } => {
+                    if operations.is_empty() {
+                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    }
+                    let ops: Vec<subsystems::DataLogEditOp> = operations.iter().map(map_datalog_edit_op).collect();
+                    let outcome = subsystems::edit_data_logging_offline(&mut cfb, k, &ops, false)?;
+                    warnings.extend(outcome.warnings);
+                    step_summaries.push(format!("data_logging: {} cambio(s)", outcome.changes.len()));
+                }
+            }
+        }
+
+        let validation = if req.validate_after {
+            report_progress((req.steps.len() + 1) as u64, total_progress, "Validando resultado del lote...");
+            let vopts = vdz_validate::ValidateOptions {
+                target: Some(target_name.clone()),
+                include_unused: false,
+                include_scripts: true,
+            };
+            let rep = map_validation_report(vdz_validate::validate_cfb(&mut cfb, self.catalog.get().ok(), &vopts)?);
+            if req.fail_on_validation_errors && rep.errors > pre_errors {
+                let err_msgs: Vec<String> = rep
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Error)
+                    .take(5)
+                    .map(|d| format!("[{}] {}: {}", d.rule, d.location, d.message))
+                    .collect();
+                return Err(VijeoError::invalid(
+                    "validate_after",
+                    format!(
+                        "la validación tras el lote introdujo {} error(es) nuevo(s) (total: {}): {}; no se escribió nada",
+                        rep.errors - pre_errors,
+                        rep.errors,
+                        err_msgs.join("; ")
+                    ),
+                ));
+            }
+            Some(rep)
+        } else {
+            None
+        };
+
+        let written = if req.dry_run {
+            warnings.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            report_progress(total_progress, total_progress, "Escribiendo .vdz atómicamente...");
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            true
+        };
+
+        Ok(VdzBatchResult {
+            path: dest,
+            written,
+            target: target_name,
+            steps_executed: step_summaries.len(),
+            step_summaries,
+            validation,
+            warnings,
+        })
+    }
+}
+
+fn map_recipe_edit_op(op: &RecipeEditOp) -> subsystems::RecipeEditOp {
+    match op {
+        RecipeEditOp::AddRecipe { group, name, label, values } => subsystems::RecipeEditOp::AddRecipe {
+            group: group.clone(),
+            name: name.clone(),
+            label: label.clone(),
+            values: values.clone(),
+        },
+        RecipeEditOp::SetRecipe { group, name, label, values } => subsystems::RecipeEditOp::SetRecipe {
+            group: group.clone(),
+            name: name.clone(),
+            label: label.clone(),
+            values: values.clone(),
+        },
+        RecipeEditOp::DeleteRecipe { group, name } => subsystems::RecipeEditOp::DeleteRecipe {
+            group: group.clone(),
+            name: name.clone(),
+        },
+        RecipeEditOp::RenameGroup { group, new_name, label } => subsystems::RecipeEditOp::RenameGroup {
+            group: group.clone(),
+            new_name: new_name.clone(),
+            label: label.clone(),
+        },
+    }
+}
+
+fn map_datalog_edit_op(op: &DataLogEditOp) -> subsystems::DataLogEditOp {
+    match op {
+        DataLogEditOp::AddGroup {
+            name,
+            sampling_type,
+            interval_sec,
+            deviation,
+            storage_type,
+            ram_records,
+            file_limit,
+            num_days,
+            num_files_to_keep,
+        } => subsystems::DataLogEditOp::AddGroup {
+            name: name.clone(),
+            sampling_type: sampling_type.clone(),
+            interval_sec: *interval_sec,
+            deviation: *deviation,
+            storage_type: storage_type.clone(),
+            ram_records: *ram_records,
+            file_limit: file_limit.clone(),
+            num_days: *num_days,
+            num_files_to_keep: *num_files_to_keep,
+        },
+        DataLogEditOp::SetGroup {
+            name,
+            new_name,
+            sampling_type,
+            interval_sec,
+            deviation,
+            storage_type,
+            ram_records,
+            file_limit,
+            num_days,
+            num_files_to_keep,
+        } => subsystems::DataLogEditOp::SetGroup {
+            name: name.clone(),
+            new_name: new_name.clone(),
+            sampling_type: sampling_type.clone(),
+            interval_sec: *interval_sec,
+            deviation: *deviation,
+            storage_type: storage_type.clone(),
+            ram_records: *ram_records,
+            file_limit: file_limit.clone(),
+            num_days: *num_days,
+            num_files_to_keep: *num_files_to_keep,
+        },
+        DataLogEditOp::DeleteGroup { name } => subsystems::DataLogEditOp::DeleteGroup { name: name.clone() },
+        DataLogEditOp::SetSchedule { flush_time, start_of_day } => subsystems::DataLogEditOp::SetSchedule {
+            flush_time: flush_time.clone(),
+            start_of_day: start_of_day.clone(),
+        },
+    }
 }
 
 fn check_vdz_or_swx_input(field: &str, path: &Path) -> VijeoResult<()> {
@@ -1338,6 +1338,486 @@ fn check_vdz_or_swx_input(field: &str, path: &Path) -> VijeoResult<()> {
         return Err(VijeoError::invalid(field, format!("{} no existe", path.display())));
     }
     Ok(())
+}
+
+fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -> swx::ExtendedTargetChanges {
+    swx::ExtendedTargetChanges {
+        download: changes.download.clone(),
+        eth2: changes.eth2.as_ref().map(|e| swx::Eth2Changes {
+            ip_address: e.ip_address.clone(),
+            subnet_mask: e.subnet_mask.clone(),
+            default_gateway: e.default_gateway.clone(),
+        }),
+        props: changes.props.as_ref().map(|p| swx::TargetPropsChanges {
+            description: p.description.clone(),
+            download_path: p.download_path.clone(),
+            serial_port: p.serial_port.clone(),
+            baud_rate: p.baud_rate,
+            new_name: p.new_name.clone(),
+        }),
+        drivers: changes
+            .drivers
+            .iter()
+            .map(|d| swx::DriverConfigChanges { driver: d.driver.clone(), settings: d.settings.clone() })
+            .collect(),
+        equipment: changes
+            .equipment
+            .iter()
+            .map(|e| swx::ExtendedEquipmentChanges {
+                name: e.name.clone(),
+                driver: e.driver.clone(),
+                ip_address: e.ip_address.clone(),
+                port: e.port,
+                unit_id: e.unit_id,
+                transport: e.transport.clone(),
+                secondary_ip: e.secondary_ip.clone(),
+                frame_length: e.frame_length,
+                uses_iec_syntax: e.uses_iec_syntax,
+                word_order: e.word_order,
+                byte_order: e.byte_order,
+                iec_address_mode: e.iec_address_mode,
+                slave_address: e.slave_address,
+            })
+            .collect(),
+    }
+}
+
+fn resolve_scan_group_location(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    driver: Option<&str>,
+    equipment: Option<&str>,
+    sg_needle: &str,
+) -> VijeoResult<(String, String, String, String)> {
+    let drv_filter = driver.map(str::trim).filter(|s| !s.is_empty());
+    let eq_filter = equipment.map(str::trim).filter(|s| !s.is_empty());
+    let mut matches: Vec<(String, String, String, String)> = Vec::new();
+    for d in &t.drivers {
+        if let Some(df) = drv_filter {
+            if !d.name.eq_ignore_ascii_case(df) {
+                continue;
+            }
+        }
+        for e in &d.equipment {
+            if let Some(ef) = eq_filter {
+                if !e.name.eq_ignore_ascii_case(ef) {
+                    continue;
+                }
+            }
+            if let Ok(sgs) = swx::read_scan_groups(cfb, &t.storage, &d.storage, &e.storage) {
+                if sgs.iter().any(|sg| sg.name.eq_ignore_ascii_case(sg_needle)) {
+                    matches.push((d.name.clone(), d.storage.clone(), e.name.clone(), e.storage.clone()));
+                }
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(VijeoError::invalid("scan_group", format!("no existe el grupo de escaneo «{sg_needle}» en el target «{}»", t.name))),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let places: Vec<String> = matches.iter().map(|(d, _, e, _)| format!("{d}/{e}")).collect();
+            Err(VijeoError::invalid(
+                "scan_group",
+                format!("el grupo de escaneo «{sg_needle}» aparece en varios equipos ({}): indica driver y/o equipment", places.join(", ")),
+            ))
+        }
+    }
+}
+
+fn panel_objects_of(cfb: &mut Cfb, target: Option<&str>, group: Option<&str>, panel: &str) -> VijeoResult<PanelObjectsResult> {
+    let names = swx::target_names(cfb).unwrap_or_default();
+    let k = target_index(&names, target)?;
+    let res = screens::read_panel_objects(cfb, k, group, panel).map_err(|e| VijeoError::invalid("panel", e))?;
+    let panel_path = if res.screen.group == screens::BASE {
+        format!("BP:\\{}", res.screen.path())
+    } else {
+        res.screen.path()
+    };
+    let mut notes = Vec::new();
+    if res.objects.is_empty() {
+        notes.push("el panel no tiene objetos".into());
+    }
+    Ok(PanelObjectsResult { target: names[k].clone(), panel: panel_path, count: res.count, objects: res.objects, notes })
+}
+
+fn apply_variables_on_cfb(
+    cfb: &mut Cfb,
+    target: Option<&str>,
+    edits: &[VariableEdit],
+    field_prefix: &str,
+    notes: &mut Vec<String>,
+    write_to_cfb: bool,
+) -> VijeoResult<(String, Vec<String>, Vec<String>, Vec<VariableInfo>)> {
+    let (mut db, target) = read_tagdb(cfb, target)?;
+    let need_streams = edits.iter().any(|e| {
+        matches!(
+            e,
+            VariableEdit::Delete { force: false, .. }
+                | VariableEdit::Rename { .. }
+                | VariableEdit::RenameFolder { .. }
+                | VariableEdit::Move { .. }
+                | VariableEdit::MoveFolder { .. }
+        )
+    });
+    let mut streams = if need_streams { target_streams(cfb, db.active) } else { Vec::new() };
+    let mut rewritten: BTreeSet<String> = BTreeSet::new();
+    let mut changes = Vec::new();
+    let mut touched: Vec<String> = Vec::new();
+    let names = |n: &str| -> VijeoResult<()> {
+        for seg in n.trim().split('.') {
+            validate::identifier("name", seg)?;
+        }
+        Ok(())
+    };
+    let needs_lang = edits.iter().any(|e| {
+        matches!(e, VariableEdit::DeleteAlarm { .. } | VariableEdit::Delete { .. })
+            || matches!(e, VariableEdit::Add { settings, .. } | VariableEdit::Set { settings, .. } if settings.alarm.is_some())
+    });
+    let lang_loaded = if needs_lang { langdb::load(cfb, db.active) } else { None };
+    let (lang_path, mut lang, lang_missing) = match lang_loaded {
+        Some((p, Ok(t))) => (Some(p), Some(t), String::new()),
+        Some((_, Err(e))) => (None, None, e),
+        None => (None, None, "el target no tiene tabla de textos (LangManager/LangManagerData): las alarmas no se cambian sin Vijeo".to_owned()),
+    };
+    let lang_before = lang.as_ref().map(|t| t.b.clone());
+
+    db.begin_batch();
+    if let Some(t) = lang.as_mut() {
+        let _ = t.begin_batch();
+    }
+    let mut usage_cache: Option<usage::Usage> = None;
+
+    let apply_res: VijeoResult<()> = (|| {
+        for (i, e) in edits.iter().enumerate() {
+            let field = format!("{field_prefix}[{i}]");
+            let fail = |m: String| VijeoError::invalid(&field, m);
+            match e {
+                VariableEdit::Add { name, data_type, settings } => {
+                    names(name)?;
+                    let extra = extra_settings_of(settings);
+                    if has_extra_settings(&extra) {
+                        db.add_variable_ext(name, data_type, &settings_of(settings), &extra).map_err(fail)?;
+                    } else {
+                        db.add_variable(name, data_type, &settings_of(settings)).map_err(fail)?;
+                    }
+                    let mut line = format!("creada {} ({data_type})", name.trim());
+                    if let Some(a) = &settings.alarm {
+                        let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
+                        line += &format!(", alarma: {}", apply_alarm(&mut db, name, a, t).map_err(fail)?);
+                    }
+                    changes.push(line);
+                    touched.push(name.trim().to_owned());
+                }
+                VariableEdit::Set { name, settings } => {
+                    let mut line = format!("cambiada {}", name.trim());
+                    let extra = extra_settings_of(settings);
+                    let has_extra = has_extra_settings(&extra);
+                    if has_plain_settings(settings) || (!has_extra && settings.alarm.is_none()) {
+                        db.set_variable(name, &settings_of(settings)).map_err(fail)?;
+                    }
+                    if has_extra {
+                        db.set_extra_settings(name, &extra).map_err(fail)?;
+                    }
+                    if let Some(a) = &settings.alarm {
+                        let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
+                        line += &format!(", alarma: {}", apply_alarm(&mut db, name, a, t).map_err(fail)?);
+                    }
+                    changes.push(line);
+                    touched.push(name.trim().to_owned());
+                }
+                VariableEdit::DeleteAlarm { name } => {
+                    let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
+                    db.delete_alarm(name, t).map_err(fail)?;
+                    changes.push(format!("quitada la alarma de {}", name.trim()));
+                    touched.push(name.trim().to_owned());
+                }
+                VariableEdit::Delete { name, force } => {
+                    let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
+                    if !force {
+                        let u = usage_cache.get_or_insert_with(|| usage::scan(&db, &streams));
+                        let used = usage::uses_of(u, &v.name);
+                        if !used.is_empty() {
+                            return Err(fail(format!(
+                                "«{}» se nombra en {} parte(s) del proyecto ({}): cámbialas antes, o borra con force: true (Vijeo dará error en lo que la use)",
+                                v.name,
+                                used.len(),
+                                used.join("; ")
+                            )));
+                        }
+                    }
+                    let texts = db.alarm_text_ids(&v);
+                    db.delete_variable(&v.name).map_err(fail)?;
+                    let mut line = format!("borrada {}", v.name);
+                    match lang.as_mut() {
+                        Some(t) => {
+                            let gone: Vec<u32> = texts.into_iter().filter(|&id| t.has(id) && !db.text_shared(id, v.id)).collect();
+                            for id in gone {
+                                t.remove(id).map_err(fail)?;
+                                line += " (con su mensaje de alarma)";
+                            }
+                            db.messages = t.texts();
+                        }
+                        None if !texts.is_empty() => notes.push(format!("{}: el mensaje de alarma de «{}» queda en la tabla de textos ({lang_missing})", field, v.name)),
+                        None => {}
+                    }
+                    changes.push(line);
+                }
+                VariableEdit::Rename { name, new_name } => {
+                    validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
+                    let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
+                    let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                    let old_uses = usage::uses_of(&before, &v.name);
+                    if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
+                        return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo", v.name)));
+                    }
+                    let new_full = db.rename_variable(&v.name, new_name).map_err(fail)?;
+                    let rewritten_ind = db.rewrite_indirect_templates(&v.name, &new_full, false).map_err(fail)?;
+                    let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_text(s, v.id, &v.name, &new_full)).map_err(fail)?;
+                    let after = usage::scan(&db, &streams);
+                    let new_uses = usage::uses_of(&after, &new_full);
+                    let left = usage::uses_of(&after, &v.name);
+                    let broken: Vec<&usage::Broken> = after.broken.iter().filter(|b| b.id == v.id).collect();
+                    let mut stale = usage::stale_links(&streams, v.id, new_name.trim());
+                    stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
+                    if new_uses != old_uses || !left.is_empty() || !broken.is_empty() || !stale.is_empty() {
+                        return Err(fail(format!(
+                            "no se pudo renombrar «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {}): no se escribió nada",
+                            v.name,
+                            old_uses.join("; "),
+                            new_uses.join("; "),
+                            left.join("; "),
+                            broken.len()
+                        )));
+                    }
+                    usage_cache = Some(after);
+                    rewritten.extend(changed);
+                    let mut line = format!("renombrada {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; "));
+                    if !rewritten_ind.is_empty() {
+                        line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
+                    }
+                    changes.push(line);
+                    touched.push(new_full);
+                }
+                VariableEdit::Move { name, to } => {
+                    let to = to.trim().trim_matches('.');
+                    if !to.is_empty() {
+                        names(to)?;
+                    }
+                    let v = db.find_var(name).cloned().ok_or_else(|| fail(format!("no hay ninguna variable «{}»", name.trim())))?;
+                    let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                    let old_uses = usage::uses_of(&before, &v.name);
+                    if let Some(p) = old_uses.iter().find(|l| l.starts_with("Variables › Variable «")) {
+                        return Err(fail(format!("«{}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo", v.name)));
+                    }
+                    let from = v.name.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
+                    let old_dirs = db.ancestors(from);
+                    let chains_before = usage::chain_errors(&db, &streams);
+                    let new_full = db.move_variable(&v.name, to).map_err(fail)?;
+                    let rewritten_ind = db.rewrite_indirect_templates(&v.name, &new_full, false).map_err(fail)?;
+                    let dest_dir = new_full.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0);
+                    let new_dirs = db.ancestors(dest_dir);
+                    let changed = usage::try_rename_in_streams(&mut streams, &|s| usage::move_text(s, v.id, &v.name, &new_full, &old_dirs, &new_dirs)).map_err(fail)?;
+                    let after = usage::scan(&db, &streams);
+                    let new_uses = usage::uses_of(&after, &new_full);
+                    let left = usage::uses_of(&after, &v.name);
+                    let broken = after.broken.iter().filter(|b| b.id == v.id).count();
+                    let mut stale = usage::stale_links(&streams, v.id, new_full.rsplit('.').next().unwrap_or(&new_full));
+                    stale.extend(usage::placeholder_leftovers(&streams, &v.name, false));
+                    if usage::chain_errors(&db, &streams) > chains_before {
+                        stale.push("cadenas de carpetas que no siguen la jerarquía nueva".into());
+                    }
+                    if new_uses != old_uses || !left.is_empty() || broken > 0 || !stale.is_empty() {
+                        return Err(fail(format!(
+                            "no se pudo mover «{}» sin perder usos (antes: {}; después: {}; con el nombre viejo: {}; enlaces rotos: {broken}): no se escribió nada",
+                            v.name,
+                            old_uses.join("; "),
+                            new_uses.join("; "),
+                            left.join("; ")
+                        )));
+                    }
+                    usage_cache = Some(after);
+                    rewritten.extend(changed);
+                    let mut line = format!("movida {} → {new_full} (en {} sitio(s): {})", v.name, new_uses.len(), new_uses.join("; "));
+                    if !rewritten_ind.is_empty() {
+                        line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
+                    }
+                    changes.push(line);
+                    touched.push(new_full);
+                }
+                VariableEdit::RenameFolder { path, new_name } => {
+                    validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
+                    let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
+                    let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
+                        let pre = format!("{p}.");
+                        db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
+                    };
+                    let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                    let old_vars = inside(&db, &folder.path);
+                    let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
+                    if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
+                        return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo")));
+                    }
+                    let new_path = db.rename_folder(&folder.path, new_name).map_err(fail)?;
+                    let rewritten_ind = db.rewrite_indirect_templates(&folder.path, &new_path, true).map_err(fail)?;
+                    let changed = usage::rename_in_streams(&mut streams, &|s| usage::rename_folder_text(s, folder.id, &folder.path, &new_path)).map_err(fail)?;
+                    let after = usage::scan(&db, &streams);
+                    let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
+                    let lost: Vec<String> = old_vars
+                        .iter()
+                        .zip(&old_uses)
+                        .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    let old_link = format!("{{F,2:1.{},{}}}", folder.id, folder.name);
+                    let stale = streams
+                        .iter()
+                        .filter(|(p, _)| !p.ends_with("TagDatabase") && !p.ends_with("NameServer"))
+                        .any(|(_, b)| objects::strings_in(b, 0).iter().any(|s| s.contains(&old_link)));
+                    let stale = stale || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
+                    let broken = after.broken.len() > before.broken.len() || stale;
+                    if !lost.is_empty() || broken {
+                        return Err(fail(format!(
+                            "no se pudo renombrar la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
+                            folder.path,
+                            if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
+                            if broken { "; quedarían enlaces rotos o con el nombre viejo" } else { "" }
+                        )));
+                    }
+                    usage_cache = Some(after);
+                    let sites: usize = old_uses.iter().map(Vec::len).sum();
+                    rewritten.extend(changed);
+                    let mut line = format!("renombrada la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len());
+                    if !rewritten_ind.is_empty() {
+                        line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
+                    }
+                    changes.push(line);
+                    touched.extend(old_vars.iter().map(|n| moved(n)));
+                }
+                VariableEdit::MoveFolder { path, to } => {
+                    let to = to.trim().trim_matches('.');
+                    if !to.is_empty() {
+                        names(to)?;
+                    }
+                    let folder = db.find_folder(path.trim().trim_matches('.')).cloned().ok_or_else(|| fail(format!("no hay ninguna carpeta «{}»", path.trim())))?;
+                    let inside = |db: &tagdb::TagDb, p: &str| -> Vec<String> {
+                        let pre = format!("{p}.");
+                        db.vars.iter().filter(|v| !v.system && v.name.starts_with(&pre)).map(|v| v.name.clone()).collect()
+                    };
+                    let before = usage_cache.take().unwrap_or_else(|| usage::scan(&db, &streams));
+                    let old_vars = inside(&db, &folder.path);
+                    let old_uses: Vec<Vec<String>> = old_vars.iter().map(|n| usage::uses_of(&before, n)).collect();
+                    if let Some((n, p)) = old_vars.iter().zip(&old_uses).find_map(|(n, u)| u.iter().find(|l| l.starts_with("Variables › Variable «")).map(|p| (n, p))) {
+                        return Err(fail(format!("«{n}» se usa en {p}: el MCP todavía no reescribe parámetros de referencias indirectas; cámbiala en Vijeo")));
+                    }
+                    let old_dirs = db.ancestors(folder.parent);
+                    let chains_before = usage::chain_errors(&db, &streams);
+                    let new_path = db.move_folder(&folder.path, to).map_err(fail)?;
+                    let rewritten_ind = db.rewrite_indirect_templates(&folder.path, &new_path, true).map_err(fail)?;
+                    let parent = db.find_folder(&new_path).map(|f| f.parent).unwrap_or(0);
+                    let new_dirs = db.ancestors(parent);
+                    let changed =
+                        usage::try_rename_in_streams(&mut streams, &|s| usage::move_folder_text(s, folder.id, &folder.path, &new_path, &old_dirs, &new_dirs)).map_err(fail)?;
+                    let after = usage::scan(&db, &streams);
+                    let moved = |n: &str| format!("{new_path}{}", &n[folder.path.len()..]);
+                    let lost: Vec<String> = old_vars
+                        .iter()
+                        .zip(&old_uses)
+                        .filter(|(n, u)| usage::uses_of(&after, &moved(n)) != **u || !usage::uses_of(&after, n).is_empty())
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    let stale = usage::chain_errors(&db, &streams) > chains_before || !usage::placeholder_leftovers(&streams, &folder.path, true).is_empty();
+                    let broken = after.broken.len() > before.broken.len() || stale;
+                    if !lost.is_empty() || broken {
+                        return Err(fail(format!(
+                            "no se pudo mover la carpeta «{}» sin perder usos ({}{}): no se escribió nada",
+                            folder.path,
+                            if lost.is_empty() { String::new() } else { format!("de {}", lost.join(", ")) },
+                            if broken { "; quedarían enlaces rotos o con la ruta vieja" } else { "" }
+                        )));
+                    }
+                    usage_cache = Some(after);
+                    let sites: usize = old_uses.iter().map(Vec::len).sum();
+                    rewritten.extend(changed);
+                    let mut line = format!("movida la carpeta {} → {new_path} ({} variable(s), {sites} uso(s))", folder.path, old_vars.len());
+                    if !rewritten_ind.is_empty() {
+                        line += &format!("; {} plantilla(s) indirecta(s) actualizada(s)", rewritten_ind.len());
+                    }
+                    changes.push(line);
+                    touched.extend(old_vars.iter().map(|n| moved(n)));
+                }
+                VariableEdit::AddFolder { path } => {
+                    names(path)?;
+                    let created = db.add_folder(path).map_err(fail)?;
+                    changes.push(if created { format!("creada la carpeta {}", path.trim()) } else { format!("la carpeta {} ya existía", path.trim()) });
+                }
+                VariableEdit::DeleteFolder { path } => {
+                    db.delete_folder(path).map_err(fail)?;
+                    changes.push(format!("borrada la carpeta {}", path.trim()));
+                }
+                VariableEdit::AddDataType { name, members } => {
+                    validate::identifier(&format!("{field}.name"), name.trim())?;
+                    let specs: Vec<tagdb::MemberSpec> = members
+                        .iter()
+                        .map(|m| tagdb::MemberSpec { name: m.name.clone(), data_type: m.data_type.clone(), string_bytes: m.string_bytes })
+                        .collect();
+                    let code = db.add_data_type(name, &specs).map_err(fail)?;
+                    changes.push(format!("creado tipo estructurado {} (código {code}, {} miembro(s))", name.trim(), specs.len()));
+                }
+                VariableEdit::AddStructureVariable { name, data_type, settings, member_settings } => {
+                    names(name)?;
+                    let ms: BTreeMap<String, tagdb::Settings> = member_settings.iter().map(|(k, v)| (k.clone(), settings_of(v))).collect();
+                    db.add_structure_variable(name, data_type, &settings_of(settings), &ms).map_err(fail)?;
+                    changes.push(format!("creada estructura {} ({data_type})", name.trim()));
+                    touched.push(name.trim().to_owned());
+                }
+                VariableEdit::AddIndirect { name, data_type, template, param_var, description } => {
+                    names(name)?;
+                    db.add_indirect_variable(name, data_type, template, param_var, description.as_deref()).map_err(fail)?;
+                    changes.push(format!("creada variable indirecta {} ({data_type}, plantilla «{template}», parámetro {param_var})", name.trim()));
+                    touched.push(name.trim().to_owned());
+                }
+                VariableEdit::SetIndirectTemplate { name, template } => {
+                    db.set_indirect_template(name, template).map_err(fail)?;
+                    changes.push(format!("cambiada plantilla indirecta de {} → «{template}»", name.trim()));
+                    touched.push(name.trim().to_owned());
+                }
+                VariableEdit::RenameAlarmGroup { old_name, new_name } => {
+                    validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
+                    let id = db.rename_alarm_group(old_name, new_name).map_err(fail)?;
+                    changes.push(format!("renombrado grupo de alarmas «{}» → «{}» (id {id})", old_name.trim(), new_name.trim()));
+                }
+            }
+        }
+        db.commit_batch().map_err(|e| VijeoError::Internal(format!("commit TagDb: {e}")))?;
+        if let Some(t) = lang.as_mut() {
+            t.commit_batch().map_err(|e| VijeoError::Internal(format!("commit LangTable: {e}")))?;
+            db.messages = t.texts();
+        }
+        Ok(())
+    })();
+    if let Err(e) = apply_res {
+        db.abort_batch();
+        if let Some(t) = lang.as_mut() {
+            t.abort_batch();
+        }
+        return Err(e);
+    }
+
+    let expected = db.variables(&target, true, false);
+    if write_to_cfb {
+        let (tagdb_bytes, ns_bytes) = db.into_streams();
+        swx::write_stream(cfb, "/Services/TagDatabase", &tagdb_bytes)?;
+        swx::write_stream(cfb, "/Services/NameServer", &ns_bytes)?;
+        if let (Some(p), Some(t)) = (&lang_path, &lang) {
+            if Some(&t.b) != lang_before.as_ref() {
+                swx::write_stream(cfb, p, &t.b)?;
+            }
+        }
+        for (path, bytes) in streams.iter().filter(|(p, _)| rewritten.contains(p)) {
+            swx::write_stream(cfb, &path.replace('\\', "/"), bytes)?;
+        }
+    }
+    Ok((target, changes, touched, expected))
 }
 
 fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {

@@ -252,13 +252,32 @@ pub trait ConfigOps: Send + Sync {
     fn file_panel_objects(&self, _vdz: &Path, _target: Option<&str>, _group: Option<&str>, _panel: &str) -> VijeoResult<PanelObjectsResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_panel_objects no soportado".into() })
     }
+    /// Objetos de un panel (base, popup o maestro) leídos del `.SwxCF` de un proyecto abierto (sin portapapeles).
+    fn project_panel_objects_sync(
+        &self,
+        _p: ProjectId,
+        _target: Option<&str>,
+        _group: Option<&str>,
+        _panel: &str,
+        _sync_from_ui: bool,
+    ) -> VijeoResult<PanelObjectsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_panel_objects_sync no soportado".into() })
+    }
     /// Acciones globales de un `.vdz` leídas offline del `.SwxCF`.
     fn file_actions(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_actions no soportado".into() })
     }
+    /// Acciones globales de un proyecto abierto leídas del `.SwxCF` con control explícito de `sync_from_ui`.
+    fn project_actions_sync(&self, _p: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<ActionInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_actions_sync no soportado".into() })
+    }
     /// Informe de paneles y sus acciones leído offline del `.vdz`.
     fn file_panel_reports(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_panel_reports no soportado".into() })
+    }
+    /// Informe de paneles y sus acciones de un proyecto abierto leído del `.SwxCF` con control explícito de `sync_from_ui`.
+    fn project_panel_reports_sync(&self, _p: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<PanelReport>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_panel_reports_sync no soportado".into() })
     }
     /// Validación estática offline previa a compilación de un `.vdz`.
     fn validate_vdz(&self, _vdz: &Path, _opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
@@ -347,6 +366,18 @@ pub trait ConfigOps: Send + Sync {
     /// Crea, modifica o elimina usuarios de seguridad offline en un `.vdz`.
     fn vdz_security_user_edit(&self, _req: &VdzSecurityUserEditRequest) -> VijeoResult<VdzSecurityUserEditResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_security_user_edit no soportado".into() })
+    }
+    /// Crea, modifica o elimina recetas y grupos de recetas offline en un `.vdz`.
+    fn vdz_recipes_edit(&self, _req: &VdzRecipesEditRequest) -> VijeoResult<VdzRecipesEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_recipes_edit no soportado".into() })
+    }
+    /// Crea, modifica o elimina grupos y horario de registro de datos offline en un `.vdz`.
+    fn vdz_datalogging_edit(&self, _req: &VdzDataLoggingEditRequest) -> VijeoResult<VdzDataLoggingEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_datalogging_edit no soportado".into() })
+    }
+    /// Ejecuta un lote transaccional multi-paso sobre un `.vdz` abriendo y escribiendo el `.SwxCF` una sola vez.
+    fn vdz_batch(&self, _req: &VdzBatchRequest) -> VijeoResult<VdzBatchResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_batch no soportado".into() })
     }
 }
 

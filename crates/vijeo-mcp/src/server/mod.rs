@@ -47,20 +47,14 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("target_config_set", Capability::ConfigEdit),
     ("vdz_variable_list", Capability::OfflineVariables),
     ("vdz_variable_edit", Capability::OfflineVariables),
-    ("vdz_variables_import", Capability::OfflineVariables),
     ("vdz_cross_references", Capability::OfflineVariables),
     ("vdz_panel_list", Capability::OfflineVariables),
     ("vdz_panel_objects", Capability::OfflineVariables),
     ("vdz_action_list", Capability::OfflineVariables),
     ("vdz_panel_report", Capability::OfflineVariables),
     ("vdz_validate", Capability::OfflineVariables),
-    ("vdz_panel_create", Capability::OfflineVariables),
     ("vdz_panel_clone", Capability::OfflineVariables),
-    ("vdz_panel_rename", Capability::OfflineVariables),
-    ("vdz_panel_delete", Capability::OfflineVariables),
     ("vdz_panel_folder_create", Capability::OfflineVariables),
-    ("vdz_panel_edit", Capability::OfflineVariables),
-    ("vdz_panel_insert", Capability::OfflineVariables),
     ("vdz_equipment_add", Capability::OfflineVariables),
     ("vdz_equipment_remove", Capability::OfflineVariables),
     ("vdz_scangroup_edit", Capability::OfflineVariables),
@@ -70,9 +64,10 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_action_edit", Capability::OfflineVariables),
     ("vdz_subsystems", Capability::OfflineVariables),
     ("vdz_security_user_edit", Capability::OfflineVariables),
+    ("vdz_recipes_edit", Capability::OfflineVariables),
+    ("vdz_datalogging_edit", Capability::OfflineVariables),
+    ("vdz_batch", Capability::OfflineVariables),
     ("project_export_xml", Capability::Reports),
-    ("panel_report", Capability::Reports),
-    ("action_list", Capability::Reports),
     ("variable_lookup", Capability::VariableLookup),
     ("script_lint", Capability::ScriptLint),
     ("project_goto", Capability::PanelOpen),
@@ -84,27 +79,48 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("variables_generate_csv", Capability::VariableCsv),
     ("variables_import", Capability::VariableImport),
     ("data_convert", Capability::DataConvert),
-    ("panel_objects", Capability::PanelObjects),
     ("panel_edit", Capability::PanelObjects),
     ("panel_insert", Capability::PanelObjects),
     ("toolchest_list", Capability::Toolchest),
+];
+
+/// Herramientas que dependen exclusivamente de `Vijeo-Frame.exe` UI (ocultadas con `--offline-only`).
+const ONLINE_ONLY_TOOLS: &[&str] = &[
+    "project_new",
+    "project_open",
+    "project_info",
+    "project_save",
+    "project_close",
+    "project_rename",
+    "project_show_in_vijeo",
+    "project_build",
+    "target_build",
+    "project_messages",
+    "project_export_xml",
+    "project_goto",
+    "target_list",
+    "target_add",
+    "target_rename",
+    "target_delete",
+    "equipment_add",
 ];
 
 const INSTRUCTIONS: &str = "\
 Controla Vijeo-Designer (HMI Schneider Electric) sin COM: combina edición rápida offline directa sobre `.vdz` y automatización de UI cuando hace falta.
 
 Reglas clave:
-- Prefiere herramientas offline (`vdz_*`, `target_config*`, `script_lint` y `variable_lookup` con `path`) siempre que baste: tardan milisegundos y no lanzan Vijeo.
+- Prefiere herramientas offline (`vdz_*`, `vdz_batch`, `target_config*`, y `panel_*`/`variables_import`/`script_lint`/`variable_lookup` con `path`) siempre que baste: tardan milisegundos y no lanzan Vijeo.
+- Para cambios multi-paso sobre un `.vdz` (variables + paneles + objetos + acciones + seguridad), usa `vdz_batch` para ejecutar todo en memoria y validar/escribir atómicamente una sola vez.
 - No escribas sobre un `.vdz` que esté abierto con `project_open` (`project_save` + `project_close` antes), ni trabajes dentro de `Vijeo-Manager` o carpetas protegidas.
-- Flujo UI (cuando necesitas editar objetos de pantallas, añadir equipos o compilar un proyecto abierto): `project_open` / `project_new` → `project` (id) → operaciones → `project_save` → `project_close`.
+- Flujo UI (cuando necesitas insertar piezas de Toolchest, añadir drivers nuevos o compilar): `project_open` / `project_new` → `project` (id) → operaciones → `project_save` → `project_close`.
 - Los `.vdz` creados/guardados con el MCP no salen en la lista de Vijeo-Manager hasta abrirlos con `project_show_in_vijeo`. Al terminar, indica al usuario la ruta del `.vdz`.
 - Antes de compilar (`project_build` / `target_build`), puedes pasar `vdz_validate` (estático, offline). `project_build` no compila fuentes de scripts de acción: usa `script_lint` o `vdz_validate`.
 - En `vdz_variable_list` y `vdz_cross_references`, usa filtros (`folder`, `data_type`, `has_alarm`, `only_unused`, `only_broken`) y paginación (`limit`/`offset`) en proyectos grandes. En `panel_edit`/`panel_insert`, usa `defer_save: true` y `return_objects: false` al encadenar cambios.
 - Sin herramientas de descarga a HMIs reales. Pide confirmación al usuario antes de `vdz_delete`.
 
 Guías detalladas disponibles como recursos MCP (`resources/read`):
-- `vijeo://guide/offline-tools`: paneles offline, `vdz_validate`, `target_config_set` extendido.
-- `vijeo://guide/variables-and-scripts`: `vdz_variable_edit` (UDT, estructuras, indirectas, alarmas, escalado), `vdz_variables_import`, `script_lint`.
+- `vijeo://guide/offline-tools`: paneles offline, `vdz_batch`, `vdz_validate`, `target_config_set` extendido.
+- `vijeo://guide/variables-and-scripts`: `vdz_variable_edit` (UDT, estructuras, indirectas, alarmas, escalado), `variables_import`, `script_lint`.
 - `vijeo://guide/panels-and-ui`: flujo UI, `panel_edit`/`panel_insert`, Toolchest y compilación.";
 
 pub struct State {
@@ -113,6 +129,8 @@ pub struct State {
     pub backend: Option<Arc<dyn Backend>>,
     /// Por qué no hay backend (sin instalación, versión no soportada…).
     pub backend_error: Option<String>,
+    /// Si es `true` (`--offline-only`), oculta todas las herramientas que requieren Vijeo-Frame UI.
+    pub offline_only: bool,
 }
 
 #[derive(Clone)]
@@ -162,6 +180,11 @@ impl VijeoServer {
         let caps = state.backend.as_ref().map(|b| b.capabilities().clone()).unwrap_or_default();
         for (tool, cap) in TOOL_CAPS {
             if !caps.is_supported(*cap) {
+                router = router.with_disabled(*tool);
+            }
+        }
+        if state.offline_only {
+            for tool in ONLINE_ONLY_TOOLS {
                 router = router.with_disabled(*tool);
             }
         }
@@ -460,30 +483,45 @@ impl VijeoServer {
         .await
     }
 
-    /// Lee los objetos de un panel base, maestro o popup directamente de un `.vdz` sin abrir Vijeo.
+    /// Lee los objetos de un panel base, maestro o popup directamente del `.vdz` (`path`) o del `.SwxCF` de un proyecto abierto (`project`), sin usar el portapapeles.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_panel_objects(&self, Parameters(p): Parameters<VdzPanelObjectsParams>) -> ToolResult<PanelObjectsResult> {
         self.blocking(move |b| {
-            ops(b.config(), Capability::OfflineVariables, b)?.file_panel_objects(&p.path, p.target.as_deref(), p.group.as_deref(), &p.panel)
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            match (p.project, &p.path) {
+                (Some(id), None) => cfg.project_panel_objects_sync(ProjectId(id), p.target.as_deref(), p.group.as_deref(), &p.panel, p.sync_from_ui),
+                (None, Some(path)) => cfg.file_panel_objects(path, p.target.as_deref(), p.group.as_deref(), &p.panel),
+                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            }
         })
         .await
     }
 
-    /// Lista acciones globales de un `.vdz` directamente sin abrir Vijeo ni exportar XML.
+    /// Lista acciones globales directamente del `.vdz` (`path`) o de un proyecto abierto (`project`), sin exportar XML.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_action_list(&self, Parameters(p): Parameters<VdzTargetFileParams>) -> ToolResult<ActionsOut> {
+    async fn vdz_action_list(&self, Parameters(p): Parameters<VdzTargetSourceParams>) -> ToolResult<ActionsOut> {
         self.blocking(move |b| {
-            let actions = ops(b.config(), Capability::OfflineVariables, b)?.file_actions(&p.path, p.target.as_deref())?;
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let actions = match (p.project, &p.path) {
+                (Some(id), None) => cfg.project_actions_sync(ProjectId(id), p.target.as_deref(), p.sync_from_ui)?,
+                (None, Some(path)) => cfg.file_actions(path, p.target.as_deref())?,
+                _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            };
             Ok(ActionsOut { count: actions.len(), actions })
         })
         .await
     }
 
-    /// Informe de paneles y sus acciones leído directamente de un `.vdz` sin abrir Vijeo ni exportar XML.
+    /// Informe de paneles y sus acciones leído directamente del `.vdz` (`path`) o de un proyecto abierto (`project`), sin exportar XML.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_panel_report(&self, Parameters(p): Parameters<VdzTargetFileParams>) -> ToolResult<PanelReportsOut> {
+    async fn vdz_panel_report(&self, Parameters(p): Parameters<VdzTargetSourceParams>) -> ToolResult<PanelReportsOut> {
         self.blocking(move |b| {
-            let panels = ops(b.config(), Capability::OfflineVariables, b)?.file_panel_reports(&p.path, p.target.as_deref())?;
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let panels = match (p.project, &p.path) {
+                (Some(id), None) => cfg.project_panel_reports_sync(ProjectId(id), p.target.as_deref(), p.sync_from_ui)?,
+                (None, Some(path)) => cfg.file_panel_reports(path, p.target.as_deref())?,
+                _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            };
             Ok(PanelReportsOut { count: panels.len(), panels })
         })
         .await
@@ -504,28 +542,10 @@ impl VijeoServer {
         .await
     }
 
-    /// Crea un panel base vacío en un `.vdz` sin abrir Vijeo (opcionalmente dentro de `folder`).
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_create(&self, Parameters(p): Parameters<VdzPanelCreateRequest>) -> ToolResult<VdzPanelCreateResult> {
-        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_create(&p)).await
-    }
-
     /// Clona un panel base en un `.vdz` sin abrir Vijeo (con `empty: true` lo vacía).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_panel_clone(&self, Parameters(p): Parameters<VdzPanelCloneRequest>) -> ToolResult<VdzPanelCreateResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_clone(&p)).await
-    }
-
-    /// Renombra un panel o ventana emergente directamente en un `.vdz` sin abrir Vijeo.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_rename(&self, Parameters(p): Parameters<VdzPanelRenameRequest>) -> ToolResult<VdzPanelRenameResult> {
-        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_rename(&p)).await
-    }
-
-    /// Borra un panel o ventana emergente directamente en un `.vdz` sin abrir Vijeo (rechaza si tiene referencias salvo `force`).
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_delete(&self, Parameters(p): Parameters<VdzPanelDeleteRequest>) -> ToolResult<VdzPanelDeleteResult> {
-        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_delete(&p)).await
     }
 
     /// Crea una carpeta de paneles base en un `.vdz` sin abrir Vijeo.
@@ -534,22 +554,10 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_folder_create(&p)).await
     }
 
-    /// Edita objetos de un panel base, maestro o popup directamente en un `.vdz` sin abrir Vijeo. Soporta `dry_run` y `return_objects`.
+    /// Lote transaccional multi-paso sobre un `.vdz`: abre el `.SwxCF` una sola vez en memoria, ejecuta `steps` en orden (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`), valida opcionalmente con `validate_after` y escribe atómicamente una sola vez (rollback limpio si cualquier paso o validación falla).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_edit(&self, Parameters(p): Parameters<VdzPanelEditRequest>) -> ToolResult<VdzPanelEditResult> {
-        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_edit(&p)).await
-    }
-
-    /// Inserta objetos (`create` o `from_panel` + `object`) en un panel directamente en un `.vdz` sin abrir Vijeo. Soporta `dry_run` y `return_objects`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_insert(&self, Parameters(p): Parameters<VdzPanelInsertRequest>) -> ToolResult<VdzPanelInsertResult> {
-        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_insert(&p)).await
-    }
-
-    /// Importa variables masivamente desde CSV (`csv` / `csv_text`) o `variables` directamente en un `.vdz`, sin abrir Vijeo.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzVariablesImportRequest>) -> ToolResult<VdzVariablesImportResult> {
-        self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_variables_import(&p)).await
+    async fn vdz_batch(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzBatchRequest>) -> ToolResult<VdzBatchResult> {
+        self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_batch(&p)).await
     }
 
     /// Añade/clona un equipo Modbus TCP offline bajo un driver existente (`Schneider_Modbus_PDL_TCP`) directamente en un `.vdz`, sin abrir Vijeo. Soporta `save_as`, `overwrite` y `dry_run`.
@@ -632,6 +640,18 @@ impl VijeoServer {
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_security_user_edit(&self, Parameters(p): Parameters<VdzSecurityUserEditRequest>) -> ToolResult<VdzSecurityUserEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_security_user_edit(&p)).await
+    }
+
+    /// Crea, modifica o elimina recetas y grupos de recetas (`add_recipe`, `set_recipe`, `delete_recipe`, `rename_group`) directamente en un `.vdz`. Soporta `save_as`, `overwrite` y `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_recipes_edit(&self, Parameters(p): Parameters<VdzRecipesEditRequest>) -> ToolResult<VdzRecipesEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_recipes_edit(&p)).await
+    }
+
+    /// Crea, modifica o elimina grupos y horario de registro de datos (`add_group`, `set_group`, `delete_group`, `set_schedule`) directamente en un `.vdz`. Soporta `save_as`, `overwrite` y `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_datalogging_edit(&self, Parameters(p): Parameters<VdzDataLoggingEditRequest>) -> ToolResult<VdzDataLoggingEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_datalogging_edit(&p)).await
     }
 
     /// Compila todo el proyecto (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo).
@@ -747,26 +767,6 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.edit_file_variables(&p)).await
     }
 
-    /// Paneles base, maestros y ventanas emergentes con sus acciones, leídos del XML del proyecto abierto.
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn panel_report(&self, Parameters(p): Parameters<ReportTargetParams>) -> ToolResult<PanelReportsOut> {
-        self.blocking(move |b| {
-            let panels = ops(b.reports(), Capability::Reports, b)?.panels(ProjectId(p.project), p.target.as_deref())?;
-            Ok(PanelReportsOut { count: panels.len(), panels })
-        })
-        .await
-    }
-
-    /// Acciones globales leídas del XML del proyecto abierto.
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn action_list(&self, Parameters(p): Parameters<ReportTargetParams>) -> ToolResult<ActionsOut> {
-        self.blocking(move |b| {
-            let actions = ops(b.reports(), Capability::Reports, b)?.actions(ProjectId(p.project), p.target.as_deref())?;
-            Ok(ActionsOut { count: actions.len(), actions })
-        })
-        .await
-    }
-
     /// Comprueba si existe una variable y su tipo en un proyecto abierto (`project`) o directamente en un `.vdz` (`path`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn variable_lookup(&self, Parameters(p): Parameters<VariableLookupParams>) -> ToolResult<VariableLookup> {
@@ -868,27 +868,164 @@ impl VijeoServer {
         self.blocking(move |b| Ok(GotoOut { opened: ops(b.targets(), Capability::PanelOpen, b)?.open_panel(ProjectId(p.project), &p.target, &p.panel)? })).await
     }
 
-    /// Crea un panel base vacío en el target (New Panel del Navigator) y lo deja abierto en Vijeo, o con kind=popup una
-    /// ventana emergente nueva (New Popup Window: la ventana con su panel dentro). Vijeo le da el siguiente PanelID o
-    /// WindowID libre. Después: panel_insert para ponerle objetos (un botón con open_popup la abre) y project_save.
-    #[tool(annotations(destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_create(&self, Parameters(p): Parameters<PanelCreateParams>) -> ToolResult<CreatedPanel> {
-        self.blocking(move |b| ops(b.targets(), Capability::PanelCreate, b)?.create_panel(ProjectId(p.project), &p.target, p.kind, p.name.as_deref())).await
-    }
-
-    /// Renombra un panel base o una ventana emergente (kind=popup) del target en el Navigator. Su número (PanelID o
-    /// WindowID) no cambia, así que las acciones que la abren siguen valiendo. Después: project_save.
-    #[tool(annotations(destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_rename(&self, Parameters(p): Parameters<PanelRenameParams>) -> ToolResult<RenamedPanel> {
-        self.blocking(move |b| ops(b.targets(), Capability::PanelManage, b)?.rename_panel(ProjectId(p.project), &p.target, p.kind, &p.panel, &p.new_name)).await
-    }
-
-    /// Borra un panel base o una ventana emergente (kind=popup, con sus paneles) del target. Si alguna acción
-    /// (cambiar de panel, abrir/cerrar el popup), el panel inicial u otra propiedad la usa, se niega y lista dónde;
-    /// con force la borra igual y devuelve esas referencias sin destino. Después: project_build y project_save.
+    /// Crea un panel base vacío en un `.vdz` offline (`path`, con `folder`/`save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`, `kind`: `base` o `popup`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_delete(&self, Parameters(p): Parameters<PanelDeleteParams>) -> ToolResult<DeletedPanel> {
-        self.blocking(move |b| ops(b.targets(), Capability::PanelManage, b)?.delete_panel(ProjectId(p.project), &p.target, p.kind, &p.panel, p.force)).await
+    async fn panel_create(&self, Parameters(p): Parameters<PanelCreateParams>) -> ToolResult<PanelCreateOut> {
+        let offline_only = self.state.offline_only;
+        self.blocking(move |b| match (p.project, p.path) {
+            (Some(id), None) => {
+                if offline_only {
+                    return Err(VijeoError::Refused("el servidor está en modo --offline-only: usa `path` en vez de `project`".into()));
+                }
+                let target = p.target.as_deref().ok_or_else(|| VijeoError::invalid("target", "obligatorio con project"))?;
+                let c = ops(b.targets(), Capability::PanelCreate, b)?.create_panel(ProjectId(id), target, p.kind, p.name.as_deref())?;
+                Ok(PanelCreateOut {
+                    path: c.path,
+                    name: c.name,
+                    panel_id: c.panel_id,
+                    target: Some(target.to_owned()),
+                    group: None,
+                    vdz_path: None,
+                    written: None,
+                    notes: Vec::new(),
+                })
+            }
+            (None, Some(path)) => {
+                let name = p.name.ok_or_else(|| VijeoError::invalid("name", "obligatorio con path"))?;
+                let req = VdzPanelCreateRequest {
+                    path,
+                    target: p.target,
+                    name,
+                    folder: p.folder,
+                    save_as: p.save_as,
+                    overwrite: p.overwrite,
+                    dry_run: p.dry_run,
+                };
+                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_create(&req)?;
+                Ok(PanelCreateOut {
+                    path: r.panel_path,
+                    name: r.name,
+                    panel_id: r.id,
+                    target: Some(r.target),
+                    group: Some(r.group),
+                    vdz_path: Some(r.path),
+                    written: Some(r.written),
+                    notes: r.notes,
+                })
+            }
+            _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+        })
+        .await
+    }
+
+    /// Renombra un panel o ventana emergente offline en un `.vdz` (`path`, con `save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`). Su ID no cambia.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_rename(&self, Parameters(p): Parameters<PanelRenameParams>) -> ToolResult<PanelRenameOut> {
+        let offline_only = self.state.offline_only;
+        self.blocking(move |b| match (p.project, p.path) {
+            (Some(id), None) => {
+                if offline_only {
+                    return Err(VijeoError::Refused("el servidor está en modo --offline-only: usa `path` en vez de `project`".into()));
+                }
+                let target = p.target.as_deref().ok_or_else(|| VijeoError::invalid("target", "obligatorio con project"))?;
+                let r = ops(b.targets(), Capability::PanelManage, b)?.rename_panel(ProjectId(id), target, p.kind, &p.panel, &p.new_name)?;
+                Ok(PanelRenameOut {
+                    target: r.target,
+                    kind: Some(r.kind),
+                    group: None,
+                    old_path: r.old_path,
+                    path: r.path,
+                    name: r.name,
+                    id: r.id,
+                    vdz_path: None,
+                    written: None,
+                    notes: r.notes,
+                })
+            }
+            (None, Some(path)) => {
+                let group = p.group.or_else(|| (p.kind == PanelKind::Popup).then(|| "Popup Windows".to_owned()));
+                let req = VdzPanelRenameRequest {
+                    path,
+                    target: p.target,
+                    group,
+                    panel: p.panel,
+                    new_name: p.new_name,
+                    save_as: p.save_as,
+                    overwrite: p.overwrite,
+                    dry_run: p.dry_run,
+                };
+                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_rename(&req)?;
+                Ok(PanelRenameOut {
+                    target: r.target,
+                    kind: None,
+                    group: Some(r.group),
+                    old_path: r.old_path,
+                    path: r.panel_path,
+                    name: r.name,
+                    id: r.id,
+                    vdz_path: Some(r.path),
+                    written: Some(r.written),
+                    notes: r.notes,
+                })
+            }
+            _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+        })
+        .await
+    }
+
+    /// Borra un panel o ventana emergente offline en un `.vdz` (`path`, con `save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`). Rechaza si tiene referencias salvo `force: true`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_delete(&self, Parameters(p): Parameters<PanelDeleteParams>) -> ToolResult<PanelDeleteOut> {
+        let offline_only = self.state.offline_only;
+        self.blocking(move |b| match (p.project, p.path) {
+            (Some(id), None) => {
+                if offline_only {
+                    return Err(VijeoError::Refused("el servidor está en modo --offline-only: usa `path` en vez de `project`".into()));
+                }
+                let target = p.target.as_deref().ok_or_else(|| VijeoError::invalid("target", "obligatorio con project"))?;
+                let r = ops(b.targets(), Capability::PanelManage, b)?.delete_panel(ProjectId(id), target, p.kind, &p.panel, p.force)?;
+                Ok(PanelDeleteOut {
+                    target: r.target,
+                    kind: Some(r.kind),
+                    group: None,
+                    path: r.path,
+                    name: None,
+                    id: None,
+                    vdz_path: None,
+                    written: None,
+                    dangling_references: r.dangling_references,
+                    notes: r.notes,
+                })
+            }
+            (None, Some(path)) => {
+                let group = p.group.or_else(|| (p.kind == PanelKind::Popup).then(|| "Popup Windows".to_owned()));
+                let req = VdzPanelDeleteRequest {
+                    path,
+                    target: p.target,
+                    group,
+                    panel: p.panel,
+                    force: p.force,
+                    save_as: p.save_as,
+                    overwrite: p.overwrite,
+                    dry_run: p.dry_run,
+                };
+                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_delete(&req)?;
+                Ok(PanelDeleteOut {
+                    target: r.target,
+                    kind: None,
+                    group: Some(r.group),
+                    path: r.panel_path,
+                    name: Some(r.name),
+                    id: Some(r.id),
+                    vdz_path: Some(r.path),
+                    written: Some(r.written),
+                    dangling_references: r.dangling_references,
+                    notes: r.notes,
+                })
+            }
+            _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+        })
+        .await
     }
 
     /// Añade un equipo de comunicación (PLC, variador…) a un target del proyecto abierto: a un driver que ya tiene
@@ -915,28 +1052,201 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.files(), Capability::VariableCsv, b)?.variables_csv(&p)).await
     }
 
-    /// Importa variables en un target del proyecto abierto (CSV o `variables`). Prefiere `vdz_variables_import` para modo offline.
+    /// Importa variables masivamente desde CSV (`csv` / `csv_text`) o `variables`: offline en un `.vdz` (`path`, con `save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`, vía UI `Import Variables`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VariableImportRequest>) -> ToolResult<VariableImportResult> {
-        self.blocking_with_progress(ctx, move |b| ops(b.variables(), Capability::VariableImport, b)?.import_csv(&p)).await
+    async fn variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VariablesImportParams>) -> ToolResult<VariablesImportOut> {
+        let offline_only = self.state.offline_only;
+        self.blocking_with_progress(ctx, move |b| match (p.project, p.path) {
+            (Some(id), None) => {
+                if offline_only {
+                    return Err(VijeoError::Refused("el servidor está en modo --offline-only: usa `path` en vez de `project`".into()));
+                }
+                if p.csv_text.is_some() {
+                    return Err(VijeoError::invalid("csv_text", "sólo disponible con `path` (offline); con `project` usa `csv` o `variables`"));
+                }
+                let req = VariableImportRequest {
+                    project: ProjectId(id),
+                    target: p.target,
+                    csv: p.csv,
+                    variables: p.variables,
+                    language: p.language,
+                    replace_existing: p.replace_existing,
+                };
+                let r = ops(b.variables(), Capability::VariableImport, b)?.import_csv(&req)?;
+                Ok(VariablesImportOut {
+                    target: r.target,
+                    path: None,
+                    written: None,
+                    added: None,
+                    updated: None,
+                    skipped: Vec::new(),
+                    folders_created: None,
+                    csv: Some(r.csv),
+                    imported: r.imported,
+                    feedback: r.feedback,
+                    warnings: r.warnings,
+                    notes: r.notes,
+                })
+            }
+            (None, Some(path)) => {
+                let req = VdzVariablesImportRequest {
+                    path,
+                    target: p.target,
+                    csv: p.csv,
+                    csv_text: p.csv_text,
+                    variables: p.variables,
+                    language: p.language,
+                    replace_existing: p.replace_existing,
+                    save_as: p.save_as,
+                    overwrite: p.overwrite,
+                    dry_run: p.dry_run,
+                };
+                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_variables_import(&req)?;
+                Ok(VariablesImportOut {
+                    target: r.target,
+                    path: Some(r.path),
+                    written: Some(r.written),
+                    added: Some(r.added),
+                    updated: Some(r.updated),
+                    skipped: r.skipped,
+                    folders_created: Some(r.folders_created),
+                    csv: None,
+                    imported: None,
+                    feedback: Vec::new(),
+                    warnings: r.warnings,
+                    notes: r.notes,
+                })
+            }
+            _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+        })
+        .await
     }
 
-    /// Objetos de un panel base del proyecto abierto (vía portapapeles de Vijeo). Para leer offline sin abrir Vijeo, usa `vdz_panel_objects`.
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn panel_objects(&self, Parameters(p): Parameters<GotoParams>) -> ToolResult<PanelObjectsResult> {
-        self.blocking(move |b| ops(b.panels(), Capability::PanelObjects, b)?.objects(ProjectId(p.project), &p.target, &p.panel)).await
-    }
-
-    /// Edita objetos de un panel base (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`). Soporta `dry_run`, `defer_save` y `return_objects`. Ver `vijeo://guide/panels-and-ui`.
+    /// Edita objetos de un panel (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`): offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_edit(&self, Parameters(p): Parameters<PanelEditRequest>) -> ToolResult<PanelChangeResult> {
-        self.blocking(move |b| ops(b.panels(), Capability::PanelObjects, b)?.edit(&p)).await
+    async fn panel_edit(&self, Parameters(p): Parameters<PanelEditParams>) -> ToolResult<PanelChangeOut> {
+        let offline_only = self.state.offline_only;
+        self.blocking(move |b| match (p.project, p.path) {
+            (Some(id), None) => {
+                if offline_only {
+                    return Err(VijeoError::Refused("el servidor está en modo --offline-only: usa `path` en vez de `project`".into()));
+                }
+                let target = p.target.ok_or_else(|| VijeoError::invalid("target", "obligatorio con project"))?;
+                let req = PanelEditRequest {
+                    project: ProjectId(id),
+                    target,
+                    panel: p.panel,
+                    operations: p.operations,
+                    dry_run: p.dry_run,
+                    defer_save: p.defer_save,
+                    return_objects: p.return_objects,
+                };
+                let r = ops(b.panels(), Capability::PanelObjects, b)?.edit(&req)?;
+                Ok(PanelChangeOut {
+                    target: r.target,
+                    group: None,
+                    panel: r.panel,
+                    applied: r.applied,
+                    vdz_path: None,
+                    written: None,
+                    changes: r.changes,
+                    objects: r.objects,
+                    warnings: r.warnings,
+                    notes: r.notes,
+                })
+            }
+            (None, Some(path)) => {
+                let req = VdzPanelEditRequest {
+                    path,
+                    target: p.target,
+                    group: p.group,
+                    panel: p.panel,
+                    operations: p.operations,
+                    save_as: p.save_as,
+                    overwrite: p.overwrite,
+                    dry_run: p.dry_run,
+                    return_objects: p.return_objects,
+                };
+                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_edit(&req)?;
+                Ok(PanelChangeOut {
+                    target: r.target,
+                    group: Some(r.group),
+                    panel: r.panel,
+                    applied: r.applied,
+                    vdz_path: Some(r.path),
+                    written: Some(r.written),
+                    changes: r.changes,
+                    objects: r.objects,
+                    warnings: r.warnings,
+                    notes: r.notes,
+                })
+            }
+            _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+        })
+        .await
     }
 
-    /// Inserta objetos en un panel base (`create`, `toolchest` o `from_panel` + `object`). Soporta `defer_save` y `return_objects`. Ver `vijeo://guide/panels-and-ui`.
-    #[tool(annotations(destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertRequest>) -> ToolResult<PanelChangeResult> {
-        self.blocking(move |b| ops(b.panels(), Capability::PanelObjects, b)?.insert(&p)).await
+    /// Inserta objetos (`create`, `from_panel` + `object` o, con `project`, `toolchest`) en un panel: offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertParams>) -> ToolResult<PanelChangeOut> {
+        let offline_only = self.state.offline_only;
+        self.blocking(move |b| match (p.project, p.path) {
+            (Some(id), None) => {
+                if offline_only {
+                    return Err(VijeoError::Refused("el servidor está en modo --offline-only: usa `path` en vez de `project`".into()));
+                }
+                let target = p.target.ok_or_else(|| VijeoError::invalid("target", "obligatorio con project"))?;
+                let req = PanelInsertRequest {
+                    project: ProjectId(id),
+                    target,
+                    panel: p.panel,
+                    items: p.items,
+                    defer_save: p.defer_save,
+                    return_objects: p.return_objects,
+                };
+                let r = ops(b.panels(), Capability::PanelObjects, b)?.insert(&req)?;
+                Ok(PanelChangeOut {
+                    target: r.target,
+                    group: None,
+                    panel: r.panel,
+                    applied: r.applied,
+                    vdz_path: None,
+                    written: None,
+                    changes: r.changes,
+                    objects: r.objects,
+                    warnings: r.warnings,
+                    notes: r.notes,
+                })
+            }
+            (None, Some(path)) => {
+                let req = VdzPanelInsertRequest {
+                    path,
+                    target: p.target,
+                    group: p.group,
+                    panel: p.panel,
+                    items: p.items,
+                    save_as: p.save_as,
+                    overwrite: p.overwrite,
+                    dry_run: p.dry_run,
+                    return_objects: p.return_objects,
+                };
+                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_insert(&req)?;
+                Ok(PanelChangeOut {
+                    target: r.target,
+                    group: Some(r.group),
+                    panel: r.panel,
+                    applied: r.applied,
+                    vdz_path: Some(r.path),
+                    written: Some(r.written),
+                    changes: r.changes,
+                    objects: r.objects,
+                    warnings: r.warnings,
+                    notes: r.notes,
+                })
+            }
+            _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+        })
+        .await
     }
 
     /// Toolchest de la instalación (offline): sin filtros lista bibliotecas; con `library` o `text` lista piezas.
@@ -995,8 +1305,91 @@ mod tests {
 
     #[test]
     fn without_backend_only_global_tools() {
-        let s = VijeoServer::new(State { registry: BackendRegistry::new(), installations: vec![], backend: None, backend_error: Some("x".into()) });
+        let s = VijeoServer::new(State {
+            registry: BackendRegistry::new(),
+            installations: vec![],
+            backend: None,
+            backend_error: Some("x".into()),
+            offline_only: false,
+        });
         let names: Vec<String> = s.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
         assert_eq!(names, vec!["vijeo_installations", "vijeo_status"]);
+    }
+
+    struct FullCapsBackend(CapabilitySet);
+    impl Backend for FullCapsBackend {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                id: "fake".into(),
+                product_version: Version::parse("6.3.0.0").unwrap(),
+                support: Support::Exact,
+                frame_dir: std::path::PathBuf::new(),
+                protected_dirs: vec![],
+            }
+        }
+        fn capabilities(&self) -> &CapabilitySet {
+            &self.0
+        }
+        fn status(&self) -> BackendStatus {
+            BackendStatus { instances: vec![], max_instances: 1, orphan_temp_dirs: vec![] }
+        }
+        fn shutdown(&self) -> VijeoResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn offline_only_hides_all_online_tools() {
+        let mut caps = CapabilitySet::new();
+        for (_, cap) in TOOL_CAPS {
+            caps = caps.supported(*cap);
+        }
+        let all_router_names: Vec<String> = VijeoServer::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
+        for t in ONLINE_ONLY_TOOLS {
+            assert!(all_router_names.iter().any(|n| n == t), "{t} en ONLINE_ONLY_TOOLS no existe");
+        }
+
+        let full = VijeoServer::new(State {
+            registry: BackendRegistry::new(),
+            installations: vec![],
+            backend: Some(Arc::new(FullCapsBackend(caps.clone()))),
+            backend_error: None,
+            offline_only: false,
+        });
+        let full_names: Vec<String> = full.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
+
+        let off = VijeoServer::new(State {
+            registry: BackendRegistry::new(),
+            installations: vec![],
+            backend: Some(Arc::new(FullCapsBackend(caps))),
+            backend_error: None,
+            offline_only: true,
+        });
+        let off_names: Vec<String> = off.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
+
+        assert_eq!(full_names.len() - off_names.len(), ONLINE_ONLY_TOOLS.len());
+        for t in ONLINE_ONLY_TOOLS {
+            assert!(full_names.iter().any(|n| n == t), "modo completo debe incluir {t}");
+            assert!(!off_names.iter().any(|n| n == t), "--offline-only debe ocultar {t}");
+        }
+        // Las herramientas offline y unificadas siguen disponibles en --offline-only.
+        for keep in [
+            "vijeo_installations",
+            "vijeo_status",
+            "catalog_list_models",
+            "vdz_batch",
+            "vdz_validate",
+            "vdz_panel_objects",
+            "vdz_panel_report",
+            "vdz_action_list",
+            "panel_create",
+            "panel_rename",
+            "panel_delete",
+            "panel_edit",
+            "panel_insert",
+            "variables_import",
+        ] {
+            assert!(off_names.iter().any(|n| n == keep), "--offline-only debe conservar {keep}");
+        }
     }
 }

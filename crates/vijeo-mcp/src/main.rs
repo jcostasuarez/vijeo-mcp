@@ -55,7 +55,7 @@ fn build_state(cfg: &Config) -> State {
     if let Some(e) = &backend_error {
         tracing::error!("{e}");
     }
-    State { registry, installations, backend, backend_error }
+    State { registry, installations, backend, backend_error, offline_only: cfg.offline_only }
 }
 
 /// `--probe-models` (D5): prueba los modelos en Vijeo, guarda la caché y sale. Aquí stdout no es el canal

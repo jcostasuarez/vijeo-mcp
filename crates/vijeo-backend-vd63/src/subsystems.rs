@@ -169,6 +169,79 @@ pub struct SubsystemsReport {
     pub data_logging: DataLoggingReport,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RecipeEditOp {
+    AddRecipe {
+        group: String,
+        name: String,
+        label: Option<String>,
+        values: Vec<String>,
+    },
+    SetRecipe {
+        group: String,
+        name: String,
+        label: Option<String>,
+        values: Option<Vec<String>>,
+    },
+    DeleteRecipe {
+        group: String,
+        name: String,
+    },
+    RenameGroup {
+        group: String,
+        new_name: String,
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeEditOutcome {
+    pub changes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DataLogEditOp {
+    AddGroup {
+        name: String,
+        sampling_type: Option<String>,
+        interval_sec: Option<u32>,
+        deviation: Option<f32>,
+        storage_type: Option<String>,
+        ram_records: Option<u16>,
+        file_limit: Option<String>,
+        num_days: Option<u16>,
+        num_files_to_keep: Option<u16>,
+    },
+    SetGroup {
+        name: String,
+        new_name: Option<String>,
+        sampling_type: Option<String>,
+        interval_sec: Option<u32>,
+        deviation: Option<f32>,
+        storage_type: Option<String>,
+        ram_records: Option<u16>,
+        file_limit: Option<String>,
+        num_days: Option<u16>,
+        num_files_to_keep: Option<u16>,
+    },
+    DeleteGroup {
+        name: String,
+    },
+    SetSchedule {
+        flush_time: Option<String>,
+        start_of_day: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DataLogEditOutcome {
+    pub changes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 // ============================================================================
 // Password hashing (PFUtility.dll :: CPFUtility::GetSecurityHash)
 // ============================================================================
@@ -874,6 +947,683 @@ pub fn read_recipes(cfb: &mut Cfb, target_index: usize) -> VijeoResult<RecipesRe
 }
 
 // ============================================================================
+// 2b. Recipes lossless codec & offline CRUD
+// ============================================================================
+
+fn write_recipe_bstr(w: &mut Writer, s: &str) {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    w.u32((units.len() * 2) as u32);
+    for u in units {
+        w.u16(u);
+    }
+}
+
+fn write_variant_prop(w: &mut Writer, prop_id: u16, val: &VariantVal) {
+    w.u16(prop_id);
+    match val {
+        VariantVal::I2(v) => {
+            w.u8(0x02);
+            w.u16(*v);
+        }
+        VariantVal::I4(v) => {
+            w.u8(0x03);
+            w.u32(*v);
+        }
+        VariantVal::Bstr(s) => {
+            w.u8(0x08);
+            write_recipe_bstr(w, s);
+        }
+    }
+}
+
+fn write_chunk(w: &mut Writer, id: u32, body: &[u8]) {
+    w.u32(CHUNK_MAGIC);
+    w.u32(id);
+    w.u32(body.len() as u32);
+    w.bytes(body);
+}
+
+#[derive(Debug, Clone)]
+enum RawManagerProp {
+    Prop(u16, VariantVal),
+    Control { name: String, inline_tail: [u8; 22] },
+}
+
+#[derive(Debug, Clone)]
+struct RawRecipeManager {
+    version: u16,
+    declared_prop_count: u16,
+    props: Vec<RawManagerProp>,
+    trailing_body: Vec<u8>,
+    stream_tail: Vec<u8>,
+}
+
+fn parse_recipe_manager_raw(data: &[u8]) -> Result<RawRecipeManager, String> {
+    let mut r = Reader::new(data);
+    let (cid, body) = read_chunk(&mut r)?;
+    if cid != 0x0C1C {
+        return Err(format!("RecipeGroupManager: unexpected chunk {cid:#x}"));
+    }
+    let stream_tail = data[r.p..].to_vec();
+
+    let mut br = Reader::new(body);
+    let version = br.u16()?;
+    let declared_prop_count = br.u16()?;
+    let mut props = Vec::with_capacity(declared_prop_count as usize);
+
+    for _ in 0..declared_prop_count {
+        if br.left() < 3 {
+            break;
+        }
+        if br.left() >= 4 && u32::from_le_bytes(br.b[br.p..br.p + 4].try_into().unwrap()) == CHUNK_MAGIC {
+            break;
+        }
+        let (prop_id, val) = read_variant_prop(&mut br)?;
+        match (prop_id, val) {
+            (0x0C26, VariantVal::Bstr(name)) if br.left() >= 22 => {
+                let slice = br.bytes(22)?;
+                let mut inline_tail = [0u8; 22];
+                inline_tail.copy_from_slice(slice);
+                props.push(RawManagerProp::Control { name, inline_tail });
+            }
+            (pid, v) => props.push(RawManagerProp::Prop(pid, v)),
+        }
+    }
+    let trailing_body = body[br.p..].to_vec();
+
+    Ok(RawRecipeManager { version, declared_prop_count, props, trailing_body, stream_tail })
+}
+
+fn serialize_recipe_manager_raw(mgr: &RawRecipeManager) -> Vec<u8> {
+    let mut bw = Writer::new();
+    bw.u16(mgr.version);
+    bw.u16(mgr.declared_prop_count);
+    for p in &mgr.props {
+        match p {
+            RawManagerProp::Prop(pid, val) => write_variant_prop(&mut bw, *pid, val),
+            RawManagerProp::Control { name, inline_tail } => {
+                write_variant_prop(&mut bw, 0x0C26, &VariantVal::Bstr(name.clone()));
+                bw.bytes(inline_tail);
+            }
+        }
+    }
+    bw.bytes(&mgr.trailing_body);
+
+    let mut w = Writer::new();
+    write_chunk(&mut w, 0x0C1C, &bw.o);
+    w.bytes(&mgr.stream_tail);
+    w.o
+}
+
+#[derive(Debug, Clone)]
+struct RawGroupMeta {
+    version: u16,
+    declared_prop_count: u16,
+    props: Vec<(u16, VariantVal)>,
+    trailing: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct RawRecipesChunk {
+    version: u16,
+    header_props: Vec<(u16, VariantVal)>,
+    items: Vec<Vec<(u16, VariantVal)>>,
+    trailing: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct RawIngredientsChunk {
+    version: u16,
+    count_prop_id: u16,
+    count_val: VariantVal,
+    items: Vec<Vec<(u16, VariantVal)>>,
+    trailing: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+enum RawRecipeSubChunk {
+    Meta(RawGroupMeta),
+    Recipes(RawRecipesChunk),
+    Ingredients(RawIngredientsChunk),
+    Other { id: u32, body: Vec<u8> },
+}
+
+#[derive(Debug, Clone)]
+struct RawRecipeGroup {
+    sub_chunks: Vec<RawRecipeSubChunk>,
+    outer_trailing: Vec<u8>,
+    stream_tail: Vec<u8>,
+}
+
+fn parse_recipe_group_raw(stream_name: &str, data: &[u8]) -> Result<RawRecipeGroup, String> {
+    let mut r = Reader::new(data);
+    let (outer_id, outer_body) = read_chunk(&mut r)?;
+    if outer_id != 0x0D34 {
+        return Err(format!("{stream_name}: unexpected outer chunk {outer_id:#x}"));
+    }
+    let stream_tail = data[r.p..].to_vec();
+
+    let mut sub_chunks = Vec::new();
+    let mut cr = Reader::new(outer_body);
+    while cr.left() >= 12 {
+        let (cid, body) = read_chunk(&mut cr)?;
+        match cid {
+            0x0C80 => {
+                let mut br = Reader::new(body);
+                let version = br.u16()?;
+                let declared_prop_count = br.u16()?;
+                let mut props = Vec::with_capacity(declared_prop_count as usize);
+                for _ in 0..declared_prop_count {
+                    if br.left() < 3 {
+                        break;
+                    }
+                    if br.left() >= 4 && u32::from_le_bytes(br.b[br.p..br.p + 4].try_into().unwrap()) == CHUNK_MAGIC {
+                        break;
+                    }
+                    props.push(read_variant_prop(&mut br)?);
+                }
+                let trailing = body[br.p..].to_vec();
+                sub_chunks.push(RawRecipeSubChunk::Meta(RawGroupMeta { version, declared_prop_count, props, trailing }));
+            }
+            0x0CB2 => {
+                let mut br = Reader::new(body);
+                let version = br.u16()?;
+                let mut header_props = Vec::with_capacity(2);
+                let mut recipe_count = 0usize;
+                for _ in 0..2 {
+                    let (pid, val) = read_variant_prop(&mut br)?;
+                    if let (0x0CB6, VariantVal::I4(v)) = (pid, &val) {
+                        recipe_count = *v as usize;
+                    }
+                    header_props.push((pid, val));
+                }
+                let mut items = Vec::with_capacity(recipe_count);
+                for _ in 0..recipe_count {
+                    let item_props = br.u32()? as usize;
+                    let mut props = Vec::with_capacity(item_props);
+                    for _ in 0..item_props {
+                        props.push(read_variant_prop(&mut br)?);
+                    }
+                    items.push(props);
+                }
+                let trailing = body[br.p..].to_vec();
+                sub_chunks.push(RawRecipeSubChunk::Recipes(RawRecipesChunk { version, header_props, items, trailing }));
+            }
+            0x0CE4 => {
+                let mut br = Reader::new(body);
+                let version = br.u16()?;
+                let (count_prop_id, count_val) = read_variant_prop(&mut br)?;
+                let ing_count = match (count_prop_id, &count_val) {
+                    (0x0CE7, VariantVal::I4(v)) => *v as usize,
+                    _ => 0,
+                };
+                let mut items = Vec::with_capacity(ing_count);
+                for _ in 0..ing_count {
+                    let sub_props = br.u16()? as usize;
+                    let mut props = Vec::with_capacity(sub_props);
+                    for _ in 0..sub_props {
+                        props.push(read_variant_prop(&mut br)?);
+                    }
+                    items.push(props);
+                }
+                let trailing = body[br.p..].to_vec();
+                sub_chunks.push(RawRecipeSubChunk::Ingredients(RawIngredientsChunk {
+                    version,
+                    count_prop_id,
+                    count_val,
+                    items,
+                    trailing,
+                }));
+            }
+            other => sub_chunks.push(RawRecipeSubChunk::Other { id: other, body: body.to_vec() }),
+        }
+    }
+    let outer_trailing = outer_body[cr.p..].to_vec();
+
+    Ok(RawRecipeGroup { sub_chunks, outer_trailing, stream_tail })
+}
+
+fn serialize_recipe_group_raw(grp: &RawRecipeGroup) -> Vec<u8> {
+    let mut ow = Writer::new();
+    for sc in &grp.sub_chunks {
+        match sc {
+            RawRecipeSubChunk::Meta(m) => {
+                let mut bw = Writer::new();
+                bw.u16(m.version);
+                bw.u16(m.declared_prop_count);
+                for (pid, val) in &m.props {
+                    write_variant_prop(&mut bw, *pid, val);
+                }
+                bw.bytes(&m.trailing);
+                write_chunk(&mut ow, 0x0C80, &bw.o);
+            }
+            RawRecipeSubChunk::Recipes(rc) => {
+                let mut bw = Writer::new();
+                bw.u16(rc.version);
+                for (pid, val) in &rc.header_props {
+                    write_variant_prop(&mut bw, *pid, val);
+                }
+                for item in &rc.items {
+                    bw.u32(item.len() as u32);
+                    for (pid, val) in item {
+                        write_variant_prop(&mut bw, *pid, val);
+                    }
+                }
+                bw.bytes(&rc.trailing);
+                write_chunk(&mut ow, 0x0CB2, &bw.o);
+            }
+            RawRecipeSubChunk::Ingredients(ic) => {
+                let mut bw = Writer::new();
+                bw.u16(ic.version);
+                write_variant_prop(&mut bw, ic.count_prop_id, &ic.count_val);
+                for item in &ic.items {
+                    bw.u16(item.len() as u16);
+                    for (pid, val) in item {
+                        write_variant_prop(&mut bw, *pid, val);
+                    }
+                }
+                bw.bytes(&ic.trailing);
+                write_chunk(&mut ow, 0x0CE4, &bw.o);
+            }
+            RawRecipeSubChunk::Other { id, body } => write_chunk(&mut ow, *id, body),
+        }
+    }
+    ow.bytes(&grp.outer_trailing);
+
+    let mut w = Writer::new();
+    write_chunk(&mut w, 0x0D34, &ow.o);
+    w.bytes(&grp.stream_tail);
+    w.o
+}
+
+impl RawRecipeGroup {
+    fn meta(&self) -> Option<&RawGroupMeta> {
+        self.sub_chunks.iter().find_map(|c| match c {
+            RawRecipeSubChunk::Meta(m) => Some(m),
+            _ => None,
+        })
+    }
+
+    fn meta_mut(&mut self) -> Option<&mut RawGroupMeta> {
+        self.sub_chunks.iter_mut().find_map(|c| match c {
+            RawRecipeSubChunk::Meta(m) => Some(m),
+            _ => None,
+        })
+    }
+
+    fn recipes(&self) -> Option<&RawRecipesChunk> {
+        self.sub_chunks.iter().find_map(|c| match c {
+            RawRecipeSubChunk::Recipes(r) => Some(r),
+            _ => None,
+        })
+    }
+
+    fn recipes_mut(&mut self) -> Option<&mut RawRecipesChunk> {
+        self.sub_chunks.iter_mut().find_map(|c| match c {
+            RawRecipeSubChunk::Recipes(r) => Some(r),
+            _ => None,
+        })
+    }
+
+    fn group_name(&self) -> Option<&str> {
+        self.meta()?.props.iter().find_map(|(pid, val)| match (*pid, val) {
+            (0x0C82, VariantVal::Bstr(s)) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    fn ingredient_count(&self) -> usize {
+        if let Some(rc) = self.recipes() {
+            for (pid, val) in &rc.header_props {
+                if let (0x0CB7, VariantVal::I4(n)) = (*pid, val) {
+                    return *n as usize;
+                }
+            }
+        }
+        self.sub_chunks
+            .iter()
+            .find_map(|c| match c {
+                RawRecipeSubChunk::Ingredients(ic) => Some(ic.items.len()),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+}
+
+fn set_or_add_lang_label(
+    lang_table: &mut Option<(String, langdb::LangTable)>,
+    existing_id: Option<u32>,
+    text: &str,
+) -> VijeoResult<u32> {
+    let Some((_, table)) = lang_table.as_mut() else {
+        return Err(VijeoError::Internal("cannot update recipe label: target has no LangManagerData".into()));
+    };
+    if let Some(lid) = existing_id {
+        if table.has(lid) {
+            table.set(lid, text).map_err(VijeoError::Internal)?;
+            return Ok(lid);
+        }
+    }
+    table.add(text).map_err(VijeoError::Internal)
+}
+
+/// Applies offline CRUD operations to Recipes (`RecipeGroupManager` + `UniqueName*` + `LangManagerData`)
+/// for `target_index`.
+///
+/// Verifies byte-exact roundtrip of `RecipeGroupManager` and every `UniqueName*` stream before applying
+/// any edits. When `dry_run` is `true`, validates and computes all changes without writing to `cfb`.
+pub fn edit_recipes_offline(
+    cfb: &mut CompoundFile<Cursor<Vec<u8>>>,
+    target_index: usize,
+    ops: &[RecipeEditOp],
+    dry_run: bool,
+) -> VijeoResult<RecipeEditOutcome> {
+    let storage_path = find_target_storage(cfb, target_index, "/RecipeGroups")?
+        .ok_or_else(|| VijeoError::Internal(format!("target {target_index} has no RecipeGroups storage")))?;
+    let mgr_path = format!("{storage_path}/RecipeGroupManager");
+    let mgr_bytes = swx::stream(cfb, &mgr_path)
+        .ok_or_else(|| VijeoError::Internal(format!("missing {mgr_path}")))?;
+
+    let raw_mgr = parse_recipe_manager_raw(&mgr_bytes).map_err(VijeoError::Internal)?;
+    if serialize_recipe_manager_raw(&raw_mgr) != mgr_bytes {
+        return Err(VijeoError::Internal("RecipeGroupManager failed byte-exact roundtrip verification".into()));
+    }
+
+    let group_streams: Vec<String> = raw_mgr
+        .props
+        .iter()
+        .filter_map(|p| match p {
+            RawManagerProp::Prop(0x0C21, VariantVal::Bstr(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+
+    struct LoadedGroup {
+        stream_name: String,
+        stream_path: String,
+        raw: RawRecipeGroup,
+        dirty: bool,
+    }
+
+    let mut groups: Vec<LoadedGroup> = Vec::with_capacity(group_streams.len());
+    for sname in group_streams {
+        let spath = format!("{storage_path}/{sname}");
+        let bytes = swx::stream(cfb, &spath)
+            .ok_or_else(|| VijeoError::Internal(format!("missing recipe group stream {spath}")))?;
+        let raw = parse_recipe_group_raw(&sname, &bytes).map_err(VijeoError::Internal)?;
+        if serialize_recipe_group_raw(&raw) != bytes {
+            return Err(VijeoError::Internal(format!(
+                "recipe group stream '{sname}' failed byte-exact roundtrip verification"
+            )));
+        }
+        groups.push(LoadedGroup { stream_name: sname, stream_path: spath, raw, dirty: false });
+    }
+
+    let mut lang_table: Option<(String, langdb::LangTable)> = match langdb::load(cfb, target_index) {
+        Some((p, Ok(t))) => Some((p, t)),
+        Some((_, Err(e))) => return Err(VijeoError::Internal(format!("failed to load LangManagerData: {e}"))),
+        None => None,
+    };
+    let mut lang_dirty = false;
+
+    let mut outcome = RecipeEditOutcome { changes: Vec::new(), warnings: Vec::new() };
+
+    let find_group_idx = |groups: &[LoadedGroup], target: &str| -> VijeoResult<usize> {
+        groups
+            .iter()
+            .position(|g| g.raw.group_name() == Some(target))
+            .or_else(|| groups.iter().position(|g| g.stream_name == target))
+            .ok_or_else(|| VijeoError::Internal(format!("recipe group '{target}' not found")))
+    };
+
+    for op in ops {
+        match op {
+            RecipeEditOp::AddRecipe { group, name, label, values } => {
+                if name.is_empty() {
+                    return Err(VijeoError::Internal("recipe name cannot be empty".into()));
+                }
+                let gidx = find_group_idx(&groups, group)?;
+                let grp = &mut groups[gidx];
+                let ing_count = grp.raw.ingredient_count();
+
+                if values.len() > ing_count {
+                    return Err(VijeoError::Internal(format!(
+                        "recipe '{name}' in group '{group}' has {} values, but group has only {ing_count} ingredients",
+                        values.len()
+                    )));
+                }
+                let mut padded_values = values.clone();
+                if padded_values.len() < ing_count {
+                    outcome.warnings.push(format!(
+                        "recipe '{name}' in group '{group}': padded {} values to {ing_count} ingredients with empty strings",
+                        padded_values.len()
+                    ));
+                    padded_values.resize(ing_count, String::new());
+                }
+
+                let rc = grp
+                    .raw
+                    .recipes()
+                    .ok_or_else(|| VijeoError::Internal(format!("group '{group}' has no 0x0CB2 recipes chunk")))?;
+                let dup = rc.items.iter().any(|item| {
+                    item.iter().any(|(pid, val)| matches!((*pid, val), (0x0CB3, VariantVal::Bstr(s)) if s == name))
+                });
+                if dup {
+                    return Err(VijeoError::Internal(format!("recipe '{name}' already exists in group '{group}'")));
+                }
+
+                let max_existing_id = rc
+                    .items
+                    .iter()
+                    .filter_map(|item| {
+                        item.iter().find_map(|(pid, val)| match (*pid, val) {
+                            (0x0CB4, VariantVal::I4(id)) => Some(*id),
+                            _ => None,
+                        })
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let meta_last_id = grp
+                    .raw
+                    .meta()
+                    .and_then(|m| {
+                        m.props.iter().find_map(|(pid, val)| match (*pid, val) {
+                            (0x0C88, VariantVal::I4(id)) => Some(*id),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or(0);
+                let new_id = max_existing_id.max(meta_last_id).saturating_add(1);
+
+                let label_text = label.as_deref().unwrap_or(name.as_str());
+                let label_id = if lang_table.is_some() {
+                    lang_dirty = true;
+                    set_or_add_lang_label(&mut lang_table, None, label_text)?
+                } else if label.is_some() {
+                    return Err(VijeoError::Internal("cannot set recipe label: target has no LangManagerData".into()));
+                } else {
+                    outcome.warnings.push(format!(
+                        "recipe '{name}' added without LangManagerData; label LangID set to 0"
+                    ));
+                    0
+                };
+
+                let mut item = Vec::with_capacity(3 + padded_values.len());
+                item.push((0x0CB3, VariantVal::Bstr(name.clone())));
+                item.push((0x0CB4, VariantVal::I4(new_id)));
+                item.push((0x0CB9, VariantVal::I4(label_id)));
+                for v in padded_values {
+                    item.push((0x0CB5, VariantVal::Bstr(v)));
+                }
+
+                if let Some(m) = grp.raw.meta_mut() {
+                    for (pid, val) in &mut m.props {
+                        if *pid == 0x0C88 {
+                            *val = VariantVal::I4(new_id);
+                        }
+                    }
+                }
+                let rc_mut = grp.raw.recipes_mut().unwrap();
+                rc_mut.items.push(item);
+                let new_count = rc_mut.items.len() as u32;
+                for (pid, val) in &mut rc_mut.header_props {
+                    if *pid == 0x0CB6 {
+                        *val = VariantVal::I4(new_count);
+                    }
+                }
+
+                grp.dirty = true;
+                outcome.changes.push(format!("added recipe '{name}' (id={new_id}) to group '{group}'"));
+            }
+            RecipeEditOp::SetRecipe { group, name, label, values } => {
+                let gidx = find_group_idx(&groups, group)?;
+                let grp = &mut groups[gidx];
+                let ing_count = grp.raw.ingredient_count();
+
+                let padded_values = if let Some(vals) = values {
+                    if vals.len() > ing_count {
+                        return Err(VijeoError::Internal(format!(
+                            "recipe '{name}' in group '{group}' has {} values, but group has only {ing_count} ingredients",
+                            vals.len()
+                        )));
+                    }
+                    let mut pv = vals.clone();
+                    if pv.len() < ing_count {
+                        outcome.warnings.push(format!(
+                            "recipe '{name}' in group '{group}': padded {} values to {ing_count} ingredients with empty strings",
+                            pv.len()
+                        ));
+                        pv.resize(ing_count, String::new());
+                    }
+                    Some(pv)
+                } else {
+                    None
+                };
+
+                let rc_mut = grp
+                    .raw
+                    .recipes_mut()
+                    .ok_or_else(|| VijeoError::Internal(format!("group '{group}' has no 0x0CB2 recipes chunk")))?;
+                let item = rc_mut
+                    .items
+                    .iter_mut()
+                    .find(|item| {
+                        item.iter().any(|(pid, val)| matches!((*pid, val), (0x0CB3, VariantVal::Bstr(s)) if s == name))
+                    })
+                    .ok_or_else(|| VijeoError::Internal(format!("recipe '{name}' not found in group '{group}'")))?;
+
+                if let Some(new_label) = label {
+                    let existing_lid = item.iter().find_map(|(pid, val)| match (*pid, val) {
+                        (0x0CB9, VariantVal::I4(id)) => Some(*id),
+                        _ => None,
+                    });
+                    let lid = set_or_add_lang_label(&mut lang_table, existing_lid, new_label)?;
+                    lang_dirty = true;
+                    if let Some((_, val)) = item.iter_mut().find(|(pid, _)| *pid == 0x0CB9) {
+                        *val = VariantVal::I4(lid);
+                    } else {
+                        item.push((0x0CB9, VariantVal::I4(lid)));
+                    }
+                }
+
+                if let Some(pv) = padded_values {
+                    item.retain(|(pid, _)| *pid != 0x0CB5);
+                    for v in pv {
+                        item.push((0x0CB5, VariantVal::Bstr(v)));
+                    }
+                }
+
+                grp.dirty = true;
+                outcome.changes.push(format!("updated recipe '{name}' in group '{group}'"));
+            }
+            RecipeEditOp::DeleteRecipe { group, name } => {
+                let gidx = find_group_idx(&groups, group)?;
+                let grp = &mut groups[gidx];
+                let rc_mut = grp
+                    .raw
+                    .recipes_mut()
+                    .ok_or_else(|| VijeoError::Internal(format!("group '{group}' has no 0x0CB2 recipes chunk")))?;
+                let pos = rc_mut
+                    .items
+                    .iter()
+                    .position(|item| {
+                        item.iter().any(|(pid, val)| matches!((*pid, val), (0x0CB3, VariantVal::Bstr(s)) if s == name))
+                    })
+                    .ok_or_else(|| VijeoError::Internal(format!("recipe '{name}' not found in group '{group}'")))?;
+                rc_mut.items.remove(pos);
+                let new_count = rc_mut.items.len() as u32;
+                for (pid, val) in &mut rc_mut.header_props {
+                    if *pid == 0x0CB6 {
+                        *val = VariantVal::I4(new_count);
+                    }
+                }
+                grp.dirty = true;
+                outcome.changes.push(format!("deleted recipe '{name}' from group '{group}'"));
+            }
+            RecipeEditOp::RenameGroup { group, new_name, label } => {
+                if new_name.is_empty() {
+                    return Err(VijeoError::Internal("new group name cannot be empty".into()));
+                }
+                let gidx = find_group_idx(&groups, group)?;
+                if groups
+                    .iter()
+                    .enumerate()
+                    .any(|(i, g)| i != gidx && g.raw.group_name() == Some(new_name.as_str()))
+                {
+                    return Err(VijeoError::Internal(format!("recipe group '{new_name}' already exists")));
+                }
+
+                let grp = &mut groups[gidx];
+                let meta = grp
+                    .raw
+                    .meta_mut()
+                    .ok_or_else(|| VijeoError::Internal(format!("group '{group}' has no 0x0C80 metadata chunk")))?;
+                if let Some((_, val)) = meta.props.iter_mut().find(|(pid, _)| *pid == 0x0C82) {
+                    *val = VariantVal::Bstr(new_name.clone());
+                } else {
+                    meta.props.push((0x0C82, VariantVal::Bstr(new_name.clone())));
+                    meta.declared_prop_count = meta.props.len() as u16;
+                }
+
+                if let Some(new_label) = label {
+                    let existing_lid = meta.props.iter().find_map(|(pid, val)| match (*pid, val) {
+                        (0x0C86, VariantVal::I4(id)) => Some(*id),
+                        _ => None,
+                    });
+                    let lid = set_or_add_lang_label(&mut lang_table, existing_lid, new_label)?;
+                    lang_dirty = true;
+                    if let Some((_, val)) = meta.props.iter_mut().find(|(pid, _)| *pid == 0x0C86) {
+                        *val = VariantVal::I4(lid);
+                    } else {
+                        meta.props.push((0x0C86, VariantVal::I4(lid)));
+                        meta.declared_prop_count = meta.props.len() as u16;
+                    }
+                }
+
+                grp.dirty = true;
+                outcome.changes.push(format!("renamed recipe group '{group}' to '{new_name}'"));
+            }
+        }
+    }
+
+    if !dry_run {
+        for grp in &groups {
+            if grp.dirty {
+                let encoded = serialize_recipe_group_raw(&grp.raw);
+                swx::write_stream(cfb, &grp.stream_path, &encoded)?;
+            }
+        }
+        if lang_dirty {
+            if let Some((lang_path, table)) = &lang_table {
+                swx::write_stream(cfb, lang_path, &table.b)?;
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+// ============================================================================
 // 3. Data Logging decoder
 // ============================================================================
 
@@ -997,6 +1747,405 @@ pub fn read_data_logging(cfb: &mut Cfb, target_index: usize) -> VijeoResult<Data
         });
     };
     parse_data_logging(&bytes).map_err(VijeoError::Internal)
+}
+
+// ============================================================================
+// 3b. Data Logging lossless codec & offline CRUD
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RawDataLogTrigger {
+    cond: u8,
+    trigger_expr: Expr,
+    has_status: u8,
+    status_expr: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+struct RawDataLogGroup {
+    name: String,
+    sampling_code: u8,
+    deviation_bits: u32,
+    trigger: Option<RawDataLogTrigger>,
+    interval_seconds: u32,
+    storage_code: u8,
+    ram_records: u16,
+    file_limit_code: u8,
+    num_days: u16,
+    num_files_to_keep: u16,
+    extra: u8,
+}
+
+#[derive(Debug, Clone)]
+enum RawDataLogTail {
+    Structured {
+        flush_hour: u8,
+        flush_min: u8,
+        mid: u8,
+        start_hour: u8,
+        start_min: u8,
+        rest: Vec<u8>,
+    },
+    Raw(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+struct ParsedDataLogging {
+    version: u8,
+    flags: u32,
+    groups: Vec<RawDataLogGroup>,
+    tail: RawDataLogTail,
+}
+
+fn parse_data_logging_raw(data: &[u8]) -> Result<ParsedDataLogging, String> {
+    let mut r = Reader::new(data);
+    let version = r.u8()?;
+    let flags = r.u32()?;
+    let group_count = r.u8()? as usize;
+
+    let mut groups = Vec::with_capacity(group_count);
+    for _ in 0..group_count {
+        let name = r.bstr()?;
+        let sampling_code = r.u8()?;
+        let deviation_bits = r.u32()?;
+        let trigger = if sampling_code == 1 {
+            let cond = r.u8()?;
+            let trigger_expr = Expr::parse(&mut r)?;
+            let has_status = r.u8()?;
+            let status_expr = if has_status != 0 { Some(Expr::parse(&mut r)?) } else { None };
+            Some(RawDataLogTrigger { cond, trigger_expr, has_status, status_expr })
+        } else {
+            None
+        };
+        let interval_seconds = r.u32()?;
+        let storage_code = r.u8()?;
+        let ram_records = r.u16()?;
+        let file_limit_code = r.u8()?;
+        let num_days = r.u16()?;
+        let num_files_to_keep = r.u16()?;
+        let extra = r.u8()?;
+        r.expect_u32(END_MARK, "DataLoggingGroup end mark")?;
+
+        groups.push(RawDataLogGroup {
+            name,
+            sampling_code,
+            deviation_bits,
+            trigger,
+            interval_seconds,
+            storage_code,
+            ram_records,
+            file_limit_code,
+            num_days,
+            num_files_to_keep,
+            extra,
+        });
+    }
+
+    let tail = if r.left() >= 5 {
+        let flush_hour = r.u8()?;
+        let flush_min = r.u8()?;
+        let mid = r.u8()?;
+        let start_hour = r.u8()?;
+        let start_min = r.u8()?;
+        let rest = data[r.p..].to_vec();
+        RawDataLogTail::Structured { flush_hour, flush_min, mid, start_hour, start_min, rest }
+    } else {
+        RawDataLogTail::Raw(data[r.p..].to_vec())
+    };
+
+    Ok(ParsedDataLogging { version, flags, groups, tail })
+}
+
+fn serialize_data_logging_raw(dl: &ParsedDataLogging) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(dl.version);
+    w.u32(dl.flags);
+    w.u8(dl.groups.len() as u8);
+    for g in &dl.groups {
+        w.bstr(&g.name);
+        w.u8(g.sampling_code);
+        w.u32(g.deviation_bits);
+        if g.sampling_code == 1 {
+            if let Some(t) = &g.trigger {
+                w.u8(t.cond);
+                t.trigger_expr.write(&mut w);
+                w.u8(t.has_status);
+                if let Some(se) = &t.status_expr {
+                    se.write(&mut w);
+                }
+            }
+        }
+        w.u32(g.interval_seconds);
+        w.u8(g.storage_code);
+        w.u16(g.ram_records);
+        w.u8(g.file_limit_code);
+        w.u16(g.num_days);
+        w.u16(g.num_files_to_keep);
+        w.u8(g.extra);
+        w.u32(END_MARK);
+    }
+    match &dl.tail {
+        RawDataLogTail::Structured { flush_hour, flush_min, mid, start_hour, start_min, rest } => {
+            w.u8(*flush_hour);
+            w.u8(*flush_min);
+            w.u8(*mid);
+            w.u8(*start_hour);
+            w.u8(*start_min);
+            w.bytes(rest);
+        }
+        RawDataLogTail::Raw(raw) => w.bytes(raw),
+    }
+    w.o
+}
+
+fn parse_sampling_type_code(s: &str) -> VijeoResult<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "periodic" => Ok(0),
+        "trigger" => Ok(1),
+        _ => Err(VijeoError::Internal(format!(
+            "invalid sampling_type '{s}': expected 'Periodic' or 'Trigger'"
+        ))),
+    }
+}
+
+fn parse_storage_type_code(s: &str) -> VijeoResult<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "sram" => Ok(0),
+        "file" => Ok(1),
+        "sramandfile" | "sram_and_file" | "sram+file" => Ok(2),
+        _ => Err(VijeoError::Internal(format!(
+            "invalid storage_type '{s}': expected 'SRAM', 'FILE', or 'SRAMANDFILE'"
+        ))),
+    }
+}
+
+fn parse_file_limit_code(s: &str) -> VijeoResult<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "days" => Ok(0),
+        "records" => Ok(1),
+        _ => Err(VijeoError::Internal(format!(
+            "invalid file_limit '{s}': expected 'Days' or 'Records'"
+        ))),
+    }
+}
+
+fn parse_hhmm(s: &str) -> VijeoResult<(u8, u8)> {
+    let (h_str, m_str) = s
+        .split_once(':')
+        .ok_or_else(|| VijeoError::Internal(format!("invalid time '{s}': expected HH:MM")))?;
+    let h: u8 = h_str
+        .parse()
+        .map_err(|_| VijeoError::Internal(format!("invalid hour in time '{s}'")))?;
+    let m: u8 = m_str
+        .parse()
+        .map_err(|_| VijeoError::Internal(format!("invalid minute in time '{s}'")))?;
+    if h > 23 || m > 59 {
+        return Err(VijeoError::Internal(format!(
+            "time '{s}' out of range (expected 00:00..23:59)"
+        )));
+    }
+    Ok((h, m))
+}
+
+/// Applies offline CRUD operations to Data Logging (`DataLogging/DataLoggingStream`) for `target_index`.
+///
+/// Verifies byte-exact roundtrip of `DataLoggingStream` before applying any edits.
+/// When `dry_run` is `true`, validates and computes all changes without writing to `cfb`.
+pub fn edit_data_logging_offline(
+    cfb: &mut CompoundFile<Cursor<Vec<u8>>>,
+    target_index: usize,
+    ops: &[DataLogEditOp],
+    dry_run: bool,
+) -> VijeoResult<DataLogEditOutcome> {
+    let stream_path = find_target_stream(cfb, target_index, "/DataLogging/DataLoggingStream")?
+        .ok_or_else(|| VijeoError::Internal(format!("target {target_index} has no DataLoggingStream")))?;
+    let orig_bytes = swx::stream(cfb, &stream_path)
+        .ok_or_else(|| VijeoError::Internal(format!("missing {stream_path}")))?;
+
+    let mut parsed = parse_data_logging_raw(&orig_bytes).map_err(VijeoError::Internal)?;
+    if serialize_data_logging_raw(&parsed) != orig_bytes {
+        return Err(VijeoError::Internal(
+            "DataLoggingStream failed byte-exact roundtrip verification".into(),
+        ));
+    }
+
+    let mut outcome = DataLogEditOutcome { changes: Vec::new(), warnings: Vec::new() };
+    let mut dirty = false;
+
+    for op in ops {
+        match op {
+            DataLogEditOp::AddGroup {
+                name,
+                sampling_type,
+                interval_sec,
+                deviation,
+                storage_type,
+                ram_records,
+                file_limit,
+                num_days,
+                num_files_to_keep,
+            } => {
+                if name.is_empty() {
+                    return Err(VijeoError::Internal("data logging group name cannot be empty".into()));
+                }
+                if parsed.groups.len() >= u8::MAX as usize {
+                    return Err(VijeoError::Internal("maximum number of data logging groups (255) reached".into()));
+                }
+                if parsed.groups.iter().any(|g| g.name == *name) {
+                    return Err(VijeoError::Internal(format!("data logging group '{name}' already exists")));
+                }
+
+                let sampling_code = match sampling_type.as_deref() {
+                    Some(s) => parse_sampling_type_code(s)?,
+                    None => 0,
+                };
+                if sampling_code == 1 {
+                    return Err(VijeoError::Internal(format!(
+                        "cannot add group '{name}' with Trigger sampling without a trigger expression"
+                    )));
+                }
+                let storage_code = match storage_type.as_deref() {
+                    Some(s) => parse_storage_type_code(s)?,
+                    None => 2, // SRAMANDFILE
+                };
+                let file_limit_code = match file_limit.as_deref() {
+                    Some(s) => parse_file_limit_code(s)?,
+                    None => 0, // Days
+                };
+
+                parsed.groups.push(RawDataLogGroup {
+                    name: name.clone(),
+                    sampling_code,
+                    deviation_bits: deviation.unwrap_or(0.0).to_bits(),
+                    trigger: None,
+                    interval_seconds: interval_sec.unwrap_or(60),
+                    storage_code,
+                    ram_records: ram_records.unwrap_or(100),
+                    file_limit_code,
+                    num_days: num_days.unwrap_or(7),
+                    num_files_to_keep: num_files_to_keep.unwrap_or(10),
+                    extra: 0,
+                });
+                dirty = true;
+                outcome.changes.push(format!("added data logging group '{name}'"));
+            }
+            DataLogEditOp::SetGroup {
+                name,
+                new_name,
+                sampling_type,
+                interval_sec,
+                deviation,
+                storage_type,
+                ram_records,
+                file_limit,
+                num_days,
+                num_files_to_keep,
+            } => {
+                let idx = parsed
+                    .groups
+                    .iter()
+                    .position(|g| g.name == *name)
+                    .ok_or_else(|| VijeoError::Internal(format!("data logging group '{name}' not found")))?;
+
+                if let Some(nn) = new_name {
+                    if nn.is_empty() {
+                        return Err(VijeoError::Internal("new data logging group name cannot be empty".into()));
+                    }
+                    if parsed.groups.iter().enumerate().any(|(i, g)| i != idx && g.name == *nn) {
+                        return Err(VijeoError::Internal(format!("data logging group '{nn}' already exists")));
+                    }
+                }
+
+                let new_sampling = sampling_type.as_deref().map(parse_sampling_type_code).transpose()?;
+                let new_storage = storage_type.as_deref().map(parse_storage_type_code).transpose()?;
+                let new_file_limit = file_limit.as_deref().map(parse_file_limit_code).transpose()?;
+
+                let grp = &mut parsed.groups[idx];
+                if let Some(sc) = new_sampling {
+                    if sc == 1 && grp.trigger.is_none() {
+                        return Err(VijeoError::Internal(format!(
+                            "cannot switch group '{name}' to Trigger sampling without a trigger expression"
+                        )));
+                    }
+                    if sc == 0 && grp.sampling_code == 1 {
+                        grp.trigger = None;
+                        outcome.warnings.push(format!(
+                            "group '{name}' switched from Trigger to Periodic; trigger expression removed"
+                        ));
+                    }
+                    grp.sampling_code = sc;
+                }
+                if let Some(nn) = new_name {
+                    grp.name = nn.clone();
+                }
+                if let Some(iv) = interval_sec {
+                    grp.interval_seconds = *iv;
+                }
+                if let Some(dev) = deviation {
+                    grp.deviation_bits = dev.to_bits();
+                }
+                if let Some(st) = new_storage {
+                    grp.storage_code = st;
+                }
+                if let Some(rr) = ram_records {
+                    grp.ram_records = *rr;
+                }
+                if let Some(fl) = new_file_limit {
+                    grp.file_limit_code = fl;
+                }
+                if let Some(nd) = num_days {
+                    grp.num_days = *nd;
+                }
+                if let Some(nf) = num_files_to_keep {
+                    grp.num_files_to_keep = *nf;
+                }
+                dirty = true;
+                outcome.changes.push(format!("updated data logging group '{name}'"));
+            }
+            DataLogEditOp::DeleteGroup { name } => {
+                let pos = parsed
+                    .groups
+                    .iter()
+                    .position(|g| g.name == *name)
+                    .ok_or_else(|| VijeoError::Internal(format!("data logging group '{name}' not found")))?;
+                parsed.groups.remove(pos);
+                dirty = true;
+                outcome.changes.push(format!("deleted data logging group '{name}'"));
+            }
+            DataLogEditOp::SetSchedule { flush_time, start_of_day } => {
+                let parsed_flush = flush_time.as_deref().map(parse_hhmm).transpose()?;
+                let parsed_start = start_of_day.as_deref().map(parse_hhmm).transpose()?;
+                match &mut parsed.tail {
+                    RawDataLogTail::Structured { flush_hour, flush_min, start_hour, start_min, .. } => {
+                        if let Some((h, m)) = parsed_flush {
+                            *flush_hour = h;
+                            *flush_min = m;
+                            dirty = true;
+                            outcome.changes.push(format!("set flush_time to {h:02}:{m:02}"));
+                        }
+                        if let Some((h, m)) = parsed_start {
+                            *start_hour = h;
+                            *start_min = m;
+                            dirty = true;
+                            outcome.changes.push(format!("set start_of_day to {h:02}:{m:02}"));
+                        }
+                    }
+                    RawDataLogTail::Raw(_) => {
+                        return Err(VijeoError::Internal(
+                            "DataLoggingStream tail is too short to hold schedule fields".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !dry_run && dirty {
+        let encoded = serialize_data_logging_raw(&parsed);
+        swx::write_stream(cfb, &stream_path, &encoded)?;
+    }
+
+    Ok(outcome)
 }
 
 // ============================================================================
@@ -1172,5 +2321,227 @@ mod tests {
             assert_eq!(report.data_logging.groups.len(), 1);
             assert_eq!(report.data_logging.groups[0].name, "LoggingGroup01");
         }
+    }
+
+    #[test]
+    fn recipes_roundtrip_byte_exact_and_crud() {
+        let path = corpus("cosas/cosas.SwxCF");
+        if !path.exists() {
+            return;
+        }
+        let mut cfb = swx::open_swx(&path).expect("open cosas.SwxCF");
+
+        // 1. Byte-exact roundtrip on RecipeGroupManager and every UniqueNameK stream.
+        let storage = find_target_storage(&cfb, 0, "/RecipeGroups").unwrap().unwrap();
+        let mgr_bytes = swx::stream(&mut cfb, &format!("{storage}/RecipeGroupManager")).unwrap();
+        let raw_mgr = parse_recipe_manager_raw(&mgr_bytes).unwrap();
+        assert_eq!(serialize_recipe_manager_raw(&raw_mgr), mgr_bytes, "RecipeGroupManager byte-exact roundtrip");
+
+        for sname in ["UniqueName0", "UniqueName1", "UniqueName2"] {
+            let bytes = swx::stream(&mut cfb, &format!("{storage}/{sname}")).unwrap();
+            let raw_grp = parse_recipe_group_raw(sname, &bytes).unwrap();
+            assert_eq!(serialize_recipe_group_raw(&raw_grp), bytes, "{sname} byte-exact roundtrip");
+        }
+
+        // 2. Dry-run must not mutate CFB.
+        let dry_ops = vec![RecipeEditOp::AddRecipe {
+            group: "RecipeGroup1".into(),
+            name: "DryRunRecipe".into(),
+            label: Some("Dry Label".into()),
+            values: vec!["10".into(), "20".into(), "30".into(), "40".into(), "50".into()],
+        }];
+        let dry_out = edit_recipes_offline(&mut cfb, 0, &dry_ops, true).unwrap();
+        assert_eq!(dry_out.changes.len(), 1);
+        assert!(dry_out.warnings.is_empty());
+        assert_eq!(read_recipes(&mut cfb, 0).unwrap().groups[0].recipes.len(), 7);
+
+        // 3. AddRecipe (with padding warning), SetRecipe (label + values), RenameGroup, DeleteRecipe.
+        let ops = vec![
+            RecipeEditOp::AddRecipe {
+                group: "RecipeGroup1".into(),
+                name: "Recipe8".into(),
+                label: Some("Receta Ocho".into()),
+                values: vec!["1".into(), "2".into()],
+            },
+            RecipeEditOp::SetRecipe {
+                group: "RecipeGroup1".into(),
+                name: "Recipe8".into(),
+                label: Some("Receta 8 Editada".into()),
+                values: Some(vec!["11".into(), "22".into(), "33".into(), "44".into(), "55".into()]),
+            },
+            RecipeEditOp::RenameGroup {
+                group: "RecipeGroup2".into(),
+                new_name: "RenamedGroup2".into(),
+                label: Some("Grupo 2 Renombrado".into()),
+            },
+            RecipeEditOp::DeleteRecipe {
+                group: "ParisonGroup3".into(),
+                name: "Recipe2".into(),
+            },
+        ];
+        let out = edit_recipes_offline(&mut cfb, 0, &ops, false).unwrap();
+        assert_eq!(out.changes.len(), 4);
+        assert_eq!(out.warnings.len(), 1); // padded 2 -> 5 ingredients
+
+        // Verify readback after mutations.
+        let rec = read_recipes(&mut cfb, 0).unwrap();
+        assert_eq!(rec.groups[0].recipes.len(), 8);
+        let r8 = rec.groups[0].recipes.iter().find(|r| r.name == "Recipe8").expect("Recipe8");
+        assert_eq!(r8.id, 8);
+        assert_eq!(r8.label.as_deref(), Some("Receta 8 Editada"));
+        assert_eq!(r8.values, vec!["11", "22", "33", "44", "55"]);
+
+        assert_eq!(rec.groups[1].name, "RenamedGroup2");
+        assert_eq!(rec.groups[1].label.as_deref(), Some("Grupo 2 Renombrado"));
+
+        assert_eq!(rec.groups[2].recipes.len(), 3);
+        assert!(rec.groups[2].recipes.iter().all(|r| r.name != "Recipe2"));
+
+        // Re-verify byte-exact roundtrip on mutated streams.
+        for sname in ["UniqueName0", "UniqueName1", "UniqueName2"] {
+            let bytes = swx::stream(&mut cfb, &format!("{storage}/{sname}")).unwrap();
+            let raw_grp = parse_recipe_group_raw(sname, &bytes).unwrap();
+            assert_eq!(serialize_recipe_group_raw(&raw_grp), bytes, "{sname} post-edit roundtrip");
+        }
+
+        // Delete Recipe8 and verify count returns to 7.
+        let del_out = edit_recipes_offline(
+            &mut cfb,
+            0,
+            &[RecipeEditOp::DeleteRecipe { group: "RecipeGroup1".into(), name: "Recipe8".into() }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(del_out.changes.len(), 1);
+        assert_eq!(read_recipes(&mut cfb, 0).unwrap().groups[0].recipes.len(), 7);
+    }
+
+    #[test]
+    fn data_logging_roundtrip_byte_exact_and_crud() {
+        let path = corpus("cosas/cosas.SwxCF");
+        if !path.exists() {
+            return;
+        }
+        let mut cfb = swx::open_swx(&path).expect("open cosas.SwxCF");
+
+        // 1. Byte-exact roundtrip on cosas.SwxCF DataLoggingStream.
+        let dl_path = find_target_stream(&cfb, 0, "/DataLogging/DataLoggingStream").unwrap().unwrap();
+        let orig_bytes = swx::stream(&mut cfb, &dl_path).unwrap();
+        let raw_dl = parse_data_logging_raw(&orig_bytes).unwrap();
+        assert_eq!(serialize_data_logging_raw(&raw_dl), orig_bytes, "DataLoggingStream byte-exact roundtrip");
+
+        // Also verify byte-exact roundtrip on other corpus files.
+        for rel in ["McpAlarmas.vdz", "McpCarpetas.vdz", "McpDosTargets.vdz"] {
+            let p = corpus(rel);
+            if !p.exists() {
+                continue;
+            }
+            let mut vdz = swx::open_vdz(&p).expect("open vdz");
+            if let Some(sp) = find_target_stream(&vdz, 0, "/DataLogging/DataLoggingStream").unwrap() {
+                let b = swx::stream(&mut vdz, &sp).unwrap();
+                let parsed = parse_data_logging_raw(&b).unwrap();
+                assert_eq!(serialize_data_logging_raw(&parsed), b, "{rel} DataLoggingStream byte-exact roundtrip");
+            }
+        }
+
+        // 2. Dry-run must not mutate CFB.
+        let dry_out = edit_data_logging_offline(
+            &mut cfb,
+            0,
+            &[DataLogEditOp::AddGroup {
+                name: "DryGroup".into(),
+                sampling_type: None,
+                interval_sec: Some(30),
+                deviation: None,
+                storage_type: None,
+                ram_records: None,
+                file_limit: None,
+                num_days: None,
+                num_files_to_keep: None,
+            }],
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry_out.changes.len(), 1);
+        assert_eq!(swx::stream(&mut cfb, &dl_path).unwrap(), orig_bytes);
+
+        // 3. AddGroup, SetGroup (both Periodic and preserving Trigger), SetSchedule, DeleteGroup.
+        let ops = vec![
+            DataLogEditOp::AddGroup {
+                name: "LoggingGroup03".into(),
+                sampling_type: Some("Periodic".into()),
+                interval_sec: Some(15),
+                deviation: Some(1.5),
+                storage_type: Some("FILE".into()),
+                ram_records: Some(250),
+                file_limit: Some("Records".into()),
+                num_days: Some(14),
+                num_files_to_keep: Some(20),
+            },
+            DataLogEditOp::SetGroup {
+                name: "LoggingGroup02".into(),
+                new_name: Some("LoggingGroup02Renamed".into()),
+                sampling_type: None, // preserves Trigger + expressions
+                interval_sec: Some(120),
+                deviation: Some(0.25),
+                storage_type: Some("SRAM".into()),
+                ram_records: Some(500),
+                file_limit: None,
+                num_days: None,
+                num_files_to_keep: Some(5),
+            },
+            DataLogEditOp::SetSchedule {
+                flush_time: Some("02:30".into()),
+                start_of_day: Some("06:00".into()),
+            },
+        ];
+        let out = edit_data_logging_offline(&mut cfb, 0, &ops, false).unwrap();
+        assert_eq!(out.changes.len(), 4);
+        assert!(out.warnings.is_empty());
+
+        let dl = read_data_logging(&mut cfb, 0).unwrap();
+        assert_eq!(dl.flush_time, "02:30");
+        assert_eq!(dl.start_of_day, "06:00");
+        assert_eq!(dl.groups.len(), 3);
+
+        let g2 = &dl.groups[1];
+        assert_eq!(g2.name, "LoggingGroup02Renamed");
+        assert_eq!(g2.sampling_type, "Trigger");
+        assert_eq!(g2.trigger_variable.as_deref(), Some("TagDB.sada"));
+        assert_eq!(g2.status_variable.as_deref(), Some("TagDB.sada"));
+        assert_eq!(g2.interval_seconds, 120);
+        assert_eq!(g2.deviation, 0.25);
+        assert_eq!(g2.storage_type, "SRAM");
+        assert_eq!(g2.ram_records, 500);
+        assert_eq!(g2.num_files_to_keep, 5);
+
+        let g3 = &dl.groups[2];
+        assert_eq!(g3.name, "LoggingGroup03");
+        assert_eq!(g3.sampling_type, "Periodic");
+        assert_eq!(g3.interval_seconds, 15);
+        assert_eq!(g3.deviation, 1.5);
+        assert_eq!(g3.storage_type, "FILE");
+        assert_eq!(g3.ram_records, 250);
+        assert_eq!(g3.file_limit, "Records");
+        assert_eq!(g3.num_days, 14);
+        assert_eq!(g3.num_files_to_keep, 20);
+
+        // Post-edit byte-exact roundtrip check.
+        let mutated_bytes = swx::stream(&mut cfb, &dl_path).unwrap();
+        let mutated_parsed = parse_data_logging_raw(&mutated_bytes).unwrap();
+        assert_eq!(serialize_data_logging_raw(&mutated_parsed), mutated_bytes);
+
+        // Delete LoggingGroup03.
+        let del_out = edit_data_logging_offline(
+            &mut cfb,
+            0,
+            &[DataLogEditOp::DeleteGroup { name: "LoggingGroup03".into() }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(del_out.changes.len(), 1);
+        let dl_after = read_data_logging(&mut cfb, 0).unwrap();
+        assert_eq!(dl_after.groups.len(), 2);
+        assert!(dl_after.groups.iter().all(|g| g.name != "LoggingGroup03"));
     }
 }

@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{default_true, SwitchAction};
+use super::{
+    default_true, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, SwitchAction, ValidationReport, VariableEdit,
+};
 
 /// Deserializes `Option<Option<T>>` so that an omitted field yields `None` (unchanged),
 /// an explicit JSON `null` yields `Some(None)` (clear), and a value yields `Some(Some(v))`.
@@ -448,4 +450,310 @@ pub struct VdzSecurityUserEditResult {
     pub users: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------- vdz_recipes_edit & vdz_datalogging_edit
+
+/// Operación CRUD offline sobre recetas y grupos de recetas (`vdz_recipes_edit`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RecipeEditOp {
+    /// Añade una receta a un grupo de recetas existente.
+    AddRecipe {
+        group: String,
+        name: String,
+        #[serde(default)]
+        label: Option<String>,
+        values: Vec<String>,
+    },
+    /// Actualiza etiqueta y/o valores de una receta existente.
+    SetRecipe {
+        group: String,
+        name: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        values: Option<Vec<String>>,
+    },
+    /// Elimina una receta de un grupo.
+    DeleteRecipe { group: String, name: String },
+    /// Renombra un grupo de recetas (y opcionalmente actualiza su etiqueta).
+    RenameGroup {
+        group: String,
+        new_name: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+}
+
+/// Petición de `vdz_recipes_edit`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzRecipesEditRequest {
+    /// Ruta absoluta del `.vdz` (offline).
+    pub path: PathBuf,
+    /// Target (opcional si el proyecto sólo tiene uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Lista ordenada de operaciones sobre recetas (`add_recipe`, `set_recipe`, `delete_recipe`, `rename_group`).
+    pub operations: Vec<RecipeEditOp>,
+    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Sólo comprobar y previsualizar cambios sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Resultado de `vdz_recipes_edit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzRecipesEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub recipes: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Operación CRUD offline sobre grupos y horario de registro de datos (`vdz_datalogging_edit`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DataLogEditOp {
+    /// Crea un grupo de registro de datos.
+    AddGroup {
+        name: String,
+        #[serde(default)]
+        sampling_type: Option<String>,
+        #[serde(default)]
+        interval_sec: Option<u32>,
+        #[serde(default)]
+        deviation: Option<f32>,
+        #[serde(default)]
+        storage_type: Option<String>,
+        #[serde(default)]
+        ram_records: Option<u16>,
+        #[serde(default)]
+        file_limit: Option<String>,
+        #[serde(default)]
+        num_days: Option<u16>,
+        #[serde(default)]
+        num_files_to_keep: Option<u16>,
+    },
+    /// Modifica propiedades y/o renombra un grupo de registro de datos existente.
+    SetGroup {
+        name: String,
+        #[serde(default)]
+        new_name: Option<String>,
+        #[serde(default)]
+        sampling_type: Option<String>,
+        #[serde(default)]
+        interval_sec: Option<u32>,
+        #[serde(default)]
+        deviation: Option<f32>,
+        #[serde(default)]
+        storage_type: Option<String>,
+        #[serde(default)]
+        ram_records: Option<u16>,
+        #[serde(default)]
+        file_limit: Option<String>,
+        #[serde(default)]
+        num_days: Option<u16>,
+        #[serde(default)]
+        num_files_to_keep: Option<u16>,
+    },
+    /// Elimina un grupo de registro de datos existente.
+    DeleteGroup { name: String },
+    /// Cambia el horario global (`flush_time` / `start_of_day` en formato `HH:MM`).
+    SetSchedule {
+        #[serde(default)]
+        flush_time: Option<String>,
+        #[serde(default)]
+        start_of_day: Option<String>,
+    },
+}
+
+/// Petición de `vdz_datalogging_edit`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzDataLoggingEditRequest {
+    /// Ruta absoluta del `.vdz` (offline).
+    pub path: PathBuf,
+    /// Target (opcional si el proyecto sólo tiene uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Lista ordenada de operaciones sobre registro de datos (`add_group`, `set_group`, `delete_group`, `set_schedule`).
+    pub operations: Vec<DataLogEditOp>,
+    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Sólo comprobar y previsualizar cambios sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Resultado de `vdz_datalogging_edit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzDataLoggingEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub data_logging: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------- vdz_batch
+
+/// Paso individual de un lote transaccional offline (`vdz_batch`).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum VdzBatchStep {
+    /// Edita variables y carpetas en `TagDatabase` (equivalente a `vdz_variable_edit`).
+    Variables {
+        #[serde(alias = "edits")]
+        operations: Vec<VariableEdit>,
+    },
+    /// Edita configuración de red, propiedades, drivers y equipos (equivalente a `target_config_set`).
+    Config { changes: ExtendedTargetConfigChanges },
+    /// Crea un panel base vacío (opcionalmente dentro de `folder`).
+    PanelCreate {
+        name: String,
+        #[serde(default)]
+        folder: Option<String>,
+    },
+    /// Clona un panel base existente (con `empty: true` lo vacía).
+    PanelClone {
+        source_panel: String,
+        new_name: String,
+        #[serde(default)]
+        dest_folder: Option<String>,
+        #[serde(default)]
+        empty: bool,
+    },
+    /// Renombra un panel base, maestro o ventana emergente.
+    PanelRename {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        new_name: String,
+    },
+    /// Borra un panel base, maestro o ventana emergente.
+    PanelDelete {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Crea una carpeta de paneles base.
+    PanelFolderCreate {
+        #[serde(alias = "folder")]
+        path: String,
+    },
+    /// Edita objetos de un panel base, maestro o popup.
+    PanelEdit {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        #[serde(alias = "ops")]
+        operations: Vec<PanelEditOp>,
+    },
+    /// Inserta objetos (`create` o `from_panel`) en un panel base, maestro o popup.
+    PanelInsert {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        items: Vec<PanelInsertItem>,
+    },
+    /// Crea, actualiza o elimina acciones globales y de panel.
+    Actions { operations: Vec<ActionEditOp> },
+    /// Añade/clona un equipo Modbus TCP bajo un driver existente.
+    EquipmentAdd {
+        driver: String,
+        name: String,
+        #[serde(default, alias = "ip_address")]
+        ip: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        unit_id: Option<u8>,
+        #[serde(default)]
+        scan_rate_ms: Option<u32>,
+    },
+    /// Elimina un equipo de un driver.
+    EquipmentRemove {
+        driver: String,
+        #[serde(alias = "equipment")]
+        name: String,
+    },
+    /// Edita la frecuencia (`scan_rate_ms`) y/o renombra un grupo de escaneo.
+    ScanGroupEdit {
+        #[serde(default)]
+        driver: Option<String>,
+        #[serde(default)]
+        equipment: Option<String>,
+        scan_group: String,
+        #[serde(default)]
+        scan_rate_ms: Option<u32>,
+        #[serde(default)]
+        new_name: Option<String>,
+    },
+    /// Crea, modifica o elimina usuarios de seguridad.
+    SecurityUsers { operations: Vec<SecurityUserEditOp> },
+    /// Crea, modifica o elimina recetas y grupos de recetas.
+    Recipes { operations: Vec<RecipeEditOp> },
+    /// Crea, modifica o elimina grupos y horario de registro de datos (`data_logging`).
+    DataLogging { operations: Vec<DataLogEditOp> },
+}
+
+/// Petición de `vdz_batch`: aplica múltiples pasos en memoria sobre un único `.vdz` y escribe una sola vez.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzBatchRequest {
+    /// Ruta absoluta del `.vdz` (offline).
+    pub path: PathBuf,
+    /// Target sobre el que se aplican todos los pasos (opcional si el proyecto sólo tiene uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Pasos a ejecutar en orden sobre el mismo `.SwxCF` en memoria. Si alguno falla, no se escribe nada.
+    pub steps: Vec<VdzBatchStep>,
+    /// Ejecutar `vdz_validate` al final del lote sobre el `.SwxCF` resultante (por defecto `true`).
+    #[serde(default = "default_true")]
+    pub validate_after: bool,
+    /// Si `validate_after` introduce nuevos errores, abortar sin escribir el `.vdz` (por defecto `true`).
+    #[serde(default = "default_true")]
+    pub fail_on_validation_errors: bool,
+    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Ejecutar y validar todo en memoria sin escribir el fichero.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Resultado de `vdz_batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzBatchResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub steps_executed: usize,
+    pub step_summaries: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation: Option<ValidationReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }

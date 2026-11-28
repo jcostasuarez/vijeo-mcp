@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use schemars::JsonSchema;
 use serde::Serialize;
 use vijeo_core::*;
@@ -117,4 +119,122 @@ pub struct ScriptLintOut {
 pub struct GotoOut {
     /// Panel abierto en la ventana de Vijeo.
     pub opened: PanelRef,
+}
+
+/// Resultado unificado de `panel_create` (modo offline `path` o modo online `project`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PanelCreateOut {
+    /// Ruta del panel (`BP:\Motores`, o nombre de la ventana emergente).
+    pub path: String,
+    pub name: String,
+    /// PanelID (paneles base) o WindowID (popups).
+    pub panel_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Ruta del `.vdz` escrito (sólo modo offline `path`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vdz_path: Option<PathBuf>,
+    /// Si se escribió el `.vdz` en disco (sólo modo offline `path`; `false` con `dry_run`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Resultado unificado de `panel_rename` (modo offline `path` o modo online `project`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PanelRenameOut {
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PanelKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub old_path: String,
+    pub path: String,
+    pub name: String,
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vdz_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Resultado unificado de `panel_delete` (modo offline `path` o modo online `project`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PanelDeleteOut {
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PanelKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vdz_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangling_references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Resultado unificado de `panel_edit` y `panel_insert` (modo offline `path` o modo online `project`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PanelChangeOut {
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub panel: String,
+    pub applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vdz_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<bool>,
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objects: Vec<PanelObject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Resultado unificado de `variables_import` (modo offline `path` o modo online `project`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct VariablesImportOut {
+    pub target: String,
+    /// Ruta del `.vdz` escrito (modo offline `path`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Si se escribió el `.vdz` (modo offline `path`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folders_created: Option<usize>,
+    /// Ruta del CSV importado (modo online `project`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csv: Option<PathBuf>,
+    /// Variables importadas según Vijeo (modo online `project`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feedback: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }

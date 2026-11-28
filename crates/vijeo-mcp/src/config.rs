@@ -18,6 +18,8 @@ Opciones:
   --protect <dir>           Carpeta donde nunca se abre ni se guarda (repetible)
   --cache-dir <dir>         Caché de --probe-models (%LOCALAPPDATA%\\vijeo-mcp)
   --log-file <ruta>         Log a fichero en vez de a stderr
+  --offline-only            Oculta todas las herramientas que requieren Vijeo-Frame UI y expone
+                            sólo herramientas offline (.vdz/.SwxCF) y catálogos/utilidades
   --probe-models            No arranca el servidor: crea y borra en Vijeo un target de cada modelo,
                             guarda qué modelos se pueden crear y sale (unos 15 s por modelo)
   --probe-only <texto>      Con --probe-models, sólo los modelos cuyo código, nombre o pantalla
@@ -32,6 +34,7 @@ pub struct Config {
     pub vijeo_version: Option<String>,
     pub backend: BackendConfig,
     pub log_file: Option<PathBuf>,
+    pub offline_only: bool,
     pub probe_models: bool,
     pub probe_only: Option<String>,
 }
@@ -54,6 +57,7 @@ impl Config {
                 "--protect" => cfg.backend.protected_dirs.push(PathBuf::from(val(&a)?)),
                 "--log-file" => cfg.log_file = Some(PathBuf::from(val(&a)?)),
                 "--cache-dir" => cfg.backend.cache_dir = Some(PathBuf::from(val(&a)?)),
+                "--offline-only" => cfg.offline_only = true,
                 "--probe-models" => cfg.probe_models = true,
                 "--probe-only" => cfg.probe_only = Some(val(&a)?),
                 other => return Err(format!("opción desconocida: {other}")),
@@ -89,5 +93,7 @@ mod tests {
         assert!(c.probe_models && c.probe_only.as_deref() == Some("HMIG3U"));
         assert_eq!(c.backend.cache_dir, Some(PathBuf::from("C:\\c")));
         assert!(parse("--probe-only X").is_err(), "sin --probe-models");
+        let c = parse("--offline-only").unwrap().unwrap();
+        assert!(c.offline_only);
     }
 }

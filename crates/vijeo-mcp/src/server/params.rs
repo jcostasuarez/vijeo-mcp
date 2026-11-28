@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use vijeo_core::{ExtendedTargetConfigChanges, PanelKind};
+use vijeo_core::{ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, VariableSpec};
 
 fn default_true() -> bool {
     true
@@ -192,17 +192,16 @@ pub struct TargetRenameParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ReportTargetParams {
-    pub project: u32,
-    /// Sólo este target (por defecto, todos).
+pub struct VdzTargetSourceParams {
+    /// Ruta absoluta del `.vdz` (offline). Indica `path` o `project`.
     #[serde(default)]
-    pub target: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct VdzTargetFileParams {
-    /// Ruta absoluta del .vdz (offline).
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de leer (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
     /// Sólo este target (por defecto, todos).
     #[serde(default)]
     pub target: Option<String>,
@@ -210,8 +209,15 @@ pub struct VdzTargetFileParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzPanelObjectsParams {
-    /// Ruta absoluta del .vdz (offline).
-    pub path: PathBuf,
+    /// Ruta absoluta del `.vdz` (offline). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP (lee directo del `.SwxCF`, sin portapapeles). Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de leer (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
     /// Target (opcional si el proyecto sólo tiene uno).
     #[serde(default)]
     pub target: Option<String>,
@@ -334,43 +340,206 @@ pub struct GotoParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelCreateParams {
-    pub project: u32,
-    pub target: String,
-    /// `base` (por defecto) o `popup` (ventana emergente, con su panel dentro).
+    /// Ruta absoluta del `.vdz` (modo offline). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP (modo online Vijeo-Frame). Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Target (obligatorio con `project`; opcional con `path` si el proyecto sólo tiene uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Con `project`: `base` (por defecto) o `popup` (ventana emergente, con su panel dentro).
     #[serde(default)]
     pub kind: PanelKind,
-    /// Nombre del panel o de la ventana nueva (por defecto, el `Panel<n>` / `Window<n>` que le dé Vijeo). No puede
-    /// repetir el de otro del mismo tipo.
+    /// Nombre del panel o de la ventana nueva (obligatorio con `path`; opcional con `project`).
     #[serde(default)]
     pub name: Option<String>,
+    /// Con `path`: carpeta de paneles base donde crear el panel (opcional).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Con `path`: guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Con `path`: reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Con `path`: sólo comprobar sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelRenameParams {
-    pub project: u32,
-    pub target: String,
-    /// `base` (por defecto) o `popup` (ventana emergente).
+    /// Ruta absoluta del `.vdz` (modo offline). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP (modo online Vijeo-Frame). Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Target (obligatorio con `project`; opcional con `path` si sólo hay uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Con `project`: `base` (por defecto) o `popup` (ventana emergente).
     #[serde(default)]
     pub kind: PanelKind,
-    /// Panel base: ruta de vdz_panel_list (`BP:\Carpeta\Panel`), ruta sin `BP:\` o el nombre si no se repite. Popup: nombre
-    /// de la ventana (o `Carpeta\Ventana`).
+    /// Con `path`: grupo (`Base Panels`, `Master Panels` o `Popup Windows`, opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel base (`BP:\Carpeta\Panel`, `Carpeta\Panel` o nombre único) o ventana emergente.
     pub panel: String,
     /// Nombre nuevo: una letra y luego letras, dígitos o `_` (la convención de Vijeo).
     pub new_name: String,
+    /// Con `path`: guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Con `path`: reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Con `path`: sólo comprobar sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelDeleteParams {
-    pub project: u32,
-    pub target: String,
-    /// `base` (por defecto) o `popup` (ventana emergente, con sus paneles).
+    /// Ruta absoluta del `.vdz` (modo offline). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP (modo online Vijeo-Frame). Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Target (obligatorio con `project`; opcional con `path` si sólo hay uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Con `project`: `base` (por defecto) o `popup` (ventana emergente, con sus paneles).
     #[serde(default)]
     pub kind: PanelKind,
-    /// Como en panel_rename.
+    /// Con `path`: grupo (`Base Panels`, `Master Panels` o `Popup Windows`, opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel o ventana emergente (como en `panel_rename`).
     pub panel: String,
     /// Borrar aunque haya acciones u otras referencias a la pantalla (quedan sin destino y se devuelven).
     #[serde(default)]
     pub force: bool,
+    /// Con `path`: guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Con `path`: reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Con `path`: sólo comprobar sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PanelEditParams {
+    /// Ruta absoluta del `.vdz` (modo offline directo sobre `.SwxCF`). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP (modo online vía portapapeles de Vijeo). Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Target (obligatorio con `project`; opcional con `path` si sólo hay uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Con `path`: grupo (`Base Panels`, `Master Panels` o `Popup Windows`, opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel (`BP:\Carpeta\Panel`, `Carpeta\Panel`, `Ventana\Panel` o nombre único).
+    pub panel: String,
+    /// Operaciones de edición, en orden.
+    #[serde(alias = "ops")]
+    pub operations: Vec<PanelEditOp>,
+    /// Con `path`: guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Con `path`: reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Sólo comprobar sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Con `project`: omite el `Ctrl+S` inmediato en Vijeo para encadenar ediciones sin pausas.
+    #[serde(default)]
+    pub defer_save: bool,
+    /// Si es `false`, omite la lista completa de objetos del panel en la respuesta para ahorrar tokens.
+    #[serde(default = "default_true")]
+    pub return_objects: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PanelInsertParams {
+    /// Ruta absoluta del `.vdz` (modo offline directo sobre `.SwxCF`). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP (modo online vía portapapeles de Vijeo; necesario para `toolchest`). Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Target (obligatorio con `project`; opcional con `path` si sólo hay uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Con `path`: grupo (`Base Panels`, `Master Panels` o `Popup Windows`, opcional).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel de destino (`BP:\Carpeta\Panel`, `Carpeta\Panel`, `Ventana\Panel` o nombre único).
+    pub panel: String,
+    /// Objetos a insertar (`create`, `from_panel` + `object` o, con `project`, `toolchest`).
+    pub items: Vec<PanelInsertItem>,
+    /// Con `path`: guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Con `path`: reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Con `path`: sólo comprobar sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Con `project`: omite el `Ctrl+S` inmediato en Vijeo para encadenar inserciones sin pausas.
+    #[serde(default)]
+    pub defer_save: bool,
+    /// Si es `false`, omite la lista completa de objetos del panel en la respuesta para ahorrar tokens.
+    #[serde(default = "default_true")]
+    pub return_objects: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VariablesImportParams {
+    /// Ruta absoluta del `.vdz` (modo offline directo en `TagDatabase`). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP (modo online vía UI `Import Variables`). Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Target (opcional si el proyecto sólo tiene uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Ruta absoluta de un CSV de variables de Vijeo.
+    #[serde(default)]
+    pub csv: Option<PathBuf>,
+    /// Con `path`: contenido CSV en texto plano (alternativa a `csv` y `variables`).
+    #[serde(default)]
+    pub csv_text: Option<String>,
+    /// Variables estructuradas (alternativa a `csv` y `csv_text`).
+    #[serde(default)]
+    pub variables: Option<Vec<VariableSpec>>,
+    /// Idioma de los mensajes de alarma (con `variables`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Reemplazar las variables que ya existen.
+    #[serde(default)]
+    pub replace_existing: bool,
+    /// Con `path`: guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Con `path`: reemplazar `save_as` si ya existe.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Con `path`: sólo comprobar sin escribir.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

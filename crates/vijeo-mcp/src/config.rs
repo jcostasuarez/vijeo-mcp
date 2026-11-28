@@ -24,10 +24,15 @@ Opciones:
                             guarda qué modelos se pueden crear y sale (unos 15 s por modelo)
   --probe-only <texto>      Con --probe-models, sólo los modelos cuyo código, nombre o pantalla
                             contienen el texto (lo ya probado de los demás se conserva)
+  --doctor                  No arranca el servidor: ejecuta un diagnóstico del entorno (instalación,
+                            compilador 32-bit, catálogos, caché, registro y temporales) y sale
+  --bench <ruta.vdz>        No arranca el servidor: ejecuta un benchmark offline frío vs caliente
+                            sobre un .vdz (o .SwxCF) y muestra latencias
+  --json                    Con --doctor o --bench, imprime la salida en formato JSON
   -h, --help                Esta ayuda
 
-Log: variable RUST_LOG (por defecto info). Como servidor nunca escribe en stdout; con --probe-models
-escribe ahí el resultado (JSON) y el progreso en stderr.";
+Log: variable RUST_LOG (por defecto info). Como servidor nunca escribe en stdout; con --doctor,
+--bench o --probe-models escribe ahí el resultado y el progreso/log en stderr.";
 
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -37,6 +42,9 @@ pub struct Config {
     pub offline_only: bool,
     pub probe_models: bool,
     pub probe_only: Option<String>,
+    pub doctor: bool,
+    pub bench: Option<PathBuf>,
+    pub json: bool,
 }
 
 impl Config {
@@ -60,11 +68,21 @@ impl Config {
                 "--offline-only" => cfg.offline_only = true,
                 "--probe-models" => cfg.probe_models = true,
                 "--probe-only" => cfg.probe_only = Some(val(&a)?),
+                "--doctor" => cfg.doctor = true,
+                "--bench" => cfg.bench = Some(PathBuf::from(val(&a)?)),
+                "--json" => cfg.json = true,
                 other => return Err(format!("opción desconocida: {other}")),
             }
         }
         if cfg.probe_only.is_some() && !cfg.probe_models {
             return Err("--probe-only sólo vale con --probe-models".into());
+        }
+        let modes = usize::from(cfg.probe_models) + usize::from(cfg.doctor) + usize::from(cfg.bench.is_some());
+        if modes > 1 {
+            return Err("--doctor, --bench y --probe-models son mutuamente excluyentes".into());
+        }
+        if cfg.json && !cfg.doctor && cfg.bench.is_none() {
+            return Err("--json sólo vale con --doctor o --bench".into());
         }
         Ok(Some(cfg))
     }
@@ -95,5 +113,28 @@ mod tests {
         assert!(parse("--probe-only X").is_err(), "sin --probe-models");
         let c = parse("--offline-only").unwrap().unwrap();
         assert!(c.offline_only);
+    }
+
+    #[test]
+    fn parses_doctor_and_bench() {
+        let c = parse("--doctor").unwrap().unwrap();
+        assert!(c.doctor && !c.json && c.bench.is_none());
+
+        let c = parse("--doctor --json --vijeo-version 6.3").unwrap().unwrap();
+        assert!(c.doctor && c.json && c.vijeo_version.as_deref() == Some("6.3"));
+
+        let c = parse("--bench C:\\proj\\test.vdz").unwrap().unwrap();
+        assert_eq!(c.bench, Some(PathBuf::from("C:\\proj\\test.vdz")));
+        assert!(!c.doctor && !c.json);
+
+        let c = parse("--bench demo.vdz --json").unwrap().unwrap();
+        assert_eq!(c.bench, Some(PathBuf::from("demo.vdz")));
+        assert!(c.json);
+
+        assert!(parse("--bench").is_err(), "falta ruta de --bench");
+        assert!(parse("--json").is_err(), "--json sin --doctor/--bench");
+        assert!(parse("--doctor --bench demo.vdz").is_err(), "modos mutuamente excluyentes");
+        assert!(parse("--doctor --probe-models").is_err(), "modos mutuamente excluyentes");
+        assert!(parse("--bench demo.vdz --probe-models").is_err(), "modos mutuamente excluyentes");
     }
 }

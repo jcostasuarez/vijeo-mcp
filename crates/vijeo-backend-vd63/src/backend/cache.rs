@@ -90,6 +90,10 @@ impl SwxCache {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|e| e.key != key);
     }
+
+    pub(super) fn clear(&self) {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// Nombre temporal único junto a `dest` (`<dest>.mcp-tmp-<pid>-<n>`) para evitar colisiones concurrentes.

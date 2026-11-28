@@ -304,6 +304,11 @@ impl Vd63Backend {
         })
     }
 
+    /// Limpia la caché en memoria de `.SwxCF` (útil para `--bench`).
+    pub fn clear_swx_cache(&self) {
+        self.swx_cache.clear();
+    }
+
     fn require(&self, cap: Capability) -> VijeoResult<()> {
         match self.caps.state(cap) {
             CapabilityState::Supported => Ok(()),

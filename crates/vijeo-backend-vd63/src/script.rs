@@ -156,7 +156,7 @@ pub fn symbols_from_tagdb(db: &crate::tagdb::TagDb) -> Vec<Symbol> {
 
 /// Localiza el puente COM nativo de 32 bits (`vijeo-script-x86.exe`), primero junto al binario actual
 /// y luego en `target/i686-pc-windows-msvc/{release,debug}` (para `cargo test` / `cargo run`).
-fn native_bridge_exe() -> Option<PathBuf> {
+pub fn native_bridge_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let sibling = dir.join("vijeo-script-x86.exe");

@@ -33,7 +33,11 @@ Antes de publicar hay que subir la versión en `[workspace.package]` de `Cargo.t
 claude mcp add vijeo -- C:\mcp\vijeo-mcp\target\release\vijeo-mcp.exe
 ```
 
-Opciones (`vijeo-mcp --help`): `--vijeo-version 6.3`, `--offline-only` (oculta las 17 herramientas que requieren `Vijeo-Frame.exe` UI y expone sólo las 44 offline/catálogo), `--max-instances 3`, `--start-timeout 30`, `--call-timeout 60`, `--build-timeout 600`, `--dialog-grace 1500`, `--protect <dir>` (repetible), `--cache-dir <dir>`, `--log-file <ruta>`. Nivel de log con `RUST_LOG`.
+Opciones (`vijeo-mcp --help`):
+- `--offline-only`: oculta las 17 herramientas que requieren `Vijeo-Frame.exe` UI y expone sólo las 44 herramientas offline y de catálogos/utilidades.
+- `--doctor [--json]`: no arranca el servidor MCP; ejecuta un diagnóstico completo del entorno (instalación de Vijeo-Designer, `vijeo-script-x86.exe` + self-test contra `ScriptEngine.dll`, catálogos `TargetInfo`/`Toolchest` y caché, `public.xsd`, `DataConverter.exe`, registro `SupportsXMLImportExport` y carpetas temporales `MCP_TMP_*`) y sale con código `0` si todo está saludable.
+- `--bench <ruta.vdz> [--json]`: no arranca el servidor MCP; ejecuta un benchmark offline reproducible (frío vs caliente de `SwxCache` y `vijeo-script-x86.exe`) sobre un `.vdz` o `.SwxCF` midiendo `vdz_variable_list`, `vdz_panel_list`, `vdz_cross_references`, `vdz_validate`, `vdz_panel_render` y `script_lint`.
+- Opciones de servidor: `--vijeo-version 6.3`, `--max-instances 3`, `--start-timeout 30`, `--call-timeout 60`, `--build-timeout 600`, `--dialog-grace 1500`, `--protect <dir>` (repetible), `--cache-dir <dir>`, `--log-file <ruta>`. Nivel de log con `RUST_LOG`.
 
 Qué modelos se pueden crear: la regla del catálogo supone la licencia estándar. Para comprobarlo en esta instalación, `vijeo-mcp --probe-models` (sin servidor; unos 15 minutos, abre y cierra Vijeo) crea y borra un target de cada modelo y guarda el resultado en `%LOCALAPPDATA%\vijeo-mcp`; el MCP lo usa desde el siguiente arranque. `--probe-only <texto>` prueba sólo algunos modelos.
 

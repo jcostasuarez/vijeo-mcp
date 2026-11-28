@@ -1,5 +1,6 @@
 //! Servidor MCP (stdio) para Vijeo-Designer. stdout es el canal MCP: el log va a stderr o a fichero.
 
+mod cli;
 mod config;
 mod resources;
 mod server;
@@ -121,6 +122,18 @@ async fn main() -> ExitCode {
     if let Err(e) = init_logging(&cfg) {
         eprintln!("no se pudo abrir el log: {e}");
         return ExitCode::FAILURE;
+    }
+    if cfg.doctor {
+        let reg = registry();
+        return tokio::task::spawn_blocking(move || cli::run_doctor(&cfg, &reg))
+            .await
+            .unwrap_or(ExitCode::FAILURE);
+    }
+    if let Some(bench_path) = cfg.bench.clone() {
+        let reg = registry();
+        return tokio::task::spawn_blocking(move || cli::run_bench(&cfg, &bench_path, &reg))
+            .await
+            .unwrap_or(ExitCode::FAILURE);
     }
     if cfg.probe_models {
         return probe_models(&cfg).await;

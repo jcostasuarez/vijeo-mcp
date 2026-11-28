@@ -121,6 +121,29 @@ pub fn discover_installations() -> Vec<Installation> {
     out
 }
 
+/// Lee `SupportsXMLImportExport` (DWORD) en `Vijeo-Frame\Options` de la instalación.
+pub fn xml_import_export_enabled(inst: &Installation) -> Option<bool> {
+    // `inst.registry_key` tiene la forma `HKLM\SOFTWARE\Schneider Electric\Vijeo-Designer63\06.30`.
+    let rel = inst.registry_key.strip_prefix(r"HKLM\").unwrap_or(&inst.registry_key);
+    let product_key = rel.rsplit_once('\\')?.0;
+    let opts = open(HKEY_LOCAL_MACHINE, &format!(r"{product_key}\Vijeo-Frame\Options"))?;
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let name = HSTRING::from("SupportsXMLImportExport");
+    let r = unsafe {
+        RegGetValueW(
+            opts.0,
+            PCWSTR::null(),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    (r == ERROR_SUCCESS).then_some(val != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

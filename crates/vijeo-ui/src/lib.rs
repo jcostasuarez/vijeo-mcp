@@ -14,4 +14,4 @@ pub mod text;
 pub mod tree;
 pub mod ui;
 
-pub use install::discover_installations;
+pub use install::{discover_installations, xml_import_export_enabled};

@@ -1,6 +1,9 @@
 //! Backend de Vijeo-Designer 6.3.
 
 pub mod actions;
+pub mod diff;
+pub mod render;
+pub mod subsystems;
 mod backend;
 pub mod catalog;
 mod dataconv;

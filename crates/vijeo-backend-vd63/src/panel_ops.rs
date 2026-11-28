@@ -13,11 +13,13 @@ use crate::screens::{self, ScreenFile};
 use crate::tagdb::{prop, Prop, TagDb};
 use crate::widgets::action::{Action, Op};
 use crate::widgets::anim::{self, Animation};
+use crate::widgets::bargraph::BarGraph;
 use crate::widgets::build::{self, PanelLookup, RefKind};
 use crate::widgets::display::{self, DataDisplay};
 use crate::widgets::expr::Expr;
 use crate::widgets::hmi::{ImageInfo, LabelStorage};
 use crate::widgets::lamp::{self, Lamp, LampSource};
+use crate::widgets::meter::Meter;
 use crate::widgets::shapes;
 use crate::widgets::smartobj::{self, PropInput, PropValue};
 use crate::widgets::switch::{self, Switch};
@@ -367,6 +369,11 @@ fn base_name(o: &NewObject) -> &'static str {
         NewObject::Rectangle { .. } => "Rectangle",
         NewObject::Ellipse { .. } => "Ellipse",
         NewObject::Line { .. } => "Line",
+        NewObject::BarGraph { .. } => "BarGraph",
+        NewObject::Meter { .. } => "Meter",
+        NewObject::Arc { .. } => "Arc",
+        NewObject::Polyline { .. } => "Polyline",
+        NewObject::Polygon { .. } => "Polygon",
     }
 }
 
@@ -1159,6 +1166,24 @@ fn resolve_node_links(node: &mut Node, db: &TagDb) -> Result<(), String> {
                 node.set_class_data(&dd.to_bytes())?;
             }
         }
+        "BarGraph" => {
+            if let Ok(mut bg) = BarGraph::parse(node.class_data()) {
+                resolve_expr_oid(&mut bg.variable, db)?;
+                resolve_expr_oid(&mut bg.min_expr, db)?;
+                resolve_expr_oid(&mut bg.max_expr, db)?;
+                resolve_expr_oid(&mut bg.scale_expr, db)?;
+                node.set_class_data(&bg.write())?;
+            }
+        }
+        "Meter" => {
+            if let Ok(mut m) = Meter::parse(node.class_data()) {
+                resolve_expr_oid(&mut m.variable, db)?;
+                resolve_expr_oid(&mut m.min_expr, db)?;
+                resolve_expr_oid(&mut m.max_expr, db)?;
+                resolve_expr_oid(&mut m.scale_expr, db)?;
+                node.set_class_data(&m.write())?;
+            }
+        }
         _ => {}
     }
     let is_so = smartobj::item_id(node).is_some() || node.kind() == "SmartObject";
@@ -1291,7 +1316,19 @@ fn convert_new_node_to_disk(node: &mut Node, db: &TagDb, lang: &mut LangTable) -
             d.save_flags = 0;
             node.set_class_data(&d.to_bytes())?;
         }
-        "Rectangle" | "Circle" | "Line" => {}
+        "BarGraph" => {
+            let mut bg = BarGraph::parse(node.class_data())?;
+            convert_labels_to_disk(&mut bg.labels, lang)?;
+            bg.save_flags = 0;
+            node.set_class_data(&bg.write())?;
+        }
+        "Meter" => {
+            let mut m = Meter::parse(node.class_data())?;
+            convert_labels_to_disk(&mut m.labels, lang)?;
+            m.save_flags = 0;
+            node.set_class_data(&m.write())?;
+        }
+        "Rectangle" | "Circle" | "Line" | "Arc" | "Polyline" | "Polygon" => {}
         other => return Err(format!("creación offline no soportada para el tipo «{other}»")),
     }
     resolve_node_links(node, db)
@@ -1350,6 +1387,26 @@ fn clone_node_lang_strings(node: &mut Node, lang: &mut LangTable) -> Result<(), 
                     }
                 }
                 node.set_class_data(&d.to_bytes())?;
+            }
+        }
+        "BarGraph" => {
+            if let Ok(mut bg) = BarGraph::parse(node.class_data()) {
+                for lb in &mut bg.labels.labels {
+                    if lb.texts.is_none() {
+                        clone_id(&mut lb.string_id)?;
+                    }
+                }
+                node.set_class_data(&bg.write())?;
+            }
+        }
+        "Meter" => {
+            if let Ok(mut m) = Meter::parse(node.class_data()) {
+                for lb in &mut m.labels.labels {
+                    if lb.texts.is_none() {
+                        clone_id(&mut lb.string_id)?;
+                    }
+                }
+                node.set_class_data(&m.write())?;
             }
         }
         _ => {}
@@ -1431,6 +1488,24 @@ fn own_string_ids(n: &Node) -> Vec<u32> {
                     }
                 }
                 for lb in &d.labels.labels {
+                    if lb.texts.is_none() {
+                        push(lb.string_id);
+                    }
+                }
+            }
+        }
+        "BarGraph" => {
+            if let Ok(bg) = BarGraph::parse(data) {
+                for lb in &bg.labels.labels {
+                    if lb.texts.is_none() {
+                        push(lb.string_id);
+                    }
+                }
+            }
+        }
+        "Meter" => {
+            if let Ok(m) = Meter::parse(data) {
+                for lb in &m.labels.labels {
                     if lb.texts.is_none() {
                         push(lb.string_id);
                     }
@@ -2020,7 +2095,7 @@ pub fn insert_panel_offline(
             if item.create.is_some() {
                 let mut clip = create_insert(item, &field, &lookup, &mut taken).map_err(|e| e.to_string())?;
                 let mut node = clip.objects.remove(0);
-                if matches!(node.kind().as_str(), "Text" | "Switch" | "Lamp" | "DataDisplay") {
+                if matches!(node.kind().as_str(), "Text" | "Switch" | "Lamp" | "DataDisplay" | "BarGraph" | "Meter") {
                     used_lang = true;
                 }
                 convert_new_node_to_disk(&mut node, &db, &mut lang).map_err(|e| format!("{field}: {e}"))?;
@@ -2523,5 +2598,158 @@ mod tests {
             let aread = crate::screens::read_panel_objects(&mut acfb, 0, Some("base"), "Panel1").unwrap();
             assert_eq!(aread.objects[0].strings, ["Hola McpAlarmas"]);
         }
+    }
+
+    #[test]
+    fn offline_insert_bargraph_meter_arc_polyline_polygon() {
+        let p = std::path::Path::new(MODBUS_VDZ);
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+
+        let items: Vec<PanelInsertItem> = serde_json::from_value(serde_json::json!([
+            {
+                "create": {
+                    "type": "bar_graph",
+                    "variable": "MyController.DateAndTime.iGetRTCSec",
+                    "min": "0",
+                    "max": "59",
+                    "direction": "right",
+                    "fill_color": "00CC00",
+                    "back_color": "202020",
+                    "line_color": "FFFFFF",
+                    "alarm_low": 10,
+                    "alarm_high": 90
+                },
+                "x": 20, "y": 20, "width": 180, "height": 50,
+                "name": "BarSec",
+                "visibility": "xRTCSyncDone"
+            },
+            {
+                "create": {
+                    "type": "meter",
+                    "variable": "MyController.DateAndTime.iGetRTCSec",
+                    "min": "0",
+                    "max": "59",
+                    "start_angle": 210,
+                    "end_angle": 330,
+                    "needle_color": "FF0000",
+                    "scale_color": "222222",
+                    "back_color": "F0F0F0"
+                },
+                "x": 220, "y": 20, "width": 140, "height": 140,
+                "name": "MeterSec"
+            },
+            {
+                "create": {
+                    "type": "arc",
+                    "start_angle": 45.0,
+                    "end_angle": 270.0,
+                    "line_color": "00FFFF",
+                    "back_color": "000000",
+                    "line_width": 3.0
+                },
+                "x": 380, "y": 20, "width": 90, "height": 90,
+                "name": "Arc01"
+            },
+            {
+                "create": {
+                    "type": "polyline",
+                    "points": [[20.0, 120.0], [80.0, 160.0], [140.0, 120.0]],
+                    "line_color": "FFAA00",
+                    "line_width": 2.0,
+                    "arrows": "end"
+                },
+                "x": 20, "y": 120,
+                "name": "PolyLine01"
+            },
+            {
+                "create": {
+                    "type": "polygon",
+                    "points": [[160.0, 120.0], [210.0, 120.0], [185.0, 170.0], [160.0, 120.0]],
+                    "fill_color": "3366CC",
+                    "line_color": "FFFFFF",
+                    "line_width": 2.0
+                },
+                "x": 160, "y": 120,
+                "name": "Polygon01"
+            }
+        ]))
+        .unwrap();
+
+        let res = insert_panel_offline(&mut cfb, 0, Some("base"), "Alarms", &items, None, false).unwrap();
+        assert!(res.applied);
+        assert_eq!(res.changes.len(), 5);
+
+        // Strict PanelObjects::parse roundtrip + unique ObjectIDs + disk save_flags = 0.
+        let go = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", res.screen.dir)).unwrap();
+        let po = PanelObjects::parse(&go).unwrap();
+        let mut oids = BTreeSet::new();
+        for (_, n) in &po.objects {
+            let oid = node_object_id(n);
+            assert!(oid > 0, "ObjectID nulo en {}", n.name());
+            assert!(oids.insert(oid), "ObjectID repetido {oid}");
+        }
+        let bg_node = po.objects.iter().find(|(_, n)| n.name() == "BarSec").unwrap().1.clone();
+        let bg = BarGraph::parse(bg_node.class_data()).unwrap();
+        assert_eq!(bg.save_flags, 0);
+        assert_eq!(bg.write(), bg_node.class_data());
+        assert_eq!(bg.variable_name().as_deref(), Some("MyController.DateAndTime.iGetRTCSec"));
+        assert!(bg.variable.raw.contains(":1."), "BarGraph OID resuelto: {}", bg.variable.raw);
+
+        let m_node = po.objects.iter().find(|(_, n)| n.name() == "MeterSec").unwrap().1.clone();
+        let m = Meter::parse(m_node.class_data()).unwrap();
+        assert_eq!(m.save_flags, 0);
+        assert_eq!(m.write(), m_node.class_data());
+        assert_eq!(m.variable_name().as_deref(), Some("MyController.DateAndTime.iGetRTCSec"));
+        assert!(m.variable.raw.contains(":1."), "Meter OID resuelto: {}", m.variable.raw);
+
+        // screens::read_panel_objects sees all 5 new widgets cleanly.
+        let read = crate::screens::read_panel_objects(&mut cfb, 0, Some("base"), "Alarms").unwrap();
+        for (name, kind) in [
+            ("BarSec", "BarGraph"),
+            ("MeterSec", "Meter"),
+            ("Arc01", "Arc"),
+            ("PolyLine01", "Polyline"),
+            ("Polygon01", "Polygon"),
+        ] {
+            let obj = read.objects.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("falta {name}"));
+            assert_eq!(obj.kind, kind, "{name}");
+        }
+
+        // StatusFlags includes the bound variable OIDs.
+        let db = load_tagdb(&mut cfb, 0).unwrap();
+        let sec_id = db.find_var("MyController.DateAndTime.iGetRTCSec").unwrap().id;
+        let rtc_id = db.find_var("xRTCSyncDone").unwrap().id;
+        let sf_raw = crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", res.screen.dir)).unwrap();
+        let sf = StatusFlags::parse(&sf_raw).unwrap();
+        assert!(sf.deps.contains(&format!("(1){sec_id}")), "StatusFlags sin (1){sec_id}: {:?}", sf.deps);
+        assert!(sf.deps.contains(&format!("(1){rtc_id}")), "StatusFlags sin (1){rtc_id}: {:?}", sf.deps);
+
+        // usage::scan: 0 broken links and both BarGraph & Meter variable references found.
+        let streams = crate::swx::all_streams(&mut cfb);
+        let target_streams: Vec<_> = streams.into_iter().filter(|(k, _)| k.replace('\\', "/").starts_with("/Targets/Target 1/")).collect();
+        let u = crate::usage::scan(&db, &target_streams);
+        assert!(u.broken.is_empty(), "enlaces rotos tras inserción offline: {:?}", u.broken);
+        assert!(
+            u.references["MyController.DateAndTime.iGetRTCSec"]
+                .iter()
+                .any(|l| l.contains("Panel «Alarms» › BarGraph «BarSec»")),
+            "{:?}",
+            u.references.get("MyController.DateAndTime.iGetRTCSec")
+        );
+        assert!(
+            u.references["MyController.DateAndTime.iGetRTCSec"]
+                .iter()
+                .any(|l| l.contains("Panel «Alarms» › Meter «MeterSec»")),
+            "{:?}",
+            u.references.get("MyController.DateAndTime.iGetRTCSec")
+        );
+
+        // vdz_validate::validate_cfb: 0 new errors.
+        let after_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert_eq!(after_val.errors, before_val.errors, "errores nuevos en validate_cfb: {:?}", after_val.diagnostics);
     }
 }

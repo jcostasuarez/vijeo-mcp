@@ -4,16 +4,20 @@
 //! Los colores del dominio son `RRGGBB` (como en un editor de imágenes); Vijeo guarda COLORREF `0x00BBGGRR`.
 
 use vijeo_core::{
-    AnimationKind, AnimationSpec, Arrows, ColorPart, FillDirection, FontSize, HAlign, LampShape, NewObject, SwitchAction,
+    AnimationKind, AnimationSpec, Arrows, BarDirection as DomainBarDirection, ColorPart, FillDirection, FontSize, HAlign, LampShape, NewObject,
+    SwitchAction,
 };
 
 use super::action::{Action, Op};
 use super::anim::{self, Animation, Kind, Use};
+use super::arc::{self, Arc};
+use super::bargraph::{self, bar_col, BarGraph};
 use super::display::{self, Bound, DataDisplay, DisplaySpec};
 use super::expr::Expr;
-use super::hmi::{col, ColorBlock, LanguageFont, StateColors, Widget};
+use super::hmi::{col, label_kind, ColorBlock, ColorLibrary, LabelInfo, LabelStorage, LanguageData, LanguageDataList, LanguageFont, Row, StateColors, Widget};
 use super::lamp::{self, rm, Lamp, LampColors, LampLabels, LampSpec};
-use super::shapes::{self, paint, Color, Ellipse, Line, RecShape, Rectangle, Text};
+use super::meter::{self, meter_col, Meter};
+use super::shapes::{self, paint, Blink, Color, Ellipse, Gradient, Line, Polygon, Polyline, RecShape, Rectangle, Text};
 use super::switch::{ButtonSpec, Style, Switch};
 use crate::objects::{guid_bytes, Node, EMPTY_EXTENSION};
 
@@ -139,7 +143,9 @@ pub fn object_variables(o: &NewObject) -> Vec<&str> {
             v.extend(interlock.as_deref());
         }
         NewObject::Lamp { variable, .. } | NewObject::StringDisplay { variable, .. } => v.push(variable),
-        NewObject::NumericDisplay { variable, min, max, .. } => {
+        NewObject::NumericDisplay { variable, min, max, .. }
+        | NewObject::BarGraph { variable, min, max, .. }
+        | NewObject::Meter { variable, min, max, .. } => {
             v.push(variable);
             for b in [min, max].into_iter().flatten() {
                 if b.trim().parse::<f64>().is_err() {
@@ -232,11 +238,149 @@ fn default_size(o: &NewObject) -> (i32, i32) {
         NewObject::Rectangle { .. } => (60, 40),
         NewObject::Ellipse { .. } => (30, 30),
         NewObject::Line { .. } => (1, 1),
+        NewObject::BarGraph { direction, .. } => match direction {
+            DomainBarDirection::Left | DomainBarDirection::Right => (200, 60),
+            DomainBarDirection::Up | DomainBarDirection::Down => (60, 160),
+        },
+        NewObject::Meter { .. } => (160, 160),
+        NewObject::Arc { .. } => (80, 80),
+        NewObject::Polyline { .. } | NewObject::Polygon { .. } => (1, 1),
     }
 }
 
 fn leaf(guid: &str, name: &str, rect: [i32; 4], data: &[u8]) -> Result<Node, String> {
     Node::new_leaf(guid_bytes(guid)?, name, rect, &EMPTY_EXTENSION, data)
+}
+
+fn analog_range_expr(val: Option<&str>, default: &str, float: bool) -> Result<Expr, String> {
+    let s = val.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default);
+    if s.parse::<f64>().is_ok() {
+        Ok(Expr::constant(s, ""))
+    } else {
+        check_var("límite", s)?;
+        Ok(if float { Expr::float_value(s) } else { Expr::int_value(s) })
+    }
+}
+
+fn gauge_labels_clipboard() -> LabelStorage {
+    LabelStorage {
+        kind: label_kind::AUTO,
+        numeric: 0,
+        halign: 1,
+        valign: 1,
+        numeric_font: None,
+        labels: vec![LabelInfo {
+            string_id: 0,
+            texts: Some(LanguageDataList {
+                items: vec![LanguageData {
+                    language: "Language1".into(),
+                    text: String::new(),
+                    text_null: true,
+                    base_font: LanguageFont::modern_8x13(),
+                    font: Some(LanguageFont::modern_6x10()),
+                    tail_a: 1,
+                    tail_b: 0,
+                }],
+            }),
+        }],
+        text_library: None,
+        font_library: None,
+    }
+}
+
+fn gauge_scale_expr() -> Expr {
+    Expr {
+        raw: "1".into(),
+        compiled: String::new(),
+        compiled2: String::new(),
+        kind: 0xFFFF,
+        l24: 0x40,
+        l28: 5,
+        l2c: 0x20,
+        lists: Default::default(),
+        l30: 0x20,
+        flags: 6,
+        placeholders: Vec::new(),
+    }
+}
+
+fn gauge_colors(v28: u32, plate: u32, scale: u32, frame: u32, indicator: u32) -> ColorBlock {
+    const BLINK_COL: u32 = 0x200;
+    const ALARM_BG: u32 = 0x0000_80FF;
+    let rows = vec![
+        Row {
+            row: 1,
+            cells: vec![
+                (BLINK_COL, Widget::Blink(0)),
+                (bar_col::PLATE_COLOR, Widget::Color(plate)),
+                (bar_col::SCALE_COLOR, Widget::Color(scale)),
+                (bar_col::BACK_COLOR, Widget::Color(ALARM_BG)),
+                (bar_col::FRAME_COLOR, Widget::Color(frame)),
+                (bar_col::BORDER_COLOR, Widget::Color(0x00B0_B0B0)),
+                (bar_col::TEXT_COLOR, Widget::Color(0x00FF_FFFF)),
+                (bar_col::BAR_COLOR, Widget::Color(indicator)),
+            ],
+        },
+        Row { row: 2, cells: vec![(BLINK_COL, Widget::Blink(0)), (bar_col::BACK_COLOR, Widget::Color(ALARM_BG))] },
+        Row {
+            row: 3,
+            cells: vec![
+                (BLINK_COL, Widget::Blink(0)),
+                (bar_col::BACK_COLOR, Widget::Color(ALARM_BG)),
+                (bar_col::BAR_COLOR, Widget::Color(0x00FF_00FF)),
+            ],
+        },
+        Row {
+            row: 4,
+            cells: vec![
+                (BLINK_COL, Widget::Blink(0)),
+                (bar_col::BACK_COLOR, Widget::Color(ALARM_BG)),
+                (bar_col::BAR_COLOR, Widget::Color(0x0080_0080)),
+            ],
+        },
+        Row {
+            row: 5,
+            cells: vec![
+                (BLINK_COL, Widget::Blink(0)),
+                (bar_col::BACK_COLOR, Widget::Color(ALARM_BG)),
+                (bar_col::BAR_COLOR, Widget::Color(0x0000_FFFF)),
+            ],
+        },
+        Row {
+            row: 6,
+            cells: vec![
+                (BLINK_COL, Widget::Blink(0)),
+                (bar_col::BACK_COLOR, Widget::Color(ALARM_BG)),
+                (bar_col::BAR_COLOR, Widget::Color(0x0000_FF00)),
+            ],
+        },
+        Row { row: 7, cells: vec![(BLINK_COL, Widget::Blink(0)), (bar_col::BACK_COLOR, Widget::Color(ALARM_BG))] },
+    ];
+    ColorBlock {
+        resource: String::new(),
+        flag_c: 0,
+        flag_d: 0,
+        library: Some(ColorLibrary { name: String::new(), v28, rows, states: Vec::new() }),
+    }
+}
+
+fn check_points(kind: &str, points: &[(f64, f64)], min_len: usize) -> Result<(), String> {
+    if points.len() < min_len {
+        return Err(format!("{kind}: se necesitan al menos {min_len} puntos (recibidos {})", points.len()));
+    }
+    if points.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err(format!("{kind}: todos los puntos deben ser coordenadas finitas"));
+    }
+    Ok(())
+}
+
+fn map_arrows(arrows: Option<Arrows>) -> shapes::Arrows {
+    match arrows {
+        None | Some(Arrows::None) => shapes::Arrows::None,
+        Some(Arrows::Start) => shapes::Arrows::Start,
+        Some(Arrows::End) => shapes::Arrows::End,
+        Some(Arrows::Both) => shapes::Arrows::Both,
+    }
 }
 
 /// Objeto nuevo en (`x`, `y`). `name`: nombre del objeto (Vijeo cambia los repetidos). `visibility` va dentro del
@@ -254,7 +398,7 @@ pub fn new_object(
 ) -> Result<Node, String> {
     let (dw, dh) = default_size(o);
     let (w, h) = (width.unwrap_or(dw), height.unwrap_or(dh));
-    if !matches!(o, NewObject::Line { .. }) && (w < 2 || h < 2) {
+    if !matches!(o, NewObject::Line { .. } | NewObject::Polyline { .. } | NewObject::Polygon { .. }) && (w < 2 || h < 2) {
         return Err(format!("tamaño no válido: {w}×{h}"));
     }
     let rect = [x, y, w, h];
@@ -407,14 +551,227 @@ pub fn new_object(
             if let Some(lw) = lw {
                 l.line_width = *lw as f64;
             }
-            l.arrows = match arrows {
-                None | Some(Arrows::None) => shapes::Arrows::None,
-                Some(Arrows::Start) => shapes::Arrows::Start,
-                Some(Arrows::End) => shapes::Arrows::End,
-                Some(Arrows::Both) => shapes::Arrows::Both,
-            };
+            l.arrows = map_arrows(*arrows);
             let b = l.bounds();
             leaf(shapes::GUID_LINE, name, [b[0], b[1], b[2] - b[0] + 1, b[3] - b[1] + 1], &l.write())
+        }
+        NewObject::BarGraph {
+            variable,
+            float,
+            min,
+            max,
+            direction,
+            fill_color,
+            back_color,
+            line_color,
+            scale_color,
+            major_divisions,
+            minor_divisions,
+            bar_width_pct,
+            alarm_low,
+            alarm_high,
+            style_name,
+        } => {
+            check_var("variable", variable)?;
+            let var_name = variable.trim();
+            let var_expr = if *float { Expr::float_value(var_name) } else { Expr::int_value(var_name) };
+            let min_expr = analog_range_expr(min.as_deref(), "0", *float)?;
+            let max_expr = analog_range_expr(max.as_deref(), "100", *float)?;
+            let dir = match direction {
+                DomainBarDirection::Left => bargraph::BarDirection::Left.to_u16(),
+                DomainBarDirection::Right => bargraph::BarDirection::Right.to_u16(),
+                DomainBarDirection::Up => bargraph::BarDirection::Up.to_u16(),
+                DomainBarDirection::Down => bargraph::BarDirection::Down.to_u16(),
+            };
+            let style = style_name.as_deref().unwrap_or("BarGraph_0001").trim();
+            if style.is_empty() || style.contains(['\\', '/', '.']) {
+                return Err(format!("estilo no válido «{style}»"));
+            }
+            let bar_c = solid_or(fill_color, 0x00FF_0000)?;
+            let plate_c = solid_or(back_color, 0x00FF_FFFF)?;
+            let frame_c = solid_or(line_color, 0x0070_7070)?;
+            let scale_c = solid_or(scale_color, 0x0000_0000)?;
+            let bg = BarGraph {
+                version: 3,
+                save_flags: 9,
+                style_flags: 0xEC,
+                reserved_hdr: 0,
+                variable: var_expr,
+                min_expr,
+                max_expr,
+                direction: dir,
+                bar_style: 3,
+                display_mode: 1,
+                major_divisions: major_divisions.unwrap_or(10),
+                bar_width_pct: bar_width_pct.unwrap_or(70),
+                minor_divisions: minor_divisions.unwrap_or(1),
+                scale_flags: 0,
+                alarm_mode: 2,
+                alarm_low: alarm_low.unwrap_or(50),
+                alarm_low_flag: 1,
+                alarm_high: alarm_high.unwrap_or(50),
+                alarm_high_flag: 1,
+                scale_extra: [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0x08, 0x7B, 0, 0],
+                labels: gauge_labels_clipboard(),
+                post_label: [5, 5, 3, 0, 0, 3, 0, 0, 0, 2],
+                scale_expr: gauge_scale_expr(),
+                aux_bstr: String::new(),
+                colors: gauge_colors(4, plate_c, scale_c, frame_c, bar_c),
+                security_group: String::new(),
+                style_name: style.to_owned(),
+            };
+            leaf(bargraph::GUID_BAR_GRAPH, name, rect, &bg.write())
+        }
+        NewObject::Meter {
+            variable,
+            float,
+            min,
+            max,
+            start_angle,
+            end_angle,
+            major_divisions,
+            minor_divisions,
+            needle_color,
+            scale_color,
+            back_color,
+            frame_color,
+            style_name,
+        } => {
+            check_var("variable", variable)?;
+            let var_name = variable.trim();
+            let var_expr = if *float { Expr::float_value(var_name) } else { Expr::int_value(var_name) };
+            let min_expr = analog_range_expr(min.as_deref(), "0", *float)?;
+            let max_expr = analog_range_expr(max.as_deref(), "100", *float)?;
+            let style = style_name.as_deref().unwrap_or("Meter_0002").trim();
+            if style.is_empty() || style.contains(['\\', '/', '.']) {
+                return Err(format!("estilo no válido «{style}»"));
+            }
+            let needle_c = solid_or(needle_color, 0x00FF_0000)?;
+            let scale_c = solid_or(scale_color, 0x0000_0000)?;
+            let plate_c = solid_or(back_color, 0x00FF_FFFF)?;
+            let frame_c = solid_or(frame_color, 0x0070_7070)?;
+            let center_x = x as f32 + (w as f32 - 1.0) / 2.0;
+            let center_y = y as f32 + (h as f32 - 1.0) / 2.0;
+            let radius = (w.min(h) as f32 * 0.30).max(8.0);
+            let m = Meter {
+                version: 3,
+                save_flags: 9,
+                header_flag: 0,
+                variable: var_expr,
+                var_flag: 0x0E,
+                min_expr,
+                max_expr,
+                meter_flags: 0x0F,
+                direction: 1,
+                start_angle: start_angle.unwrap_or(225),
+                end_angle: end_angle.unwrap_or(315),
+                major_divisions: major_divisions.unwrap_or(10),
+                minor_divisions: minor_divisions.unwrap_or(30),
+                needle_style: 1,
+                scale_style: 2,
+                needle_length_pct: 50,
+                needle_flags: 1,
+                radius,
+                center_x,
+                center_y,
+                scale_extra: [1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0x08, 0x7B, 0, 0],
+                labels: gauge_labels_clipboard(),
+                post_label: [1, 1, 5, 7, 0, 3, 0, 0],
+                scale_expr: gauge_scale_expr(),
+                aux_bstr: String::new(),
+                colors: gauge_colors(2, plate_c, scale_c, frame_c, needle_c),
+                security_group: String::new(),
+                style_name: style.to_owned(),
+            };
+            let _ = meter_col::NEEDLE_COLOR;
+            leaf(meter::GUID_METER, name, rect, &m.write())
+        }
+        NewObject::Arc { start_angle, end_angle, line_color, back_color, line_width, line_style } => {
+            let mut a = Arc::default_arc();
+            if let Some(deg) = start_angle {
+                if !deg.is_finite() {
+                    return Err("arc: `start_angle` debe ser finito".into());
+                }
+                a.start_angle = deg.to_radians();
+            }
+            if let Some(deg) = end_angle {
+                if !deg.is_finite() {
+                    return Err("arc: `end_angle` debe ser finito".into());
+                }
+                a.end_angle = deg.to_radians();
+            }
+            a.line_color = Color(solid_or(line_color, Color::WHITE.0)?);
+            a.back_color = Color(solid_or(back_color, Color::BLACK.0)?);
+            if let Some(lw) = line_width {
+                if !lw.is_finite() || *lw < 0.0 {
+                    return Err("arc: `line_width` debe ser un número finito ≥ 0".into());
+                }
+                a.line_width = *lw;
+            }
+            if let Some(ls) = line_style {
+                a.line_style = *ls;
+            }
+            leaf(arc::GUID_ARC, name, rect, &a.write())
+        }
+        NewObject::Polyline { points, line_color, back_color, line_width, line_style, arrows } => {
+            if width.is_some() || height.is_some() {
+                return Err("una polilínea se define por `points`: sin `width` ni `height`".into());
+            }
+            check_points("polyline", points, 2)?;
+            let lw = line_width.unwrap_or(2.0);
+            if !lw.is_finite() || lw < 0.0 {
+                return Err("polyline: `line_width` debe ser un número finito ≥ 0".into());
+            }
+            let p = Polyline {
+                version: 3,
+                line_color: Color(solid_or(line_color, 0x0031_9400)?),
+                back_color: Color(solid_or(back_color, Color::BLACK.0)?),
+                line_blink: Blink::None,
+                back_blink: Blink::None,
+                line_width: lw,
+                line_style: line_style.unwrap_or(0),
+                back_trans: 0,
+                line_trans: 0,
+                arrows: map_arrows(*arrows),
+                points: points.clone(),
+                reserved: 0,
+                shading: Some(0),
+            };
+            let b = p.bounds().unwrap();
+            leaf(shapes::GUID_POLYLINE, name, [b[0], b[1], (b[2] - b[0] + 1).max(1), (b[3] - b[1] + 1).max(1)], &p.write())
+        }
+        NewObject::Polygon { points, fill_color, line_color, back_color, line_width, line_style, pattern } => {
+            if width.is_some() || height.is_some() {
+                return Err("un polígono se define por `points`: sin `width` ni `height`".into());
+            }
+            check_points("polygon", points, 3)?;
+            let lw = line_width.unwrap_or(2.0);
+            if !lw.is_finite() || lw < 0.0 {
+                return Err("polygon: `line_width` debe ser un número finito ≥ 0".into());
+            }
+            let mut p = Polygon {
+                version: 3,
+                fore_color: Color(0x00A4_A09F),
+                line_color: Color(0x0030_9500),
+                back_color: Color(solid_or(back_color, Color::BLACK.0)?),
+                fore_blink: Blink::None,
+                line_blink: Blink::None,
+                back_blink: Blink::None,
+                line_width: lw,
+                line_style: line_style.unwrap_or(0),
+                pattern: pattern.unwrap_or(1),
+                back_trans: 0,
+                fore_trans: 0,
+                line_trans: 0,
+                points: points.clone(),
+                reserved: 0,
+                fore_gradient: Some(Gradient::plain(0x02FF_0000)),
+                line_gradient: Some(Gradient::plain(0x02FF_FFFF)),
+            };
+            set_fill_line(&mut p.fore_color, &mut p.fore_trans, fill_color)?;
+            set_fill_line(&mut p.line_color, &mut p.line_trans, line_color)?;
+            let b = p.bounds().unwrap();
+            leaf(shapes::GUID_POLYGON, name, [b[0], b[1], (b[2] - b[0] + 1).max(1), (b[3] - b[1] + 1).max(1)], &p.write())
         }
     }
 }
@@ -756,6 +1113,11 @@ mod tests {
             serde_json::json!({"type": "rectangle", "fill": "none", "corner": 0}),
             serde_json::json!({"type": "ellipse", "fill": "00FF00"}),
             serde_json::json!({"type": "line", "end_x": 5, "end_y": 80, "arrows": "end"}),
+            serde_json::json!({"type": "bar_graph", "variable": "A.iLevel", "min": "0", "max": "A.iMax", "direction": "right", "fill_color": "00FF00", "alarm_low": 20, "alarm_high": 80}),
+            serde_json::json!({"type": "meter", "variable": "A.rSpeed", "float": true, "start_angle": 200, "end_angle": 340, "needle_color": "FF0000"}),
+            serde_json::json!({"type": "arc", "start_angle": 30.0, "end_angle": 210.0, "line_color": "00FFFF", "line_width": 2.5}),
+            serde_json::json!({"type": "polyline", "points": [[10.0, 20.0], [50.0, 60.0], [90.0, 20.0]], "line_color": "FF0000", "arrows": "both"}),
+            serde_json::json!({"type": "polygon", "points": [[10.0, 20.0], [90.0, 20.0], [50.0, 80.0]], "fill_color": "00FF00", "line_color": "none"}),
         ];
         for (i, v) in all.into_iter().enumerate() {
             let o = obj(v);
@@ -769,16 +1131,22 @@ mod tests {
                 "Rectangle" => Rectangle::parse(data).map(|s| s.write()),
                 "Circle" => Ellipse::parse(data).map(|s| s.write()),
                 "Line" => Line::parse(data).map(|s| s.write()),
+                "BarGraph" => BarGraph::parse(data).map(|b| b.write()),
+                "Meter" => Meter::parse(data).map(|m| m.write()),
+                "Arc" => Arc::parse(data).map(|a| a.write()),
+                "Polyline" => Polyline::parse(data).map(|p| p.write()),
+                "Polygon" => Polygon::parse(data).map(|p| p.write()),
                 k => panic!("tipo {k}"),
             }
             .unwrap();
             assert_eq!(back, data, "{}", n.kind());
             assert_eq!(n.name(), format!("Obj{i}"));
             let r = n.rect();
-            if n.kind() == "Line" {
-                assert_eq!(r, [5, 50, 100, 80]);
-            } else {
-                assert_eq!((r[0], r[1]), (100, 50));
+            match n.kind().as_str() {
+                "Line" => assert_eq!(r, [5, 50, 100, 80]),
+                "Polyline" => assert_eq!(r, [10, 20, 90, 60]),
+                "Polygon" => assert_eq!(r, [10, 20, 90, 80]),
+                _ => assert_eq!((r[0], r[1]), (100, 50)),
             }
         }
     }
@@ -791,6 +1159,11 @@ mod tests {
             serde_json::json!({"type": "lamp", "variable": "A.x", "shape": "round", "label": "no"}),
             serde_json::json!({"type": "numeric_display", "variable": "A.x", "min": "0", "max": "10"}),
             serde_json::json!({"type": "rectangle", "fill": "verde"}),
+            serde_json::json!({"type": "bar_graph", "variable": "mal nombre"}),
+            serde_json::json!({"type": "meter", "variable": ""}),
+            serde_json::json!({"type": "arc", "line_width": -1.0}),
+            serde_json::json!({"type": "polyline", "points": [[10.0, 20.0]]}),
+            serde_json::json!({"type": "polygon", "points": [[10.0, 20.0], [30.0, 40.0]]}),
         ];
         for v in bad {
             assert!(new_object(&obj(v.clone()), "X", 0, 0, None, None, None, &panels).is_err(), "{v}");
@@ -889,5 +1262,65 @@ mod tests {
         let on = StateColors::from_row(lib.rows.iter().find(|r| r.row == super::super::hmi::row::ON_UP).unwrap()).unwrap();
         assert_eq!((on.fore, on.text), (0xFF0000, 0xFFFFFF));
         assert!(set_colors(&mut n, &ColorChange { fill: Some("FFFFFF"), line: None, text: None, on: None, off: None }).is_err());
+    }
+
+    #[test]
+    fn new_wave6_widget_fields_and_variables() {
+        let bg_o = obj(serde_json::json!({
+            "type": "bar_graph",
+            "variable": "Tank.Level",
+            "min": "Tank.Min",
+            "max": "100",
+            "direction": "down",
+            "fill_color": "FF0000",
+            "back_color": "102030",
+            "line_color": "405060",
+            "alarm_low": 15,
+            "alarm_high": 85,
+            "style_name": "BarGraph_0002"
+        }));
+        assert_eq!(object_variables(&bg_o), vec!["Tank.Level", "Tank.Min"]);
+        let bg_n = new_object(&bg_o, "BG1", 10, 20, Some(80), Some(180), None, &panels).unwrap();
+        let bg = BarGraph::parse(bg_n.class_data()).unwrap();
+        assert_eq!(bg.save_flags, 9);
+        assert_eq!(bg.bar_direction(), bargraph::BarDirection::Down);
+        assert_eq!(bg.variable_name().as_deref(), Some("Tank.Level"));
+        assert_eq!(bg.bar_color(), Some(0x0000_00FF));
+        assert_eq!(bg.plate_color(), Some(0x0030_2010));
+        assert_eq!(bg.frame_color(), Some(0x0060_5040));
+        assert_eq!((bg.alarm_low, bg.alarm_high), (15, 85));
+        assert_eq!(bg.style_name, "BarGraph_0002");
+
+        let m_o = obj(serde_json::json!({
+            "type": "meter",
+            "variable": "Motor.RPM",
+            "start_angle": 180,
+            "end_angle": 360,
+            "needle_color": "00FF00",
+            "back_color": "EEEEEE"
+        }));
+        assert_eq!(object_variables(&m_o), vec!["Motor.RPM"]);
+        let m_n = new_object(&m_o, "M1", 40, 60, Some(120), Some(120), None, &panels).unwrap();
+        let m = Meter::parse(m_n.class_data()).unwrap();
+        assert_eq!(m.save_flags, 9);
+        assert_eq!((m.start_angle, m.end_angle), (180, 360));
+        assert_eq!(m.needle_color(), Some(0x0000_FF00));
+        assert_eq!(m.plate_color(), Some(0x00EE_EEEE));
+        assert!((m.center_x - 99.5).abs() < 1e-4);
+        assert!((m.center_y - 119.5).abs() < 1e-4);
+
+        let arc_o = obj(serde_json::json!({
+            "type": "arc",
+            "start_angle": 90.0,
+            "end_angle": 270.0,
+            "line_color": "112233",
+            "line_width": 4.0
+        }));
+        let arc_n = new_object(&arc_o, "A1", 0, 0, Some(100), Some(100), None, &panels).unwrap();
+        let a = Arc::parse(arc_n.class_data()).unwrap();
+        assert!((a.start_angle_deg() - 90.0).abs() < 1e-9);
+        assert!((a.end_angle_deg() - 270.0).abs() < 1e-9);
+        assert_eq!(a.line_color, Color(0x0033_2211));
+        assert_eq!(a.line_width, 4.0);
     }
 }

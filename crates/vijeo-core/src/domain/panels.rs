@@ -520,6 +520,169 @@ pub enum NewObject {
         #[serde(default)]
         arrows: Option<Arrows>,
     },
+    /// Gráfico de barras (BarGraph) de una variable analógica. Tamaño por defecto 60×160 (vertical) o 200×60 (horizontal).
+    BarGraph {
+        /// Variable analógica mostrada (ruta completa `Carpeta.Variable`).
+        variable: String,
+        /// Variable real (Float); si es `false` (por defecto), entera.
+        #[serde(default)]
+        float: bool,
+        /// Valor mínimo de la escala (número o nombre de variable; por defecto `"0"`).
+        #[serde(default)]
+        min: Option<String>,
+        /// Valor máximo de la escala (número o nombre de variable; por defecto `"100"`).
+        #[serde(default)]
+        max: Option<String>,
+        /// Dirección de crecimiento de la barra: `up` (por defecto), `down`, `left` o `right`.
+        #[serde(default)]
+        direction: BarDirection,
+        /// Color de la barra; por defecto `0000FF`.
+        #[serde(default)]
+        fill_color: Option<String>,
+        /// Color de la placa/fondo; por defecto `FFFFFF`.
+        #[serde(default)]
+        back_color: Option<String>,
+        /// Color del marco/línea; por defecto `707070`.
+        #[serde(default)]
+        line_color: Option<String>,
+        /// Color de la escala; por defecto `000000`.
+        #[serde(default)]
+        scale_color: Option<String>,
+        /// Divisiones principales de la escala (por defecto 10).
+        #[serde(default)]
+        major_divisions: Option<u16>,
+        /// Divisiones secundarias de la escala (por defecto 1).
+        #[serde(default)]
+        minor_divisions: Option<u16>,
+        /// Porcentaje de anchura de la barra (por defecto 70).
+        #[serde(default)]
+        bar_width_pct: Option<u16>,
+        /// Umbral inferior porcentual de alarma (por defecto 50).
+        #[serde(default)]
+        alarm_low: Option<u16>,
+        /// Umbral superior porcentual de alarma (por defecto 50).
+        #[serde(default)]
+        alarm_high: Option<u16>,
+        /// Nombre del estilo nativo (por defecto `BarGraph_0001`).
+        #[serde(default)]
+        style_name: Option<String>,
+    },
+    /// Medidor de aguja (Meter) de una variable analógica. Tamaño por defecto 160×160.
+    Meter {
+        /// Variable analógica mostrada (ruta completa `Carpeta.Variable`).
+        variable: String,
+        /// Variable real (Float); si es `false` (por defecto), entera.
+        #[serde(default)]
+        float: bool,
+        /// Valor mínimo de la escala (número o nombre de variable; por defecto `"0"`).
+        #[serde(default)]
+        min: Option<String>,
+        /// Valor máximo de la escala (número o nombre de variable; por defecto `"100"`).
+        #[serde(default)]
+        max: Option<String>,
+        /// Ángulo inicial del dial en grados (por defecto 225).
+        #[serde(default)]
+        start_angle: Option<u16>,
+        /// Ángulo final del dial en grados (por defecto 315).
+        #[serde(default)]
+        end_angle: Option<u16>,
+        /// Divisiones principales de la escala (por defecto 10).
+        #[serde(default)]
+        major_divisions: Option<u8>,
+        /// Divisiones secundarias de la escala (por defecto 30).
+        #[serde(default)]
+        minor_divisions: Option<u8>,
+        /// Color de la aguja; por defecto `0000FF`.
+        #[serde(default)]
+        needle_color: Option<String>,
+        /// Color de la escala; por defecto `000000`.
+        #[serde(default)]
+        scale_color: Option<String>,
+        /// Color de la placa/fondo; por defecto `FFFFFF`.
+        #[serde(default)]
+        back_color: Option<String>,
+        /// Color del marco; por defecto `707070`.
+        #[serde(default)]
+        frame_color: Option<String>,
+        /// Nombre del estilo nativo (por defecto `Meter_0002`).
+        #[serde(default)]
+        style_name: Option<String>,
+    },
+    /// Arco elíptico (Arc). Tamaño por defecto 80×80.
+    Arc {
+        /// Ángulo de inicio en grados (por defecto 0.0).
+        #[serde(default)]
+        start_angle: Option<f64>,
+        /// Ángulo final en grados (por defecto 180.0).
+        #[serde(default)]
+        end_angle: Option<f64>,
+        /// Color de la línea; por defecto `FFFFFF`.
+        #[serde(default)]
+        line_color: Option<String>,
+        /// Color de fondo del patrón de línea; por defecto `000000`.
+        #[serde(default)]
+        back_color: Option<String>,
+        /// Ancho de línea en px (por defecto 1.0).
+        #[serde(default)]
+        line_width: Option<f64>,
+        /// Estilo de línea (0 = continua, por defecto).
+        #[serde(default)]
+        line_style: Option<u32>,
+    },
+    /// Polilínea (Polyline) definida por vértices en coordenadas absolutas del panel (sin `width`/`height`).
+    Polyline {
+        /// Vértices `(x, y)` en coordenadas del panel (mínimo 2).
+        points: Vec<(f64, f64)>,
+        /// Color de la línea; por defecto `009431`.
+        #[serde(default)]
+        line_color: Option<String>,
+        /// Color de fondo del patrón de línea; por defecto `000000`.
+        #[serde(default)]
+        back_color: Option<String>,
+        /// Ancho de línea en px (por defecto 2.0).
+        #[serde(default)]
+        line_width: Option<f64>,
+        /// Estilo de línea (0 = continua, por defecto).
+        #[serde(default)]
+        line_style: Option<u32>,
+        /// Flechas: `none` (por defecto), `start`, `end` o `both`.
+        #[serde(default)]
+        arrows: Option<Arrows>,
+    },
+    /// Polígono cerrado (Polygon) definido por vértices en coordenadas absolutas del panel (sin `width`/`height`).
+    Polygon {
+        /// Vértices `(x, y)` en coordenadas del panel (mínimo 3).
+        points: Vec<(f64, f64)>,
+        /// Color de relleno; `none` = transparente. Por defecto `9FA0A4`.
+        #[serde(default)]
+        fill_color: Option<String>,
+        /// Color del borde; `none` = sin borde. Por defecto `009530`.
+        #[serde(default)]
+        line_color: Option<String>,
+        /// Color de fondo del patrón; por defecto `000000`.
+        #[serde(default)]
+        back_color: Option<String>,
+        /// Ancho del borde en px (por defecto 2.0).
+        #[serde(default)]
+        line_width: Option<f64>,
+        /// Estilo de línea (0 = continua, por defecto).
+        #[serde(default)]
+        line_style: Option<u32>,
+        /// Patrón de relleno (1 = sólido, por defecto).
+        #[serde(default)]
+        pattern: Option<u16>,
+    },
+}
+
+/// Dirección de crecimiento de un `BarGraph`.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BarDirection {
+    Left,
+    Right,
+    #[default]
+    Up,
+    Down,
 }
 
 /// Forma de una lámpara (estilo de dibujo de Vijeo).

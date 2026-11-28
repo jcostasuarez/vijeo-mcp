@@ -602,6 +602,186 @@ fn smoke_numeric_alarms() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Herramientas Wave 6 offline: `vdz_panel_render`, `vdz_diff`, `vdz_doc_export`, `vdz_action_edit`, `vdz_subsystems` y `vdz_security_user_edit`.
+#[test]
+fn smoke_wave6_offline_tools() {
+    let mut c = Client::start();
+    let (_, inst) = c.call("vijeo_installations", json!({}));
+    if inst["installations"].as_array().unwrap().is_empty() {
+        eprintln!("sin Vijeo: se omite");
+        return;
+    }
+
+    let tools = c.request("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 67, "se esperaban 67 herramientas MCP, hay {}: {names:?}", names.len());
+    for t in [
+        "vdz_panel_render",
+        "vdz_diff",
+        "vdz_doc_export",
+        "vdz_action_edit",
+        "vdz_subsystems",
+        "vdz_security_user_edit",
+    ] {
+        assert!(names.contains(&t), "falta {t}");
+    }
+
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-wave6");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. vdz_panel_render + vdz_doc_export sobre Compact_Modbus SL_M221_Book.vdz
+    let modbus = r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz";
+    if std::path::Path::new(modbus).is_file() {
+        let (err, r) = c.call("vdz_panel_render", json!({"path": modbus, "panel": "Energy", "show_grid": true}));
+        assert!(!err, "{r}");
+        assert!(r["width"].as_u64().unwrap() > 0 && r["object_count"].as_u64().unwrap() > 0, "{r}");
+        assert!(r["svg"].as_str().unwrap().contains("<svg"), "{r}");
+
+        let svg_out = dir.join("energy.svg");
+        let (err, r_file) = c.call(
+            "vdz_panel_render",
+            json!({"path": modbus, "panel": "Energy", "save_svg": svg_out, "include_svg": false}),
+        );
+        assert!(!err, "{r_file}");
+        assert!(r_file.get("svg").is_none(), "include_svg=false no debe devolver svg: {r_file}");
+        assert_eq!(r_file["saved_path"].as_str().unwrap(), svg_out.to_string_lossy());
+        assert!(std::fs::read_to_string(&svg_out).unwrap().contains("<svg"));
+
+        // Ruta protegida rechazada en save_svg.
+        let (err, msg) = c.call(
+            "vdz_panel_render",
+            json!({"path": modbus, "panel": "Energy", "save_svg": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\bad.svg"}),
+        );
+        assert!(err && msg.as_str().unwrap().contains("[refused]"), "{msg}");
+
+        // vdz_doc_export inline y a fichero.
+        let (err, doc) = c.call("vdz_doc_export", json!({"path": modbus, "include_scripts": true, "include_xrefs": true}));
+        assert!(!err, "{doc}");
+        assert!(doc["variable_count"].as_u64().unwrap() > 100 && doc["screen_count"].as_u64().unwrap() > 0, "{doc}");
+        assert!(doc["markdown"].as_str().unwrap().starts_with('#'), "{doc}");
+
+        let md_out = dir.join("modbus_docs.md");
+        let (err, doc_file) = c.call("vdz_doc_export", json!({"path": modbus, "save_to": md_out}));
+        assert!(!err, "{doc_file}");
+        assert!(doc_file.get("markdown").is_none(), "con save_to no debe volcar markdown por defecto: {doc_file}");
+        assert!(std::fs::read_to_string(&md_out).unwrap().starts_with('#'));
+
+        // vdz_diff idéntico consigo mismo.
+        let (err, same) = c.call("vdz_diff", json!({"path_a": modbus, "path_b": modbus}));
+        assert!(!err && same["identical"] == true, "{same}");
+    }
+
+    // 2. vdz_action_edit, vdz_diff con cambios y vdz_security_user_edit sobre copia de McpCarpetas.vdz
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+    if corpus.is_file() {
+        let base_copy = dir.join("McpCarpetas_base.vdz");
+        let work = dir.join("McpCarpetas_w6.vdz");
+        std::fs::copy(&corpus, &base_copy).unwrap();
+        std::fs::copy(&corpus, &work).unwrap();
+
+        // vdz_action_edit (dry_run + escritura real con script compilado + delete).
+        let (err, act_dry) = c.call(
+            "vdz_action_edit",
+            json!({
+                "path": work,
+                "dry_run": true,
+                "operations": [{
+                    "op": "add_global",
+                    "trigger": {"kind": "periodic", "frequency": 2.0},
+                    "description": "SmokeGlobalAct",
+                    "operations": [{"op": "script", "script": "int x = 1;"}]
+                }]
+            }),
+        );
+        assert!(!err && act_dry["written"] == false && act_dry["global_count"].as_u64().unwrap() >= 1, "{act_dry}");
+
+        let (err, act_write) = c.call(
+            "vdz_action_edit",
+            json!({
+                "path": work,
+                "operations": [{
+                    "op": "add_global",
+                    "trigger": {"kind": "periodic", "frequency": 2.0},
+                    "description": "SmokeGlobalAct",
+                    "operations": [{"op": "script", "script": "int x = 1;"}]
+                }]
+            }),
+        );
+        assert!(!err && act_write["written"] == true, "{act_write}");
+        let (err, acts) = c.call("vdz_action_list", json!({"path": work}));
+        assert!(!err && acts["count"].as_u64().unwrap() >= 1, "{acts}");
+
+        // vdz_diff detecta la acción añadida frente a la copia original.
+        let (err, diff) = c.call("vdz_diff", json!({"path_a": base_copy, "path_b": work}));
+        assert!(!err && diff["identical"] == false && diff["summary"]["actions_added"].as_u64().unwrap() >= 1, "{diff}");
+
+        // Eliminar la acción añadida.
+        let added_idx = acts["actions"].as_array().unwrap().last().unwrap()["index"].as_u64().unwrap();
+        let (err, act_del) = c.call(
+            "vdz_action_edit",
+            json!({"path": work, "operations": [{"op": "delete_global", "index": added_idx}]}),
+        );
+        assert!(!err && act_del["written"] == true, "{act_del}");
+
+        // vdz_security_user_edit: dry_run, add, set, lectura con vdz_subsystems, remove.
+        let (err, sec_dry) = c.call(
+            "vdz_security_user_edit",
+            json!({
+                "path": work,
+                "dry_run": true,
+                "operations": [{"op": "add", "name": "OperSmoke", "password": "pw1", "description": "Test"}]
+            }),
+        );
+        assert!(!err && sec_dry["written"] == false, "{sec_dry}");
+
+        let (err, sec_add) = c.call(
+            "vdz_security_user_edit",
+            json!({
+                "path": work,
+                "operations": [{"op": "add", "name": "OperSmoke", "password": "pw1", "description": "Inicial"}]
+            }),
+        );
+        assert!(!err && sec_add["written"] == true, "{sec_add}");
+        assert!(sec_add["users"].as_array().unwrap().iter().any(|u| u["name"] == "OperSmoke" && u["has_password"] == true), "{sec_add}");
+
+        let (err, sec_set) = c.call(
+            "vdz_security_user_edit",
+            json!({
+                "path": work,
+                "operations": [{"op": "set", "name": "OperSmoke", "description": "Actualizado"}]
+            }),
+        );
+        assert!(!err && sec_set["written"] == true, "{sec_set}");
+        assert!(sec_set["users"].as_array().unwrap().iter().any(|u| u["name"] == "OperSmoke" && u["description"] == "Actualizado"), "{sec_set}");
+
+        let (err, sub) = c.call("vdz_subsystems", json!({"path": work, "section": "security"}));
+        assert!(!err && sub["security"]["users"].as_array().unwrap().iter().any(|u| u["name"] == "OperSmoke"), "{sub}");
+
+        let (err, sec_rem) = c.call(
+            "vdz_security_user_edit",
+            json!({"path": work, "operations": [{"op": "remove", "name": "OperSmoke"}]}),
+        );
+        assert!(!err && sec_rem["written"] == true, "{sec_rem}");
+        assert!(!sec_rem["users"].as_array().unwrap().iter().any(|u| u["name"] == "OperSmoke"), "{sec_rem}");
+    }
+
+    // 3. vdz_subsystems sobre cosas.SwxCF (si existe en el corpus local).
+    let cosas = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/cosas/cosas.SwxCF");
+    if cosas.is_file() {
+        let (err, all) = c.call("vdz_subsystems", json!({"path": cosas, "section": "all"}));
+        assert!(!err, "{all}");
+        assert!(!all["security"]["users"].as_array().unwrap().is_empty(), "{all}");
+        assert!(!all["recipes"]["groups"].as_array().unwrap().is_empty(), "{all}");
+        assert!(!all["data_logging"]["groups"].as_array().unwrap().is_empty(), "{all}");
+
+        let (err, rec) = c.call("vdz_subsystems", json!({"path": cosas, "section": "recipes"}));
+        assert!(!err && rec.get("security").is_none() && rec.get("recipes").is_some(), "{rec}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "live-vijeo")]
 #[test]
 fn live_project_roundtrip_over_mcp() {

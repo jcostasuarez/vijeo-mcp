@@ -22,13 +22,21 @@ const GUIDES: &[Guide] = &[
 Las herramientas `vdz_*` y `target_config*` operan directamente sobre el `.vdz` en milisegundos sin abrir Vijeo-Designer.
 No escriben sobre ficheros que estén abiertos en el MCP (`project_save` + `project_close` antes). Después de editar, valida con `vdz_validate` o `project_build` con `path`.
 
-## Inspección y validación
+## Inspección, renderizado, diff y documentación
 - `vdz_panel_list`: paneles base (con carpetas y `panel_ref` `BP:\...`), maestros y ventanas emergentes. Con `project` admite `sync_from_ui` (por defecto `false` para evitar pausas de guardado).
 - `vdz_panel_objects`: lee objetos (posición, textos, variables, smart objects y widgets ricos como `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`) de paneles base, maestros o popups sin abrir Vijeo.
+- `vdz_panel_render`: renderiza un panel (base, popup o maestro) a SVG 1.1 en `< 10 ms` detectando objetos fuera de límites o solapados (`layout_issues`). Con `save_svg` guarda el fichero y omite el SVG del JSON salvo `include_svg: true`.
+- `vdz_diff`: comparación semántica entre dos `.vdz`/`.SwxCF` (`path_a` vs `path_b`): targets, configuración de red/drivers/equipos, variables, pantallas, objetos gráficos, acciones y scripts.
+- `vdz_doc_export`: exporta documentación técnica completa en Markdown (`path` o `project`), con opción `save_to` para escribir a disco sin volcar el texto en tokens.
 - `vdz_action_list` / `vdz_panel_report`: acciones globales y acciones de panel directamente desde `.SwxCF`.
+- `vdz_subsystems`: lee seguridad (grupos, usuarios, política de contraseñas), recetas (grupos, ingredientes, recetas) y registro de datos (`data_logging`) con filtro `section`.
 - `vdz_cross_references`: dónde se usa cada variable, variables sin usar (`only_unused`) y enlaces rotos (`only_broken`), con paginación `limit`/`offset`.
 - `vdz_validate`: validación estática previa a compilación (enlaces rotos, acciones, variables, scripts con `include_scripts`, sin usar con `include_unused`).
 - `target_config`: drivers, equipos (con `scan_group_details`: nombre, storage, `scan_rate_ms`, `data_sharing`), IP/máscara/puerta y propiedades de descarga.
+
+## Acciones y seguridad offline
+- `vdz_action_edit`: crea, actualiza o elimina acciones globales y de panel (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`), resolviendo OIDs desde `TagDb` y compilando scripts vía `vijeo-script-x86.exe` (`save_as`, `overwrite`, `dry_run`).
+- `vdz_security_user_edit`: crea, modifica o elimina usuarios de seguridad (`add`, `set`, `remove` con `name`, `password`, `description`, `group`) generando hashes compatibles con Vijeo 6.3 (`save_as`, `overwrite`, `dry_run`).
 
 ## I/O offline (equipos y grupos de escaneo)
 - `vdz_equipment_add`: añade/clona un equipo Modbus TCP (`Schneider_Modbus_PDL_TCP`) bajo un driver existente con su grupo de escaneo inicial (`save_as`, `overwrite`, `dry_run`).
@@ -42,7 +50,7 @@ No escriben sobre ficheros que estén abiertos en el MCP (`project_save` + `proj
 - `vdz_panel_rename`: renombra un panel o popup manteniendo su ID.
 - `vdz_panel_delete`: borra un panel o popup (rechaza si hay referencias salvo `force: true`).
 - `vdz_panel_folder_create`: crea una carpeta de paneles base.
-- `vdz_panel_edit` / `vdz_panel_insert`: editan o insertan objetos (`create`, `from_panel`) en paneles base, maestros o popups directamente en el `.vdz` (con `dry_run` y `return_objects: false`; piezas `toolchest` requieren `panel_insert` online).
+- `vdz_panel_edit` / `vdz_panel_insert`: editan o insertan objetos (`create`: `switch`, `lamp`, `numeric_display`, `string_display`, `text`, `rectangle`, `ellipse`, `line`, `bar_graph`, `meter`, `arc`, `polyline`, `polygon`; o `from_panel`) en paneles base, maestros o popups directamente en el `.vdz` (con `dry_run` y `return_objects: false`; piezas `toolchest` requieren `panel_insert` online).
 
 ## Configuración extendida (`target_config_set`)
 Modifica sin abrir Vijeo:
@@ -104,7 +112,7 @@ Preferible a abrir Vijeo e importar CSV. Operaciones (`op`) aplicadas en orden (
 ## Edición visual de paneles base (portapapeles de Vijeo)
 - `panel_objects`: lee objetos del panel base abierto (ruta `Grupo/Objeto`, geometría absoluta, textos, variables y `properties` de smart objects).
 - `panel_edit`: `rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`.
-- `panel_insert`: inserta objetos nuevos (`create`: `switch`, `lamp`, `numeric_display`, `string_display`, `text`, `rectangle`, `ellipse`, `line`), piezas de `toolchest_list` (`toolchest` + `properties` en smart objects) o copias de otro panel (`from_panel` + `object`).
+- `panel_insert`: inserta objetos nuevos (`create`: `switch`, `lamp`, `numeric_display`, `string_display`, `text`, `rectangle`, `ellipse`, `line`, `bar_graph`, `meter`, `arc`, `polyline`, `polygon`), piezas de `toolchest_list` (`toolchest` + `properties` en smart objects) o copias de otro panel (`from_panel` + `object`).
 - Eficiencia en ediciones encadenadas: usa `defer_save: true` en pasos intermedios (para evitar pausas de guardado) y `return_objects: false` cuando no necesites la lista completa de objetos en la respuesta.
 - Las variables referenciadas deben existir previamente en el target. Después de editar: `project_build` (un smart object sin variables da error 4336) y `project_save`.
 

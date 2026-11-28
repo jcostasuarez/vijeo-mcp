@@ -64,6 +64,12 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_equipment_add", Capability::OfflineVariables),
     ("vdz_equipment_remove", Capability::OfflineVariables),
     ("vdz_scangroup_edit", Capability::OfflineVariables),
+    ("vdz_panel_render", Capability::OfflineVariables),
+    ("vdz_diff", Capability::OfflineVariables),
+    ("vdz_doc_export", Capability::OfflineVariables),
+    ("vdz_action_edit", Capability::OfflineVariables),
+    ("vdz_subsystems", Capability::OfflineVariables),
+    ("vdz_security_user_edit", Capability::OfflineVariables),
     ("project_export_xml", Capability::Reports),
     ("panel_report", Capability::Reports),
     ("action_list", Capability::Reports),
@@ -562,6 +568,70 @@ impl VijeoServer {
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn vdz_scangroup_edit(&self, Parameters(p): Parameters<VdzScanGroupEditRequest>) -> ToolResult<VdzScanGroupEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_scangroup_edit(&p)).await
+    }
+
+    /// Renderiza a SVG 1.1 un panel (base, popup o maestro) de un `.vdz`/`.SwxCF` (`path`) o proyecto abierto (`project`), detectando objetos fuera de límites o solapados (`layout_issues`). Con `save_svg` guarda el fichero y omite el SVG del JSON salvo `include_svg: true`.
+    #[tool(annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_panel_render(&self, Parameters(p): Parameters<VdzPanelRenderParams>) -> ToolResult<VdzPanelRenderResult> {
+        self.blocking(move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            match (p.project, &p.path) {
+                (Some(id), None) => cfg.render_project_panel(ProjectId(id), &p.options, p.sync_from_ui),
+                (None, Some(path)) => cfg.render_file_panel(path, &p.options),
+                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            }
+        })
+        .await
+    }
+
+    /// Comparación semántica offline entre dos `.vdz`/`.SwxCF` (`path_a` vs `path_b`): targets, configuración de red/drivers/equipos, variables, pantallas, objetos gráficos, acciones y scripts.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_diff(&self, Parameters(p): Parameters<VdzDiffParams>) -> ToolResult<VdzDiffResult> {
+        self.blocking(move |b| {
+            let opts = VdzDiffOptions { target: p.target, include_objects: p.include_objects, include_scripts: p.include_scripts };
+            ops(b.config(), Capability::OfflineVariables, b)?.diff_vdz(&p.path_a, &p.path_b, &opts)
+        })
+        .await
+    }
+
+    /// Exporta documentación técnica completa en Markdown de un `.vdz`/`.SwxCF` (`path`) o proyecto abierto (`project`): targets, red, drivers/equipos, variables, alarmas, pantallas, acciones, scripts y referencias cruzadas. Con `save_to` guarda el `.md` en disco.
+    #[tool(annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_doc_export(&self, Parameters(p): Parameters<VdzDocExportParams>) -> ToolResult<VdzDocExportResult> {
+        self.blocking(move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            match (p.project, &p.path) {
+                (Some(id), None) => cfg.export_project_docs(ProjectId(id), &p.options, p.sync_from_ui),
+                (None, Some(path)) => cfg.export_file_docs(path, &p.options),
+                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            }
+        })
+        .await
+    }
+
+    /// Crea, actualiza o elimina acciones globales y acciones de panel (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`) directamente en un `.vdz`, resolviendo OIDs y compilando scripts vía `vijeo-script-x86.exe`. Soporta `save_as`, `overwrite` y `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_action_edit(&self, Parameters(p): Parameters<VdzActionEditRequest>) -> ToolResult<VdzActionEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_action_edit(&p)).await
+    }
+
+    /// Lee subsistemas del target offline desde un `.vdz`/`.SwxCF` (`path`) o proyecto abierto (`project`): seguridad (grupos, usuarios, política de contraseñas), recetas (grupos, ingredientes, recetas) y registro de datos (`data_logging`). Filtra con `section`.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_subsystems(&self, Parameters(p): Parameters<VdzSubsystemsParams>) -> ToolResult<VdzSubsystemsResult> {
+        self.blocking(move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            match (p.project, &p.path) {
+                (Some(id), None) => cfg.project_subsystems(ProjectId(id), p.target.as_deref(), p.section, p.sync_from_ui),
+                (None, Some(path)) => cfg.file_subsystems(path, p.target.as_deref(), p.section),
+                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            }
+        })
+        .await
+    }
+
+    /// Crea, modifica o elimina usuarios de seguridad (`add`, `set`, `remove` con `name`, `password`, `description`, `group`) directamente en un `.vdz` con hash de contraseña compatible con Vijeo 6.3. Soporta `save_as`, `overwrite` y `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_security_user_edit(&self, Parameters(p): Parameters<VdzSecurityUserEditRequest>) -> ToolResult<VdzSecurityUserEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_security_user_edit(&p)).await
     }
 
     /// Compila todo el proyecto (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo).

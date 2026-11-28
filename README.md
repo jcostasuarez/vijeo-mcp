@@ -57,7 +57,7 @@ Qué modelos se pueden crear: la regla del catálogo supone la licencia estánda
   - `vijeo://guide/variables-and-scripts`
   - `vijeo://guide/panels-and-ui`
 
-## Herramientas (61)
+## Herramientas (67)
 
 ### 1. Estado, catálogos y utilidades offline
 
@@ -90,8 +90,14 @@ Qué modelos se pueden crear: la regla del catálogo supone la licencia estánda
 | `vdz_panel_list` | Lista paneles base (con carpetas `BP:\Carpeta\Panel`), paneles maestros y ventanas emergentes con `PanelID`/`WindowID` y cantidad de objetos (`path` o `project`) |
 | `vdz_panel_objects` | Lee objetos de cualquier panel (**base, popup o maestro**) directo del `.SwxCF` —incluidos **`BarGraph`**, **`Meter`**, **`Arc`**, **`Polyline`**, **`Polygon`**, **`Image`**, **`NativeList`** y **`TrendGraph`**— resolviendo textos en `LangTable` sin abrir Vijeo ni usar el portapapeles |
 | `vdz_panel_create`, `vdz_panel_clone`, `vdz_panel_rename`, `vdz_panel_delete`, `vdz_panel_folder_create` | Ciclo de vida completo de pantallas y carpetas offline en `.vdz`: crear panel vacío, clonar panel existente, renombrar (base/popup/maestro), borrar verificando referencias por `PanelID` (`force` opcional) y crear carpetas anidadas |
-| `vdz_panel_edit`, `vdz_panel_insert` | Editan e insertan objetos de pantalla (botones con acciones/scripts compilados, lámparas, displays, textos, formas, animaciones, smart objects) directo en `.SwxCF` (paneles base, popups y maestros), resolviendo OIDs reales desde `TagDb`, textos en `LangTable`, `ObjectID`s y `StatusFlags`, con roundtrip estricto, `dry_run` y `return_objects` |
+| `vdz_panel_edit`, `vdz_panel_insert` | Editan e insertan objetos de pantalla (botones con acciones/scripts compilados, lámparas, displays, textos, formas, **`BarGraph`**, **`Meter`**, **`Arc`**, **`Polyline`**, **`Polygon`**, animaciones, smart objects) directo en `.SwxCF` (paneles base, popups y maestros), resolviendo OIDs reales desde `TagDb`, textos en `LangTable`, `ObjectID`s y `StatusFlags`, con roundtrip estricto, `dry_run` y `return_objects` |
+| `vdz_panel_render` | Renderiza offline en `< 10 ms` cualquier panel (base, popup o maestro) a SVG 1.1 (`path` o `project`), detectando objetos fuera de límites o solapados (`layout_issues`). Con `save_svg` escribe el archivo y omite el SVG del JSON salvo `include_svg: true` |
+| `vdz_diff` | Comparación semántica offline entre dos `.vdz`/`.SwxCF` (`path_a` vs `path_b`): targets, red/drivers/equipos, variables, pantallas, objetos gráficos, acciones y scripts |
+| `vdz_doc_export` | Exporta documentación técnica completa en Markdown de un `.vdz`/`.SwxCF` o proyecto abierto (targets, red, I/O, variables, alarmas, pantallas, acciones, scripts y referencias cruzadas), con `save_to` opcional |
 | `vdz_action_list`, `vdz_panel_report` | Acciones globales (disparador, enclavamiento, script/operaciones) y reporte de acciones por panel leídos directo de `ActionsManagerStream` sin `.vxml` |
+| `vdz_action_edit` | Crea, actualiza o elimina acciones globales y acciones de panel (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`) directamente en `.vdz`, resolviendo OIDs desde `TagDb` y compilando scripts vía `vijeo-script-x86.exe` (`save_as`, `overwrite`, `dry_run`) |
+| `vdz_subsystems` | Lee subsistemas del target offline (`path` o `project`, con filtro `section`: `all`/`security`/`recipes`/`data_logging`): seguridad (grupos, usuarios, política de contraseñas), recetas (grupos, ingredientes, recetas) y registro de datos |
+| `vdz_security_user_edit` | Crea, modifica o elimina usuarios de seguridad (`add`, `set`, `remove` con `name`, `password`, `description`, `group`) directamente en `.vdz` con hash de contraseña compatible con Vijeo 6.3 (`save_as`, `overwrite`, `dry_run`) |
 | `script_lint` | Revisa scripts de un `.vdz` (`path`), de un proyecto abierto (`project`) o un texto suelto combinando el linter Rust y el compilador `ScriptEngine.dll` en worker persistente (con soporte de `Sys`, `Sound`, `LPopupWindow`, `LAlarmGroup`, `LAlarm`, `LRecipe`, `TextFile`, `LPanel`, etc.) |
 
 ### 3. Ciclo de vida, compilación y edición online (`Vijeo-Frame.exe`)
@@ -111,7 +117,7 @@ Qué modelos se pueden crear: la regla del catálogo supone la licencia estánda
 | `equipment_add` | Añade un equipo de comunicación (PLC, variador…) a un target abierto (driver existente o New Driver: Modbus TCP/RTU, XWAY, Siemens, Rockwell…) |
 | `panel_create`, `panel_rename`, `panel_delete` | Crea, renombra o borra paneles base y popups en un proyecto abierto |
 | `variables_import` | Importa un CSV o lista de variables vía `Variables › Import Variables` en un target abierto |
-| `panel_objects`, `panel_edit`, `panel_insert` | Lectura, edición e inserción de objetos vía portapapeles OLE en un panel base abierto (necesario para insertar piezas de la **Toolchest** o imágenes embebidas; admite `defer_save` y `return_objects`) |
+| `panel_objects`, `panel_edit`, `panel_insert` | Lectura, edición e inserción de objetos (incluidos `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`) vía portapapeles OLE en un panel base abierto (necesario para insertar piezas de la **Toolchest** o imágenes embebidas; admite `defer_save` y `return_objects`) |
 
 Notas sobre las herramientas online:
 - Cada proyecto abierto es una instancia de Vijeo-Frame que trabaja sobre una copia del `.vdz` en `Vijeo-Manager\MCP_TMP_<pid>_<n>`. El `.vdz` sólo cambia con `project_save` o con las herramientas `vdz_*` / `target_config_set`.

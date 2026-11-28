@@ -449,3 +449,69 @@ pub struct VdzCrossReferencesParams {
     #[serde(default)]
     pub offset: Option<usize>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzPanelRenderParams {
+    /// Ruta absoluta del `.vdz` o `.SwxCF` (offline). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de renderizar (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
+    #[serde(flatten)]
+    pub options: vijeo_core::PanelRenderOptions,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzDiffParams {
+    /// Ruta absoluta del primer `.vdz` o `.SwxCF` (base / antes).
+    pub path_a: PathBuf,
+    /// Ruta absoluta del segundo `.vdz` o `.SwxCF` (comparado / después).
+    pub path_b: PathBuf,
+    /// Filtrar por un target concreto (opcional).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Comparar objetos gráficos dentro de cada pantalla (por defecto `true`).
+    #[serde(default = "default_true")]
+    pub include_objects: bool,
+    /// Comparar acciones y scripts extraídos (por defecto `true`).
+    #[serde(default = "default_true")]
+    pub include_scripts: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzDocExportParams {
+    /// Ruta absoluta del `.vdz` o `.SwxCF` (offline). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de exportar (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
+    #[serde(flatten)]
+    pub options: vijeo_core::VdzDocExportOptions,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzSubsystemsParams {
+    /// Ruta absoluta del `.vdz` o `.SwxCF` (offline). Indica `path` o `project`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de leer (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
+    /// Target (opcional si el proyecto sólo tiene uno).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Sección a leer: `all` (por defecto), `security`, `recipes` o `data_logging`.
+    #[serde(default)]
+    pub section: vijeo_core::SubsystemSection,
+}

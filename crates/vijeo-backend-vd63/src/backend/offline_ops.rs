@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use vijeo_core::*;
 
-use crate::{actions, langdb, objects, panel_ops, screens, swx, tagdb, usage, validate, varcsv, vdz, vdz_validate};
+use crate::{actions, diff, langdb, objects, panel_ops, render, screens, subsystems, swx, tagdb, usage, validate, varcsv, vdz, vdz_validate};
 
 use super::cache::unique_tmp_path;
 use super::{check_vdz_input, same_path, select_target, Cfb, Vd63Backend};
@@ -1159,6 +1159,293 @@ impl ConfigOps for Vd63Backend {
             notes,
         })
     }
+
+    fn render_file_panel(&self, vdz: &Path, opts: &PanelRenderOptions) -> VijeoResult<VdzPanelRenderResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_or_swx_input("path", vdz)?;
+        let mut cfb = self.open_vdz_or_swx(vdz)?;
+        self.render_cfb_panel(&mut cfb, opts)
+    }
+
+    fn render_project_panel(&self, p: ProjectId, opts: &PanelRenderOptions, sync_from_ui: bool) -> VijeoResult<VdzPanelRenderResult> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(p)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_panel_render", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        self.render_cfb_panel(&mut cfb, opts)
+    }
+
+    fn diff_vdz(&self, path_a: &Path, path_b: &Path, opts: &VdzDiffOptions) -> VijeoResult<VdzDiffResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_or_swx_input("path_a", path_a)?;
+        check_vdz_or_swx_input("path_b", path_b)?;
+        let mut cfb_a = self.open_vdz_or_swx(path_a)?;
+        let mut cfb_b = self.open_vdz_or_swx(path_b)?;
+        let dopts = diff::DiffOptions {
+            target: opts.target.clone(),
+            include_objects: opts.include_objects,
+            include_scripts: opts.include_scripts,
+        };
+        let rep = diff::diff_cfb(&mut cfb_a, &mut cfb_b, &path_a.display().to_string(), &path_b.display().to_string(), &dopts)?;
+        Ok(map_diff_report(rep))
+    }
+
+    fn export_file_docs(&self, vdz: &Path, opts: &VdzDocExportOptions) -> VijeoResult<VdzDocExportResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_or_swx_input("path", vdz)?;
+        let save_dest = match &opts.save_to {
+            Some(p) => Some(self.validate_safe_output_path("save_to", p, None, opts.overwrite)?),
+            None => None,
+        };
+        let mut cfb = self.open_vdz_or_swx(vdz)?;
+        let project_name = if vdz.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdz")) {
+            swx::project_name(vdz).unwrap_or_else(|_| vdz.file_stem().and_then(|s| s.to_str()).unwrap_or("Project").to_owned())
+        } else {
+            vdz.file_stem().and_then(|s| s.to_str()).unwrap_or("Project").to_owned()
+        };
+        self.export_cfb_docs_inner(&mut cfb, &project_name, opts, save_dest)
+    }
+
+    fn export_project_docs(&self, p: ProjectId, opts: &VdzDocExportOptions, sync_from_ui: bool) -> VijeoResult<VdzDocExportResult> {
+        self.require(Capability::OfflineVariables)?;
+        let save_dest = match &opts.save_to {
+            Some(p) => Some(self.validate_safe_output_path("save_to", p, None, opts.overwrite)?),
+            None => None,
+        };
+        let inst = self.get(p)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_doc_export", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        self.export_cfb_docs_inner(&mut cfb, &inst.name(), opts, save_dest)
+    }
+
+    fn vdz_action_edit(&self, req: &VdzActionEditRequest) -> VijeoResult<VdzActionEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.operations.is_empty() {
+            return Err(VijeoError::invalid("operations", "no hay ninguna operación"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let ops: Vec<actions::ActionEditOp> = req.operations.iter().map(map_action_edit_op).collect();
+        let outcome = actions::edit_actions_offline(&mut cfb, k, &ops, Some(&self.inst.frame_dir), req.dry_run)
+            .map_err(|e| VijeoError::invalid("operations", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzActionEditResult {
+            path: dest,
+            written,
+            target: outcome.target,
+            changes: outcome.changes,
+            warnings: outcome.warnings,
+            global_count: outcome.global_count,
+            notes,
+        })
+    }
+
+    fn file_subsystems(&self, vdz: &Path, target: Option<&str>, section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_or_swx_input("path", vdz)?;
+        let mut cfb = self.open_vdz_or_swx(vdz)?;
+        subsystems_of(&mut cfb, target, section)
+    }
+
+    fn project_subsystems(&self, p: ProjectId, target: Option<&str>, section: SubsystemSection, sync_from_ui: bool) -> VijeoResult<VdzSubsystemsResult> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(p)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_subsystems", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        subsystems_of(&mut cfb, target, section)
+    }
+
+    fn vdz_security_user_edit(&self, req: &VdzSecurityUserEditRequest) -> VijeoResult<VdzSecurityUserEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.operations.is_empty() {
+            return Err(VijeoError::invalid("operations", "no hay ninguna operación"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let mut changes = Vec::new();
+        for (i, op) in req.operations.iter().enumerate() {
+            match op {
+                SecurityUserEditOp::Add { name, password, description, group } => {
+                    let u = subsystems::add_user(&mut cfb, k, name, password, description, group.as_deref())?;
+                    changes.push(format!("añadido usuario «{}» (id={}, grupo={})", u.name, u.id, u.group.as_deref().unwrap_or("-")));
+                }
+                SecurityUserEditOp::Set { name, password, description, group } => {
+                    let grp = group.as_ref().map(|g| g.as_deref());
+                    let u = subsystems::set_user(&mut cfb, k, name, password.as_deref(), description.as_deref(), grp)?;
+                    changes.push(format!("actualizado usuario «{}» (id={}, grupo={})", u.name, u.id, u.group.as_deref().unwrap_or("-")));
+                }
+                SecurityUserEditOp::Remove { name } => {
+                    let removed = subsystems::remove_user(&mut cfb, k, name)?;
+                    if !removed {
+                        return Err(VijeoError::invalid(format!("operations[{i}]"), format!("no existe ningún usuario «{}»", name.trim())));
+                    }
+                    changes.push(format!("eliminado usuario «{}»", name.trim()));
+                }
+            }
+        }
+        let sec = subsystems::read_security(&mut cfb, k)?;
+        let users: Vec<serde_json::Value> = sec.users.into_iter().map(|u| serde_json::to_value(u).unwrap_or_default()).collect();
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzSecurityUserEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            changes,
+            users,
+            notes,
+        })
+    }
+}
+
+fn check_vdz_or_swx_input(field: &str, path: &Path) -> VijeoResult<()> {
+    let ok_ext = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdz") || e.eq_ignore_ascii_case("swxcf"));
+    if !path.is_absolute() || !ok_ext {
+        return Err(VijeoError::invalid(field, "debe ser la ruta absoluta de un .vdz o .SwxCF"));
+    }
+    if !path.is_file() {
+        return Err(VijeoError::invalid(field, format!("{} no existe", path.display())));
+    }
+    Ok(())
+}
+
+fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {
+    let names = swx::target_names(cfb).unwrap_or_default();
+    let k = target_index(&names, target)?;
+    let (security, recipes, data_logging) = match section {
+        SubsystemSection::All => {
+            let rep = subsystems::read_subsystems(cfb, k)?;
+            (
+                Some(serde_json::to_value(rep.security).unwrap_or_default()),
+                Some(serde_json::to_value(rep.recipes).unwrap_or_default()),
+                Some(serde_json::to_value(rep.data_logging).unwrap_or_default()),
+            )
+        }
+        SubsystemSection::Security => (Some(serde_json::to_value(subsystems::read_security(cfb, k)?).unwrap_or_default()), None, None),
+        SubsystemSection::Recipes => (None, Some(serde_json::to_value(subsystems::read_recipes(cfb, k)?).unwrap_or_default()), None),
+        SubsystemSection::DataLogging => (None, None, Some(serde_json::to_value(subsystems::read_data_logging(cfb, k)?).unwrap_or_default())),
+    };
+    Ok(VdzSubsystemsResult { target: names[k].clone(), section, security, recipes, data_logging })
+}
+
+fn map_diff_report(r: diff::VdzDiffReport) -> VdzDiffResult {
+    VdzDiffResult {
+        path_a: r.path_a,
+        path_b: r.path_b,
+        identical: r.identical,
+        summary: VdzDiffSummary {
+            targets_added: r.summary.targets_added,
+            targets_removed: r.summary.targets_removed,
+            targets_modified: r.summary.targets_modified,
+            config_changes: r.summary.config_changes,
+            variables_added: r.summary.variables_added,
+            variables_removed: r.summary.variables_removed,
+            variables_modified: r.summary.variables_modified,
+            screens_added: r.summary.screens_added,
+            screens_removed: r.summary.screens_removed,
+            screens_modified: r.summary.screens_modified,
+            objects_added: r.summary.objects_added,
+            objects_removed: r.summary.objects_removed,
+            objects_modified: r.summary.objects_modified,
+            actions_added: r.summary.actions_added,
+            actions_removed: r.summary.actions_removed,
+            actions_modified: r.summary.actions_modified,
+            scripts_changed: r.summary.scripts_changed,
+        },
+        targets_added: r.targets_added,
+        targets_removed: r.targets_removed,
+        target_diffs: r.target_diffs.into_iter().map(|t| serde_json::to_value(t).unwrap_or_default()).collect(),
+    }
+}
+
+fn map_action_trigger(t: &ActionTriggerSpec) -> actions::ActionTriggerSpec {
+    match t {
+        ActionTriggerSpec::Periodic { frequency, scheduling } => actions::ActionTriggerSpec::Periodic { frequency: *frequency, scheduling: scheduling.clone() },
+        ActionTriggerSpec::WhileOpen { frequency, scheduling } => actions::ActionTriggerSpec::WhileOpen { frequency: *frequency, scheduling: scheduling.clone() },
+        ActionTriggerSpec::Scheduled { schedule_kind, hour, minute, repeat_minutes, days_mask } => actions::ActionTriggerSpec::Scheduled {
+            schedule_kind: schedule_kind.clone(),
+            hour: *hour,
+            minute: *minute,
+            repeat_minutes: *repeat_minutes,
+            days_mask: *days_mask,
+        },
+        ActionTriggerSpec::Conditional { variable, condition } => actions::ActionTriggerSpec::Conditional { variable: variable.clone(), condition: condition.clone() },
+        ActionTriggerSpec::Event { event } => actions::ActionTriggerSpec::Event { event: event.clone() },
+        ActionTriggerSpec::VariableAlarm { variable, condition } => actions::ActionTriggerSpec::VariableAlarm { variable: variable.clone(), condition: condition.clone() },
+        ActionTriggerSpec::AlarmGroup { group_id, group_name, condition } => {
+            actions::ActionTriggerSpec::AlarmGroup { group_id: *group_id, group_name: group_name.clone(), condition: condition.clone() }
+        }
+    }
+}
+
+fn map_action_edit_op(op: &ActionEditOp) -> actions::ActionEditOp {
+    match op {
+        ActionEditOp::AddGlobal { trigger, interlock, description, operations } => actions::ActionEditOp::AddGlobal {
+            trigger: map_action_trigger(trigger),
+            interlock: interlock.clone(),
+            description: description.clone(),
+            operations: operations.clone(),
+        },
+        ActionEditOp::UpdateGlobal { index, trigger, interlock, description, operations } => actions::ActionEditOp::UpdateGlobal {
+            index: *index,
+            trigger: trigger.as_ref().map(map_action_trigger),
+            interlock: interlock.clone(),
+            description: description.clone(),
+            operations: operations.clone(),
+        },
+        ActionEditOp::DeleteGlobal { index } => actions::ActionEditOp::DeleteGlobal { index: *index },
+        ActionEditOp::AddPanelAction { group, panel, trigger, interlock, description, operations } => actions::ActionEditOp::AddPanelAction {
+            group: group.clone(),
+            panel: panel.clone(),
+            trigger: map_action_trigger(trigger),
+            interlock: interlock.clone(),
+            description: description.clone(),
+            operations: operations.clone(),
+        },
+        ActionEditOp::UpdatePanelAction { group, panel, index, trigger, interlock, description, operations } => actions::ActionEditOp::UpdatePanelAction {
+            group: group.clone(),
+            panel: panel.clone(),
+            index: *index,
+            trigger: trigger.as_ref().map(map_action_trigger),
+            interlock: interlock.clone(),
+            description: description.clone(),
+            operations: operations.clone(),
+        },
+        ActionEditOp::DeletePanelAction { group, panel, index } => {
+            actions::ActionEditOp::DeletePanelAction { group: group.clone(), panel: panel.clone(), index: *index }
+        }
+    }
 }
 
 fn select_single_target(targets: Vec<TargetConfig>, target: Option<&str>) -> VijeoResult<TargetConfig> {
@@ -1235,6 +1522,112 @@ impl Vd63Backend {
             self.swx_cache.invalidate(dest);
         }
         r
+    }
+
+    fn open_vdz_or_swx(&self, path: &Path) -> VijeoResult<Cfb> {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("swxcf")) {
+            self.swx_cache.open_swx(path)
+        } else {
+            self.swx_cache.open_vdz(path)
+        }
+    }
+
+    fn validate_safe_output_path(&self, field: &str, path: &Path, required_ext: Option<&str>, overwrite: bool) -> VijeoResult<PathBuf> {
+        if let Some(ext) = required_ext {
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+                return Err(VijeoError::invalid(field, format!("tiene que tener extensión .{ext}")));
+            }
+        }
+        let dest = validate::output_dir(field, path, &self.protected)?;
+        if !dest.parent().is_some_and(Path::is_dir) {
+            return Err(VijeoError::invalid(field, format!("la carpeta de {} no existe", dest.display())));
+        }
+        if dest.exists() && !overwrite {
+            return Err(VijeoError::invalid(field, format!("{} ya existe (usa overwrite=true para reemplazarlo)", dest.display())));
+        }
+        Ok(dest)
+    }
+
+    fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> VijeoResult<()> {
+        let tmp = unique_tmp_path(dest);
+        let r = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, dest));
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(VijeoError::io(dest, e));
+        }
+        Ok(())
+    }
+
+    fn render_cfb_panel(&self, cfb: &mut Cfb, opts: &PanelRenderOptions) -> VijeoResult<VdzPanelRenderResult> {
+        let save_dest = match &opts.save_svg {
+            Some(p) => Some(self.validate_safe_output_path("save_svg", p, Some("svg"), opts.overwrite)?),
+            None => None,
+        };
+        let names = swx::target_names(cfb).unwrap_or_default();
+        let k = target_index(&names, opts.target.as_deref())?;
+        let ropts = render::RenderOptions {
+            width: opts.width,
+            height: opts.height,
+            show_labels: opts.show_labels,
+            show_variables: opts.show_variables,
+            show_grid: opts.show_grid,
+            highlight_issues: opts.highlight_issues,
+        };
+        let rendered = render::render_panel_svg(cfb, k, opts.group.as_deref(), &opts.panel, self.catalog.get().ok(), &ropts)
+            .map_err(|e| VijeoError::invalid("panel", e))?;
+        let svg_bytes = rendered.svg.len();
+        if let Some(dest) = &save_dest {
+            Self::write_atomic_bytes(dest, rendered.svg.as_bytes())?;
+        }
+        let include_svg = opts.include_svg.unwrap_or(save_dest.is_none());
+        let layout_issues = rendered
+            .layout_issues
+            .into_iter()
+            .map(|i| LayoutIssue { kind: i.kind, object: i.object, detail: i.detail })
+            .collect();
+        Ok(VdzPanelRenderResult {
+            target: rendered.target,
+            group: rendered.group,
+            panel: rendered.panel,
+            width: rendered.width,
+            height: rendered.height,
+            object_count: rendered.object_count,
+            svg_bytes,
+            saved_path: save_dest,
+            svg: include_svg.then_some(rendered.svg),
+            layout_issues,
+        })
+    }
+
+    fn export_cfb_docs_inner(
+        &self,
+        cfb: &mut Cfb,
+        project_name: &str,
+        opts: &VdzDocExportOptions,
+        save_dest: Option<PathBuf>,
+    ) -> VijeoResult<VdzDocExportResult> {
+        let dopts = diff::DocExportOptions {
+            target: opts.target.clone(),
+            include_system_vars: opts.include_system_vars,
+            include_scripts: opts.include_scripts,
+            include_xrefs: opts.include_xrefs,
+        };
+        let doc = diff::export_cfb_docs(cfb, project_name, self.catalog.get().ok(), &dopts)?;
+        let markdown_bytes = doc.markdown.len();
+        if let Some(dest) = &save_dest {
+            Self::write_atomic_bytes(dest, doc.markdown.as_bytes())?;
+        }
+        let include_markdown = opts.include_markdown.unwrap_or(save_dest.is_none());
+        Ok(VdzDocExportResult {
+            targets: doc.targets,
+            variable_count: doc.variable_count,
+            alarm_count: doc.alarm_count,
+            screen_count: doc.screen_count,
+            action_count: doc.action_count,
+            markdown_bytes,
+            saved_path: save_dest,
+            markdown: include_markdown.then_some(doc.markdown),
+        })
     }
 }
 

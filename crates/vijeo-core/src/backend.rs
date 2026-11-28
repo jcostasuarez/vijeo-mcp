@@ -312,6 +312,42 @@ pub trait ConfigOps: Send + Sync {
     fn vdz_scangroup_edit(&self, _req: &VdzScanGroupEditRequest) -> VijeoResult<VdzScanGroupEditResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_scangroup_edit no soportado".into() })
     }
+    /// Renderiza a SVG un panel de un `.vdz`/`.SwxCF` sin abrir Vijeo.
+    fn render_file_panel(&self, _vdz: &Path, _opts: &PanelRenderOptions) -> VijeoResult<VdzPanelRenderResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "render_file_panel no soportado".into() })
+    }
+    /// Renderiza a SVG un panel de un proyecto abierto (desde su `.SwxCF` de trabajo).
+    fn render_project_panel(&self, _p: ProjectId, _opts: &PanelRenderOptions, _sync_from_ui: bool) -> VijeoResult<VdzPanelRenderResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "render_project_panel no soportado".into() })
+    }
+    /// Comparación semántica offline entre dos `.vdz`/`.SwxCF`.
+    fn diff_vdz(&self, _path_a: &Path, _path_b: &Path, _opts: &VdzDiffOptions) -> VijeoResult<VdzDiffResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "diff_vdz no soportado".into() })
+    }
+    /// Exporta documentación Markdown completa de un `.vdz`/`.SwxCF` sin abrir Vijeo.
+    fn export_file_docs(&self, _vdz: &Path, _opts: &VdzDocExportOptions) -> VijeoResult<VdzDocExportResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "export_file_docs no soportado".into() })
+    }
+    /// Exporta documentación Markdown completa de un proyecto abierto (desde su `.SwxCF` de trabajo).
+    fn export_project_docs(&self, _p: ProjectId, _opts: &VdzDocExportOptions, _sync_from_ui: bool) -> VijeoResult<VdzDocExportResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "export_project_docs no soportado".into() })
+    }
+    /// Edita acciones globales y de panel offline en un `.vdz` (compilando scripts vía `vijeo-script-x86.exe`).
+    fn vdz_action_edit(&self, _req: &VdzActionEditRequest) -> VijeoResult<VdzActionEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_action_edit no soportado".into() })
+    }
+    /// Lee subsistemas (seguridad, recetas, registro de datos) de un `.vdz`/`.SwxCF` sin abrir Vijeo.
+    fn file_subsystems(&self, _vdz: &Path, _target: Option<&str>, _section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_subsystems no soportado".into() })
+    }
+    /// Lee subsistemas (seguridad, recetas, registro de datos) de un proyecto abierto.
+    fn project_subsystems(&self, _p: ProjectId, _target: Option<&str>, _section: SubsystemSection, _sync_from_ui: bool) -> VijeoResult<VdzSubsystemsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_subsystems no soportado".into() })
+    }
+    /// Crea, modifica o elimina usuarios de seguridad offline en un `.vdz`.
+    fn vdz_security_user_edit(&self, _req: &VdzSecurityUserEditRequest) -> VijeoResult<VdzSecurityUserEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_security_user_edit no soportado".into() })
+    }
 }
 
 /// Lecturas del proyecto abierto a partir de su XML (Export Project).

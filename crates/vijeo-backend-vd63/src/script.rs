@@ -5,10 +5,10 @@
 //! Java vacío el botón no haría nada en el HMI (docs `objetos/switch.md` §3.2). El Java lo genera `ScriptEngine.dll`
 //! (servidor COM de 32 bits, `PDSLValidate::Validate`), que pregunta por cada nombre a un `IObjectMethodValidate`.
 //!
-//! Para evitar el arranque en frío de PowerShell 32 bits + `csc.exe` (`Add-Type`, ~1,5-4 s) en cada llamada, el módulo
-//! mantiene un worker persistente de 32 bits atado al proceso (`tie_child`) comunicándose por NDJSON en stdin/stdout,
-//! y cachea la DLL del puente C# en `%LOCALAPPDATA%\vijeo-mcp` indexada por hash del fuente (so `csc.exe` corre a lo
-//! sumo una sola vez entre reinicios del MCP).
+//! Para evitar el arranque en frío en cada llamada, el módulo mantiene un worker persistente de 32 bits atado al
+//! proceso (`tie_child`) comunicándose por NDJSON en stdin/stdout. Prefiere el ejecutable nativo `vijeo-script-x86.exe`
+//! junto al binario actual (sin PowerShell ni .NET) y cae al puente PowerShell 32 bits + `script_compile.ps1` cacheado
+//! en `%LOCALAPPDATA%\vijeo-mcp` únicamente si `vijeo-script-x86.exe` no está disponible.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -154,7 +154,30 @@ pub fn symbols_from_tagdb(db: &crate::tagdb::TagDb) -> Vec<Symbol> {
     out
 }
 
-/// PowerShell de 32 bits: ScriptEngine.dll es un servidor COM en proceso de 32 bits.
+/// Localiza el puente COM nativo de 32 bits (`vijeo-script-x86.exe`), primero junto al binario actual
+/// y luego en `target/i686-pc-windows-msvc/{release,debug}` (para `cargo test` / `cargo run`).
+fn native_bridge_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let sibling = dir.join("vijeo-script-x86.exe");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    for anc in dir.ancestors().take(4) {
+        if anc.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")) {
+            for profile in ["release", "debug"] {
+                let cand = anc.join("i686-pc-windows-msvc").join(profile).join("vijeo-script-x86.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+/// PowerShell de 32 bits: respaldo si `vijeo-script-x86.exe` no está presente.
 fn powershell32() -> PathBuf {
     let windir = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).unwrap_or_else(|| "C:\\Windows".into());
     Path::new(&windir).join("SysWOW64").join("WindowsPowerShell").join("v1.0").join("powershell.exe")
@@ -226,18 +249,34 @@ struct ScriptWorker {
 
 impl ScriptWorker {
     fn spawn(frame_dir: &Path) -> VijeoResult<Self> {
-        let (ps1, dll) = cached_artifacts()?;
-        let mut child = Command::new(powershell32())
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&ps1)
-            .env("VIJEO_MCP_MATH_XML", frame_dir.join("MathMethodDefine.xml"))
-            .env("VIJEO_MCP_BRIDGE_DLL", &dll)
-            .env_remove("VIJEO_MCP_SCRIPT_IN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar el PowerShell de 32 bits para compilar scripts: {e}")))?;
+        let math_xml = frame_dir.join("MathMethodDefine.xml");
+        let mut child = if let Some(bridge) = native_bridge_exe() {
+            Command::new(&bridge)
+                .env("VIJEO_MCP_MATH_XML", &math_xml)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    VijeoError::Internal(format!(
+                        "no se pudo lanzar el compilador nativo de 32 bits ({}): {e}",
+                        bridge.display()
+                    ))
+                })?
+        } else {
+            let (ps1, dll) = cached_artifacts()?;
+            Command::new(powershell32())
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&ps1)
+                .env("VIJEO_MCP_MATH_XML", &math_xml)
+                .env("VIJEO_MCP_BRIDGE_DLL", &dll)
+                .env_remove("VIJEO_MCP_SCRIPT_IN")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar el PowerShell de 32 bits para compilar scripts: {e}")))?
+        };
         vijeo_ui::process::tie_child(&child);
 
         let stdin = child.stdin.take().expect("stdin");
@@ -508,7 +547,9 @@ mod tests {
             "int n = 0;\nfor (int i = 0; i < 3; i++) { n = n + i; }\nsName.write(\"n\" + n);\nPump.rSpeed.write((float)Math.sqrt(2.0));".to_owned(),
             "NoExiste.write(1);".to_owned(),
         ];
+        let t_cold = Instant::now();
         let r = compile(frame, &vars, &scripts).unwrap();
+        let cold_ms = t_cold.elapsed().as_millis();
         assert_eq!(r[0].compiled.as_deref(), Some(want), "{:?}", r[0].errors);
         let c = r[1].compiled.as_deref().unwrap_or_else(|| panic!("{:?}", r[1].errors));
         assert!(c.starts_with("end:{int n =0;") && c.contains("CgpScriptWatchdog.checkExecution();") && c.contains("TagDB.sName.write("), "{c}");
@@ -531,7 +572,10 @@ mod tests {
         assert_eq!(batched.len(), 2);
         assert!(batched[0][0].compiled.is_some(), "{:?}", batched[0][0].errors);
         assert!(batched[1][0].compiled.is_some(), "{:?}", batched[1][0].errors);
-        eprintln!("script warm compile_batch (2 targets): {warm_ms} ms");
+        eprintln!(
+            "script backend={:?}, cold={cold_ms} ms, warm compile_batch (2 targets)={warm_ms} ms",
+            native_bridge_exe()
+        );
     }
 
     /// String/StringBuffer, API de Vijeo (Sys, Sound, Popup, Alarm, Recipe, TextFile, Integer, System)

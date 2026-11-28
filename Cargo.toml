@@ -6,6 +6,7 @@ members = [
     "crates/vijeo-ui",
     "crates/vijeo-backend-vd63",
     "crates/vijeo-mcp",
+    "crates/vijeo-script-x86",
 ]
 
 [workspace.package]

@@ -441,15 +441,30 @@ impl Node {
         self.map_line(|x, y| (scale(x, old[0], old[2], r[0], r[2]), scale(y, old[1], old[3], r[1], r[3])))
     }
 
-    /// Aplica `f` a los extremos si el objeto es una línea.
+    /// Aplica `f` a los extremos/vértices si el objeto guarda geometría absoluta (Line, Polyline, Polygon).
     fn map_line(&mut self, f: impl Fn(f64, f64) -> (f64, f64)) -> Result<(), String> {
-        if !matches!(self, Node::Leaf(_)) || self.guid() != crate::widgets::shapes::GUID_LINE {
+        if !matches!(self, Node::Leaf(_)) {
             return Ok(());
         }
-        let mut l = crate::widgets::shapes::Line::parse(self.class_data())?;
-        l.start = f(l.start.0, l.start.1);
-        l.end = f(l.end.0, l.end.1);
-        self.set_class_data(&l.write())
+        match self.guid().as_str() {
+            crate::widgets::shapes::GUID_LINE => {
+                let mut l = crate::widgets::shapes::Line::parse(self.class_data())?;
+                l.start = f(l.start.0, l.start.1);
+                l.end = f(l.end.0, l.end.1);
+                self.set_class_data(&l.write())
+            }
+            crate::widgets::shapes::GUID_POLYLINE => {
+                let mut p = crate::widgets::shapes::Polyline::parse(self.class_data())?;
+                p.map_points(f);
+                self.set_class_data(&p.write())
+            }
+            crate::widgets::shapes::GUID_POLYGON => {
+                let mut p = crate::widgets::shapes::Polygon::parse(self.class_data())?;
+                p.map_points(f);
+                self.set_class_data(&p.write())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Ajusta el rectángulo de un grupo (y de sus subgrupos) a la unión del de sus hijos, como lo guarda Vijeo.
@@ -486,8 +501,20 @@ impl Node {
         let mut out = strings_in(self.own(), self.data_start());
         if let Node::Group { tail, .. } = self {
             out.extend(strings_in(tail, 0));
+        } else {
+            for s in crate::widgets::inspect::summary_strings(self) {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
         }
         out
+    }
+
+    /// Inspección estructurada del widget si pertenece a una clase soportada (`Polyline`, `Polygon`,
+    /// `Image`, `NativeList`, `TrendGraph`).
+    pub fn inspect(&self) -> Option<crate::widgets::inspect::WidgetSummary> {
+        crate::widgets::inspect::inspect_node(self)
     }
 
     /// Sustituye una cadena completa `old` por `new` en los datos propios. Devuelve cuántas cambió.
@@ -1059,5 +1086,115 @@ mod tests {
         assert_eq!(p_fast.version, p_ver.version);
         assert_eq!(p_fast.objects, p_ver.objects);
         assert_eq!(p_fast.footer, p_ver.footer);
+    }
+
+    fn corpus_clip(name: &str) -> Option<Clip> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/clips")
+            .join(name);
+        if !path.exists() {
+            return None;
+        }
+        Some(Clip::from_bytes(&std::fs::read(&path).unwrap()).unwrap())
+    }
+
+    fn collect_kind<'a>(nodes: &'a [Node], kind: &str, out: &mut Vec<&'a Node>) {
+        for n in nodes {
+            if n.kind() == kind {
+                out.push(n);
+            }
+            for (_, c) in n.children() {
+                collect_kind(std::slice::from_ref(c), kind, out);
+            }
+        }
+    }
+
+    #[test]
+    fn polyline_and_polygon_shift_and_resize_roundtrip() {
+        for file in ["DateAndTime.bin", "DR_DateAndTime.bin", "MB_DateAndTime.bin", "TC_smart.bin"] {
+            let Some(mut clip) = corpus_clip(file) else { continue };
+            let mut before_poly = Vec::new();
+            let mut before_gon = Vec::new();
+            {
+                let mut pl = Vec::new();
+                collect_kind(&clip.objects, "Polyline", &mut pl);
+                for n in pl {
+                    let p = crate::widgets::shapes::Polyline::parse(n.class_data()).unwrap();
+                    assert_eq!(p.write(), n.class_data(), "{file} polyline byte roundtrip");
+                    before_poly.push((n.rect(), p.points));
+                }
+                let mut pg = Vec::new();
+                collect_kind(&clip.objects, "Polygon", &mut pg);
+                for n in pg {
+                    let p = crate::widgets::shapes::Polygon::parse(n.class_data()).unwrap();
+                    assert_eq!(p.write(), n.class_data(), "{file} polygon byte roundtrip");
+                    before_gon.push((n.rect(), p.points));
+                }
+            }
+            assert!(!before_poly.is_empty(), "{file} should contain at least one Polyline");
+
+            // Desplaza todos los objetos de nivel superior (incluyendo grupos con Polylines/Polygons).
+            let (dx, dy) = (37, -11);
+            for obj in &mut clip.objects {
+                obj.shift(dx, dy).unwrap();
+            }
+            // Roundtrip del stream completo tras el desplazamiento.
+            let shifted = Clip::parse(&clip.stream(), clip.tags.clone()).unwrap();
+
+            let mut after_poly = Vec::new();
+            collect_kind(&shifted.objects, "Polyline", &mut after_poly);
+            assert_eq!(after_poly.len(), before_poly.len());
+            for (n, (old_rect, old_pts)) in after_poly.iter().zip(&before_poly) {
+                assert_eq!(n.rect(), [old_rect[0] + dx, old_rect[1] + dy, old_rect[2] + dx, old_rect[3] + dy]);
+                let p = crate::widgets::shapes::Polyline::parse(n.class_data()).unwrap();
+                let want: Vec<(f64, f64)> = old_pts.iter().map(|&(x, y)| (x + dx as f64, y + dy as f64)).collect();
+                assert_eq!(p.points, want, "{file} polyline vertices must shift by ({dx},{dy})");
+            }
+
+            let mut after_gon = Vec::new();
+            collect_kind(&shifted.objects, "Polygon", &mut after_gon);
+            assert_eq!(after_gon.len(), before_gon.len());
+            for (n, (old_rect, old_pts)) in after_gon.iter().zip(&before_gon) {
+                assert_eq!(n.rect(), [old_rect[0] + dx, old_rect[1] + dy, old_rect[2] + dx, old_rect[3] + dy]);
+                let p = crate::widgets::shapes::Polygon::parse(n.class_data()).unwrap();
+                let want: Vec<(f64, f64)> = old_pts.iter().map(|&(x, y)| (x + dx as f64, y + dy as f64)).collect();
+                assert_eq!(p.points, want, "{file} polygon vertices must shift by ({dx},{dy})");
+            }
+
+            // Resize de un Polyline y un Polygon (escala proporcional de vértices).
+            let mut pl_node = after_poly[0].clone();
+            let gon_opt = after_gon.first().map(|n| (*n).clone());
+
+            // Desplazar de vuelta (-dx, -dy) debe reproducir los bytes exactos originales.
+            let mut back = shifted;
+            for obj in &mut back.objects {
+                obj.shift(-dx, -dy).unwrap();
+            }
+            let orig = corpus_clip(file).unwrap();
+            assert_eq!(back.stream(), orig.stream(), "{file} shift(+dx,+dy) then shift(-dx,-dy) must be byte-exact");
+
+            let r0 = pl_node.rect();
+            let r1 = [r0[0] + 10, r0[1] + 20, r0[0] + 10 + (r0[2] - r0[0]) * 2, r0[1] + 20 + (r0[3] - r0[1]) * 2];
+            let pts0 = crate::widgets::shapes::Polyline::parse(pl_node.class_data()).unwrap().points;
+            pl_node.resize(r1).unwrap();
+            let pts1 = crate::widgets::shapes::Polyline::parse(pl_node.class_data()).unwrap().points;
+            for (&(x0, y0), &(x1, y1)) in pts0.iter().zip(&pts1) {
+                let wx = r1[0] as f64 + (x0 - r0[0] as f64) * 2.0;
+                let wy = r1[1] as f64 + (y0 - r0[1] as f64) * 2.0;
+                assert!((x1 - wx).abs() < 1e-9 && (y1 - wy).abs() < 1e-9, "resize polyline vertex mismatch");
+            }
+            if let Some(mut gon_node) = gon_opt {
+                let gr0 = gon_node.rect();
+                let gr1 = [gr0[0] + 5, gr0[1] + 5, gr0[0] + 5 + (gr0[2] - gr0[0]) * 2, gr0[1] + 5 + (gr0[3] - gr0[1]) * 2];
+                let gpts0 = crate::widgets::shapes::Polygon::parse(gon_node.class_data()).unwrap().points;
+                gon_node.resize(gr1).unwrap();
+                let gpts1 = crate::widgets::shapes::Polygon::parse(gon_node.class_data()).unwrap().points;
+                for (&(x0, y0), &(x1, y1)) in gpts0.iter().zip(&gpts1) {
+                    let wx = gr1[0] as f64 + (x0 - gr0[0] as f64) * 2.0;
+                    let wy = gr1[1] as f64 + (y0 - gr0[1] as f64) * 2.0;
+                    assert!((x1 - wx).abs() < 1e-9 && (y1 - wy).abs() < 1e-9, "resize polygon vertex mismatch");
+                }
+            }
+        }
     }
 }

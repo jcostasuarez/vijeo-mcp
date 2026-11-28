@@ -16,6 +16,8 @@ pub const GUID_TEXT: &str = "{CFD4B0CC-678F-4F78-980C-24C14CBE68E1}";
 pub const GUID_RECTANGLE: &str = "{3BE64A91-D329-4653-9891-AA4EE97464C2}";
 pub const GUID_LINE: &str = "{78914787-36A8-4096-9256-DF9BD6C180AA}";
 pub const GUID_ELLIPSE: &str = "{22A41009-62E3-4612-B997-032976965397}";
+pub const GUID_POLYLINE: &str = "{8CCD8CE7-3AC7-447A-BF36-C3A7A9FA73F1}";
+pub const GUID_POLYGON: &str = "{8FDB4A8B-C40F-4336-A1EA-BFDA2A4545B7}";
 
 // ---------------------------------------------------------------------------------------------------------
 // Tipos comunes
@@ -531,6 +533,257 @@ impl Line {
     pub fn shift(&mut self, dx: f64, dy: f64) {
         self.start = (self.start.0 + dx, self.start.1 + dy);
         self.end = (self.end.0 + dx, self.end.1 + dy);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Polyline (PolyLine.dll, versión 3) y Polygon (Polygon.dll, versión 3)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Polilínea (XML `<PolyLine>` con `<Point PolyPointX PolyPointY>` y `<Style>`).
+/// Los vértices se guardan en coordenadas absolutas del panel (`f64`), igual que [`Line`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Polyline {
+    pub version: u32,
+    pub line_color: Color,
+    pub back_color: Color,
+    pub line_blink: Blink,
+    pub back_blink: Blink,
+    pub line_width: f64,
+    pub line_style: u32,
+    pub back_trans: u32,
+    pub line_trans: u32,
+    pub arrows: Arrows,
+    /// Vértices en coordenadas absolutas del panel `(x, y)`.
+    pub points: Vec<(f64, f64)>,
+    /// u32 siempre 0.
+    pub reserved: u32,
+    /// Estilo de sombreado de la línea (versión ≥ 2; 0 en el corpus).
+    pub shading: Option<i16>,
+}
+
+impl Polyline {
+    pub fn parse(b: &[u8]) -> R<Polyline> {
+        let mut r = Reader::new(b);
+        let version = r.u32()?;
+        if version == 0 || version > 3 {
+            return Err(format!("Polyline: versión {version} no soportada"));
+        }
+        let line_color = Color(r.u32()?);
+        let back_color = Color(r.u32()?);
+        let line_blink = Blink::from_u16(r.u16()?);
+        let back_blink = Blink::from_u16(r.u16()?);
+        let line_width = r.f64()?;
+        let line_style = r.u32()?;
+        let back_trans = r.u32()?;
+        let line_trans = r.u32()?;
+        let arrows = Arrows::from_u16(r.u16()?);
+        let n = r.u32()? as usize;
+        if n > 100_000 {
+            return Err(format!("Polyline: número de vértices inválido ({n})"));
+        }
+        let mut points = Vec::with_capacity(n);
+        for _ in 0..n {
+            points.push((r.f64()?, r.f64()?));
+        }
+        let reserved = r.u32()?;
+        let shading = if version >= 2 { Some(r.i16()?) } else { None };
+        end(&r, "Polyline")?;
+        Ok(Polyline {
+            version,
+            line_color,
+            back_color,
+            line_blink,
+            back_blink,
+            line_width,
+            line_style,
+            back_trans,
+            line_trans,
+            arrows,
+            points,
+            reserved,
+            shading,
+        })
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(self.version);
+        w.u32(self.line_color.0);
+        w.u32(self.back_color.0);
+        w.u16(self.line_blink.to_u16());
+        w.u16(self.back_blink.to_u16());
+        w.f64(self.line_width);
+        w.u32(self.line_style);
+        w.u32(self.back_trans);
+        w.u32(self.line_trans);
+        w.u16(self.arrows.to_u16());
+        w.u32(self.points.len() as u32);
+        for &(x, y) in &self.points {
+            w.f64(x);
+            w.f64(y);
+        }
+        w.u32(self.reserved);
+        if self.version >= 2 {
+            w.i16(self.shading.unwrap_or(0));
+        }
+        w.o
+    }
+
+    /// Rectángulo envolvente inclusivo `(l, t, r, b)` de los vértices.
+    pub fn bounds(&self) -> Option<[i32; 4]> {
+        let &(x0, y0) = self.points.first()?;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (x0, y0, x0, y0);
+        for &(x, y) in &self.points[1..] {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        Some([min_x.floor() as i32, min_y.floor() as i32, max_x.floor() as i32, max_y.floor() as i32])
+    }
+
+    /// Desplaza todos los vértices.
+    pub fn shift(&mut self, dx: f64, dy: f64) {
+        self.map_points(|x, y| (x + dx, y + dy));
+    }
+
+    /// Aplica una transformación `f` a todos los vértices.
+    pub fn map_points(&mut self, f: impl Fn(f64, f64) -> (f64, f64)) {
+        for p in &mut self.points {
+            *p = f(p.0, p.1);
+        }
+    }
+}
+
+/// Polígono (XML `<Polygon>` con vértices cerrados y `<Style>` con relleno y degradados).
+/// Los vértices se guardan en coordenadas absolutas del panel (`f64`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Polygon {
+    pub version: u32,
+    pub fore_color: Color,
+    pub line_color: Color,
+    pub back_color: Color,
+    pub fore_blink: Blink,
+    pub line_blink: Blink,
+    pub back_blink: Blink,
+    pub line_width: f64,
+    pub line_style: u32,
+    pub pattern: u16,
+    pub back_trans: u32,
+    pub fore_trans: u32,
+    pub line_trans: u32,
+    /// Vértices en coordenadas absolutas del panel `(x, y)` (normalmente el último cierra con el primero).
+    pub points: Vec<(f64, f64)>,
+    /// u32 siempre 0.
+    pub reserved: u32,
+    pub fore_gradient: Option<Gradient>,
+    pub line_gradient: Option<Gradient>,
+}
+
+impl Polygon {
+    pub fn parse(b: &[u8]) -> R<Polygon> {
+        let mut r = Reader::new(b);
+        let version = r.u32()?;
+        if version == 0 || version > 3 {
+            return Err(format!("Polygon: versión {version} no soportada"));
+        }
+        let fore_color = Color(r.u32()?);
+        let line_color = Color(r.u32()?);
+        let back_color = Color(r.u32()?);
+        let fore_blink = Blink::from_u16(r.u16()?);
+        let line_blink = Blink::from_u16(r.u16()?);
+        let back_blink = Blink::from_u16(r.u16()?);
+        let line_width = r.f64()?;
+        let line_style = r.u32()?;
+        let pattern = r.u16()?;
+        let back_trans = r.u32()?;
+        let fore_trans = r.u32()?;
+        let line_trans = r.u32()?;
+        let n = r.u32()? as usize;
+        if n > 100_000 {
+            return Err(format!("Polygon: número de vértices inválido ({n})"));
+        }
+        let mut points = Vec::with_capacity(n);
+        for _ in 0..n {
+            points.push((r.f64()?, r.f64()?));
+        }
+        let reserved = r.u32()?;
+        let (fore_gradient, line_gradient) =
+            if version >= 2 { (Some(Gradient::parse(&mut r)?), Some(Gradient::parse(&mut r)?)) } else { (None, None) };
+        end(&r, "Polygon")?;
+        Ok(Polygon {
+            version,
+            fore_color,
+            line_color,
+            back_color,
+            fore_blink,
+            line_blink,
+            back_blink,
+            line_width,
+            line_style,
+            pattern,
+            back_trans,
+            fore_trans,
+            line_trans,
+            points,
+            reserved,
+            fore_gradient,
+            line_gradient,
+        })
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(self.version);
+        w.u32(self.fore_color.0);
+        w.u32(self.line_color.0);
+        w.u32(self.back_color.0);
+        w.u16(self.fore_blink.to_u16());
+        w.u16(self.line_blink.to_u16());
+        w.u16(self.back_blink.to_u16());
+        w.f64(self.line_width);
+        w.u32(self.line_style);
+        w.u16(self.pattern);
+        w.u32(self.back_trans);
+        w.u32(self.fore_trans);
+        w.u32(self.line_trans);
+        w.u32(self.points.len() as u32);
+        for &(x, y) in &self.points {
+            w.f64(x);
+            w.f64(y);
+        }
+        w.u32(self.reserved);
+        if self.version >= 2 {
+            self.fore_gradient.clone().unwrap_or_else(|| Gradient::plain(0x02FF_0000)).write(&mut w);
+            self.line_gradient.clone().unwrap_or_else(|| Gradient::plain(0x02FF_FFFF)).write(&mut w);
+        }
+        w.o
+    }
+
+    /// Rectángulo envolvente inclusivo `(l, t, r, b)` de los vértices.
+    pub fn bounds(&self) -> Option<[i32; 4]> {
+        let &(x0, y0) = self.points.first()?;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (x0, y0, x0, y0);
+        for &(x, y) in &self.points[1..] {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        Some([min_x.floor() as i32, min_y.floor() as i32, max_x.floor() as i32, max_y.floor() as i32])
+    }
+
+    /// Desplaza todos los vértices.
+    pub fn shift(&mut self, dx: f64, dy: f64) {
+        self.map_points(|x, y| (x + dx, y + dy));
+    }
+
+    /// Aplica una transformación `f` a todos los vértices.
+    pub fn map_points(&mut self, f: impl Fn(f64, f64) -> (f64, f64)) {
+        for p in &mut self.points {
+            *p = f(p.0, p.1);
+        }
     }
 }
 

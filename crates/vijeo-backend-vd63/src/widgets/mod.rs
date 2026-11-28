@@ -11,15 +11,20 @@
 //! - [`switch`]: el botón (`Switch`, versión 6).
 
 pub mod action;
+pub mod anim;
 pub mod bin;
+pub mod build;
+pub mod display;
 pub mod expr;
 pub mod hmi;
-pub mod switch;
-pub mod anim;
-pub mod display;
+pub mod image;
+pub mod inspect;
 pub mod lamp;
+pub mod nativelist;
 pub mod shapes;
 pub mod smartobj;
+pub mod switch;
+pub mod trend;
 
 #[cfg(test)]
 mod corpus {
@@ -36,6 +41,11 @@ mod corpus {
             "Rectangle" => super::shapes::Rectangle::parse(data).map(|s| s.write()),
             "Line" => super::shapes::Line::parse(data).map(|s| s.write()),
             "Circle" => super::shapes::Ellipse::parse(data).map(|s| s.write()),
+            "Polyline" => super::shapes::Polyline::parse(data).map(|s| s.write()),
+            "Polygon" => super::shapes::Polygon::parse(data).map(|s| s.write()),
+            "Image" => super::image::Image::parse(data).map(|s| s.write()),
+            "NativeList" => super::nativelist::NativeList::parse(data).map(|s| s.write()),
+            "TrendGraph" => super::trend::TrendGraph::parse(data).map(|s| s.write()),
             _ => return None,
         })
     }
@@ -132,4 +142,3 @@ mod corpus {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
-pub mod build;

@@ -5,9 +5,10 @@
 .DESCRIPTION
   1. Lee la versión de Cargo.toml ([workspace.package]).
   2. cargo test (salvo -SkipTests): unitarias y humo, sin Vijeo ni datos de Schneider.
-  3. cargo build --release -p vijeo-mcp. Si target\release\vijeo-mcp.exe está en uso (el MCP corriendo), lo renombra
-     antes a vijeo-mcp.run-HHMMSS.exe, que se podrá borrar al reiniciar el MCP.
-  4. Arma dist\vijeo-mcp\ (exe + README.md) y dist\vijeo-mcp-<versión>.zip + .sha256.
+  3. cargo build --release -p vijeo-mcp y cargo build --release --target i686-pc-windows-msvc -p vijeo-script-x86.
+     Si target\release\vijeo-mcp.exe está en uso (el MCP corriendo), lo renombra antes a vijeo-mcp.run-HHMMSS.exe,
+     que se podrá borrar al reiniciar el MCP.
+  4. Arma dist\vijeo-mcp\ (vijeo-mcp.exe + vijeo-script-x86.exe + README.md) y dist\vijeo-mcp-<versión>.zip + .sha256.
   5. Con -Publish: exige árbol limpio y sincronizado con origin y crea el tag v<versión> y el release con gh, sin
      assets. Los adjunta el workflow .github\workflows\release.yml, que corre este mismo script en GitHub Actions
      cada vez que se publica un release (también si se crea desde la web).
@@ -97,13 +98,19 @@ Step 'Compilando x64'
 Invoke-Native cargo @('build', '--release', '-p', $Name)
 if (-not (Test-Path $Exe)) { throw "No se generó $Exe" }
 
+$BridgeName = 'vijeo-script-x86'
+$BridgeExe = Join-Path $Root "target\i686-pc-windows-msvc\release\$BridgeName.exe"
+Step "Compilando x86 ($BridgeName)"
+Invoke-Native cargo @('build', '--release', '--target', 'i686-pc-windows-msvc', '-p', $BridgeName)
+if (-not (Test-Path $BridgeExe)) { throw "No se generó $BridgeExe" }
+
 # --- Paquete ---
 Step 'Armando dist\'
 $Dist = Join-Path $Root 'dist'
 $Stage = Join-Path $Dist $Name
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force $Stage | Out-Null
-Copy-Item $Exe, (Join-Path $Root 'README.md') $Stage
+Copy-Item $Exe, $BridgeExe, (Join-Path $Root 'README.md') $Stage
 
 $Zip = Join-Path $Dist "$Name-$Version.zip"
 if (Test-Path $Zip) { Remove-Item $Zip -Force }
@@ -128,6 +135,7 @@ if ($Publish) {
 Servidor MCP para Vijeo-Designer 6.3, versión $Version.
 
 - ``$Name.exe``: Windows x64. Requiere Vijeo-Designer 6.3 instalado y una sesión de escritorio.
+- ``$BridgeName.exe``: puente COM nativo de 32 bits para compilar scripts vía ``ScriptEngine.dll``.
 
 Descomprimir y registrar el exe en el agente (ver README). El zip y su SHA256 los adjunta GitHub Actions al publicar el release.
 "@

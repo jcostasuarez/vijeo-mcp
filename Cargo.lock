@@ -947,6 +947,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vijeo-script-x86"
+version = "0.15.0"
+dependencies = [
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "vijeo-ui"
 version = "0.15.0"
 dependencies = [

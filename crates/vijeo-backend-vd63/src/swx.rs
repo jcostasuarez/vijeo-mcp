@@ -1254,6 +1254,814 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
     out
 }
 
+// ---------- Offline I/O Manager CRUD (Drivers / Equipment / Scan Groups) ----------
+
+/// Familia de driver verificada byte a byte en el corpus real para alta offline de equipos.
+const VERIFIED_MODBUS_TCP_DRIVER_ID: &str = "Schneider_Modbus_PDL_TCP";
+const VERIFIED_MODBUS_TCP_PROTOCOL_ID: &str = "Schneider_Modbus_PCL_TCP";
+
+fn lp_encode(s: &str) -> Vec<u8> {
+    let body: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let mut out = (body.len() as u32).to_le_bytes().to_vec();
+    out.extend(body);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DriverListEntry {
+    name: String,
+    manufacturer: String,
+    driver_id: String,
+    storage: String,
+    flags: u32,
+}
+
+/// Stream `<io>/DriverList`: cabecera de 26 bytes (`u32 ver=6, u32 unk=0, u32 n, u32 ns_drv, u32 ns_eq, u32 ns_sg, u16 next_drv`)
+/// seguida de `n` registros de 4 cadenas `lp_str` + `u32 flags`. Verificado byte a byte en todo el corpus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DriverListStream {
+    version: u32,
+    reserved: u32,
+    ns_driver_group: u32,
+    ns_equipment_group: u32,
+    ns_scan_group_group: u32,
+    next_driver_num: u16,
+    entries: Vec<DriverListEntry>,
+}
+
+impl DriverListStream {
+    fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < 26 {
+            return None;
+        }
+        let version = u32_at(b, 0)?;
+        if version != 6 {
+            return None;
+        }
+        let reserved = u32_at(b, 4)?;
+        let count = u32_at(b, 8)? as usize;
+        let ns_driver_group = u32_at(b, 12)?;
+        let ns_equipment_group = u32_at(b, 16)?;
+        let ns_scan_group_group = u32_at(b, 20)?;
+        let next_driver_num = u16_at(b, 24)?;
+        let mut pos = 26;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (name, p1) = lp_at(b, pos)?;
+            let (manufacturer, p2) = lp_at(b, p1)?;
+            let (driver_id, p3) = lp_at(b, p2)?;
+            let (storage, p4) = lp_at(b, p3)?;
+            let flags = u32_at(b, p4)?;
+            pos = p4 + 4;
+            entries.push(DriverListEntry { name, manufacturer, driver_id, storage, flags });
+        }
+        if pos != b.len() {
+            return None;
+        }
+        Some(Self { version, reserved, ns_driver_group, ns_equipment_group, ns_scan_group_group, next_driver_num, entries })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProtocolListEntry {
+    name: String,
+    protocol_id: String,
+    storage: String,
+    flags: u32,
+}
+
+/// Stream `<io>/<DriverK>/ProtocolList`: cabecera de 10 bytes (`u32 ver=10, u32 n, u16 next_eq`)
+/// seguida de `n` registros de 3 cadenas `lp_str` + `u32 flags`. Verificado byte a byte en todo el corpus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProtocolListStream {
+    version: u32,
+    next_equipment_num: u16,
+    entries: Vec<ProtocolListEntry>,
+}
+
+impl ProtocolListStream {
+    fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < 10 {
+            return None;
+        }
+        let version = u32_at(b, 0)?;
+        if version != 10 {
+            return None;
+        }
+        let count = u32_at(b, 4)? as usize;
+        let next_equipment_num = u16_at(b, 8)?;
+        let mut pos = 10;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (name, p1) = lp_at(b, pos)?;
+            let (protocol_id, p2) = lp_at(b, p1)?;
+            let (storage, p3) = lp_at(b, p2)?;
+            let flags = u32_at(b, p3)?;
+            pos = p3 + 4;
+            entries.push(ProtocolListEntry { name, protocol_id, storage, flags });
+        }
+        if pos != b.len() {
+            return None;
+        }
+        Some(Self { version, next_equipment_num, entries })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(self.version.to_le_bytes());
+        out.extend((self.entries.len() as u32).to_le_bytes());
+        out.extend(self.next_equipment_num.to_le_bytes());
+        for e in &self.entries {
+            out.extend(lp_encode(&e.name));
+            out.extend(lp_encode(&e.protocol_id));
+            out.extend(lp_encode(&e.storage));
+            out.extend(e.flags.to_le_bytes());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceListEntry {
+    name: String,
+    storage: String,
+    flags: u32,
+}
+
+/// Stream `<io>/<DriverK>/<EquipmentJ>/DeviceList`: cabecera de 11 bytes (`u32 ver∈{7,8}, u32 n, u16 next_sg, u8 flag`)
+/// seguida de `n` registros de 2 cadenas `lp_str` (`name`, `storage`) + `u32 flags`. Verificado byte a byte en todo el corpus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceListStream {
+    version: u32,
+    next_scan_group_num: u16,
+    flag: u8,
+    entries: Vec<DeviceListEntry>,
+}
+
+impl DeviceListStream {
+    fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < 11 {
+            return None;
+        }
+        let version = u32_at(b, 0)?;
+        if !matches!(version, 7 | 8) {
+            return None;
+        }
+        let count = u32_at(b, 4)? as usize;
+        let next_scan_group_num = u16_at(b, 8)?;
+        let flag = b[10];
+        let mut pos = 11;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (name, p1) = lp_at(b, pos)?;
+            let (storage, p2) = lp_at(b, p1)?;
+            let flags = u32_at(b, p2)?;
+            pos = p2 + 4;
+            entries.push(DeviceListEntry { name, storage, flags });
+        }
+        if pos != b.len() {
+            return None;
+        }
+        Some(Self { version, next_scan_group_num, flag, entries })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(self.version.to_le_bytes());
+        out.extend((self.entries.len() as u32).to_le_bytes());
+        out.extend(self.next_scan_group_num.to_le_bytes());
+        out.push(self.flag);
+        for e in &self.entries {
+            out.extend(lp_encode(&e.name));
+            out.extend(lp_encode(&e.storage));
+            out.extend(e.flags.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Stream `<io>/<DriverK>/<EquipmentJ>/<ScanGroupStorage>/DeviceProperties` (12 bytes):
+/// `u32 ver=4`, `u32 scan_rate_ms` (p. ej. 250 = Medium), `u32 data_sharing` (0 = None).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DevicePropertiesStream {
+    version: u32,
+    scan_rate_ms: u32,
+    data_sharing: u32,
+}
+
+impl DevicePropertiesStream {
+    fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() != 12 {
+            return None;
+        }
+        let version = u32_at(b, 0)?;
+        if version != 4 {
+            return None;
+        }
+        Some(Self { version, scan_rate_ms: u32_at(b, 4)?, data_sharing: u32_at(b, 8)? })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        out.extend(self.version.to_le_bytes());
+        out.extend(self.scan_rate_ms.to_le_bytes());
+        out.extend(self.data_sharing.to_le_bytes());
+        out
+    }
+}
+
+/// Árbol completo de `/Services/NameServer` para lectura y mutación estructurada (añadir, renombrar, eliminar entradas).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NsTreeNode {
+    group: u32,
+    kind: u16,
+    entries: Vec<(u32, String)>,
+    children: Vec<NsTreeNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NameServerTree {
+    roots: Vec<NsTreeNode>,
+    next_free_id: u32,
+}
+
+impl NameServerTree {
+    fn parse(b: &[u8]) -> Option<Self> {
+        fn parse_node(b: &[u8], i: usize, depth: usize) -> Option<(NsTreeNode, usize)> {
+            if depth > 64 || u16_at(b, i)? != 1 {
+                return None;
+            }
+            let group = u32_at(b, i + 2)?;
+            let kind = u16_at(b, i + 6)?;
+            let n = u16_at(b, i + 8)? as usize;
+            let mut pos = i + 10;
+            let mut entries = Vec::with_capacity(n);
+            for _ in 0..n {
+                let id = u32_at(b, pos)?;
+                let (name, end) = lp_at(b, pos + 4)?;
+                entries.push((id, name));
+                pos = end;
+            }
+            let child_count = u16_at(b, pos)? as usize;
+            pos += 2;
+            let mut children = Vec::with_capacity(child_count);
+            for _ in 0..child_count {
+                let (child, end) = parse_node(b, pos, depth + 1)?;
+                children.push(child);
+                pos = end;
+            }
+            Some((NsTreeNode { group, kind, entries, children }, pos))
+        }
+        if u16_at(b, 0)? != 1 {
+            return None;
+        }
+        let root_count = u16_at(b, 2)? as usize;
+        let mut pos = 4;
+        let mut roots = Vec::with_capacity(root_count);
+        for _ in 0..root_count {
+            let (node, end) = parse_node(b, pos, 0)?;
+            roots.push(node);
+            pos = end;
+        }
+        let next_free_id = u32_at(b, pos)?;
+        Some(Self { roots, next_free_id })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        fn write_node(n: &NsTreeNode, out: &mut Vec<u8>) {
+            out.extend(1u16.to_le_bytes());
+            out.extend(n.group.to_le_bytes());
+            out.extend(n.kind.to_le_bytes());
+            out.extend((n.entries.len() as u16).to_le_bytes());
+            for (id, name) in &n.entries {
+                out.extend(id.to_le_bytes());
+                out.extend(lp_encode(name));
+            }
+            out.extend((n.children.len() as u16).to_le_bytes());
+            for ch in &n.children {
+                write_node(ch, out);
+            }
+        }
+        let mut out = Vec::new();
+        out.extend(1u16.to_le_bytes());
+        out.extend((self.roots.len() as u16).to_le_bytes());
+        for r in &self.roots {
+            write_node(r, &mut out);
+        }
+        out.extend(self.next_free_id.to_le_bytes());
+        out
+    }
+
+    fn find_group_mut(&mut self, group: u32) -> Option<&mut NsTreeNode> {
+        fn rec(nodes: &mut [NsTreeNode], group: u32) -> Option<&mut NsTreeNode> {
+            for n in nodes {
+                if n.group == group {
+                    return Some(n);
+                }
+                if let Some(found) = rec(&mut n.children, group) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        rec(&mut self.roots, group)
+    }
+
+    fn add_entry(&mut self, group: u32, name: &str) -> Result<u32, String> {
+        let id = self.next_free_id;
+        let node = self.find_group_mut(group).ok_or_else(|| format!("grupo {group} no encontrado en NameServer"))?;
+        if node.entries.iter().any(|(_, existing)| existing.eq_ignore_ascii_case(name)) {
+            return Err(format!("ya existe «{name}» en el grupo {group} de NameServer"));
+        }
+        node.entries.push((id, name.to_owned()));
+        self.next_free_id = id.checked_add(1).ok_or_else(|| "desbordamiento de next_free_id en NameServer".to_owned())?;
+        Ok(id)
+    }
+
+    fn remove_entry_by_name(&mut self, group: u32, name: &str) -> Result<Option<(u32, String)>, String> {
+        let node = self.find_group_mut(group).ok_or_else(|| format!("grupo {group} no encontrado en NameServer"))?;
+        if let Some(pos) = node.entries.iter().position(|(_, existing)| existing.eq_ignore_ascii_case(name)) {
+            Ok(Some(node.entries.remove(pos)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn rename_entry(&mut self, group: u32, old_name: &str, new_name: &str) -> Result<String, String> {
+        let node = self.find_group_mut(group).ok_or_else(|| format!("grupo {group} no encontrado en NameServer"))?;
+        let Some(pos) = node.entries.iter().position(|(_, existing)| existing.eq_ignore_ascii_case(old_name)) else {
+            return Err(format!("«{old_name}» no encontrado en el grupo {group} de NameServer"));
+        };
+        if node.entries.iter().enumerate().any(|(idx, (_, existing))| idx != pos && existing.eq_ignore_ascii_case(new_name)) {
+            return Err(format!("ya existe «{new_name}» en el grupo {group} de NameServer"));
+        }
+        let before = node.entries[pos].1.clone();
+        node.entries[pos].1 = new_name.to_owned();
+        Ok(before)
+    }
+}
+
+/// Configuración de un grupo de escaneo (`DeviceList` + `<ScanGroup>/DeviceProperties`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanGroupConfig {
+    /// Nombre del grupo de escaneo (p. ej. `ModbusEquipment01SG01`).
+    pub name: String,
+    /// Carpeta OLE del grupo de escaneo (p. ej. `ScanGroup1` o `Grupo de escaneo1`).
+    pub storage: String,
+    /// Frecuencia de escaneo en milisegundos (`DeviceProperties` u32 @ +4; 250 = Medium).
+    pub scan_rate_ms: Option<u32>,
+    /// Campo `DataSharing` (`DeviceProperties` u32 @ +8; 0 = Disabled).
+    pub data_sharing: Option<u32>,
+}
+
+/// Cambios offline sobre un grupo de escaneo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanGroupChanges {
+    /// Nuevo nombre del grupo de escaneo (actualiza `DeviceList` y `/Services/NameServer`).
+    #[serde(default)]
+    pub new_name: Option<String>,
+    /// Nueva frecuencia de escaneo en milisegundos (`1..=86_400_000`; actualiza `DeviceProperties`).
+    #[serde(default)]
+    pub scan_rate_ms: Option<u32>,
+}
+
+/// Petición para añadir/clonar un equipo offline bajo un driver verificado (`Schneider_Modbus_PDL_TCP`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineEquipmentAdd {
+    /// Nombre del driver existente en el target (sin distinguir mayúsculas/minúsculas).
+    pub driver: String,
+    /// Nombre del nuevo equipo (válido y único en `ProtocolList` y `NameServer`).
+    pub name: String,
+    /// Equipo existente del mismo driver del que clonar `ProtocolConfig` y `DeviceProperties` (por defecto, el primero).
+    #[serde(default)]
+    pub clone_from: Option<String>,
+    /// IPv4 del nuevo equipo (Modbus TCP).
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    /// Puerto TCP del nuevo equipo (Modbus TCP).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Unit ID del nuevo equipo (Modbus TCP).
+    #[serde(default)]
+    pub unit_id: Option<u8>,
+    /// Nombre del grupo de escaneo inicial (por defecto `<name>SG01`).
+    #[serde(default)]
+    pub scan_group_name: Option<String>,
+    /// Frecuencia de escaneo inicial en ms (por defecto la de la plantilla o 250 ms).
+    #[serde(default)]
+    pub scan_rate_ms: Option<u32>,
+}
+
+/// Resultado de [`add_equipment_offline`].
+#[derive(Debug, Clone, Serialize)]
+pub struct OfflineEquipmentAddResult {
+    pub driver: String,
+    pub driver_storage: String,
+    pub equipment: IoEquipmentConfig,
+    pub scan_group: ScanGroupConfig,
+    pub ns_equipment_id: u32,
+    pub ns_scan_group_id: u32,
+}
+
+/// Resultado de [`remove_equipment_offline`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineEquipmentRemoveResult {
+    pub driver: String,
+    pub equipment: String,
+    pub storage: String,
+    pub removed_scan_groups: Vec<String>,
+}
+
+/// Lee los grupos de escaneo de un equipo (`DeviceList` + `<sg>/DeviceProperties`).
+pub fn read_scan_groups(c: &mut Cfb, target_storage: &str, driver_storage: &str, equipment_storage: &str) -> VijeoResult<Vec<ScanGroupConfig>> {
+    let base = format!("/Targets/{target_storage}");
+    let io = io_path(c, &base);
+    let epath = format!("{io}/{driver_storage}/{equipment_storage}");
+    let raw = stream(c, &format!("{epath}/DeviceList"))
+        .ok_or_else(|| VijeoError::Refused(format!("el equipo «{epath}» no tiene DeviceList")))?;
+    let dl = DeviceListStream::parse(&raw)
+        .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {epath}/DeviceList")))?;
+    let mut out = Vec::with_capacity(dl.entries.len());
+    for entry in dl.entries {
+        let props = stream(c, &format!("{epath}/{}/DeviceProperties", entry.storage))
+            .and_then(|b| DevicePropertiesStream::parse(&b));
+        out.push(ScanGroupConfig {
+            name: entry.name,
+            storage: entry.storage,
+            scan_rate_ms: props.map(|p| p.scan_rate_ms),
+            data_sharing: props.map(|p| p.data_sharing),
+        });
+    }
+    Ok(out)
+}
+
+/// Edita las propiedades verificadas de un grupo de escaneo (`scan_rate_ms` en `DeviceProperties` y/o
+/// renombrado en `DeviceList` + `/Services/NameServer`). Valida todo antes de escribir.
+pub fn edit_scan_group(
+    c: &mut Cfb,
+    target_storage: &str,
+    driver_storage: &str,
+    equipment_storage: &str,
+    scan_group_name: &str,
+    changes: &ScanGroupChanges,
+) -> VijeoResult<Vec<ConfigChange>> {
+    let new_name = changes.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if new_name.is_none() && changes.scan_rate_ms.is_none() {
+        return Err(VijeoError::invalid("changes", "no indica ningún cambio (new_name o scan_rate_ms)"));
+    }
+    if let Some(n) = new_name {
+        crate::validate::name("new_name", n)?;
+    }
+    if let Some(rate) = changes.scan_rate_ms {
+        if !(1..=86_400_000).contains(&rate) {
+            return Err(VijeoError::invalid("scan_rate_ms", "scan_rate_ms fuera de rango (1..=86400000)"));
+        }
+    }
+
+    let base = format!("/Targets/{target_storage}");
+    let io = io_path(c, &base);
+    let epath = format!("{io}/{driver_storage}/{equipment_storage}");
+    let dl_path = format!("{epath}/DeviceList");
+    let raw_dl = stream(c, &dl_path).ok_or_else(|| VijeoError::Refused(format!("el equipo «{epath}» no tiene DeviceList")))?;
+    let mut dl = DeviceListStream::parse(&raw_dl)
+        .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {dl_path}")))?;
+
+    let target_sg = scan_group_name.trim();
+    let idx = dl
+        .entries
+        .iter()
+        .position(|e| e.name.eq_ignore_ascii_case(target_sg))
+        .ok_or_else(|| VijeoError::invalid("scan_group_name", format!("no existe el grupo de escaneo «{target_sg}» en {epath}")))?;
+
+    let sg_storage = dl.entries[idx].storage.clone();
+    let old_name = dl.entries[idx].name.clone();
+    let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut out = Vec::new();
+
+    if let Some(rate) = changes.scan_rate_ms {
+        let props_path = format!("{epath}/{sg_storage}/DeviceProperties");
+        let raw_props = stream(c, &props_path)
+            .ok_or_else(|| VijeoError::Refused(format!("el grupo de escaneo «{old_name}» no tiene DeviceProperties")))?;
+        let mut props = DevicePropertiesStream::parse(&raw_props)
+            .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {props_path}")))?;
+        if props.scan_rate_ms != rate {
+            let before = props.scan_rate_ms;
+            props.scan_rate_ms = rate;
+            writes.push((props_path, props.encode()));
+            out.push(ConfigChange {
+                item: old_name.clone(),
+                field: "scan_rate_ms".into(),
+                before: Some(before.to_string()),
+                after: rate.to_string(),
+            });
+        }
+    }
+
+    if let Some(nn) = new_name {
+        if dl.entries.iter().enumerate().any(|(i, e)| i != idx && e.name.eq_ignore_ascii_case(nn)) {
+            return Err(VijeoError::invalid("new_name", format!("ya existe un grupo de escaneo «{nn}» en {epath}")));
+        }
+        if old_name != nn {
+            let raw_drv_list = stream(c, &format!("{io}/DriverList"))
+                .ok_or_else(|| VijeoError::Refused(format!("el target «{target_storage}» no tiene DriverList")))?;
+            let drv_list = DriverListStream::parse(&raw_drv_list)
+                .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {io}/DriverList")))?;
+            let raw_ns = stream(c, "/Services/NameServer")
+                .ok_or_else(|| VijeoError::Internal("el .SwxCF no tiene /Services/NameServer".into()))?;
+            let mut ns = NameServerTree::parse(&raw_ns)
+                .ok_or_else(|| VijeoError::Refused("no se reconoce el formato de /Services/NameServer".into()))?;
+            ns.rename_entry(drv_list.ns_scan_group_group, &old_name, nn)
+                .map_err(|e| VijeoError::invalid("new_name", e))?;
+            let ns_bytes = ns.encode();
+            if parse_name_server(&ns_bytes).is_none() {
+                return Err(VijeoError::Internal("NameServer quedó ilegible tras renombrar el grupo de escaneo".into()));
+            }
+            dl.entries[idx].name = nn.to_owned();
+            writes.push((dl_path, dl.encode()));
+            writes.push(("/Services/NameServer".into(), ns_bytes));
+            out.push(ConfigChange {
+                item: old_name.clone(),
+                field: "name".into(),
+                before: Some(old_name),
+                after: nn.to_owned(),
+            });
+        }
+    }
+
+    for (path, bytes) in writes {
+        write_stream(c, &path, &bytes)?;
+    }
+    Ok(out)
+}
+
+/// Añade (o clona) un equipo offline bajo un driver existente verificado (`Schneider_Modbus_PDL_TCP`).
+/// Actualiza `ProtocolList`, crea la carpeta `EquipmentJ` + `ProtocolConfig` + `DeviceList` +
+/// `ScanGroup1/DeviceProperties`, y registra equipo y grupo de escaneo en `/Services/NameServer`.
+/// Rechaza de forma limpia cualquier familia de driver no verificada en el corpus.
+pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEquipmentAdd) -> VijeoResult<OfflineEquipmentAddResult> {
+    let eq_name = req.name.trim();
+    crate::validate::name("name", eq_name)?;
+    let default_sg = format!("{eq_name}SG01");
+    let sg_name = req.scan_group_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_sg);
+    crate::validate::name("scan_group_name", sg_name)?;
+    if let Some(rate) = req.scan_rate_ms {
+        if !(1..=86_400_000).contains(&rate) {
+            return Err(VijeoError::invalid("scan_rate_ms", "scan_rate_ms fuera de rango (1..=86400000)"));
+        }
+    }
+    if req.port == Some(0) {
+        return Err(VijeoError::invalid("port", "el puerto no puede ser 0"));
+    }
+    let ip_override = req.ip_address.as_deref().map(|v| parse_ipv4("ip_address", v, false)).transpose()?;
+
+    let base = format!("/Targets/{target_storage}");
+    let io = io_path(c, &base);
+    let dl_path = format!("{io}/DriverList");
+    let raw_dl = stream(c, &dl_path).ok_or_else(|| VijeoError::Refused(format!("el target «{target_storage}» no tiene DriverList")))?;
+    let drv_list = DriverListStream::parse(&raw_dl)
+        .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {dl_path}")))?;
+
+    let drv = drv_list
+        .entries
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(req.driver.trim()))
+        .ok_or_else(|| VijeoError::invalid("driver", format!("no existe el driver «{}» en {target_storage}", req.driver.trim())))?;
+
+    if drv.driver_id != VERIFIED_MODBUS_TCP_DRIVER_ID {
+        return Err(VijeoError::Refused(format!(
+            "el alta offline de equipos sólo está verificada para {VERIFIED_MODBUS_TCP_DRIVER_ID}; se rechaza la familia no verificada «{}» (driver «{}»)",
+            drv.driver_id, drv.name
+        )));
+    }
+
+    let dpath = format!("{io}/{}", drv.storage);
+    let pl_path = format!("{dpath}/ProtocolList");
+    let raw_pl = stream(c, &pl_path).ok_or_else(|| VijeoError::Refused(format!("el driver «{}» no tiene ProtocolList", drv.name)))?;
+    let mut pl = ProtocolListStream::parse(&raw_pl)
+        .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {pl_path}")))?;
+
+    if pl.entries.iter().any(|e| e.name.eq_ignore_ascii_case(eq_name)) {
+        return Err(VijeoError::invalid("name", format!("ya existe un equipo «{eq_name}» en el driver «{}»", drv.name)));
+    }
+
+    let raw_ns = stream(c, "/Services/NameServer")
+        .ok_or_else(|| VijeoError::Internal("el .SwxCF no tiene /Services/NameServer".into()))?;
+    let mut ns = NameServerTree::parse(&raw_ns)
+        .ok_or_else(|| VijeoError::Refused("no se reconoce el formato de /Services/NameServer".into()))?;
+
+    // Resolver plantilla de equipo (clone_from explícito o primero existente; o valores por defecto verificados VD6.3).
+    let template_entry = match req.clone_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(src) => Some(
+            pl.entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(src))
+                .ok_or_else(|| VijeoError::invalid("clone_from", format!("no existe el equipo plantilla «{src}» en «{}»", drv.name)))?,
+        ),
+        None => pl.entries.first(),
+    };
+
+    let (mut pcfg_bytes, dev_list_ver, mut dev_props) = if let Some(tpl) = template_entry {
+        if tpl.protocol_id != VERIFIED_MODBUS_TCP_PROTOCOL_ID {
+            return Err(VijeoError::Refused(format!(
+                "el equipo plantilla «{}» usa un protocolo no verificado «{}»",
+                tpl.name, tpl.protocol_id
+            )));
+        }
+        let tpl_path = format!("{dpath}/{}", tpl.storage);
+        let pcfg = stream(c, &format!("{tpl_path}/ProtocolConfig"))
+            .ok_or_else(|| VijeoError::Refused(format!("el equipo plantilla «{}» no tiene ProtocolConfig", tpl.name)))?;
+        if versioned_text(&pcfg).filter(|s| !s.is_empty()).is_none() {
+            return Err(VijeoError::Refused(format!("no se reconoce el ProtocolConfig de la plantilla «{}»", tpl.name)));
+        }
+        let tpl_dl = stream(c, &format!("{tpl_path}/DeviceList")).and_then(|b| DeviceListStream::parse(&b));
+        let ver = tpl_dl.as_ref().map(|d| d.version).unwrap_or(8);
+        let props = tpl_dl
+            .as_ref()
+            .and_then(|d| d.entries.first())
+            .and_then(|sg| stream(c, &format!("{tpl_path}/{}/DeviceProperties", sg.storage)))
+            .and_then(|b| DevicePropertiesStream::parse(&b))
+            .unwrap_or(DevicePropertiesStream { version: 4, scan_rate_ms: 250, data_sharing: 0 });
+        (pcfg, ver, props)
+    } else {
+        // Defaults verificados en VD6.3 (McpCarpetas / EZEIZA_SET3): ver=8, Modbus TCP estándar, modo IEC 0 (stored=3).
+        let mut pcfg = 8u32.to_le_bytes().to_vec();
+        pcfg.extend(lp_encode("[4]T:0:0.0.0.0:502:255:0:0.0.0.0:120:1:6:3:0:0:0"));
+        pcfg.extend([3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        (pcfg, 8u32, DevicePropertiesStream { version: 4, scan_rate_ms: 250, data_sharing: 0 })
+    };
+
+    if let Some(rate) = req.scan_rate_ms {
+        dev_props.scan_rate_ms = rate;
+    }
+
+    if ip_override.is_some() || req.port.is_some() || req.unit_id.is_some() {
+        let cur_addr = versioned_text(&pcfg_bytes)
+            .ok_or_else(|| VijeoError::Refused("no se pudo leer la dirección base del ProtocolConfig".into()))?;
+        let new_addr = edit_equipment_address(&cur_addr, true, ip_override.as_deref(), req.port, req.unit_id)
+            .map_err(|e| VijeoError::invalid("address", e))?;
+        pcfg_bytes = with_protocol_text(&pcfg_bytes, &new_addr)
+            .ok_or_else(|| VijeoError::Refused("no se pudo reescribir ProtocolConfig".into()))?;
+    }
+
+    // Registrar en NameServer (valida duplicados antes de tocar el CFB).
+    let ns_equipment_id = ns
+        .add_entry(drv_list.ns_equipment_group, eq_name)
+        .map_err(|e| VijeoError::invalid("name", e))?;
+    let ns_scan_group_id = ns
+        .add_entry(drv_list.ns_scan_group_group, sg_name)
+        .map_err(|e| VijeoError::invalid("scan_group_name", e))?;
+    let ns_bytes = ns.encode();
+    if parse_name_server(&ns_bytes).is_none() {
+        return Err(VijeoError::Internal("NameServer quedó ilegible tras añadir el equipo".into()));
+    }
+
+    // Calcular siguiente carpeta Equipment<J> sin colisiones.
+    let max_existing = pl
+        .entries
+        .iter()
+        .filter_map(|e| e.storage.strip_prefix("Equipment")?.parse::<u16>().ok())
+        .chain(numbered(c, &dpath, "Equipment").iter().filter_map(|s| s.strip_prefix("Equipment")?.parse::<u16>().ok()))
+        .max()
+        .unwrap_or(0);
+    let next_num = pl.next_equipment_num.max(max_existing.saturating_add(1)).max(1);
+    let eq_storage = format!("Equipment{next_num}");
+    pl.next_equipment_num = next_num
+        .checked_add(1)
+        .ok_or_else(|| VijeoError::Refused("desbordamiento de contador Equipment en ProtocolList".into()))?;
+    pl.entries.push(ProtocolListEntry {
+        name: eq_name.to_owned(),
+        protocol_id: VERIFIED_MODBUS_TCP_PROTOCOL_ID.to_owned(),
+        storage: eq_storage.clone(),
+        flags: 0,
+    });
+
+    let sg_storage = "ScanGroup1".to_owned();
+    let new_dev_list = DeviceListStream {
+        version: dev_list_ver,
+        next_scan_group_num: 2,
+        flag: 0,
+        entries: vec![DeviceListEntry { name: sg_name.to_owned(), storage: sg_storage.clone(), flags: 0 }],
+    };
+
+    let eq_dir = format!("{dpath}/{eq_storage}");
+    let sg_dir = format!("{eq_dir}/{sg_storage}");
+    c.create_storage_all(&sg_dir)
+        .map_err(|e| VijeoError::Internal(format!("no se pudo crear {sg_dir}: {e}")))?;
+    write_stream(c, &format!("{eq_dir}/ProtocolConfig"), &pcfg_bytes)?;
+    write_stream(c, &format!("{eq_dir}/DeviceList"), &new_dev_list.encode())?;
+    write_stream(c, &format!("{sg_dir}/DeviceProperties"), &dev_props.encode())?;
+    write_stream(c, &pl_path, &pl.encode())?;
+    write_stream(c, "/Services/NameServer", &ns_bytes)?;
+
+    let address = versioned_text(&pcfg_bytes).filter(|s| !s.is_empty());
+    let (ip_address, port, unit_id) = address
+        .as_deref()
+        .map(|a| equipment_address(a, Some(VERIFIED_MODBUS_TCP_PROTOCOL_ID)))
+        .unwrap_or_default();
+
+    Ok(OfflineEquipmentAddResult {
+        driver: drv.name.clone(),
+        driver_storage: drv.storage.clone(),
+        equipment: IoEquipmentConfig {
+            name: eq_name.to_owned(),
+            protocol_id: Some(VERIFIED_MODBUS_TCP_PROTOCOL_ID.to_owned()),
+            storage: eq_storage,
+            address,
+            ip_address,
+            port,
+            unit_id,
+            scan_groups: vec![sg_storage.clone()],
+        },
+        scan_group: ScanGroupConfig {
+            name: sg_name.to_owned(),
+            storage: sg_storage,
+            scan_rate_ms: Some(dev_props.scan_rate_ms),
+            data_sharing: Some(dev_props.data_sharing),
+        },
+        ns_equipment_id,
+        ns_scan_group_id,
+    })
+}
+
+/// Elimina un equipo offline de un driver existente: actualiza `ProtocolList`, borra la carpeta
+/// `EquipmentJ` (con todos sus `ScanGroupK`) y quita el equipo y sus grupos de escaneo de `/Services/NameServer`.
+/// Valida todos los streams antes de mutar el fichero.
+pub fn remove_equipment_offline(
+    c: &mut Cfb,
+    target_storage: &str,
+    driver_name: &str,
+    equipment_name: &str,
+) -> VijeoResult<OfflineEquipmentRemoveResult> {
+    let base = format!("/Targets/{target_storage}");
+    let io = io_path(c, &base);
+    let dl_path = format!("{io}/DriverList");
+    let raw_dl = stream(c, &dl_path).ok_or_else(|| VijeoError::Refused(format!("el target «{target_storage}» no tiene DriverList")))?;
+    let drv_list = DriverListStream::parse(&raw_dl)
+        .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {dl_path}")))?;
+
+    let drv = drv_list
+        .entries
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(driver_name.trim()))
+        .ok_or_else(|| VijeoError::invalid("driver", format!("no existe el driver «{}» en {target_storage}", driver_name.trim())))?;
+
+    let dpath = format!("{io}/{}", drv.storage);
+    let pl_path = format!("{dpath}/ProtocolList");
+    let raw_pl = stream(c, &pl_path).ok_or_else(|| VijeoError::Refused(format!("el driver «{}» no tiene ProtocolList", drv.name)))?;
+    let mut pl = ProtocolListStream::parse(&raw_pl)
+        .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {pl_path}")))?;
+
+    let eq_idx = pl
+        .entries
+        .iter()
+        .position(|e| e.name.eq_ignore_ascii_case(equipment_name.trim()))
+        .ok_or_else(|| VijeoError::invalid("equipment", format!("no existe el equipo «{}» en el driver «{}»", equipment_name.trim(), drv.name)))?;
+
+    let eq_entry = pl.entries[eq_idx].clone();
+    let eq_dir = format!("{dpath}/{}", eq_entry.storage);
+
+    let sg_names: Vec<String> = match stream(c, &format!("{eq_dir}/DeviceList")) {
+        Some(raw) => DeviceListStream::parse(&raw)
+            .ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato binario de {eq_dir}/DeviceList")))?
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let raw_ns = stream(c, "/Services/NameServer")
+        .ok_or_else(|| VijeoError::Internal("el .SwxCF no tiene /Services/NameServer".into()))?;
+    let mut ns = NameServerTree::parse(&raw_ns)
+        .ok_or_else(|| VijeoError::Refused("no se reconoce el formato de /Services/NameServer".into()))?;
+
+    ns.remove_entry_by_name(drv_list.ns_equipment_group, &eq_entry.name)
+        .map_err(VijeoError::Refused)?;
+    for sg in &sg_names {
+        ns.remove_entry_by_name(drv_list.ns_scan_group_group, sg)
+            .map_err(VijeoError::Refused)?;
+    }
+    let ns_bytes = ns.encode();
+    if parse_name_server(&ns_bytes).is_none() {
+        return Err(VijeoError::Internal("NameServer quedó ilegible tras eliminar el equipo".into()));
+    }
+
+    pl.entries.remove(eq_idx);
+    if c.is_storage(&eq_dir) {
+        c.remove_storage_all(&eq_dir)
+            .map_err(|e| VijeoError::Internal(format!("no se pudo borrar {eq_dir}: {e}")))?;
+    }
+    write_stream(c, &pl_path, &pl.encode())?;
+    write_stream(c, "/Services/NameServer", &ns_bytes)?;
+
+    Ok(OfflineEquipmentRemoveResult {
+        driver: drv.name.clone(),
+        equipment: eq_entry.name,
+        storage: eq_entry.storage,
+        removed_scan_groups: sg_names,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1711,5 +2519,230 @@ mod tests {
         // ETH2 en modelo de una sola Ethernet se rechaza sin tocar nada.
         let bad_eth2 = ExtendedTargetChanges { eth2: Some(Eth2Changes { ip_address: Some("1.2.3.4".into()), ..Default::default() }), ..Default::default() };
         assert!(edit_target_extended(&mut c, &after, &bad_eth2, false).is_err());
+    }
+
+    fn corpus_vdz(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus")
+            .join(name)
+    }
+
+    #[test]
+    fn corpus_io_streams_roundtrip_byte_for_byte() {
+        let candidates = [
+            corpus_vdz("McpAlarmas.vdz"),
+            corpus_vdz("McpCarpetas.vdz"),
+            corpus_vdz("McpDosTargets.vdz"),
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz"),
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Hardwired_M221.vdz"),
+            std::path::PathBuf::from(r"C:\Users\Operador\Documents\SET03\EZEIZA_SET3.vdz"),
+        ];
+        let mut checked = 0;
+        for path in &candidates {
+            if !path.exists() {
+                continue;
+            }
+            let mut c = open_vdz(path).unwrap();
+            let raw_ns = stream(&mut c, "/Services/NameServer").unwrap();
+            let ns = NameServerTree::parse(&raw_ns).unwrap_or_else(|| panic!("NameServer parse failed for {}", path.display()));
+            let ns_re = ns.encode();
+            assert_eq!(NameServerTree::parse(&ns_re).as_ref(), Some(&ns), "NameServer roundtrip for {}", path.display());
+            assert!(parse_name_server(&ns_re).is_some());
+
+            for target in target_storages(&c) {
+                let io = io_path(&c, &format!("/Targets/{target}"));
+                let raw_dl = stream(&mut c, &format!("{io}/DriverList")).unwrap();
+                let dl = DriverListStream::parse(&raw_dl).unwrap_or_else(|| panic!("DriverList parse failed for {}:{target}", path.display()));
+                assert_eq!(dl.version, 6);
+                for drv in &dl.entries {
+                    let dpath = format!("{io}/{}", drv.storage);
+                    let raw_pl = stream(&mut c, &format!("{dpath}/ProtocolList")).unwrap();
+                    let pl = ProtocolListStream::parse(&raw_pl).unwrap_or_else(|| panic!("ProtocolList parse failed for {}:{dpath}", path.display()));
+                    assert_eq!(pl.encode(), raw_pl, "ProtocolList byte-exact roundtrip for {}:{dpath}", path.display());
+                    for eq in &pl.entries {
+                        let epath = format!("{dpath}/{}", eq.storage);
+                        let raw_dev = stream(&mut c, &format!("{epath}/DeviceList")).unwrap();
+                        let dev = DeviceListStream::parse(&raw_dev).unwrap_or_else(|| panic!("DeviceList parse failed for {}:{epath}", path.display()));
+                        assert_eq!(dev.encode(), raw_dev, "DeviceList byte-exact roundtrip for {}:{epath}", path.display());
+                        for sg in &dev.entries {
+                            let ppath = format!("{epath}/{}/DeviceProperties", sg.storage);
+                            let raw_props = stream(&mut c, &ppath).unwrap();
+                            let props = DevicePropertiesStream::parse(&raw_props)
+                                .unwrap_or_else(|| panic!("DeviceProperties parse failed for {}:{ppath}", path.display()));
+                            assert_eq!(props.encode(), raw_props, "DeviceProperties byte-exact roundtrip for {}:{ppath}", path.display());
+                        }
+                    }
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 3, "expected at least the 3 repo corpus .vdz files");
+    }
+
+    #[test]
+    fn reads_and_edits_scan_groups_on_real_corpus_vdz() {
+        let path = corpus_vdz("McpCarpetas.vdz");
+        let mut c = open_vdz(&path).unwrap();
+        let targets = read_targets(&mut c, None);
+        let t = &targets[0];
+        let drv = &t.drivers[0];
+        let eq = &drv.equipment[0];
+
+        let sgs = read_scan_groups(&mut c, &t.storage, &drv.storage, &eq.storage).unwrap();
+        assert_eq!(sgs.len(), 1);
+        assert_eq!(sgs[0].name, "ModbusEquipment01SG01");
+        assert_eq!(sgs[0].storage, "ScanGroup1");
+        assert_eq!(sgs[0].scan_rate_ms, Some(250));
+        assert_eq!(sgs[0].data_sharing, Some(0));
+
+        // Edit scan rate and rename scan group.
+        let changes = edit_scan_group(
+            &mut c,
+            &t.storage,
+            &drv.storage,
+            &eq.storage,
+            "ModbusEquipment01SG01",
+            &ScanGroupChanges { new_name: Some("FastPollSG01".into()), scan_rate_ms: Some(100) },
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].field, "scan_rate_ms");
+        assert_eq!(changes[0].after, "100");
+        assert_eq!(changes[1].field, "name");
+        assert_eq!(changes[1].before.as_deref(), Some("ModbusEquipment01SG01"));
+        assert_eq!(changes[1].after, "FastPollSG01");
+
+        // Roundtrip through CFB bytes.
+        let mut c2 = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
+        let sgs_after = read_scan_groups(&mut c2, &t.storage, &drv.storage, &eq.storage).unwrap();
+        assert_eq!(sgs_after.len(), 1);
+        assert_eq!(sgs_after[0].name, "FastPollSG01");
+        assert_eq!(sgs_after[0].scan_rate_ms, Some(100));
+
+        // Verify NameServer reflects the renamed scan group.
+        let ns = NameServerTree::parse(&stream(&mut c2, "/Services/NameServer").unwrap()).unwrap();
+        let io = io_path(&c2, &format!("/Targets/{}", t.storage));
+        let drv_list = DriverListStream::parse(&stream(&mut c2, &format!("{io}/DriverList")).unwrap()).unwrap();
+        let mut ns_mut = ns.clone();
+        let sg_node = ns_mut.find_group_mut(drv_list.ns_scan_group_group).unwrap();
+        assert!(sg_node.entries.iter().any(|(_, n)| n == "FastPollSG01"));
+        assert!(!sg_node.entries.iter().any(|(_, n)| n == "ModbusEquipment01SG01"));
+
+        // Invalid scan_rate_ms (0) or empty changes rejected cleanly.
+        assert!(edit_scan_group(&mut c2, &t.storage, &drv.storage, &eq.storage, "FastPollSG01", &ScanGroupChanges::default()).is_err());
+        assert!(edit_scan_group(&mut c2, &t.storage, &drv.storage, &eq.storage, "FastPollSG01", &ScanGroupChanges { scan_rate_ms: Some(0), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn adds_and_removes_modbus_tcp_equipment_offline_on_real_vdz() {
+        let path = corpus_vdz("McpCarpetas.vdz");
+        let mut c = open_vdz(&path).unwrap();
+        let t_before = read_targets(&mut c, None).remove(0);
+        assert_eq!(t_before.drivers[0].equipment.len(), 1);
+
+        // Add cloned equipment under existing ModbusTCP driver.
+        let added = add_equipment_offline(
+            &mut c,
+            &t_before.storage,
+            &OfflineEquipmentAdd {
+                driver: "ModbusTCP".into(),
+                name: "PLC_Bomba2".into(),
+                clone_from: Some("M221_Controller".into()),
+                ip_address: Some("10.0.0.55".into()),
+                port: Some(5020),
+                unit_id: Some(7),
+                scan_group_name: Some("PLC_Bomba2_SG".into()),
+                scan_rate_ms: Some(500),
+            },
+        )
+        .unwrap();
+        assert_eq!(added.equipment.name, "PLC_Bomba2");
+        assert_eq!(added.equipment.storage, "Equipment2");
+        assert_eq!(added.equipment.ip_address.as_deref(), Some("10.0.0.55"));
+        assert_eq!(added.equipment.port, Some(5020));
+        assert_eq!(added.equipment.unit_id, Some(7));
+        assert_eq!(added.scan_group.name, "PLC_Bomba2_SG");
+        assert_eq!(added.scan_group.scan_rate_ms, Some(500));
+
+        // Duplicate equipment name rejected without mutating.
+        assert!(add_equipment_offline(
+            &mut c,
+            &t_before.storage,
+            &OfflineEquipmentAdd { driver: "ModbusTCP".into(), name: "PLC_Bomba2".into(), ..Default::default() },
+        )
+        .is_err());
+
+        // Roundtrip through CFB bytes and verify everything reads back cleanly.
+        let mut c2 = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
+        let t_after = read_targets(&mut c2, None).remove(0);
+        assert_eq!(t_after.drivers[0].equipment.len(), 2);
+        let eq2 = t_after.drivers[0].equipment.iter().find(|e| e.name == "PLC_Bomba2").unwrap();
+        assert_eq!((eq2.ip_address.as_deref(), eq2.port, eq2.unit_id), (Some("10.0.0.55"), Some(5020), Some(7)));
+        let sgs2 = read_scan_groups(&mut c2, &t_after.storage, &t_after.drivers[0].storage, &eq2.storage).unwrap();
+        assert_eq!(sgs2.len(), 1);
+        assert_eq!(sgs2[0].name, "PLC_Bomba2_SG");
+        assert_eq!(sgs2[0].scan_rate_ms, Some(500));
+
+        // Remove the newly added equipment and verify clean removal + monotonic next_equipment_num.
+        let removed = remove_equipment_offline(&mut c2, &t_after.storage, "ModbusTCP", "PLC_Bomba2").unwrap();
+        assert_eq!(removed.equipment, "PLC_Bomba2");
+        assert_eq!(removed.storage, "Equipment2");
+        assert_eq!(removed.removed_scan_groups, vec!["PLC_Bomba2_SG"]);
+
+        let mut c3 = cfb::CompoundFile::open(Cursor::new(into_bytes(c2).unwrap())).unwrap();
+        let t_final = read_targets(&mut c3, None).remove(0);
+        assert_eq!(t_final.drivers[0].equipment.len(), 1);
+        assert_eq!(t_final.drivers[0].equipment[0].name, "M221_Controller");
+
+        // Verify next_equipment_num stayed monotonic (3) and NameServer no longer has PLC_Bomba2 / PLC_Bomba2_SG.
+        let io = io_path(&c3, &format!("/Targets/{}", t_final.storage));
+        let pl = ProtocolListStream::parse(&stream(&mut c3, &format!("{io}/{}/ProtocolList", t_final.drivers[0].storage)).unwrap()).unwrap();
+        assert_eq!(pl.next_equipment_num, 3);
+        let dl = DriverListStream::parse(&stream(&mut c3, &format!("{io}/DriverList")).unwrap()).unwrap();
+        let mut ns = NameServerTree::parse(&stream(&mut c3, "/Services/NameServer").unwrap()).unwrap();
+        assert!(!ns.find_group_mut(dl.ns_equipment_group).unwrap().entries.iter().any(|(_, n)| n == "PLC_Bomba2"));
+        assert!(!ns.find_group_mut(dl.ns_scan_group_group).unwrap().entries.iter().any(|(_, n)| n == "PLC_Bomba2_SG"));
+    }
+
+    #[test]
+    fn rejects_unverified_driver_family_and_handles_localized_scan_groups() {
+        // Compact_Hardwired_M221.vdz has both ModbusTCP (verified) and SoMachineNetwork01 (unverified OMS driver).
+        let hardwired = std::path::Path::new(r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Hardwired_M221.vdz");
+        if hardwired.exists() {
+            let mut c = open_vdz(hardwired).unwrap();
+            let t = read_targets(&mut c, None).remove(0);
+            let err = add_equipment_offline(
+                &mut c,
+                &t.storage,
+                &OfflineEquipmentAdd { driver: "SoMachineNetwork01".into(), name: "TestOmsEq".into(), ..Default::default() },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("Schneider_Modbus_PDL_TCP"), "{err}");
+        }
+
+        // EZEIZA_SET3.vdz has a Spanish localized scan group storage "Grupo de escaneo1" on Equipment2.
+        let set3 = std::path::Path::new(r"C:\Users\Operador\Documents\SET03\EZEIZA_SET3.vdz");
+        if set3.exists() {
+            let mut c = open_vdz(set3).unwrap();
+            let t = read_targets(&mut c, None).remove(0);
+            let drv = &t.drivers[0];
+            let eq = drv.equipment.iter().find(|e| e.storage == "Equipment2").unwrap();
+            let sgs = read_scan_groups(&mut c, &t.storage, &drv.storage, &eq.storage).unwrap();
+            assert_eq!(sgs.len(), 1);
+            assert_eq!(sgs[0].storage, "Grupo de escaneo1");
+            assert_eq!(sgs[0].scan_rate_ms, Some(250));
+            let ch = edit_scan_group(
+                &mut c,
+                &t.storage,
+                &drv.storage,
+                &eq.storage,
+                &sgs[0].name,
+                &ScanGroupChanges { scan_rate_ms: Some(1000), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(ch.len(), 1);
+            let sgs2 = read_scan_groups(&mut c, &t.storage, &drv.storage, &eq.storage).unwrap();
+            assert_eq!(sgs2[0].scan_rate_ms, Some(1000));
+        }
     }
 }

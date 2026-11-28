@@ -300,6 +300,18 @@ pub trait ConfigOps: Send + Sync {
     fn vdz_panel_insert(&self, _req: &VdzPanelInsertRequest) -> VijeoResult<VdzPanelInsertResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_insert no soportado".into() })
     }
+    /// Añade/clona un equipo Modbus TCP bajo un driver existente directamente en un `.vdz`, sin abrir Vijeo.
+    fn vdz_equipment_add(&self, _req: &VdzEquipmentAddRequest) -> VijeoResult<VdzEquipmentAddResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_equipment_add no soportado".into() })
+    }
+    /// Elimina un equipo de un driver directamente en un `.vdz`, sin abrir Vijeo.
+    fn vdz_equipment_remove(&self, _req: &VdzEquipmentRemoveRequest) -> VijeoResult<VdzEquipmentRemoveResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_equipment_remove no soportado".into() })
+    }
+    /// Edita la frecuencia (`scan_rate_ms`) y/o renombra un grupo de escaneo directamente en un `.vdz`, sin abrir Vijeo.
+    fn vdz_scangroup_edit(&self, _req: &VdzScanGroupEditRequest) -> VijeoResult<VdzScanGroupEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_scangroup_edit no soportado".into() })
+    }
 }
 
 /// Lecturas del proyecto abierto a partir de su XML (Export Project).

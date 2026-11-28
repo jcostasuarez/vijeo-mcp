@@ -49,7 +49,7 @@ Qué modelos se pueden crear: la regla del catálogo supone la licencia estánda
 ## Rendimiento y protocolo MCP
 
 - **Arranque instantáneo y cachés**: el catálogo `TargetInfo` y el índice de `Toolchest` se cargan de forma diferida con caché en disco (`%LOCALAPPDATA%\vijeo-mcp`) invalidada por timestamp/tamaño; las lecturas offline sobre `.vdz`/`.SwxCF` comparten una caché en memoria por `(ruta, mtime, tamaño)`.
-- **Workers persistentes 32-bit y XSD**: `script_lint`/`ScriptEngine.dll` (~2 ms en caliente con DLL puente cacheada) y `xml_validate` (~10 ms en caliente con `XmlSchemaSet` cacheado) mantienen workers persistentes atados al ciclo de vida del proceso padre (sin procesos huérfanos).
+- **Workers persistentes 32-bit y XSD**: `script_lint`/`ScriptEngine.dll` usa el helper nativo 32-bit en Rust **`vijeo-script-x86.exe`** (~118 ms arranque en frío, `< 1 ms` en caliente, sin PowerShell/C#/.NET) y `xml_validate` (~10 ms en caliente con `XmlSchemaSet` cacheado) mantiene un worker persistente atado al ciclo de vida del proceso padre (sin procesos huérfanos).
 - **Ahorro de tokens**: `vdz_variable_list` y `vdz_cross_references` soportan paginación (`limit`/`offset`) y filtros; `panel_edit`/`panel_insert` y `vdz_panel_edit`/`vdz_panel_insert` aceptan `return_objects: false`; `project_build`/`target_build` omiten el log crudo por defecto (`include_output: false`) cuando los mensajes se parsean limpios.
 - **Progreso y errores estructurados**: las operaciones largas (`project_new`, `project_open`, `project_save`, `project_build`, `target_build`, `project_export_xml`, `variables_import`, `vdz_validate`, `vdz_variables_import`) emiten `notifications/progress` cuando el cliente envía `progressToken`. Los errores devuelven `{code, message, hint}` con pista de recuperación.
 - **MCP Resources**: guías detalladas disponibles bajo demanda en `resources/list` y `resources/read`:
@@ -57,7 +57,7 @@ Qué modelos se pueden crear: la regla del catálogo supone la licencia estánda
   - `vijeo://guide/variables-and-scripts`
   - `vijeo://guide/panels-and-ui`
 
-## Herramientas (58)
+## Herramientas (61)
 
 ### 1. Estado, catálogos y utilidades offline
 
@@ -79,15 +79,16 @@ Qué modelos se pueden crear: la regla del catálogo supone la licencia estánda
 | Herramienta | Qué hace |
 |---|---|
 | `vdz_validate` | Validador estático pre-build en `< 1 s` sin Vijeo (acepta `path` o `project`): detecta enlaces rotos (`4310`), smart objects sin variable (`4336`), `PanelID`/`InitialPanelID` colgantes (`2010`), errores de red/ETH2/IP (`1125`/`1126`/`1331`), reglas de variables (`1110`/`2003`), scripts y warnings |
-| `target_config` | Drivers, equipos (IP, puerto, Unit ID, parámetros) y propiedades de descarga (ETH1/ETH2) de cada target, desde un `.vdz` o un proyecto abierto |
+| `target_config` | Drivers, equipos (IP, puerto, Unit ID, parámetros y **`scan_group_details`**: nombre, storage, `scan_rate_ms`, `data_sharing`) y propiedades de descarga (ETH1/ETH2) de cada target, desde un `.vdz` o un proyecto abierto |
 | `target_config_set` | Edita sin Vijeo en un `.vdz`: descarga ETH1 y **ETH2** (dual-Ethernet), **`DriverConfig`** (`COM`, baudrate, paridad, IP local), equipos Modbus TCP y serie (`ProtocolConfig`: IP, puerto, Unit ID, slave RTU, modo IEC, orden de bytes/palabras, IP respaldo) y propiedades/renombrado de target. Soporta `save_as` y `dry_run` |
+| `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` | Gestión I/O offline sobre `.vdz`: añadir/clonar equipos Modbus TCP (`Schneider_Modbus_PDL_TCP`) bajo un driver existente, eliminar equipos (actualizando `ProtocolList` y `NameServer`) y editar `scan_rate_ms` o renombrar grupos de escaneo (`DeviceProperties`, `DeviceList`, `NameServer`), con `save_as`, `overwrite` y `dry_run` |
 | `vdz_variable_list` | Lista variables del `.SwxCF` (`path` o `project`, con `include_system`, `include_elements`, `target`, filtros `folder`, `data_type`, `has_alarm` y paginación `limit`/`offset`) |
 | `variable_lookup` | Comprueba existencia, tipo y dirección de una variable en un `.vdz` (`path`) o proyecto abierto (`project`), sin exportar `.vxml` |
-| `vdz_variable_edit` | Edición transaccional en lote sobre `.vdz` en `< 1 s`: `add`, `set`, `delete`, `rename`, `move`, `add_folder`, `rename_folder`, `move_folder`, **`add_data_type` (UDT)**, **`add_structure_variable`**, **`add_indirect`**, **`set_indirect_template`**, **`rename_alarm_group`**, alarmas BOOL (multi-idioma en `LangManagerData`), `retentive`, `sharing`, `input_range` y `data_scaling`. Actualiza referencias en pantallas, acciones, scripts, smart objects y plantillas indirectas verificando roundtrip |
+| `vdz_variable_edit` | Edición transaccional en lote sobre `.vdz` en `< 1 s`: `add`, `set`, `delete`, `rename`, `move`, `add_folder`, `rename_folder`, `move_folder`, **`add_data_type` (UDT)**, **`add_structure_variable`**, **`add_indirect`**, **`set_indirect_template`**, **`rename_alarm_group`**, alarmas BOOL y **numéricas/analógicas** (`lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`, multi-idioma en `LangManagerData`), `retentive`, `sharing`, `input_range` y `data_scaling`. Actualiza referencias en pantallas, acciones, scripts, smart objects y plantillas indirectas verificando roundtrip |
 | `vdz_variables_import` | Importación masiva offline de variables desde CSV (`csv_path`, `csv_text` o lista `variables`) directo al `.vdz` (soporta UTF-16LE/UTF-8, `,`/`;`, bits `%MW610`+`X3`, carpetas, alarmas BOOL y `dry_run`) |
 | `vdz_cross_references` | Dónde se usa cada variable (`path` o `project`): pantallas y objetos, acciones globales, alarmas e indirectas; variables sin usar y enlaces rotos. Soporta `only_unused`, `only_broken` y paginación `limit`/`offset` |
 | `vdz_panel_list` | Lista paneles base (con carpetas `BP:\Carpeta\Panel`), paneles maestros y ventanas emergentes con `PanelID`/`WindowID` y cantidad de objetos (`path` o `project`) |
-| `vdz_panel_objects` | Lee objetos de cualquier panel (**base, popup o maestro**) directo del `.SwxCF`, resolviendo textos en `LangTable` sin abrir Vijeo ni usar el portapapeles |
+| `vdz_panel_objects` | Lee objetos de cualquier panel (**base, popup o maestro**) directo del `.SwxCF` —incluidos **`BarGraph`**, **`Meter`**, **`Arc`**, **`Polyline`**, **`Polygon`**, **`Image`**, **`NativeList`** y **`TrendGraph`**— resolviendo textos en `LangTable` sin abrir Vijeo ni usar el portapapeles |
 | `vdz_panel_create`, `vdz_panel_clone`, `vdz_panel_rename`, `vdz_panel_delete`, `vdz_panel_folder_create` | Ciclo de vida completo de pantallas y carpetas offline en `.vdz`: crear panel vacío, clonar panel existente, renombrar (base/popup/maestro), borrar verificando referencias por `PanelID` (`force` opcional) y crear carpetas anidadas |
 | `vdz_panel_edit`, `vdz_panel_insert` | Editan e insertan objetos de pantalla (botones con acciones/scripts compilados, lámparas, displays, textos, formas, animaciones, smart objects) directo en `.SwxCF` (paneles base, popups y maestros), resolviendo OIDs reales desde `TagDb`, textos en `LangTable`, `ObjectID`s y `StatusFlags`, con roundtrip estricto, `dry_run` y `return_objects` |
 | `vdz_action_list`, `vdz_panel_report` | Acciones globales (disparador, enclavamiento, script/operaciones) y reporte de acciones por panel leídos directo de `ActionsManagerStream` sin `.vxml` |
@@ -122,7 +123,7 @@ Notas sobre las herramientas online:
 
 - Nunca abre ni guarda dentro de `Vijeo-Manager` (proyectos reales), de la carpeta de instalación ni de las carpetas `--protect` (salvo las carpetas temporales `MCP_TMP_<pid>_<n>` creadas por el propio MCP).
 - Sólo `.vdz`. No hay herramientas de descarga a HMI.
-- Todas las escrituras offline (`target_config_set`, `vdz_variable_edit`, `vdz_variables_import`, `vdz_panel_*`) escriben a un temporal único `<destino>.mcp-tmp-<pid>-<n>`, verifican el roundtrip completo antes de renombrar atómicamente sobre el destino, y rechazan un destino abierto con `project_open`.
+- Todas las escrituras offline (`target_config_set`, `vdz_equipment_*`, `vdz_scangroup_edit`, `vdz_variable_edit`, `vdz_variables_import`, `vdz_panel_*`) escriben a un temporal único `<destino>.mcp-tmp-<pid>-<n>`, verifican el roundtrip completo antes de renombrar atómicamente sobre el destino, y rechazan un destino abierto con `project_open`.
 - Los diálogos conocidos de Vijeo se responden automáticamente; un aviso desconocido falla tras `--dialog-grace` con `modal_dialog`.
 - Al salir (`stdin` cerrado o `Ctrl+C`), cierra todas las instancias de Vijeo sin guardar y apaga limpiamente los workers persistentes de scripts y XSD.
 

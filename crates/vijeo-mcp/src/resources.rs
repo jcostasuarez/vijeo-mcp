@@ -24,11 +24,16 @@ No escriben sobre ficheros que estén abiertos en el MCP (`project_save` + `proj
 
 ## Inspección y validación
 - `vdz_panel_list`: paneles base (con carpetas y `panel_ref` `BP:\...`), maestros y ventanas emergentes. Con `project` admite `sync_from_ui` (por defecto `false` para evitar pausas de guardado).
-- `vdz_panel_objects`: lee objetos (posición, textos, variables, smart objects) de paneles base, maestros o popups sin abrir Vijeo.
+- `vdz_panel_objects`: lee objetos (posición, textos, variables, smart objects y widgets ricos como `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`) de paneles base, maestros o popups sin abrir Vijeo.
 - `vdz_action_list` / `vdz_panel_report`: acciones globales y acciones de panel directamente desde `.SwxCF`.
 - `vdz_cross_references`: dónde se usa cada variable, variables sin usar (`only_unused`) y enlaces rotos (`only_broken`), con paginación `limit`/`offset`.
 - `vdz_validate`: validación estática previa a compilación (enlaces rotos, acciones, variables, scripts con `include_scripts`, sin usar con `include_unused`).
-- `target_config`: drivers, equipos, IP/máscara/puerta y propiedades de descarga.
+- `target_config`: drivers, equipos (con `scan_group_details`: nombre, storage, `scan_rate_ms`, `data_sharing`), IP/máscara/puerta y propiedades de descarga.
+
+## I/O offline (equipos y grupos de escaneo)
+- `vdz_equipment_add`: añade/clona un equipo Modbus TCP (`Schneider_Modbus_PDL_TCP`) bajo un driver existente con su grupo de escaneo inicial (`save_as`, `overwrite`, `dry_run`).
+- `vdz_equipment_remove`: elimina un equipo y sus grupos de escaneo de `ProtocolList` y `NameServer` (`save_as`, `overwrite`, `dry_run`).
+- `vdz_scangroup_edit`: cambia `scan_rate_ms` y/o renombra un grupo de escaneo en `DeviceProperties`, `DeviceList` y `NameServer` (`save_as`, `overwrite`, `dry_run`).
 
 ## Ciclo de vida de ficheros y paneles offline
 - `vdz_copy` / `vdz_rename` / `vdz_delete` (envía a Papelera; confirmar con el usuario).
@@ -64,8 +69,8 @@ Usa `dry_run: true` para previsualizar los cambios antes de escribir.
 
 ## Edición offline (`vdz_variable_edit`)
 Preferible a abrir Vijeo e importar CSV. Operaciones (`op`) aplicadas en orden (atómicas; usa `dry_run: true` para comprobar):
-- `add` / `set`: tipos `BOOL`, `INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`, `STRING`. Ajustes: `source`, `scan_group`, `address`, `description`, `initial_value`, `logging_group`, `string_bytes`, `sharing` (`None`/`Read Only`), `retentive`, `input_range` (`{enabled, min, max}`), `data_scaling` (`{enabled, raw_min, raw_max, scaled_min, scaled_max}`), y `alarm` en BOOL (`{enabled, message, trigger, severity, group}`).
-- `delete` (rechaza si está en uso salvo `force: true`), `delete_alarm`.
+- `add` / `set`: tipos `BOOL`, `INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`, `STRING`. Ajustes: `source`, `scan_group`, `address`, `description`, `initial_value`, `logging_group`, `string_bytes`, `sharing` (`None`/`Read Only`), `retentive`, `input_range` (`{enabled, min, max}`), `data_scaling` (`{enabled, raw_min, raw_max, scaled_min, scaled_max}`), y `alarm` tanto en BOOL (`{enabled, message, trigger, severity, group}`) como en numéricas (`{enabled, message, alarm_type, deadband, lolo, lo, hi, hihi, target, minor, major, severity, group}`; `null` en un límite lo desactiva).
+- `delete` (rechaza si está en uso salvo `force: true`), `delete_alarm` (BOOL y numéricas).
 - `rename`, `rename_folder`, `move`, `move_folder`: actualizan automáticamente usos en pantallas, acciones, scripts, alarmas y plantillas de variables indirectas.
 - `add_folder`, `delete_folder`.
 - `add_data_type`: crea un tipo estructurado (UDT) con `members`.
@@ -79,7 +84,7 @@ Preferible a abrir Vijeo e importar CSV. Operaciones (`op`) aplicadas en orden (
 
 ## Scripts (`script_lint`)
 - Acepta `path` (`.vdz` offline) o `project` (abierto), opcionalmente con `script` para revisar un fragmento suelto.
-- Compila con `ScriptEngine.dll` y aplica reglas estáticas (sintaxis, tipos, mayúsculas de variables, API).
+- Compila con `ScriptEngine.dll` vía el helper nativo 32-bit Rust `vijeo-script-x86.exe` (sin PowerShell/C#/.NET) y aplica reglas estáticas (sintaxis, tipos, mayúsculas de variables, API).
 - `project_build` NO compila fuentes de scripts de acción: usa siempre `script_lint` o `vdz_validate`.
 "#,
     },

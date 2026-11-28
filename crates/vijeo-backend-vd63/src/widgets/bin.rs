@@ -39,6 +39,9 @@ impl<'a> Reader<'a> {
     pub fn i32(&mut self) -> R<i32> {
         Ok(i32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
     }
+    pub fn f32(&mut self) -> R<f32> {
+        Ok(f32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
     pub fn f64(&mut self) -> R<f64> {
         Ok(f64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
     }
@@ -113,6 +116,9 @@ impl Writer {
         self.bytes(&v.to_le_bytes());
     }
     pub fn i32(&mut self, v: i32) {
+        self.bytes(&v.to_le_bytes());
+    }
+    pub fn f32(&mut self, v: f32) {
         self.bytes(&v.to_le_bytes());
     }
     pub fn f64(&mut self, v: f64) {

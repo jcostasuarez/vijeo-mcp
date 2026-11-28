@@ -1164,6 +1164,7 @@ mod tests {
                         port: Some(502),
                         unit_id: Some(255),
                         scan_groups: vec![],
+                        scan_group_details: vec![],
                     },
                     vijeo_core::IoEquipmentConfig {
                         name: "PLC2".into(),
@@ -1174,6 +1175,7 @@ mod tests {
                         port: Some(502),
                         unit_id: Some(1),
                         scan_groups: vec![],
+                        scan_group_details: vec![],
                     },
                     vijeo_core::IoEquipmentConfig {
                         name: "PLC3".into(),
@@ -1184,6 +1186,7 @@ mod tests {
                         port: Some(502),
                         unit_id: Some(1),
                         scan_groups: vec![],
+                        scan_group_details: vec![],
                     },
                 ],
             }],

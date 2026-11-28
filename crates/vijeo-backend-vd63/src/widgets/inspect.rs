@@ -1,4 +1,5 @@
-//! Inspección estructurada de widgets (`Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`).
+//! Inspección estructurada de widgets (`Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`,
+//! `BarGraph`, `Meter`, `Arc`).
 //!
 //! Expone resúmenes tipados (`WidgetSummary` / `WidgetDetail`) y metadatos legibles para
 //! `Node::inspect` y `Node::strings` (`vdz_panel_objects`).
@@ -6,7 +7,10 @@
 use crate::objects::Node;
 
 use super::anim;
+use super::arc::Arc;
+use super::bargraph::BarGraph;
 use super::image::Image;
+use super::meter::Meter;
 use super::nativelist::NativeList;
 use super::shapes::{Polygon, Polyline};
 use super::trend::TrendGraph;
@@ -64,6 +68,42 @@ pub enum WidgetDetail {
         display_range: (f64, f64),
         active_channels: usize,
         channels: Vec<TrendChannelInfo>,
+    },
+    BarGraph {
+        style_name: String,
+        variable: Option<String>,
+        min: String,
+        max: String,
+        direction: &'static str,
+        major_divisions: u16,
+        bar_width_pct: u16,
+        bar_color: Option<u32>,
+        plate_color: Option<u32>,
+        security_group: String,
+    },
+    Meter {
+        style_name: String,
+        variable: Option<String>,
+        min: String,
+        max: String,
+        start_angle: u16,
+        end_angle: u16,
+        major_divisions: u8,
+        minor_divisions: u8,
+        radius: f32,
+        center: (f32, f32),
+        needle_color: Option<u32>,
+        plate_color: Option<u32>,
+        security_group: String,
+    },
+    Arc {
+        line_color: u32,
+        back_color: u32,
+        line_width: f64,
+        line_style: u32,
+        start_angle_deg: f64,
+        end_angle_deg: f64,
+        sweep_angle_deg: f64,
     },
 }
 
@@ -186,6 +226,61 @@ pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
                 channels,
             }
         }
+        "BarGraph" => {
+            let bg = BarGraph::parse(data).ok()?;
+            for v in bg.variables() {
+                if !variables.contains(&v) {
+                    variables.push(v);
+                }
+            }
+            WidgetDetail::BarGraph {
+                variable: bg.variable_name(),
+                min: bg.min_text().to_owned(),
+                max: bg.max_text().to_owned(),
+                direction: bg.bar_direction().as_str(),
+                major_divisions: bg.major_divisions,
+                bar_width_pct: bg.bar_width_pct,
+                bar_color: bg.bar_color(),
+                plate_color: bg.plate_color(),
+                style_name: bg.style_name,
+                security_group: bg.security_group,
+            }
+        }
+        "Meter" => {
+            let m = Meter::parse(data).ok()?;
+            for v in m.variables() {
+                if !variables.contains(&v) {
+                    variables.push(v);
+                }
+            }
+            WidgetDetail::Meter {
+                variable: m.variable_name(),
+                min: m.min_text().to_owned(),
+                max: m.max_text().to_owned(),
+                start_angle: m.start_angle,
+                end_angle: m.end_angle,
+                major_divisions: m.major_divisions,
+                minor_divisions: m.minor_divisions,
+                radius: m.radius,
+                center: (m.center_x, m.center_y),
+                needle_color: m.needle_color(),
+                plate_color: m.plate_color(),
+                style_name: m.style_name,
+                security_group: m.security_group,
+            }
+        }
+        "Arc" => {
+            let a = Arc::parse(data).ok()?;
+            WidgetDetail::Arc {
+                line_color: a.line_color.0,
+                back_color: a.back_color.0,
+                line_width: a.line_width,
+                line_style: a.line_style,
+                start_angle_deg: a.start_angle_deg(),
+                end_angle_deg: a.end_angle_deg(),
+                sweep_angle_deg: a.sweep_angle_deg(),
+            }
+        }
         _ => return None,
     };
 
@@ -223,6 +318,34 @@ pub fn summary_strings(node: &Node) -> Vec<String> {
                 format!("samples={num_samples}"),
                 format!("range={}..{}", value_range.0, value_range.1),
                 format!("channels={active_channels}/{}", super::trend::CHANNEL_COUNT),
+            ]
+        }
+        WidgetDetail::BarGraph { min, max, direction, major_divisions, bar_color, .. } => {
+            let mut out = vec![
+                format!("range={min}..{max}"),
+                format!("dir={direction}"),
+                format!("div={major_divisions}"),
+            ];
+            if let Some(c) = bar_color {
+                out.push(format!("bar={c:06X}"));
+            }
+            out
+        }
+        WidgetDetail::Meter { min, max, start_angle, end_angle, major_divisions, needle_color, .. } => {
+            let mut out = vec![
+                format!("range={min}..{max}"),
+                format!("angles={start_angle}..{end_angle}deg"),
+                format!("div={major_divisions}"),
+            ];
+            if let Some(c) = needle_color {
+                out.push(format!("needle={c:06X}"));
+            }
+            out
+        }
+        WidgetDetail::Arc { line_color, line_width, start_angle_deg, end_angle_deg, .. } => {
+            vec![
+                format!("angles={start_angle_deg:.1}..{end_angle_deg:.1}deg"),
+                format!("line={line_color:06X} {line_width}px"),
             ]
         }
     }
@@ -371,5 +494,84 @@ mod tests {
             }
             other => panic!("unexpected detail: {other:?}"),
         }
+    }
+
+    #[test]
+    fn inspects_real_corpus_analogicalarm_widgets() {
+        use std::io::Read;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF");
+        if !path.exists() {
+            return;
+        }
+        let buf = std::fs::read(&path).unwrap();
+        let mut cfb = cfb::CompoundFile::open(std::io::Cursor::new(buf)).unwrap();
+        let mut go = Vec::new();
+        cfb.open_stream("/Targets/Target 1/Component 1/WindowList/BasePanelsList/Panel0/GraphicalObject")
+            .unwrap()
+            .read_to_end(&mut go)
+            .unwrap();
+        let panel = crate::objects::PanelObjects::parse(&go).unwrap();
+
+        // BarGraph01
+        let (_, bg_node) = panel.objects.iter().find(|(_, n)| n.kind() == "BarGraph").expect("BarGraph01");
+        let bg_s = bg_node.inspect().expect("BarGraph summary");
+        match bg_s.detail {
+            WidgetDetail::BarGraph { style_name, min, max, direction, major_divisions, bar_width_pct, bar_color, .. } => {
+                assert_eq!(style_name, "BarGraph_0001");
+                assert_eq!(min, "0");
+                assert_eq!(max, "100");
+                assert_eq!(direction, "Up");
+                assert_eq!(major_divisions, 10);
+                assert_eq!(bar_width_pct, 70);
+                assert_eq!(bar_color, Some(0x00FF_0000));
+            }
+            other => panic!("unexpected detail: {other:?}"),
+        }
+        let bg_strs = bg_node.strings();
+        assert!(bg_strs.iter().any(|s| s == "range=0..100"));
+        assert!(bg_strs.iter().any(|s| s == "dir=Up"));
+
+        // Meter01
+        let (_, m_node) = panel.objects.iter().find(|(_, n)| n.kind() == "Meter").expect("Meter01");
+        let m_s = m_node.inspect().expect("Meter summary");
+        match m_s.detail {
+            WidgetDetail::Meter { style_name, min, max, start_angle, end_angle, major_divisions, minor_divisions, needle_color, .. } => {
+                assert_eq!(style_name, "Meter_0002");
+                assert_eq!(min, "0");
+                assert_eq!(max, "100");
+                assert_eq!(start_angle, 225);
+                assert_eq!(end_angle, 315);
+                assert_eq!(major_divisions, 10);
+                assert_eq!(minor_divisions, 30);
+                assert_eq!(needle_color, Some(0x00FF_0000));
+            }
+            other => panic!("unexpected detail: {other:?}"),
+        }
+        let m_strs = m_node.strings();
+        assert!(m_strs.iter().any(|s| s == "angles=225..315deg"));
+
+        // Arc01
+        let (_, a_node) = panel.objects.iter().find(|(_, n)| n.kind() == "Arc").expect("Arc01");
+        let a_s = a_node.inspect().expect("Arc summary");
+        match a_s.detail {
+            WidgetDetail::Arc { line_color, line_width, start_angle_deg, end_angle_deg, .. } => {
+                assert_eq!(line_color, 0x00FF_FFFF);
+                assert_eq!(line_width, 1.0);
+                assert!((start_angle_deg - 62.978).abs() < 0.01);
+                assert!((end_angle_deg - 258.297).abs() < 0.01);
+            }
+            other => panic!("unexpected detail: {other:?}"),
+        }
+        assert!(a_node.strings().iter().any(|s| s.starts_with("angles=63.0..258.3deg")));
+
+        // Variable binding + Node::replace roundtrip on BarGraph
+        let mut bg_copy = bg_node.clone();
+        let mut bg = BarGraph::parse(bg_copy.class_data()).unwrap();
+        bg.variable = super::super::expr::Expr::int_value("OldTag");
+        bg_copy.set_class_data(&bg.write()).unwrap();
+        assert_eq!(bg_copy.inspect().unwrap().variables, vec!["OldTag"]);
+        assert!(bg_copy.replace("OldTag", "NewTag").unwrap() >= 1);
+        assert_eq!(bg_copy.inspect().unwrap().variables, vec!["NewTag"]);
     }
 }

@@ -61,6 +61,9 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_panel_folder_create", Capability::OfflineVariables),
     ("vdz_panel_edit", Capability::OfflineVariables),
     ("vdz_panel_insert", Capability::OfflineVariables),
+    ("vdz_equipment_add", Capability::OfflineVariables),
+    ("vdz_equipment_remove", Capability::OfflineVariables),
+    ("vdz_scangroup_edit", Capability::OfflineVariables),
     ("project_export_xml", Capability::Reports),
     ("panel_report", Capability::Reports),
     ("action_list", Capability::Reports),
@@ -543,6 +546,24 @@ impl VijeoServer {
         self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_variables_import(&p)).await
     }
 
+    /// Añade/clona un equipo Modbus TCP offline bajo un driver existente (`Schneider_Modbus_PDL_TCP`) directamente en un `.vdz`, sin abrir Vijeo. Soporta `save_as`, `overwrite` y `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_equipment_add(&self, Parameters(p): Parameters<VdzEquipmentAddRequest>) -> ToolResult<VdzEquipmentAddResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_equipment_add(&p)).await
+    }
+
+    /// Elimina un equipo de un driver directamente en un `.vdz`, sin abrir Vijeo. Soporta `save_as`, `overwrite` y `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_equipment_remove(&self, Parameters(p): Parameters<VdzEquipmentRemoveRequest>) -> ToolResult<VdzEquipmentRemoveResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_equipment_remove(&p)).await
+    }
+
+    /// Edita la frecuencia (`scan_rate_ms`) y/o renombra un grupo de escaneo directamente en un `.vdz`, sin abrir Vijeo. Soporta `save_as`, `overwrite` y `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_scangroup_edit(&self, Parameters(p): Parameters<VdzScanGroupEditRequest>) -> ToolResult<VdzScanGroupEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_scangroup_edit(&p)).await
+    }
+
     /// Compila todo el proyecto (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo).
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
     async fn project_build(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<BuildParams>) -> ToolResult<BuildResult> {
@@ -579,7 +600,7 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.build(), Capability::Build, b)?.feedback(ProjectId(p.project))).await
     }
 
-    /// Drivers, equipos y propiedades de descarga de cada target (`project` o `path`).
+    /// Drivers, equipos (con `scan_group_details`: nombre, storage, `scan_rate_ms`, `data_sharing`) y propiedades de descarga de cada target (`project` o `path`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn target_config(&self, Parameters(p): Parameters<TargetConfigParams>) -> ToolResult<ProjectConfig> {
         self.blocking(move |b| {
@@ -650,7 +671,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edita variables y carpetas offline en un `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, `alarm`), `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `rename_alarm_group`. Ver recurso `vijeo://guide/variables-and-scripts`.
+    /// Edita variables y carpetas offline en un `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, alarmas BOOL y numéricas `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `rename_alarm_group`. Ver recurso `vijeo://guide/variables-and-scripts`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_variable_edit(&self, Parameters(p): Parameters<VariablesEditRequest>) -> ToolResult<VariablesEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.edit_file_variables(&p)).await

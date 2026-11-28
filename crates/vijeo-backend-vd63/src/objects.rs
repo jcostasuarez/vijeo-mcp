@@ -512,7 +512,7 @@ impl Node {
     }
 
     /// Inspección estructurada del widget si pertenece a una clase soportada (`Polyline`, `Polygon`,
-    /// `Image`, `NativeList`, `TrendGraph`).
+    /// `Image`, `NativeList`, `TrendGraph`, `BarGraph`, `Meter`, `Arc`).
     pub fn inspect(&self) -> Option<crate::widgets::inspect::WidgetSummary> {
         crate::widgets::inspect::inspect_node(self)
     }

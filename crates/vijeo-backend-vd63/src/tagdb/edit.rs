@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::props::{encode_props, get, initial, set, set_text, Prop};
 use super::{
-    class_header, find_all, folder_path, prop, put_u32, splice, u32_at, utf16_bytes, Folder,
-    TagDb, Var, CLS_FOLDER, CLS_FOLDERS, CLS_GROUPS, CLS_VAR, MARK,
+    class_header, find_all, folder_path, has_alarm_props, is_numeric_type, prop, put_u32, splice,
+    u32_at, utf16_bytes, Folder, NumericAlarmType, TagDb, Var, CLS_FOLDER, CLS_FOLDERS,
+    CLS_GROUPS, CLS_VAR, MARK,
 };
 
 /// Ajustes de una variable al crearla o cambiarla. `None` = no se toca; texto vacío = se quita.
@@ -34,8 +35,67 @@ pub struct AlarmSettings {
     pub group: Option<String>,
 }
 
-/// Propiedades de la alarma de una variable.
-const ALARM_PROPS: [u32; 6] = [prop::ALARM, prop::ALARM_MESSAGE, prop::ALARM_TRIGGER, prop::ALARM_SEVERITY, prop::ALARM_FLAG, prop::ALARM_GROUP];
+/// Alarma de una variable numérica (`INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`) al crearla o cambiarla.
+/// `None` en un campo = no se toca. En los límites/desviaciones (`lolo`/`lo`/`hi`/`hihi`/`minor`/`major`):
+/// `Some(Some(v))` activa el límite con valor `v`; `Some(None)` desactiva ese límite; `None` no lo toca.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NumericAlarmSettings {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Mensaje de alarma (`Some("")` = quitar mensaje).
+    #[serde(default)]
+    pub message: Option<String>,
+    /// `"Limit Alarms"` (`"limit"`), `"Deviation (Percent)"` (`"deviation_percent"`), o `"Deviation (Fixed)"` (`"deviation_fixed"`).
+    #[serde(default)]
+    pub alarm_type: Option<String>,
+    #[serde(default)]
+    pub deadband: Option<f64>,
+    #[serde(default)]
+    pub lolo: Option<Option<f64>>,
+    #[serde(default)]
+    pub lo: Option<Option<f64>>,
+    #[serde(default)]
+    pub hi: Option<Option<f64>>,
+    #[serde(default)]
+    pub hihi: Option<Option<f64>>,
+    #[serde(default)]
+    pub target: Option<f64>,
+    #[serde(default)]
+    pub minor: Option<Option<f64>>,
+    #[serde(default)]
+    pub major: Option<Option<f64>>,
+    /// Severidad 1..=999 (sin ella, 1).
+    #[serde(default)]
+    pub severity: Option<u32>,
+    /// Grupo de alarmas; vacío o `"None"` = sin grupo.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Propiedades de la alarma de una variable (BOOL y numéricas).
+const ALARM_PROPS: [u32; 21] = [
+    prop::ALARM,
+    prop::ALARM_MESSAGE,
+    prop::ALARM_TRIGGER,
+    prop::ALARM_SEVERITY,
+    prop::ALARM_TYPE,
+    prop::ALARM_DEADBAND,
+    prop::ALARM_LOLO_ENABLED,
+    prop::ALARM_LOLO,
+    prop::ALARM_LO_ENABLED,
+    prop::ALARM_LO,
+    prop::ALARM_HI_ENABLED,
+    prop::ALARM_HI,
+    prop::ALARM_HIHI_ENABLED,
+    prop::ALARM_HIHI,
+    prop::ALARM_TARGET,
+    prop::ALARM_MINOR_ENABLED,
+    prop::ALARM_MINOR,
+    prop::ALARM_MAJOR_ENABLED,
+    prop::ALARM_MAJOR,
+    prop::ALARM_FLAG,
+    prop::ALARM_GROUP,
+];
 
 /// Tipos que se pueden crear y su código.
 pub const CREATABLE_TYPES: [(&str, u32); 8] = [("BOOL", 0), ("INT", 8), ("UINT", 9), ("DINT", 10), ("UDINT", 11), ("Integer", 7), ("REAL", 2), ("STRING", 3)];
@@ -77,7 +137,7 @@ pub struct ExtraSettings {
 
 /// Propiedades que dicen qué es la variable o cómo se configura: al tomar otra variable del mismo tipo como plantilla,
 /// sólo se copian las demás (formato, límites por defecto…).
-const SETTING_PROPS: [u32; 26] = [
+const SETTING_PROPS: [u32; 41] = [
     prop::TYPE,
     prop::NAME,
     prop::DESCRIPTION,
@@ -89,6 +149,21 @@ const SETTING_PROPS: [u32; 26] = [
     prop::INPUT_RANGE,
     prop::MIN,
     prop::MAX,
+    prop::ALARM_TYPE,
+    prop::ALARM_DEADBAND,
+    prop::ALARM_LOLO_ENABLED,
+    prop::ALARM_LOLO,
+    prop::ALARM_LO_ENABLED,
+    prop::ALARM_LO,
+    prop::ALARM_HI_ENABLED,
+    prop::ALARM_HI,
+    prop::ALARM_HIHI_ENABLED,
+    prop::ALARM_HIHI,
+    prop::ALARM_TARGET,
+    prop::ALARM_MINOR_ENABLED,
+    prop::ALARM_MINOR,
+    prop::ALARM_MAJOR_ENABLED,
+    prop::ALARM_MAJOR,
     prop::ALARM_FLAG,
     prop::ALARM_TRIGGER,
     prop::ALARM_SEVERITY,
@@ -668,17 +743,249 @@ impl TagDb {
         Ok(if done.is_empty() { "sin cambios".into() } else { done.join(", ") })
     }
 
-    /// Quita la alarma de una variable (y su mensaje de la tabla de textos, si nadie más lo usa).
+    /// Crea o cambia la alarma de una variable numérica (`INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`).
+    /// Verificado contra `analogicalarm.SwxCF` y plantilla `4004` de Vijeo 6.3:
+    /// `0x0A` activa, `0x0B` mensaje (`LangTable`), `0x10` severidad, `0x17` tipo (`0`=Limit, `1`=Deviation%, `2`=DeviationFixed),
+    /// `0x18` deadband, `0x19`/`0x1A` LoLo, `0x1B`/`0x1C` Lo, `0x1D`/`0x1E` Hi, `0x1F`/`0x20` HiHi,
+    /// `0x21` Target, `0x22`/`0x23` Minor, `0x24`/`0x25` Major, `0x4D` grupo.
+    /// Los valores numéricos se codifican como `f64` (`ty = 5`) en `REAL` y como entero de 32 bits (`ty = 3`) en tipos enteros.
+    pub fn set_numeric_alarm(&mut self, name: &str, a: &NumericAlarmSettings, lang: &mut crate::langdb::LangTable) -> Result<String, String> {
+        let v = self.find_var(name.trim()).cloned().ok_or_else(|| format!("no hay ninguna variable «{}»", name.trim()))?;
+        let ty = self.data_type_name(get(&v.props, prop::TYPE).and_then(Prop::int));
+        if !is_numeric_type(&ty) {
+            return Err(format!("«{}» es {ty}: set_numeric_alarm sólo aplica a variables numéricas (INT, UINT, DINT, UDINT, Integer, REAL)", v.name));
+        }
+        if get(&v.props, prop::INDIRECT).is_some_and(|p| p.int() != Some(0)) {
+            return Err(format!("«{}» es una referencia indirecta: no se edita sin Vijeo", v.name));
+        }
+        let check_num = |field: &str, val: f64| -> Result<(), String> {
+            if !val.is_finite() {
+                return Err(format!("alarm.{field}: debe ser un número finito"));
+            }
+            if ty != "REAL" {
+                if val.fract() != 0.0 {
+                    return Err(format!("alarm.{field} ({val}): debe ser un entero para {ty}"));
+                }
+                let (lo, hi) = match ty.as_str() {
+                    "INT" => (i16::MIN as f64, i16::MAX as f64),
+                    "UINT" => (0.0, u16::MAX as f64),
+                    "UDINT" => (0.0, u32::MAX as f64),
+                    _ => (i32::MIN as f64, i32::MAX as f64),
+                };
+                if !(lo..=hi).contains(&val) {
+                    return Err(format!("alarm.{field} ({val}) fuera de rango para {ty} ({lo}..{hi})"));
+                }
+            }
+            Ok(())
+        };
+        // Validar todo antes de mutar props o lang.
+        let message = match &a.message {
+            Some(m) => {
+                let m = m.trim();
+                if m.chars().count() > 160 || m.chars().any(char::is_control) {
+                    return Err("el mensaje de alarma tiene como mucho 160 caracteres y va en una línea".into());
+                }
+                Some(m.to_owned())
+            }
+            None => None,
+        };
+        let alarm_type = match a.alarm_type.as_deref() {
+            None => None,
+            Some(t) => Some(NumericAlarmType::parse_str(t).ok_or_else(|| format!("alarm.alarm_type «{t}»: usa Limit Alarms, Deviation (Percent) o Deviation (Fixed)"))?),
+        };
+        if let Some(s) = a.severity {
+            if !(1..=999).contains(&s) {
+                return Err("alarm.severity: de 1 (máxima) a 999".into());
+            }
+        }
+        let group = match a.group.as_deref().map(str::trim) {
+            None => None,
+            Some(g) if g.is_empty() || g.eq_ignore_ascii_case("None") => Some(None),
+            Some(g) => Some(Some(self.group_id("alarm", g)?)),
+        };
+        if let Some(d) = a.deadband {
+            check_num("deadband", d)?;
+            if d < 0.0 {
+                return Err("alarm.deadband debe ser >= 0".into());
+            }
+        }
+        if let Some(t) = a.target {
+            check_num("target", t)?;
+        }
+        for (field, opt, non_neg) in [
+            ("lolo", a.lolo, false),
+            ("lo", a.lo, false),
+            ("hi", a.hi, false),
+            ("hihi", a.hihi, false),
+            ("minor", a.minor, true),
+            ("major", a.major, true),
+        ] {
+            if let Some(Some(val)) = opt {
+                check_num(field, val)?;
+                if non_neg && val < 0.0 {
+                    return Err(format!("alarm.{field} debe ser >= 0"));
+                }
+            }
+        }
+        let existing_num = self.alarm_info(&v).and_then(|i| i.numeric);
+        let eff = |opt: Option<Option<f64>>, cur: Option<f64>| match opt {
+            Some(v) => v,
+            None => cur,
+        };
+        let eff_lolo = eff(a.lolo, existing_num.as_ref().and_then(|n| n.lolo));
+        let eff_lo = eff(a.lo, existing_num.as_ref().and_then(|n| n.lo));
+        let eff_hi = eff(a.hi, existing_num.as_ref().and_then(|n| n.hi));
+        let eff_hihi = eff(a.hihi, existing_num.as_ref().and_then(|n| n.hihi));
+        let ordered: Vec<(&str, f64)> = [("lolo", eff_lolo), ("lo", eff_lo), ("hi", eff_hi), ("hihi", eff_hihi)]
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|x| (k, x)))
+            .collect();
+        for w in ordered.windows(2) {
+            if w[0].1 > w[1].1 {
+                return Err(format!("límites de alarma desordenados: {} ({}) > {} ({})", w[0].0, w[0].1, w[1].0, w[1].1));
+            }
+        }
+        let eff_minor = eff(a.minor, existing_num.as_ref().and_then(|n| n.minor));
+        let eff_major = eff(a.major, existing_num.as_ref().and_then(|n| n.major));
+        if let (Some(mn), Some(mj)) = (eff_minor, eff_major) {
+            if mn > mj {
+                return Err(format!("desviaciones de alarma desordenadas: minor ({mn}) > major ({mj})"));
+            }
+        }
+
+        let mut props = v.props.clone();
+        let creating = !has_alarm_props(&props);
+        let old_msg = get(&props, prop::ALARM_MESSAGE).and_then(Prop::int).filter(|&id| id != u32::MAX && lang.has(id));
+        let is_real = ty == "REAL";
+        let enc_num = |id: u32, val: f64| -> Prop {
+            if is_real {
+                Prop::double_value(id, val)
+            } else {
+                Prop::u32_value(id, 3, (val as i64) as u32)
+            }
+        };
+        let mut done = Vec::new();
+        match (old_msg, &message) {
+            (Some(id), Some(m)) if m.is_empty() => {
+                props.retain(|p| p.id != prop::ALARM_MESSAGE);
+                if !self.text_shared(id, v.id) {
+                    lang.remove(id)?;
+                }
+                done.push("mensaje quitado".into());
+            }
+            (Some(id), Some(m)) if lang.text(id) != Some(m.as_str()) => {
+                if self.text_shared(id, v.id) {
+                    let new = lang.add(m)?;
+                    set(&mut props, Prop::u32_value(prop::ALARM_MESSAGE, 6, new));
+                } else {
+                    lang.set(id, m)?;
+                }
+                done.push(format!("mensaje «{m}»"));
+            }
+            (None, Some(m)) if !m.is_empty() => {
+                let id = lang.add(m)?;
+                set(&mut props, Prop::u32_value(prop::ALARM_MESSAGE, 6, id));
+                done.push(format!("mensaje «{m}»"));
+            }
+            _ => {}
+        }
+        if a.enabled.unwrap_or(creating) {
+            if get(&props, prop::ALARM).and_then(Prop::int) != Some(1) {
+                done.push("activada".into());
+            }
+            set(&mut props, Prop::byte_value(prop::ALARM, 1));
+        } else if a.enabled == Some(false) {
+            if get(&props, prop::ALARM).is_some() {
+                done.push("desactivada".into());
+            }
+            props.retain(|p| p.id != prop::ALARM);
+        }
+        if let Some(at) = alarm_type {
+            if at == NumericAlarmType::Limit {
+                props.retain(|p| p.id != prop::ALARM_TYPE);
+            } else {
+                set(&mut props, Prop::u32_value(prop::ALARM_TYPE, 0x0A, at.code()));
+            }
+            done.push(format!("tipo {}", at.as_vijeo_str()));
+        }
+        if let Some(d) = a.deadband {
+            if is_real || d != 0.0 {
+                set(&mut props, enc_num(prop::ALARM_DEADBAND, d));
+            } else {
+                props.retain(|p| p.id != prop::ALARM_DEADBAND);
+            }
+            done.push(format!("deadband {d}"));
+        }
+        if let Some(t) = a.target {
+            if is_real || t != 0.0 {
+                set(&mut props, enc_num(prop::ALARM_TARGET, t));
+            } else {
+                props.retain(|p| p.id != prop::ALARM_TARGET);
+            }
+            done.push(format!("target {t}"));
+        }
+        for (label, opt, flag_id, val_id) in [
+            ("LoLo", a.lolo, prop::ALARM_LOLO_ENABLED, prop::ALARM_LOLO),
+            ("Lo", a.lo, prop::ALARM_LO_ENABLED, prop::ALARM_LO),
+            ("Hi", a.hi, prop::ALARM_HI_ENABLED, prop::ALARM_HI),
+            ("HiHi", a.hihi, prop::ALARM_HIHI_ENABLED, prop::ALARM_HIHI),
+            ("Minor", a.minor, prop::ALARM_MINOR_ENABLED, prop::ALARM_MINOR),
+            ("Major", a.major, prop::ALARM_MAJOR_ENABLED, prop::ALARM_MAJOR),
+        ] {
+            match opt {
+                Some(Some(val)) => {
+                    set(&mut props, Prop::byte_value(flag_id, 1));
+                    set(&mut props, enc_num(val_id, val));
+                    done.push(format!("{label}={val}"));
+                }
+                Some(None) => {
+                    props.retain(|p| p.id != flag_id);
+                    if is_real {
+                        set(&mut props, Prop::double_value(val_id, 0.0));
+                    } else {
+                        props.retain(|p| p.id != val_id);
+                    }
+                    done.push(format!("{label} desactivado"));
+                }
+                None => {}
+            }
+        }
+        match a.severity {
+            Some(1) => props.retain(|p| p.id != prop::ALARM_SEVERITY),
+            Some(s) => set(&mut props, Prop::u32_value(prop::ALARM_SEVERITY, 3, s)),
+            None => {}
+        }
+        if let Some(s) = a.severity {
+            done.push(format!("severidad {s}"));
+        }
+        match group {
+            Some(Some(id)) => {
+                set(&mut props, Prop::u32_value(prop::ALARM_GROUP, 0x14, id));
+                done.push(format!("grupo {}", self.groups["alarm"][&id]));
+            }
+            Some(None) => {
+                props.retain(|p| p.id != prop::ALARM_GROUP);
+                done.push("sin grupo (None)".into());
+            }
+            None => {}
+        }
+        self.messages = lang.texts();
+        self.replace_var_props(v.id, props)?;
+        self.reindex()?;
+        Ok(if done.is_empty() { "sin cambios".into() } else { done.join(", ") })
+    }
+
+    /// Quita la alarma de una variable BOOL o numérica (y su mensaje de la tabla de textos, si nadie más lo usa).
     pub fn delete_alarm(&mut self, name: &str, lang: &mut crate::langdb::LangTable) -> Result<(), String> {
         let v = self.find_var(name.trim()).cloned().ok_or_else(|| format!("no hay ninguna variable «{}»", name.trim()))?;
-        if get(&v.props, prop::ALARM_MESSAGE).is_none() && get(&v.props, prop::ALARM).is_none() {
+        if !has_alarm_props(&v.props) {
             return Err(format!("«{}» no tiene alarma", v.name));
         }
         let ty = self.data_type_name(get(&v.props, prop::TYPE).and_then(Prop::int));
-        if ty != "BOOL" {
-            return Err(format!("«{}» es {ty}: sin Vijeo sólo se quitan alarmas de variables BOOL", v.name));
+        if ty != "BOOL" && !is_numeric_type(&ty) {
+            return Err(format!("«{}» es {ty}: no admite alarmas", v.name));
         }
-        let text = get(&v.props, prop::ALARM_MESSAGE).and_then(Prop::int).filter(|&id| lang.has(id) && !self.text_shared(id, v.id));
+        let text = get(&v.props, prop::ALARM_MESSAGE).and_then(Prop::int).filter(|&id| id != u32::MAX && lang.has(id) && !self.text_shared(id, v.id));
         let mut props = v.props.clone();
         props.retain(|p| !ALARM_PROPS.contains(&p.id));
         if let Some(id) = text {

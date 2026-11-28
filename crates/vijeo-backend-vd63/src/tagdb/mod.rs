@@ -24,13 +24,14 @@ mod props;
 mod types_indirect;
 
 pub use csv_import::{CsvImportOptions, CsvImportReport};
-pub use edit::{AlarmSettings, DataScalingSpec, ExtraSettings, InputRangeSpec, Settings, CREATABLE_TYPES};
+pub use edit::{AlarmSettings, DataScalingSpec, ExtraSettings, InputRangeSpec, NumericAlarmSettings, Settings, CREATABLE_TYPES};
 pub use nameserver::{NameServer, NsNode};
 pub use props::Prop;
 pub use types_indirect::MemberSpec;
 
 use std::collections::{BTreeMap, HashMap};
 
+use serde::{Deserialize, Serialize};
 use vijeo_core::{VariableInfo, VijeoError, VijeoResult};
 
 use nameserver::shift_off;
@@ -66,6 +67,30 @@ pub mod prop {
     pub const INPUT_RANGE: u32 = 0x14;
     pub const MIN: u32 = 0x15;
     pub const MAX: u32 = 0x16;
+    /// Tipo de alarma numérica (`ty = 0x0A`, u32): 0 = Limit Alarms (por defecto), 1 = Deviation (Percent), 2 = Deviation (Fixed).
+    pub const ALARM_TYPE: u32 = 0x17;
+    /// Banda muerta de alarma numérica (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_DEADBAND: u32 = 0x18;
+    /// Límite LoLo activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_LOLO_ENABLED: u32 = 0x19;
+    pub const ALARM_LOLO: u32 = 0x1A;
+    /// Límite Lo activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_LO_ENABLED: u32 = 0x1B;
+    pub const ALARM_LO: u32 = 0x1C;
+    /// Límite Hi activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_HI_ENABLED: u32 = 0x1D;
+    pub const ALARM_HI: u32 = 0x1E;
+    /// Límite HiHi activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_HIHI_ENABLED: u32 = 0x1F;
+    pub const ALARM_HIHI: u32 = 0x20;
+    /// Valor objetivo (Target) para alarmas por desviación (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_TARGET: u32 = 0x21;
+    /// Desviación menor activa (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_MINOR_ENABLED: u32 = 0x22;
+    pub const ALARM_MINOR: u32 = 0x23;
+    /// Desviación mayor activa (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    pub const ALARM_MAJOR_ENABLED: u32 = 0x24;
+    pub const ALARM_MAJOR: u32 = 0x25;
     /// Byte a 1 en toda variable con alarma de un proyecto 6.3 (Import Variables y SET03); no sale en el XML.
     pub const ALARM_FLAG: u32 = 0x26;
     pub const BYTES: u32 = 0x29;
@@ -144,6 +169,126 @@ pub struct Folder {
     pub name: String,
     /// `Carpeta.Sub`.
     pub path: String,
+}
+
+/// Tipo de alarma numérica (`prop::ALARM_TYPE` 0x17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NumericAlarmType {
+    /// `0` — Limit Alarms (`LoLo` / `Lo` / `Hi` / `HiHi`).
+    Limit,
+    /// `1` — Deviation (Percent) (`Target` + `Minor` / `Major` %).
+    DeviationPercent,
+    /// `2` — Deviation (Fixed) (`Target` + `Minor` / `Major`).
+    DeviationFixed,
+}
+
+impl NumericAlarmType {
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Limit),
+            1 => Some(Self::DeviationPercent),
+            2 => Some(Self::DeviationFixed),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Limit => 0,
+            Self::DeviationPercent => 1,
+            Self::DeviationFixed => 2,
+        }
+    }
+
+    pub fn as_vijeo_str(self) -> &'static str {
+        match self {
+            Self::Limit => "Limit Alarms",
+            Self::DeviationPercent => "Deviation (Percent)",
+            Self::DeviationFixed => "Deviation (Fixed)",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace(['_', '-'], " ").as_str() {
+            "limit" | "limits" | "limit alarms" | "range" => Some(Self::Limit),
+            "deviation (percent)" | "deviation percent" | "percent" | "deviation %" => Some(Self::DeviationPercent),
+            "deviation (fixed)" | "deviation fixed" | "fixed" | "deviation" => Some(Self::DeviationFixed),
+            _ => None,
+        }
+    }
+}
+
+/// Detalles de una alarma numérica (límites o desviación) decodificados de `TagDatabase`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NumericAlarmInfo {
+    pub alarm_type: NumericAlarmType,
+    pub deadband: f64,
+    pub lolo: Option<f64>,
+    pub lo: Option<f64>,
+    pub hi: Option<f64>,
+    pub hihi: Option<f64>,
+    pub target: Option<f64>,
+    pub minor: Option<f64>,
+    pub major: Option<f64>,
+}
+
+/// Alarma completa (BOOL o numérica) decodificada de una variable de `TagDb`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlarmInfo {
+    pub enabled: bool,
+    pub message_id: Option<u32>,
+    pub message: Option<String>,
+    pub group_id: Option<u32>,
+    pub group: String,
+    pub severity: u32,
+    /// Sólo en variables BOOL (`"When High"` / `"When Low"`).
+    pub trigger: Option<String>,
+    /// Sólo en variables numéricas (`INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`).
+    pub numeric: Option<NumericAlarmInfo>,
+}
+
+pub(super) fn is_numeric_type(ty: &str) -> bool {
+    matches!(ty, "INT" | "UINT" | "DINT" | "UDINT" | "Integer" | "REAL")
+}
+
+pub(super) fn is_signed_int_type(ty: &str) -> bool {
+    matches!(ty, "INT" | "DINT" | "Integer")
+}
+
+pub(super) fn has_alarm_props(props: &[Prop]) -> bool {
+    let int = |id| get(props, id).and_then(Prop::int);
+    let has_msg = int(prop::ALARM_MESSAGE).is_some_and(|id| id != u32::MAX);
+    let enabled = int(prop::ALARM).is_some_and(|a| a != 0);
+    let has_limit_flag = [
+        prop::ALARM_LOLO_ENABLED,
+        prop::ALARM_LO_ENABLED,
+        prop::ALARM_HI_ENABLED,
+        prop::ALARM_HIHI_ENABLED,
+        prop::ALARM_MINOR_ENABLED,
+        prop::ALARM_MAJOR_ENABLED,
+    ]
+    .into_iter()
+    .any(|id| int(id).is_some_and(|v| v != 0));
+    has_msg || enabled || has_limit_flag
+}
+
+fn prop_numeric_f64(props: &[Prop], id: u32, signed: bool) -> Option<f64> {
+    let p = get(props, id)?;
+    if let Some(d) = p.double() {
+        return Some(d);
+    }
+    let n = p.int()?;
+    Some(if signed { (n as i32) as f64 } else { n as f64 })
+}
+
+fn format_alarm_num(v: f64) -> String {
+    if v == 0.0 {
+        "0".into()
+    } else if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        v.to_string()
+    }
 }
 
 /// Variable de primer nivel (también una instancia de estructura).
@@ -534,6 +679,55 @@ impl TagDb {
         Some(self.groups.get(kind).and_then(|g| g.get(&id)).cloned().unwrap_or_else(|| format!("#{id}")))
     }
 
+    /// Decodifica la configuración de alarma (BOOL o numérica) de un conjunto de propiedades.
+    pub fn alarm_info_of(&self, props: &[Prop], data_type: &str) -> Option<AlarmInfo> {
+        if !has_alarm_props(props) {
+            return None;
+        }
+        let int = |id| get(props, id).and_then(Prop::int);
+        let enabled = int(prop::ALARM).is_some_and(|a| a != 0);
+        let message_id = int(prop::ALARM_MESSAGE).filter(|&id| id != u32::MAX);
+        let message = message_id.and_then(|id| self.messages.get(&id).cloned());
+        let group_id = int(prop::ALARM_GROUP);
+        let group = self.group("alarm", group_id).unwrap_or_else(|| "None".into());
+        let severity = int(prop::ALARM_SEVERITY).unwrap_or(1);
+        let trigger = if data_type == "BOOL" {
+            Some(if int(prop::ALARM_TRIGGER) == Some(2) { "When Low" } else { "When High" }.into())
+        } else {
+            None
+        };
+        let numeric = if is_numeric_type(data_type) {
+            let signed = is_signed_int_type(data_type);
+            let alarm_type = NumericAlarmType::from_code(int(prop::ALARM_TYPE).unwrap_or(0)).unwrap_or(NumericAlarmType::Limit);
+            let deadband = prop_numeric_f64(props, prop::ALARM_DEADBAND, signed).unwrap_or(0.0);
+            let flag = |id| int(id).is_some_and(|v| v != 0);
+            let lolo = flag(prop::ALARM_LOLO_ENABLED).then(|| prop_numeric_f64(props, prop::ALARM_LOLO, signed).unwrap_or(0.0));
+            let lo = flag(prop::ALARM_LO_ENABLED).then(|| prop_numeric_f64(props, prop::ALARM_LO, signed).unwrap_or(0.0));
+            let hi = flag(prop::ALARM_HI_ENABLED).then(|| prop_numeric_f64(props, prop::ALARM_HI, signed).unwrap_or(0.0));
+            let hihi = flag(prop::ALARM_HIHI_ENABLED).then(|| prop_numeric_f64(props, prop::ALARM_HIHI, signed).unwrap_or(0.0));
+            let minor = flag(prop::ALARM_MINOR_ENABLED).then(|| prop_numeric_f64(props, prop::ALARM_MINOR, signed).unwrap_or(0.0));
+            let major = flag(prop::ALARM_MAJOR_ENABLED).then(|| prop_numeric_f64(props, prop::ALARM_MAJOR, signed).unwrap_or(0.0));
+            let target = (alarm_type != NumericAlarmType::Limit || minor.is_some() || major.is_some())
+                .then(|| prop_numeric_f64(props, prop::ALARM_TARGET, signed).unwrap_or(0.0));
+            Some(NumericAlarmInfo { alarm_type, deadband, lolo, lo, hi, hihi, target, minor, major })
+        } else {
+            None
+        };
+        Some(AlarmInfo { enabled, message_id, message, group_id, group, severity, trigger, numeric })
+    }
+
+    /// Información completa de la alarma de una variable `Var` (BOOL o numérica).
+    pub fn alarm_info(&self, v: &Var) -> Option<AlarmInfo> {
+        let ty = self.data_type_name(get(&v.props, prop::TYPE).and_then(Prop::int));
+        self.alarm_info_of(&v.props, &ty)
+    }
+
+    /// Información completa de la alarma de una variable por nombre.
+    pub fn alarm_info_by_name(&self, name: &str) -> Option<AlarmInfo> {
+        let v = self.find_var(name.trim())?;
+        self.alarm_info(v)
+    }
+
     /// Descripción de una variable o elemento como en `vdz_variable_list` (lo que exporta Vijeo en el XML: las referencias
     /// indirectas son `Internal` con `Reference`, y el valor inicial sólo sale en las internas; en un BOOL sin valor,
     /// `Disabled`).
@@ -549,7 +743,7 @@ impl TagDb {
             }
         };
         if source == "Internal" && !indirect {
-            let signed = matches!(data_type.as_str(), "INT" | "DINT" | "Integer");
+            let signed = is_signed_int_type(&data_type);
             let initial = get(props, prop::INITIAL).map(|p| match (signed, p.int(), p.raw.len()) {
                 (true, Some(n), 4) => (n as i32).to_string(),
                 _ => p.display(),
@@ -557,19 +751,28 @@ impl TagDb {
             put("InitialValue", if data_type == "BOOL" { Some(if initial.as_deref().is_some_and(|v| v != "0") { "Enabled".into() } else { "Disabled".into() }) } else { initial });
         }
         put("ScanGroup", self.group("scan", int(prop::SCAN_GROUP)));
-        // Como en el XML: alarmas definidas (con su mensaje), también las deshabilitadas (sin 0x0A). Verificado con BOOL.
-        let alarms = props.iter().filter(|p| p.id == prop::ALARM_MESSAGE).count();
-        put("Alarms", (alarms > 0).then(|| alarms.to_string()));
-        if alarms > 0 {
-            let enabled = int(prop::ALARM).is_some_and(|a| a != 0);
-            put("Alarm", Some(if enabled { "Enabled" } else { "Disabled" }.into()));
-            put("AlarmMessage", int(prop::ALARM_MESSAGE).and_then(|id| self.messages.get(&id).cloned()));
-            // El XML sólo da condición, grupo y severidad de las alarmas activas.
-            if enabled {
-                put("AlarmGroup", Some(self.group("alarm", int(prop::ALARM_GROUP)).unwrap_or_else(|| "None".into())));
-                put("AlarmSeverity", Some(int(prop::ALARM_SEVERITY).unwrap_or(1).to_string()));
-                if data_type == "BOOL" {
-                    put("AlarmTriggerCondition", Some(if int(prop::ALARM_TRIGGER) == Some(2) { "When Low" } else { "When High" }.into()));
+        // Como en el XML: alarmas definidas (BOOL o numéricas), también las deshabilitadas (sin 0x0A).
+        if let Some(info) = self.alarm_info_of(props, &data_type) {
+            put("Alarms", Some("1".into()));
+            put("Alarm", Some(if info.enabled { "Enabled" } else { "Disabled" }.into()));
+            put("AlarmMessage", info.message);
+            // El XML sólo da condición, grupo, severidad y límites de las alarmas activas.
+            if info.enabled {
+                put("AlarmGroup", Some(info.group));
+                put("AlarmSeverity", Some(info.severity.to_string()));
+                if let Some(trig) = info.trigger {
+                    put("AlarmTriggerCondition", Some(trig));
+                }
+                if let Some(num) = info.numeric {
+                    put("AlarmType", Some(num.alarm_type.as_vijeo_str().into()));
+                    put("AlarmDeadband", Some(format_alarm_num(num.deadband)));
+                    put("AlarmLoLo", num.lolo.map(format_alarm_num));
+                    put("AlarmLo", num.lo.map(format_alarm_num));
+                    put("AlarmHi", num.hi.map(format_alarm_num));
+                    put("AlarmHiHi", num.hihi.map(format_alarm_num));
+                    put("AlarmTarget", num.target.map(format_alarm_num));
+                    put("AlarmMinor", num.minor.map(format_alarm_num));
+                    put("AlarmMajor", num.major.map(format_alarm_num));
                 }
             }
         }
@@ -1365,5 +1568,169 @@ mod tests {
         assert_eq!(run.extra.get("AlarmGroup").map(String::as_str), Some("AlarmGroup1"));
         assert_eq!(find(&all, "Csv.Count").extra.get("Sharing").map(String::as_str), Some("Read Only"));
         assert_eq!(find(&all, "Csv.Msg").extra.get("NoOfBytes").map(String::as_str), Some("24"));
+    }
+
+    fn analog_alarm_project() -> Option<(TagDb, crate::langdb::LangTable)> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF");
+        if !p.is_file() {
+            return None;
+        }
+        let mut c = crate::swx::open_swx(&p).unwrap();
+        let mut db = TagDb::parse(crate::swx::stream(&mut c, "/Services/TagDatabase").unwrap(), crate::swx::stream(&mut c, "/Services/NameServer").unwrap()).unwrap();
+        let lang = crate::langdb::load(&mut c, 0).unwrap().1.unwrap();
+        db.messages = lang.texts();
+        Some((db, lang))
+    }
+
+    /// Decodificación exacta de `analogicalarm.SwxCF`: `REAL01` (LoLo=0, Lo=23, Hi=123, HiHi=1241, AlarmGroup1),
+    /// `DINT01` (alarma habilitada sin límites activos) e `Integer01` (sin alarma).
+    #[test]
+    fn decodes_analog_alarm_corpus() {
+        let Some((db, _lang)) = analog_alarm_project() else { return };
+        let real_info = db.alarm_info_by_name("REAL01").expect("REAL01 debe tener alarma");
+        assert!(real_info.enabled);
+        assert_eq!(real_info.group, "AlarmGroup1");
+        assert_eq!(real_info.severity, 1);
+        assert_eq!(real_info.message, None);
+        let num = real_info.numeric.expect("REAL01 debe tener NumericAlarmInfo");
+        assert_eq!(num.alarm_type, NumericAlarmType::Limit);
+        assert_eq!(num.deadband, 0.0);
+        assert_eq!((num.lolo, num.lo, num.hi, num.hihi), (Some(0.0), Some(23.0), Some(123.0), Some(1241.0)));
+        assert_eq!((num.target, num.minor, num.major), (None, None, None));
+
+        let dint_info = db.alarm_info_by_name("DINT01").expect("DINT01 debe tener alarma");
+        assert!(dint_info.enabled);
+        assert_eq!(dint_info.group, "AlarmGroup1");
+        let dnum = dint_info.numeric.expect("DINT01 debe tener NumericAlarmInfo");
+        assert_eq!(dnum.alarm_type, NumericAlarmType::Limit);
+        assert_eq!((dnum.lolo, dnum.lo, dnum.hi, dnum.hihi), (None, None, None, None));
+
+        assert!(db.alarm_info_by_name("Integer01").is_none());
+
+        let all = db.variables("Target1", false, false);
+        let r = find(&all, "REAL01");
+        assert_eq!(r.extra.get("Alarm").map(String::as_str), Some("Enabled"));
+        assert_eq!(r.extra.get("AlarmType").map(String::as_str), Some("Limit Alarms"));
+        assert_eq!(r.extra.get("AlarmGroup").map(String::as_str), Some("AlarmGroup1"));
+        assert_eq!(r.extra.get("AlarmLoLo").map(String::as_str), Some("0"));
+        assert_eq!(r.extra.get("AlarmLo").map(String::as_str), Some("23"));
+        assert_eq!(r.extra.get("AlarmHi").map(String::as_str), Some("123"));
+        assert_eq!(r.extra.get("AlarmHiHi").map(String::as_str), Some("1241"));
+        assert_eq!(r.extra.get("AlarmDeadband").map(String::as_str), Some("0"));
+        assert!(!find(&all, "Integer01").extra.contains_key("Alarm"));
+    }
+
+    /// Edición de límites/deadband/mensaje en `REAL01`, creación de alarma numérica en variable nueva (`INT` con negativos
+    /// y `REAL` por desviación), validaciones, borrado y round-trip completo desde bytes.
+    #[test]
+    fn edits_creates_and_deletes_numeric_alarms_round_trip() {
+        let Some((mut db, mut lang)) = analog_alarm_project() else { return };
+        // 1. Editar REAL01: cambiar límites, deadband, mensaje, severidad y desactivar LoLo.
+        db.set_numeric_alarm(
+            "REAL01",
+            &NumericAlarmSettings {
+                message: Some("Temperatura fuera de rango".into()),
+                deadband: Some(2.5),
+                lolo: Some(None),
+                lo: Some(Some(10.5)),
+                hi: Some(Some(85.0)),
+                hihi: Some(Some(100.0)),
+                severity: Some(4),
+                ..Default::default()
+            },
+            &mut lang,
+        )
+        .unwrap();
+
+        // 2. Añadir alarma de límites a una variable INT nueva (con límite negativo -> ty=3 i32).
+        db.add_variable("TempInt", "INT", &Settings { initial_value: Some("20".into()), ..Default::default() }).unwrap();
+        db.set_numeric_alarm(
+            "TempInt",
+            &NumericAlarmSettings {
+                message: Some("Temp INT alerta".into()),
+                deadband: Some(1.0),
+                lolo: Some(Some(-20.0)),
+                lo: Some(Some(-5.0)),
+                hi: Some(Some(60.0)),
+                hihi: Some(Some(80.0)),
+                severity: Some(2),
+                group: Some("AlarmGroup1".into()),
+                ..Default::default()
+            },
+            &mut lang,
+        )
+        .unwrap();
+
+        // 3. Añadir alarma por desviación fija a una variable REAL nueva.
+        db.add_variable("PresionReal", "REAL", &Settings { initial_value: Some("50.0".into()), ..Default::default() }).unwrap();
+        db.set_numeric_alarm(
+            "PresionReal",
+            &NumericAlarmSettings {
+                message: Some("Desviación presión".into()),
+                alarm_type: Some("Deviation (Fixed)".into()),
+                deadband: Some(0.5),
+                target: Some(50.0),
+                minor: Some(Some(5.0)),
+                major: Some(Some(12.5)),
+                severity: Some(3),
+                group: Some("AlarmGroup1".into()),
+                ..Default::default()
+            },
+            &mut lang,
+        )
+        .unwrap();
+
+        // Validaciones: límites desordenados, fracción en INT, grupo inexistente, tipo BOOL rechazado.
+        assert!(db.set_numeric_alarm("TempInt", &NumericAlarmSettings { lo: Some(Some(90.0)), ..Default::default() }, &mut lang).is_err());
+        assert!(db.set_numeric_alarm("TempInt", &NumericAlarmSettings { deadband: Some(0.5), ..Default::default() }, &mut lang).is_err());
+        assert!(db.set_numeric_alarm("TempInt", &NumericAlarmSettings { group: Some("NoExiste".into()), ..Default::default() }, &mut lang).is_err());
+        db.add_variable("SoloBool", "BOOL", &Settings::default()).unwrap();
+        assert!(db.set_numeric_alarm("SoloBool", &NumericAlarmSettings { enabled: Some(true), ..Default::default() }, &mut lang).is_err());
+
+        // 4. Round-trip completo desde los streams binarios.
+        let mut db = reread(db, &lang);
+        let r = db.alarm_info_by_name("REAL01").unwrap();
+        assert!(r.enabled);
+        assert_eq!(r.message.as_deref(), Some("Temperatura fuera de rango"));
+        assert_eq!(r.severity, 4);
+        let rn = r.numeric.unwrap();
+        assert_eq!((rn.deadband, rn.lolo, rn.lo, rn.hi, rn.hihi), (2.5, None, Some(10.5), Some(85.0), Some(100.0)));
+
+        let ti = db.alarm_info_by_name("TempInt").unwrap();
+        assert_eq!(ti.message.as_deref(), Some("Temp INT alerta"));
+        assert_eq!((ti.severity, ti.group.as_str()), (2, "AlarmGroup1"));
+        let tin = ti.numeric.unwrap();
+        assert_eq!((tin.deadband, tin.lolo, tin.lo, tin.hi, tin.hihi), (1.0, Some(-20.0), Some(-5.0), Some(60.0), Some(80.0)));
+        // Verificar codificación ty=3 en INT y ty=5 en REAL.
+        let ti_var = db.find_var("TempInt").unwrap();
+        assert_eq!(get(&ti_var.props, prop::ALARM_LOLO).unwrap().ty, 3);
+        let r_var = db.find_var("REAL01").unwrap();
+        assert_eq!(get(&r_var.props, prop::ALARM_LO).unwrap().ty, 5);
+
+        let pr = db.alarm_info_by_name("PresionReal").unwrap();
+        assert_eq!(pr.message.as_deref(), Some("Desviación presión"));
+        let prn = pr.numeric.unwrap();
+        assert_eq!(prn.alarm_type, NumericAlarmType::DeviationFixed);
+        assert_eq!((prn.deadband, prn.target, prn.minor, prn.major), (0.5, Some(50.0), Some(5.0), Some(12.5)));
+        let all = db.variables("Target1", false, false);
+        let pr_desc = find(&all, "PresionReal");
+        assert_eq!(pr_desc.extra.get("AlarmType").map(String::as_str), Some("Deviation (Fixed)"));
+        assert_eq!(pr_desc.extra.get("AlarmTarget").map(String::as_str), Some("50"));
+        assert_eq!(pr_desc.extra.get("AlarmMinor").map(String::as_str), Some("5"));
+        assert_eq!(pr_desc.extra.get("AlarmMajor").map(String::as_str), Some("12.5"));
+
+        // 5. Borrar alarmas numéricas (y limpiar mensajes en LangTable) + round-trip.
+        let texts_before = lang.entries.len();
+        db.delete_alarm("TempInt", &mut lang).unwrap();
+        assert_eq!(lang.entries.len(), texts_before - 1);
+        db.delete_alarm("DINT01", &mut lang).unwrap();
+        assert!(db.delete_alarm("TempInt", &mut lang).is_err());
+
+        let db = reread(db, &lang);
+        assert!(db.alarm_info_by_name("TempInt").is_none());
+        assert!(db.alarm_info_by_name("DINT01").is_none());
+        let all = db.variables("Target1", false, false);
+        assert!(!find(&all, "TempInt").extra.keys().any(|k| k.starts_with("Alarm")));
+        assert!(!find(&all, "DINT01").extra.keys().any(|k| k.starts_with("Alarm")));
     }
 }

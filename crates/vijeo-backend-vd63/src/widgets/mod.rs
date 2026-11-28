@@ -12,6 +12,8 @@
 
 pub mod action;
 pub mod anim;
+pub mod arc;
+pub mod bargraph;
 pub mod bin;
 pub mod build;
 pub mod display;
@@ -20,6 +22,7 @@ pub mod hmi;
 pub mod image;
 pub mod inspect;
 pub mod lamp;
+pub mod meter;
 pub mod nativelist;
 pub mod shapes;
 pub mod smartobj;
@@ -46,6 +49,9 @@ mod corpus {
             "Image" => super::image::Image::parse(data).map(|s| s.write()),
             "NativeList" => super::nativelist::NativeList::parse(data).map(|s| s.write()),
             "TrendGraph" => super::trend::TrendGraph::parse(data).map(|s| s.write()),
+            "BarGraph" => super::bargraph::BarGraph::parse(data).map(|s| s.write()),
+            "Meter" => super::meter::Meter::parse(data).map(|s| s.write()),
+            "Arc" => super::arc::Arc::parse(data).map(|s| s.write()),
             _ => return None,
         })
     }

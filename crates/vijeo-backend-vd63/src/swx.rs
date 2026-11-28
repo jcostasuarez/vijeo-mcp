@@ -1145,6 +1145,7 @@ fn drivers(c: &mut Cfb, base: &str) -> Vec<IoDriverConfig> {
                 port,
                 unit_id,
                 scan_groups: substorages(c, &epath),
+                scan_group_details: Vec::new(),
             });
         }
         out.push(IoDriverConfig {
@@ -1971,6 +1972,7 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
             port,
             unit_id,
             scan_groups: vec![sg_storage.clone()],
+            scan_group_details: Vec::new(),
         },
         scan_group: ScanGroupConfig {
             name: sg_name.to_owned(),

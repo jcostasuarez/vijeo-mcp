@@ -127,7 +127,7 @@ impl Gradient {
     pub fn plain(extra: u32) -> Gradient {
         Gradient { style: 0, colors: vec![Color(extra)] }
     }
-    fn parse(r: &mut Reader) -> R<Gradient> {
+    pub fn parse(r: &mut Reader) -> R<Gradient> {
         let style = r.i16()?;
         let n = r.u16()? as usize;
         let mut colors = Vec::with_capacity(n);
@@ -136,7 +136,7 @@ impl Gradient {
         }
         Ok(Gradient { style, colors })
     }
-    fn write(&self, w: &mut Writer) {
+    pub fn write(&self, w: &mut Writer) {
         w.i16(self.style);
         w.u16(self.colors.len() as u16);
         for c in &self.colors {

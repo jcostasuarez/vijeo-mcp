@@ -393,6 +393,215 @@ fn smoke_file_tools() {
     assert!(err && msg.as_str().unwrap().contains("recipe_dir"), "{msg}");
 }
 
+/// Herramientas I/O offline: `target_config` con `scan_group_details`, `vdz_equipment_add`, `vdz_scangroup_edit` y `vdz_equipment_remove`.
+#[test]
+fn smoke_offline_io_tools() {
+    let mut c = Client::start();
+    let (_, inst) = c.call("vijeo_installations", json!({}));
+    if inst["installations"].as_array().unwrap().is_empty() {
+        eprintln!("sin Vijeo: se omite");
+        return;
+    }
+
+    let tools = c.request("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for t in ["vdz_equipment_add", "vdz_equipment_remove", "vdz_scangroup_edit"] {
+        assert!(names.contains(&t), "falta {t}");
+    }
+
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+    if !corpus.is_file() {
+        eprintln!("sin corpus McpCarpetas.vdz: se omite");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-offline-io");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = dir.join("McpCarpetas_io.vdz");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    // 1. target_config devuelve scan_group_details poblado (y mantiene scan_groups por compatibilidad).
+    let (err, cfg) = c.call("target_config", json!({"path": work}));
+    assert!(!err, "{cfg}");
+    let eq0 = &cfg["targets"][0]["drivers"][0]["equipment"][0];
+    assert_eq!(eq0["scan_groups"], json!(["ScanGroup1"]), "{eq0}");
+    assert_eq!(eq0["scan_group_details"][0]["name"], "ModbusEquipment01SG01", "{eq0}");
+    assert_eq!(eq0["scan_group_details"][0]["storage"], "ScanGroup1", "{eq0}");
+    assert_eq!(eq0["scan_group_details"][0]["scan_rate_ms"], 250, "{eq0}");
+    assert_eq!(eq0["scan_group_details"][0]["data_sharing"], 0, "{eq0}");
+
+    // 2. vdz_equipment_add (dry_run) no escribe.
+    let (err, dry) = c.call(
+        "vdz_equipment_add",
+        json!({
+            "path": work,
+            "driver": "ModbusTCP",
+            "name": "PLC_Smoke2",
+            "ip_address": "10.0.0.77",
+            "port": 5020,
+            "unit_id": 3,
+            "scan_group_name": "PLC_Smoke2_SG",
+            "scan_rate_ms": 500,
+            "dry_run": true
+        }),
+    );
+    assert!(!err && dry["written"] == false && dry["equipment"]["name"] == "PLC_Smoke2", "{dry}");
+    let (err, cfg_dry) = c.call("target_config", json!({"path": work}));
+    assert!(!err && cfg_dry["targets"][0]["drivers"][0]["equipment"].as_array().unwrap().len() == 1, "{cfg_dry}");
+
+    // 3. vdz_equipment_add (escritura real) añade el equipo y su grupo de escaneo.
+    let (err, added) = c.call(
+        "vdz_equipment_add",
+        json!({
+            "path": work,
+            "driver": "ModbusTCP",
+            "name": "PLC_Smoke2",
+            "ip_address": "10.0.0.77",
+            "port": 5020,
+            "unit_id": 3,
+            "scan_group_name": "PLC_Smoke2_SG",
+            "scan_rate_ms": 500
+        }),
+    );
+    assert!(!err && added["written"] == true && added["equipment"]["ip_address"] == "10.0.0.77" && added["scan_group"]["scan_rate_ms"] == 500, "{added}");
+
+    let (err, cfg_added) = c.call("target_config", json!({"path": work}));
+    assert!(!err, "{cfg_added}");
+    let eqs = cfg_added["targets"][0]["drivers"][0]["equipment"].as_array().unwrap();
+    assert_eq!(eqs.len(), 2, "{cfg_added}");
+    let eq2 = eqs.iter().find(|e| e["name"] == "PLC_Smoke2").expect("PLC_Smoke2 en target_config");
+    assert_eq!(eq2["scan_group_details"][0]["name"], "PLC_Smoke2_SG", "{eq2}");
+    assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 500, "{eq2}");
+
+    // 4. vdz_scangroup_edit (renombrar + cambiar scan_rate_ms).
+    let (err, edited) = c.call(
+        "vdz_scangroup_edit",
+        json!({
+            "path": work,
+            "scan_group": "PLC_Smoke2_SG",
+            "new_name": "PLC_Smoke2_Fast",
+            "scan_rate_ms": 100
+        }),
+    );
+    assert!(
+        !err && edited["written"] == true && edited["changes"].as_array().unwrap().len() == 2 && edited["scan_group"]["name"] == "PLC_Smoke2_Fast" && edited["scan_group"]["scan_rate_ms"] == 100,
+        "{edited}"
+    );
+    let (err, cfg_edited) = c.call("target_config", json!({"path": work}));
+    assert!(!err, "{cfg_edited}");
+    let eq2 = cfg_edited["targets"][0]["drivers"][0]["equipment"].as_array().unwrap().iter().find(|e| e["name"] == "PLC_Smoke2").unwrap();
+    assert_eq!(eq2["scan_group_details"][0]["name"], "PLC_Smoke2_Fast", "{eq2}");
+    assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 100, "{eq2}");
+
+    // 5. vdz_equipment_remove (dry_run y escritura real).
+    let (err, rem_dry) = c.call(
+        "vdz_equipment_remove",
+        json!({"path": work, "driver": "ModbusTCP", "equipment": "PLC_Smoke2", "dry_run": true}),
+    );
+    assert!(!err && rem_dry["written"] == false && rem_dry["removed_scan_groups"] == json!(["PLC_Smoke2_Fast"]), "{rem_dry}");
+    let (err, rem) = c.call(
+        "vdz_equipment_remove",
+        json!({"path": work, "driver": "ModbusTCP", "equipment": "PLC_Smoke2"}),
+    );
+    assert!(!err && rem["written"] == true && rem["removed_scan_groups"] == json!(["PLC_Smoke2_Fast"]), "{rem}");
+
+    let (err, cfg_final) = c.call("target_config", json!({"path": work}));
+    assert!(!err, "{cfg_final}");
+    let eqs_final = cfg_final["targets"][0]["drivers"][0]["equipment"].as_array().unwrap();
+    assert_eq!(eqs_final.len(), 1, "{cfg_final}");
+    assert_eq!(eqs_final[0]["name"], "M221_Controller", "{cfg_final}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Alarmas numéricas (analógicas) vía `vdz_variable_edit`: `add`, `set` (actualizar y quitar límite con `null`) y `delete_alarm`.
+#[test]
+fn smoke_numeric_alarms() {
+    let mut c = Client::start();
+    let (_, inst) = c.call("vijeo_installations", json!({}));
+    if inst["installations"].as_array().unwrap().is_empty() {
+        eprintln!("sin Vijeo: se omite");
+        return;
+    }
+
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+    if !corpus.is_file() {
+        eprintln!("sin corpus McpCarpetas.vdz: se omite");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-num-alarms");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = dir.join("McpCarpetas_num_alarm.vdz");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    // 1. Crear variable REAL con alarma numérica por límites.
+    let (err, r) = c.call(
+        "vdz_variable_edit",
+        json!({
+            "path": work,
+            "edits": [{
+                "op": "add",
+                "name": "TempReactor",
+                "data_type": "REAL",
+                "alarm": {
+                    "enabled": true,
+                    "message": "Temperatura fuera de rango",
+                    "alarm_type": "limit",
+                    "deadband": 1.5,
+                    "lo": 10.0,
+                    "hi": 80.0,
+                    "hihi": 95.0,
+                    "severity": 5
+                }
+            }]
+        }),
+    );
+    assert!(!err && r["written"] == true, "{r}");
+    let v = &r["variables"][0];
+    assert_eq!(v["name"], "TempReactor", "{v}");
+    assert_eq!(v["extra"]["AlarmLo"], "10", "{v}");
+    assert_eq!(v["extra"]["AlarmHi"], "80", "{v}");
+    assert_eq!(v["extra"]["AlarmHiHi"], "95", "{v}");
+    assert_eq!(v["extra"]["AlarmDeadband"], "1.5", "{v}");
+
+    // 2. Modificar límites (desactivar hihi con null y subir hi a 85.0).
+    let (err, r2) = c.call(
+        "vdz_variable_edit",
+        json!({
+            "path": work,
+            "edits": [{
+                "op": "set",
+                "name": "TempReactor",
+                "alarm": {
+                    "hi": 85.0,
+                    "hihi": null
+                }
+            }]
+        }),
+    );
+    assert!(!err && r2["written"] == true, "{r2}");
+    let v2 = &r2["variables"][0];
+    assert_eq!(v2["extra"]["AlarmHi"], "85", "{v2}");
+    assert!(v2["extra"].get("AlarmHiHi").is_none(), "hihi debería haberse desactivado: {v2}");
+
+    // 3. Borrar la alarma con delete_alarm.
+    let (err, r3) = c.call(
+        "vdz_variable_edit",
+        json!({
+            "path": work,
+            "edits": [{"op": "delete_alarm", "name": "TempReactor"}]
+        }),
+    );
+    assert!(!err && r3["written"] == true, "{r3}");
+    let v3 = &r3["variables"][0];
+    assert!(v3["extra"].get("Alarm").is_none() && v3["extra"].get("AlarmHi").is_none(), "{v3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "live-vijeo")]
 #[test]
 fn live_project_roundtrip_over_mcp() {

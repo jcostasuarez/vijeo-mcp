@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use super::ProjectId;
 
+/// Distingue campo omitido (`None`) de `null` explícito (`Some(None)`) y valor (`Some(Some(v))`).
+fn double_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Deserialize::deserialize(d).map(Some)
+}
+
 /// Texto que en el JSON puede venir como cadena o como número (`"initial_value": 5`).
 fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match Option::<serde_json::Value>::deserialize(d)? {
@@ -67,8 +72,8 @@ pub struct VariableSettings {
     /// Bytes de una STRING (por defecto 20 al crearla).
     #[serde(default)]
     pub string_bytes: Option<u32>,
-    /// Alarma de la variable (sólo BOOL): la crea (hace falta `message`) o cambia lo que se indique. Se quita con
-    /// `delete_alarm`.
+    /// Alarma de la variable (BOOL o numérica `INT`/`UINT`/`DINT`/`UDINT`/`Integer`/`REAL`): la crea o cambia lo que
+    /// se indique. Se quita con `delete_alarm`.
     #[serde(default)]
     pub alarm: Option<AlarmSettings>,
     /// Compartir la variable: `"None"` o `"Read Only"`.
@@ -85,17 +90,19 @@ pub struct VariableSettings {
     pub data_scaling: Option<DataScalingSpec>,
 }
 
-/// Alarma de una variable BOOL en `vdz_variable_edit`. Lo que falta no se toca; al crearla: activa, `When High`,
-/// severidad 1 y sin grupo.
+/// Alarma de una variable (BOOL o numérica) en `vdz_variable_edit`. Lo que falta no se toca.
+/// En BOOL: al crearla, activa, `When High`, severidad 1 y sin grupo (`message` obligatorio).
+/// En numéricas (`INT`/`UINT`/`DINT`/`UDINT`/`Integer`/`REAL`): soporta límites (`lolo`/`lo`/`hi`/`hihi`) o desviación
+/// (`target`/`minor`/`major`) con `deadband`; pasar `null` en un límite lo desactiva.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct AlarmSettings {
     /// Activa o desactivada (desactivada conserva el mensaje y lo demás, como en Vijeo).
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// Mensaje (una línea, como mucho 160 caracteres). Obligatorio al crearla.
+    /// Mensaje (una línea, como mucho 160 caracteres). Obligatorio al crearla en BOOL; opcional en numéricas.
     #[serde(default)]
     pub message: Option<String>,
-    /// `when high` o `when low`.
+    /// Sólo BOOL: `when high` o `when low`.
     #[serde(default)]
     pub trigger: Option<String>,
     /// Severidad, de 1 (máxima) a 999.
@@ -104,6 +111,33 @@ pub struct AlarmSettings {
     /// Grupo de alarmas del target (`None` o vacío = sin grupo).
     #[serde(default)]
     pub group: Option<String>,
+    /// Sólo numéricas: `"Limit Alarms"` (`"limit"`), `"Deviation (Percent)"` (`"deviation_percent"`) o `"Deviation (Fixed)"` (`"deviation_fixed"`).
+    #[serde(default)]
+    pub alarm_type: Option<String>,
+    /// Sólo numéricas: banda muerta (>= 0).
+    #[serde(default)]
+    pub deadband: Option<f64>,
+    /// Sólo numéricas (Limit): umbral LoLo (`null` desactiva el límite).
+    #[serde(default, deserialize_with = "double_option")]
+    pub lolo: Option<Option<f64>>,
+    /// Sólo numéricas (Limit): umbral Lo (`null` desactiva el límite).
+    #[serde(default, deserialize_with = "double_option")]
+    pub lo: Option<Option<f64>>,
+    /// Sólo numéricas (Limit): umbral Hi (`null` desactiva el límite).
+    #[serde(default, deserialize_with = "double_option")]
+    pub hi: Option<Option<f64>>,
+    /// Sólo numéricas (Limit): umbral HiHi (`null` desactiva el límite).
+    #[serde(default, deserialize_with = "double_option")]
+    pub hihi: Option<Option<f64>>,
+    /// Sólo numéricas (Deviation): valor objetivo.
+    #[serde(default)]
+    pub target: Option<f64>,
+    /// Sólo numéricas (Deviation): desviación menor (`null` desactiva).
+    #[serde(default, deserialize_with = "double_option")]
+    pub minor: Option<Option<f64>>,
+    /// Sólo numéricas (Deviation): desviación mayor (`null` desactiva).
+    #[serde(default, deserialize_with = "double_option")]
+    pub major: Option<Option<f64>>,
 }
 
 /// Una operación de `vdz_variable_edit`.
@@ -145,7 +179,7 @@ pub enum VariableEdit {
     /// Mueve una carpeta (`A.Sub`), con todo lo que contiene, dentro de la carpeta `to` (vacío = la raíz; las que falten se
     /// crean), con el mismo nombre, y lo cambia también donde se usa, con las mismas comprobaciones que `rename_folder`.
     MoveFolder { path: String, to: String },
-    /// Quita la alarma de una variable BOOL (y su mensaje de la tabla de textos).
+    /// Quita la alarma de una variable BOOL o numérica (y su mensaje de la tabla de textos si no está compartido).
     DeleteAlarm { name: String },
     /// Crea una carpeta (`A.B`, con las que falten).
     AddFolder { path: String },

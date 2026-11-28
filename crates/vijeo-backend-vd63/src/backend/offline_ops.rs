@@ -15,8 +15,14 @@ impl ConfigOps for Vd63Backend {
     fn project_config(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<ProjectConfig> {
         self.require(Capability::ProjectConfig)?;
         let inst = self.get(p)?;
-        let targets = self.read_project(&inst, "target_config")?;
-        Ok(ProjectConfig { source: inst.swx_path.clone(), unsaved_changes: false, targets: select_target(targets, target)? })
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        let mut targets = swx::read_targets(&mut cfb, None);
+        for t in &mut targets {
+            t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
+        }
+        let mut targets = select_target(targets, target)?;
+        enrich_scan_groups(&mut cfb, &mut targets);
+        Ok(ProjectConfig { source: inst.swx_path.clone(), unsaved_changes: false, targets })
     }
 
     fn file_config(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<ProjectConfig> {
@@ -28,7 +34,9 @@ impl ConfigOps for Vd63Backend {
         for t in &mut targets {
             t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
         }
-        Ok(ProjectConfig { source: vdz.to_path_buf(), unsaved_changes: false, targets: select_target(targets, target)? })
+        let mut targets = select_target(targets, target)?;
+        enrich_scan_groups(&mut cfb, &mut targets);
+        Ok(ProjectConfig { source: vdz.to_path_buf(), unsaved_changes: false, targets })
     }
 
     fn edit_file_config(
@@ -281,7 +289,7 @@ impl ConfigOps for Vd63Backend {
                         let mut line = format!("creada {} ({data_type})", name.trim());
                         if let Some(a) = &settings.alarm {
                             let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                            line += &format!(", alarma: {}", db.set_alarm(name, &alarm_of(a), t).map_err(fail)?);
+                            line += &format!(", alarma: {}", apply_alarm(&mut db, name, a, t).map_err(fail)?);
                         }
                         changes.push(line);
                         touched.push(name.trim().to_owned());
@@ -298,7 +306,7 @@ impl ConfigOps for Vd63Backend {
                         }
                         if let Some(a) = &settings.alarm {
                             let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
-                            line += &format!(", alarma: {}", db.set_alarm(name, &alarm_of(a), t).map_err(fail)?);
+                            line += &format!(", alarma: {}", apply_alarm(&mut db, name, a, t).map_err(fail)?);
                         }
                         changes.push(line);
                         touched.push(name.trim().to_owned());
@@ -1002,6 +1010,182 @@ impl ConfigOps for Vd63Backend {
             notes,
         })
     }
+
+    fn vdz_equipment_add(&self, req: &VdzEquipmentAddRequest) -> VijeoResult<VdzEquipmentAddResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let targets = swx::read_targets(&mut cfb, None);
+        let t = select_single_target(targets, req.target.as_deref())?;
+        let swx_req = swx::OfflineEquipmentAdd {
+            driver: req.driver.clone(),
+            name: req.name.clone(),
+            clone_from: req.clone_from.clone(),
+            ip_address: req.ip_address.clone(),
+            port: req.port,
+            unit_id: req.unit_id,
+            scan_group_name: req.scan_group_name.clone(),
+            scan_rate_ms: req.scan_rate_ms,
+        };
+        let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
+        let scan_group = map_scan_group(added.scan_group);
+        let mut equipment = added.equipment;
+        equipment.scan_group_details = vec![scan_group.clone()];
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzEquipmentAddResult {
+            path: dest,
+            written,
+            target: t.name,
+            driver: added.driver,
+            driver_storage: added.driver_storage,
+            equipment,
+            scan_group,
+            ns_equipment_id: added.ns_equipment_id,
+            ns_scan_group_id: added.ns_scan_group_id,
+            notes,
+        })
+    }
+
+    fn vdz_equipment_remove(&self, req: &VdzEquipmentRemoveRequest) -> VijeoResult<VdzEquipmentRemoveResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let targets = swx::read_targets(&mut cfb, None);
+        let t = select_single_target(targets, req.target.as_deref())?;
+        let removed = swx::remove_equipment_offline(&mut cfb, &t.storage, &req.driver, &req.equipment)?;
+        let written = if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzEquipmentRemoveResult {
+            path: dest,
+            written,
+            target: t.name,
+            driver: removed.driver,
+            equipment: removed.equipment,
+            storage: removed.storage,
+            removed_scan_groups: removed.removed_scan_groups,
+            notes,
+        })
+    }
+
+    fn vdz_scangroup_edit(&self, req: &VdzScanGroupEditRequest) -> VijeoResult<VdzScanGroupEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let targets = swx::read_targets(&mut cfb, None);
+        let t = select_single_target(targets, req.target.as_deref())?;
+
+        let sg_needle = req.scan_group.trim();
+        let drv_filter = req.driver.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let eq_filter = req.equipment.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let mut matches: Vec<(String, String, String, String)> = Vec::new();
+        for d in &t.drivers {
+            if let Some(df) = drv_filter {
+                if !d.name.eq_ignore_ascii_case(df) {
+                    continue;
+                }
+            }
+            for e in &d.equipment {
+                if let Some(ef) = eq_filter {
+                    if !e.name.eq_ignore_ascii_case(ef) {
+                        continue;
+                    }
+                }
+                if let Ok(sgs) = swx::read_scan_groups(&mut cfb, &t.storage, &d.storage, &e.storage) {
+                    if sgs.iter().any(|sg| sg.name.eq_ignore_ascii_case(sg_needle)) {
+                        matches.push((d.name.clone(), d.storage.clone(), e.name.clone(), e.storage.clone()));
+                    }
+                }
+            }
+        }
+        let (drv_name, drv_storage, eq_name, eq_storage) = match matches.len() {
+            0 => {
+                return Err(VijeoError::invalid("scan_group", format!("no existe el grupo de escaneo «{sg_needle}» en el target «{}»", t.name)));
+            }
+            1 => matches.remove(0),
+            _ => {
+                let places: Vec<String> = matches.iter().map(|(d, _, e, _)| format!("{d}/{e}")).collect();
+                return Err(VijeoError::invalid(
+                    "scan_group",
+                    format!("el grupo de escaneo «{sg_needle}» aparece en varios equipos ({}): indica driver y/o equipment", places.join(", ")),
+                ));
+            }
+        };
+
+        let swx_changes = swx::ScanGroupChanges { new_name: req.new_name.clone(), scan_rate_ms: req.scan_rate_ms };
+        let changes = swx::edit_scan_group(&mut cfb, &t.storage, &drv_storage, &eq_storage, sg_needle, &swx_changes)?;
+        let final_name = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(sg_needle);
+        let updated_sg = swx::read_scan_groups(&mut cfb, &t.storage, &drv_storage, &eq_storage)?
+            .into_iter()
+            .find(|sg| sg.name.eq_ignore_ascii_case(final_name))
+            .map(map_scan_group)
+            .ok_or_else(|| VijeoError::Internal(format!("no se encontró el grupo de escaneo «{final_name}» tras editarlo")))?;
+
+        let written = if changes.is_empty() {
+            notes.push("ya tenía esos valores: no se escribió nada".into());
+            false
+        } else if req.dry_run {
+            notes.push("dry_run: no se escribió nada".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
+            true
+        };
+        Ok(VdzScanGroupEditResult {
+            path: dest,
+            written,
+            target: t.name,
+            driver: drv_name,
+            equipment: eq_name,
+            scan_group: updated_sg,
+            changes,
+            notes,
+        })
+    }
+}
+
+fn select_single_target(targets: Vec<TargetConfig>, target: Option<&str>) -> VijeoResult<TargetConfig> {
+    match target {
+        Some(n) => Ok(select_target(targets, Some(n))?.remove(0)),
+        None if targets.len() == 1 => Ok(targets.into_iter().next().unwrap()),
+        None => {
+            let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+            Err(VijeoError::invalid("target", format!("el proyecto tiene {} targets ({}): indica cuál", targets.len(), names.join(", "))))
+        }
+    }
+}
+
+fn enrich_scan_groups(cfb: &mut Cfb, targets: &mut [TargetConfig]) {
+    for t in targets {
+        for d in &mut t.drivers {
+            for e in &mut d.equipment {
+                if let Ok(sgs) = swx::read_scan_groups(cfb, &t.storage, &d.storage, &e.storage) {
+                    e.scan_group_details = sgs.into_iter().map(map_scan_group).collect();
+                }
+            }
+        }
+    }
+}
+
+fn map_scan_group(sg: swx::ScanGroupConfig) -> ScanGroupInfo {
+    ScanGroupInfo { name: sg.name, storage: sg.storage, scan_rate_ms: sg.scan_rate_ms, data_sharing: sg.data_sharing }
 }
 
 impl Vd63Backend {
@@ -1262,8 +1446,38 @@ fn has_extra_settings(e: &tagdb::ExtraSettings) -> bool {
     e.sharing.is_some() || e.retentive.is_some() || e.input_range.is_some() || e.data_scaling.is_some()
 }
 
+fn apply_alarm(db: &mut tagdb::TagDb, name: &str, a: &vijeo_core::AlarmSettings, lang: &mut langdb::LangTable) -> Result<String, String> {
+    let is_numeric = db.find_var(name).is_some_and(|v| {
+        let code = v.props.iter().find(|p| p.id == tagdb::prop::TYPE).and_then(tagdb::Prop::int);
+        matches!(db.data_type_name(code).as_str(), "INT" | "UINT" | "DINT" | "UDINT" | "Integer" | "REAL")
+    });
+    if is_numeric {
+        db.set_numeric_alarm(name, &numeric_alarm_of(a), lang)
+    } else {
+        db.set_alarm(name, &alarm_of(a), lang)
+    }
+}
+
 fn alarm_of(a: &vijeo_core::AlarmSettings) -> tagdb::AlarmSettings {
     tagdb::AlarmSettings { enabled: a.enabled, message: a.message.clone(), trigger: a.trigger.clone(), severity: a.severity, group: a.group.clone() }
+}
+
+fn numeric_alarm_of(a: &vijeo_core::AlarmSettings) -> tagdb::NumericAlarmSettings {
+    tagdb::NumericAlarmSettings {
+        enabled: a.enabled,
+        message: a.message.clone(),
+        alarm_type: a.alarm_type.clone(),
+        deadband: a.deadband,
+        lolo: a.lolo,
+        lo: a.lo,
+        hi: a.hi,
+        hihi: a.hihi,
+        target: a.target,
+        minor: a.minor,
+        major: a.major,
+        severity: a.severity,
+        group: a.group.clone(),
+    }
 }
 
 /// ¿Trae `set` algo además de la alarma?

@@ -104,9 +104,9 @@ impl UiDialog {
         (0..n)
             .map(|i| {
                 let len = send(c, CB_GETLBTEXTLEN, i, 0).unwrap_or(0).max(0) as usize;
-                let mut buf = vec![0u16; len + 1];
+                let mut buf = vec![0u16; len.saturating_add(1024).max(4096)];
                 let got = send(c, CB_GETLBTEXT, i, buf.as_mut_ptr() as isize).unwrap_or(0).max(0) as usize;
-                String::from_utf16_lossy(&buf[..got.min(len)])
+                String::from_utf16_lossy(&buf[..got.min(buf.len())])
             })
             .collect()
     }
@@ -139,9 +139,9 @@ impl UiDialog {
         (0..n)
             .map(|i| {
                 let len = send(c, LB_GETTEXTLEN, i, 0).unwrap_or(0).max(0) as usize;
-                let mut buf = vec![0u16; len + 1];
+                let mut buf = vec![0u16; len.saturating_add(1024).max(4096)];
                 let got = send(c, LB_GETTEXT, i, buf.as_mut_ptr() as isize).unwrap_or(0).max(0) as usize;
-                String::from_utf16_lossy(&buf[..got.min(len)])
+                String::from_utf16_lossy(&buf[..got.min(buf.len())])
             })
             .collect()
     }

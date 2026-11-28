@@ -73,14 +73,25 @@ fn cached_feedback_listbox(pid: u32) -> Option<HWND> {
     Some(found)
 }
 
+/// Margen mínimo en caracteres UTF-16 al leer una línea del `ListBox` entre procesos.
+/// `SendMessageTimeoutW(LB_GETTEXT)` no recibe el tamaño del buffer destino: si Vijeo vacía o
+/// reemplaza la línea entre `LB_GETTEXTLEN` y `LB_GETTEXT`, un buffer exacto (`len + 1`) provoca
+/// escritura fuera de límites en el heap (`0xc0000374 STATUS_HEAP_CORRUPTION`).
+const MIN_LINE_BUF_CHARS: usize = 8192;
+
 fn read_line(lb: HWND, index: usize) -> Option<String> {
     let len = send(lb, LB_GETTEXTLEN, index, 0)?;
     if len < 0 {
         return None;
     }
-    let mut buf = vec![0u16; len as usize + 1];
+    let cap = (len as usize).saturating_add(1024).max(MIN_LINE_BUF_CHARS);
+    let mut buf = vec![0u16; cap];
     let n = send(lb, LB_GETTEXT, index, buf.as_mut_ptr() as isize)?;
-    Some(String::from_utf16_lossy(&buf[..n.clamp(0, len) as usize]))
+    if n < 0 {
+        return None;
+    }
+    let n = (n as usize).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 /// Sincroniza `lines` con un `ListBox` de `count` elementos leyendo sólo las líneas nuevas cuando

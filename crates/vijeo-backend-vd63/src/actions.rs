@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use vijeo_core::{ActionInfo, PanelReport};
 
 use crate::objects::{Node, PanelObjects};
-use crate::screens::{self, ScreenFile};
+use crate::screens;
 use crate::widgets::action::{self, Action, Op};
 use crate::widgets::bin::{Reader, R};
 use crate::widgets::expr::Expr;
@@ -572,22 +572,50 @@ pub fn panel_actions_raw(streams: &BTreeMap<String, Vec<u8>>, panel_dir: &str) -
 }
 
 /// Informe offline de todos los paneles del target (base, maestros y popups) con sus acciones de panel.
+/// En ventanas emergentes (`Popup Windows`) coincide con el formato `.vxml` de Vijeo: una entrada por ventana
+/// con su nombre/ruta de ventana (p.ej. `"ComErrorCodes"`, `"Window1"`, `"Avisos"`), no `"Ventana\\Panel"`.
 pub fn panel_reports(streams: &BTreeMap<String, Vec<u8>>, target: &str) -> Vec<PanelReport> {
-    screens::screens(streams)
-        .into_iter()
-        .map(|s| panel_report_for(streams, target, &s))
-        .collect()
-}
-
-fn panel_report_for(streams: &BTreeMap<String, Vec<u8>>, target: &str, s: &ScreenFile) -> PanelReport {
-    let path = s.path();
-    let panel_ref = (s.group == screens::BASE).then(|| format!("BP:\\{path}"));
-    let actions = panel_actions_raw(streams, &s.dir)
-        .unwrap_or_default()
-        .iter()
-        .map(|a| to_action_info(target, a))
-        .collect();
-    PanelReport { target: target.to_owned(), group: s.group.to_owned(), name: s.name.clone(), path, panel_ref, actions }
+    let mut out: Vec<PanelReport> = Vec::new();
+    for s in screens::screens(streams) {
+        let mut actions: Vec<ActionInfo> = panel_actions_raw(streams, &s.dir)
+            .unwrap_or_default()
+            .iter()
+            .map(|a| to_action_info(target, a))
+            .collect();
+        if s.group == screens::POPUP {
+            if let Some((win, _)) = &s.window {
+                let path = if s.folders.is_empty() {
+                    win.clone()
+                } else {
+                    format!("{}\\{win}", s.folders.join("\\"))
+                };
+                if let Some(existing) = out.iter_mut().find(|r| r.group == screens::POPUP && r.path == path) {
+                    existing.actions.append(&mut actions);
+                } else {
+                    out.push(PanelReport {
+                        target: target.to_owned(),
+                        group: s.group.to_owned(),
+                        name: win.clone(),
+                        path,
+                        panel_ref: None,
+                        actions,
+                    });
+                }
+                continue;
+            }
+        }
+        let path = s.path();
+        let panel_ref = (s.group == screens::BASE).then(|| format!("BP:\\{path}"));
+        out.push(PanelReport {
+            target: target.to_owned(),
+            group: s.group.to_owned(),
+            name: s.name.clone(),
+            path,
+            panel_ref,
+            actions,
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -994,6 +1022,12 @@ mod tests {
             }
             let refs = collect_panel_refs(&streams);
             assert!(!refs.is_empty(), "{vdz_name} should have panel refs");
+
+            let got_panels = panel_reports(&streams, &tname);
+            let exp_panels = crate::vxml::panels(t);
+            let got_pops: Vec<(&str, &str)> = got_panels.iter().filter(|r| r.group == screens::POPUP).map(|r| (r.name.as_str(), r.path.as_str())).collect();
+            let exp_pops: Vec<(&str, &str)> = exp_panels.iter().filter(|r| r.group == screens::POPUP).map(|r| (r.name.as_str(), r.path.as_str())).collect();
+            assert_eq!(got_pops, exp_pops, "{vdz_name} popup panel_reports vs vxml::panels");
         }
     }
 

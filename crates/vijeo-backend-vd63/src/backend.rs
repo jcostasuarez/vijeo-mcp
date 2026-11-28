@@ -132,6 +132,8 @@ struct Instance {
     name: Mutex<String>,
     /// Hay cambios que no están en el `.vdz` (la copia de trabajo se guarda tras cada operación).
     unsaved: AtomicBool,
+    /// La UI de Vijeo tiene cambios en memoria aún no guardados en `.SwxCF` (p.ej. `defer_save=true` o `probe_node_command`).
+    needs_ui_sync: AtomicBool,
 }
 
 impl Instance {
@@ -145,6 +147,14 @@ impl Instance {
 
     fn mark_unsaved(&self) {
         self.unsaved.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_needs_ui_sync(&self) {
+        self.needs_ui_sync.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_needs_ui_sync(&self) {
+        self.needs_ui_sync.store(false, Ordering::SeqCst);
     }
 
     /// Ejecuta `f` con la instancia de Vijeo del proyecto (una operación a la vez).
@@ -435,6 +445,7 @@ impl Vd63Backend {
             path: Mutex::new(path),
             name: Mutex::new(name),
             unsaved: AtomicBool::new(false),
+            needs_ui_sync: AtomicBool::new(false),
         });
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.insert(id, inst.clone());
         tracing::info!(project = %id, pid = inst.pid, "proyecto abierto");
@@ -818,6 +829,7 @@ impl ProjectOps for Vd63Backend {
             u.save()?;
             u.package(&dest, &name)
         })?;
+        inst.clear_needs_ui_sync();
         self.swx_cache.invalidate(&inst.swx_path);
         self.swx_cache.invalidate(&dest);
         let notes = saved_notes(&dest, &name);
@@ -1464,7 +1476,10 @@ impl PanelOps for Vd63Backend {
         let (applied, changes, objects, warnings) = r?;
         if applied && !req.defer_save {
             inst.with_ui("guardar tras editar el panel", |u| u.save())?;
+            inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
+        } else if applied && req.defer_save {
+            inst.mark_needs_ui_sync();
         }
         let mut notes = Vec::new();
         if applied {
@@ -1637,7 +1652,10 @@ impl PanelOps for Vd63Backend {
         let (changes, objects, warnings, mut notes) = r?;
         if !req.defer_save {
             inst.with_ui("guardar tras insertar objetos", |u| u.save())?;
+            inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
+        } else {
+            inst.mark_needs_ui_sync();
         }
         if req.items.iter().any(|i| i.toolchest.is_some() && i.properties.is_empty()) {
             notes.push("las piezas de la Toolchest sin `properties` llegan como al arrastrarlas (los smart objects, con las variables vacías): panel_objects muestra sus propiedades y panel_edit set_properties las cambia".into());
@@ -1723,7 +1741,10 @@ impl Vd63Backend {
     /// Diagnóstico (pruebas en vivo): ver `UiProject::probe_node_command`.
     #[doc(hidden)]
     pub fn probe_node_command(&self, p: ProjectId, target: &str, path: &[&str], cmd: u16) -> VijeoResult<Vec<String>> {
-        self.get(p)?.with_ui("probar un comando", |u| u.probe_node_command(target, path, cmd))
+        let inst = self.get(p)?;
+        let out = inst.with_ui("probar un comando", |u| u.probe_node_command(target, path, cmd))?;
+        inst.mark_needs_ui_sync();
+        Ok(out)
     }
 
     /// Navigator bajo un target (`depth` niveles), para diagnosticar `open_panel` en las pruebas en vivo.
@@ -2261,8 +2282,9 @@ impl ConfigOps for Vd63Backend {
     fn project_variables_sync(&self, p: ProjectId, target: Option<&str>, elements: bool, system: bool, sync_from_ui: bool) -> VijeoResult<Vec<VariableInfo>> {
         self.require(Capability::OfflineVariables)?;
         let inst = self.get(p)?;
-        if sync_from_ui {
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
             inst.with_ui("vdz_variable_list", |u| u.save())?;
+            inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
         }
         variables_of(&mut self.swx_cache.open_swx(&inst.swx_path)?, target, elements, system)
@@ -2281,8 +2303,9 @@ impl ConfigOps for Vd63Backend {
     fn project_usage_sync(&self, p: ProjectId, target: Option<&str>, system: bool, sync_from_ui: bool) -> VijeoResult<VariableUsage> {
         self.require(Capability::OfflineVariables)?;
         let inst = self.get(p)?;
-        if sync_from_ui {
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
             inst.with_ui("vdz_cross_references", |u| u.save())?;
+            inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
         }
         usage_of(&mut self.swx_cache.open_swx(&inst.swx_path)?, target, system)
@@ -2301,8 +2324,9 @@ impl ConfigOps for Vd63Backend {
     fn project_screens_sync(&self, p: ProjectId, target: Option<&str>, sync_from_ui: bool) -> VijeoResult<Vec<ScreenInfo>> {
         self.require(Capability::OfflineVariables)?;
         let inst = self.get(p)?;
-        if sync_from_ui {
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
             inst.with_ui("vdz_panel_list", |u| u.save())?;
+            inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
         }
         screens_of(&mut self.swx_cache.open_swx(&inst.swx_path)?, target)
@@ -2758,8 +2782,9 @@ impl ConfigOps for Vd63Backend {
     fn validate_project(&self, p: ProjectId, opts: &ValidateOptions, sync_from_ui: bool) -> VijeoResult<ValidationReport> {
         self.require(Capability::OfflineVariables)?;
         let inst = self.get(p)?;
-        if sync_from_ui {
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
             inst.with_ui("vdz_validate", |u| u.save())?;
+            inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
         }
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
@@ -3400,6 +3425,11 @@ impl ReportOps for Vd63Backend {
     fn panels(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
         self.require(Capability::Reports)?;
         let inst = self.get(p)?;
+        if inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("report_panels", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         panel_reports_of(&mut cfb, target)
     }
@@ -3407,6 +3437,11 @@ impl ReportOps for Vd63Backend {
     fn actions(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
         self.require(Capability::Reports)?;
         let inst = self.get(p)?;
+        if inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("report_actions", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         actions_of(&mut cfb, target)
     }
@@ -3414,6 +3449,11 @@ impl ReportOps for Vd63Backend {
     fn lint_scripts(&self, p: ProjectId, target: Option<&str>, script: Option<&str>) -> VijeoResult<Vec<ScriptLint>> {
         self.require(Capability::ScriptLint)?;
         let inst = self.get(p)?;
+        if inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("lint_scripts", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         self.lint_cfb_scripts(&mut cfb, target, script)
     }

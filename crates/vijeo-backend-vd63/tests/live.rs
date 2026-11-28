@@ -1254,7 +1254,7 @@ mod live {
     /// Renombrar carpetas de variables sin Vijeo (`rename_folder`) en una copia del ejemplo Modbus: `MyController.Energy`
     /// (pantalla Energy) y `MyController.DateAndTime` (acción global con script, smart objects). La copia compila con los
     /// errores del original y, en el XML de Vijeo, cada variable de dentro está con su ruta nueva en los mismos sitios que
-    /// en el original. Se niega con `MyController`, que nombra la referencia indirecta de `wRefComErrorCode`.
+    /// en el original. Con `MyController` (dry_run) también actualiza las plantillas indirectas de `wRefComErrorCode`.
     #[test]
     fn live_offline_rename_folders() {
         use vijeo_core::VariablesEditRequest;
@@ -1278,8 +1278,11 @@ mod live {
         assert!(r.written && r.changes.len() == 2, "{r:?}");
         let root: VariablesEditRequest =
             serde_json::from_value(serde_json::json!({"path": vdz, "dry_run": true, "edits": [{"op": "rename_folder", "path": "MyController", "new_name": "Ctl"}]})).unwrap();
-        let e = cfg.edit_file_variables(&root).unwrap_err();
-        assert!(e.to_string().contains("wRefComErrorCode"), "{e}");
+        let r_root = cfg.edit_file_variables(&root).unwrap();
+        assert!(
+            !r_root.written && r_root.changes.iter().any(|c| c.contains("MyController → Ctl") && c.contains("plantilla(s) indirecta(s) actualizada(s)")),
+            "{r_root:?}"
+        );
 
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
         assert_eq!(errs(&built.messages), errs(&base.messages), "{:?}", built.messages);

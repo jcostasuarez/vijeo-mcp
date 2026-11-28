@@ -2261,6 +2261,371 @@ mod live {
         b.shutdown().unwrap();
     }
 
+    /// E2E real (Wave 5/6): aplica todas las escrituras offline (alarma numérica REAL con LoLo/Lo/Hi/HiHi+deadband,
+    /// creación/inserción/edición/renderizado de panel con Text/Arc/Polyline/Polygon/BarGraph/Meter, acciones global
+    /// periódica con script Java compilado + OnOpen de panel, I/O Modbus TCP equipo+scangroup, y usuario de seguridad),
+    /// valida con `validate_vdz` y compila con el `Build All` real de Vijeo-Designer 6.3 (`errors == 0`).
+    #[test]
+    fn live_offline_writes_build_cleanly() {
+        use std::io::Write;
+        use vijeo_core::{
+            PanelRenderOptions, ValidateOptions, VariablesEditRequest, VdzActionEditRequest, VdzEquipmentAddRequest,
+            VdzPanelCreateRequest, VdzPanelEditRequest, VdzPanelInsertRequest, VdzScanGroupEditRequest,
+            VdzSecurityUserEditRequest,
+        };
+
+        let corpus = |rel: &str| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(r"..\..\docs\reference\vd-6.3\corpus")
+                .join(rel)
+        };
+        let alarmas_src = corpus("McpAlarmas.vdz");
+        assert!(alarmas_src.is_file(), "falta corpus {}", alarmas_src.display());
+        let carpetas_src = corpus("McpCarpetas.vdz");
+        assert!(carpetas_src.is_file(), "falta corpus {}", carpetas_src.display());
+        let cosas_swx = corpus(r"cosas\cosas.SwxCF");
+        assert!(cosas_swx.is_file(), "falta corpus {}", cosas_swx.display());
+
+        let b = backend();
+        let cfg = b.config().unwrap();
+        let build = b.build().unwrap();
+        let dir = work_dir("offline_writes_e2e");
+
+        // ── 1. Copia de McpAlarmas.vdz: alarma numérica, panel + widgets + edición + render, acciones ──
+        let vdz = dir.join("McpOfflineE2e.vdz");
+        std::fs::copy(&alarmas_src, &vdz).unwrap();
+
+        // 1a. Alarma numérica REAL (LoLo/Lo/Hi/HiHi + deadband) + flag BOOL para OnOpen.
+        let var_req: VariablesEditRequest = serde_json::from_value(serde_json::json!({
+            "path": vdz,
+            "edits": [
+                {
+                    "op": "add",
+                    "name": "McpE2e.TempC",
+                    "data_type": "REAL",
+                    "source": "Internal",
+                    "initial_value": "25.0",
+                    "alarm": {
+                        "enabled": true,
+                        "alarm_type": "limit",
+                        "deadband": 1.5,
+                        "lolo": 10.0,
+                        "lo": 20.0,
+                        "hi": 80.0,
+                        "hihi": 90.0,
+                        "severity": 2,
+                        "message": "Temperatura fuera de rango"
+                    }
+                },
+                {
+                    "op": "add",
+                    "name": "McpE2e.PanelOpened",
+                    "data_type": "BOOL",
+                    "source": "Internal",
+                    "initial_value": "0"
+                }
+            ]
+        }))
+        .unwrap();
+        let var_res = cfg.edit_file_variables(&var_req).unwrap();
+        assert!(var_res.written, "edit_file_variables no escribió: {var_res:#?}");
+        eprintln!("numeric alarm changes: {:?}", var_res.changes);
+
+        // 1b. Crear panel offline.
+        let create_req: VdzPanelCreateRequest = serde_json::from_value(serde_json::json!({
+            "path": vdz,
+            "name": "McpOfflinePanel"
+        }))
+        .unwrap();
+        let created = cfg.vdz_panel_create(&create_req).unwrap();
+        assert!(created.written);
+        eprintln!("panel created: {} (id={})", created.panel_path, created.id);
+
+        // 1c. Insertar widgets: Text, Arc, Polyline, Polygon, BarGraph, Meter.
+        let ins_req: VdzPanelInsertRequest = serde_json::from_value(serde_json::json!({
+            "path": vdz,
+            "panel": "McpOfflinePanel",
+            "items": [
+                {
+                    "create": {"type": "text", "text": "Panel Offline E2E", "color": "FFFFFF", "font": "medium", "bold": true},
+                    "x": 10, "y": 10, "name": "LblTitulo"
+                },
+                {
+                    "create": {"type": "arc", "start_angle": 0.0, "end_angle": 180.0, "line_color": "00FF00", "line_width": 2.0},
+                    "x": 20, "y": 50, "width": 80, "height": 80, "name": "Arco1"
+                },
+                {
+                    "create": {"type": "polyline", "points": [[120.0, 60.0], [160.0, 90.0], [200.0, 60.0]], "line_color": "FFFF00", "line_width": 2.0},
+                    "x": 120, "y": 60, "name": "Polilinea1"
+                },
+                {
+                    "create": {"type": "polygon", "points": [[220.0, 60.0], [270.0, 60.0], [245.0, 110.0]], "fill_color": "336699", "line_color": "FFFFFF", "line_width": 2.0},
+                    "x": 220, "y": 60, "name": "Poligono1"
+                },
+                {
+                    "create": {"type": "bar_graph", "variable": "McpE2e.TempC", "float": true, "min": "0", "max": "100", "direction": "up"},
+                    "x": 20, "y": 150, "width": 60, "height": 140, "name": "BarraTemp"
+                },
+                {
+                    "create": {"type": "meter", "variable": "McpE2e.TempC", "float": true, "min": "0", "max": "100"},
+                    "x": 110, "y": 150, "width": 140, "height": 140, "name": "MedidorTemp"
+                }
+            ]
+        }))
+        .unwrap();
+        let ins_res = cfg.vdz_panel_insert(&ins_req).unwrap();
+        assert!(ins_res.written && ins_res.applied, "vdz_panel_insert: {ins_res:#?}");
+        assert!(ins_res.warnings.is_empty(), "warnings al insertar: {:?}", ins_res.warnings);
+        assert_eq!(ins_res.objects.len(), 6);
+        eprintln!("panel insert changes: {:?}", ins_res.changes);
+
+        // 1d. Editar un widget del panel offline.
+        let edit_req: VdzPanelEditRequest = serde_json::from_value(serde_json::json!({
+            "path": vdz,
+            "panel": "McpOfflinePanel",
+            "operations": [
+                {"op": "set_text", "object": "LblTitulo", "old": "Panel Offline E2E", "new": "Panel Offline Editado"},
+                {"op": "move", "object": "LblTitulo", "dx": 5, "dy": 5}
+            ]
+        }))
+        .unwrap();
+        let edit_res = cfg.vdz_panel_edit(&edit_req).unwrap();
+        assert!(edit_res.written && edit_res.applied, "vdz_panel_edit: {edit_res:#?}");
+        assert!(edit_res.warnings.is_empty(), "warnings al editar: {:?}", edit_res.warnings);
+        eprintln!("panel edit changes: {:?}", edit_res.changes);
+
+        // 1e. Renderizar el panel offline a SVG.
+        let svg_path = dir.join("McpOfflinePanel.svg");
+        let render_opts = PanelRenderOptions {
+            target: None,
+            group: None,
+            panel: "McpOfflinePanel".into(),
+            width: None,
+            height: None,
+            show_labels: true,
+            show_variables: true,
+            show_grid: false,
+            highlight_issues: true,
+            save_svg: Some(svg_path.clone()),
+            overwrite: true,
+            include_svg: Some(true),
+        };
+        let rendered = cfg.render_file_panel(&vdz, &render_opts).unwrap();
+        assert_eq!(rendered.object_count, 6);
+        assert!(rendered.svg_bytes > 200);
+        assert!(svg_path.is_file());
+        assert!(rendered.svg.as_deref().unwrap_or_default().contains("<svg"));
+        eprintln!("rendered SVG: {} bytes, {} objects, issues={}", rendered.svg_bytes, rendered.object_count, rendered.layout_issues.len());
+
+        // 1f. Acciones offline: global periódica con script Java compilado + OnOpen de panel.
+        let act_req: VdzActionEditRequest = serde_json::from_value(serde_json::json!({
+            "path": vdz,
+            "operations": [
+                {
+                    "op": "add_global",
+                    "trigger": {"kind": "periodic", "frequency": 2.0, "scheduling": "Normal"},
+                    "description": "Global periodic E2E",
+                    "operations": [
+                        {
+                            "op": "script",
+                            "script": "float t = McpE2e.TempC.getFloatValue();\nif (t > 100.0f) { McpE2e.TempC.write(100.0f); }"
+                        }
+                    ]
+                },
+                {
+                    "op": "add_panel_action",
+                    "panel": "McpOfflinePanel",
+                    "trigger": {"kind": "event", "event": "OnOpen"},
+                    "description": "Panel OnOpen E2E",
+                    "operations": [
+                        {"op": "set", "variable": "McpE2e.PanelOpened"}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let act_res = cfg.vdz_action_edit(&act_req).unwrap();
+        assert!(act_res.written, "vdz_action_edit: {act_res:#?}");
+        assert!(act_res.warnings.is_empty(), "action warnings: {:?}", act_res.warnings);
+        eprintln!("action changes: {:?}", act_res.changes);
+
+        // 1g. Si McpAlarmas.vdz tiene driver Modbus TCP, probar I/O en el mismo .vdz; además probar en McpCarpetas.vdz.
+        let alarmas_cfg = cfg.file_config(&vdz, None).unwrap();
+        if let Some(drv) = alarmas_cfg.targets[0]
+            .drivers
+            .iter()
+            .find(|d| d.driver_id.as_deref() == Some("Schneider_Modbus_PDL_TCP"))
+        {
+            let eq_req: VdzEquipmentAddRequest = serde_json::from_value(serde_json::json!({
+                "path": vdz,
+                "driver": drv.name,
+                "name": "PlcE2e",
+                "ip_address": "192.168.10.50",
+                "port": 502,
+                "unit_id": 1,
+                "scan_group_name": "PlcE2eSG",
+                "scan_rate_ms": 500
+            }))
+            .unwrap();
+            let eq_res = cfg.vdz_equipment_add(&eq_req).unwrap();
+            assert!(eq_res.written);
+            let sg_req: VdzScanGroupEditRequest = serde_json::from_value(serde_json::json!({
+                "path": vdz,
+                "driver": drv.name,
+                "equipment": "PlcE2e",
+                "scan_group": "PlcE2eSG",
+                "scan_rate_ms": 250
+            }))
+            .unwrap();
+            let sg_res = cfg.vdz_scangroup_edit(&sg_req).unwrap();
+            assert!(sg_res.written);
+            assert_eq!(sg_res.scan_group.scan_rate_ms, Some(250));
+            eprintln!("I/O on McpAlarmas: eq={}, sg rate=250ms", eq_res.equipment.name);
+        }
+
+        // 1h. Validación estática offline (`validate_vdz`) + Build All real de Vijeo 6.3.
+        let val = cfg.validate_vdz(&vdz, &ValidateOptions::default()).unwrap();
+        eprintln!("validate_vdz (McpOfflineE2e): valid={}, errors={}, warnings={}, diagnostics={:#?}", val.valid, val.errors, val.warnings, val.diagnostics);
+        assert!(val.valid && val.errors == 0, "validate_vdz falló: {val:#?}");
+
+        let built = build.build_file(&vdz, None).unwrap();
+        eprintln!(
+            "Build All (McpOfflineE2e): errors={}, warnings={}, duration_ms={}, messages={:#?}",
+            built.errors, built.warnings, built.duration_ms, built.messages
+        );
+        assert_eq!(built.errors, 0, "Vijeo Build All dio errores en McpOfflineE2e: {:#?}", built.messages);
+
+        // ── 2. I/O offline en McpCarpetas.vdz (driver ModbusTCP) ──
+        let io_vdz = dir.join("McpCarpetasIo.vdz");
+        std::fs::copy(&carpetas_src, &io_vdz).unwrap();
+        let io_val_base = cfg.validate_vdz(&io_vdz, &ValidateOptions::default()).unwrap();
+        let io_base = build.build_file(&io_vdz, None).unwrap();
+        eprintln!(
+            "Baseline (McpCarpetas): validate_errors={}, build_errors={}, build_warnings={}, duration_ms={}",
+            io_val_base.errors, io_base.errors, io_base.warnings, io_base.duration_ms
+        );
+
+        let eq_req: VdzEquipmentAddRequest = serde_json::from_value(serde_json::json!({
+            "path": io_vdz,
+            "driver": "ModbusTCP",
+            "name": "PlcE2e",
+            "ip_address": "192.168.10.50",
+            "port": 502,
+            "unit_id": 1,
+            "scan_group_name": "PlcE2eSG",
+            "scan_rate_ms": 500
+        }))
+        .unwrap();
+        let eq_res = cfg.vdz_equipment_add(&eq_req).unwrap();
+        assert!(eq_res.written);
+        eprintln!("vdz_equipment_add (McpCarpetas): eq={}, sg={:?}", eq_res.equipment.name, eq_res.scan_group);
+
+        let sg_req: VdzScanGroupEditRequest = serde_json::from_value(serde_json::json!({
+            "path": io_vdz,
+            "driver": "ModbusTCP",
+            "equipment": "PlcE2e",
+            "scan_group": "PlcE2eSG",
+            "scan_rate_ms": 250
+        }))
+        .unwrap();
+        let sg_res = cfg.vdz_scangroup_edit(&sg_req).unwrap();
+        assert!(sg_res.written);
+        assert_eq!(sg_res.scan_group.scan_rate_ms, Some(250));
+        eprintln!("vdz_scangroup_edit (McpCarpetas): {:?}", sg_res.changes);
+
+        let io_val = cfg.validate_vdz(&io_vdz, &ValidateOptions::default()).unwrap();
+        eprintln!("validate_vdz (McpCarpetasIo): valid={}, errors={}, warnings={}", io_val.valid, io_val.errors, io_val.warnings);
+        assert_eq!(
+            io_val.errors, io_val_base.errors,
+            "I/O offline introdujo errores en validate_vdz (base={}, after={}): {io_val:#?}",
+            io_val_base.errors, io_val.errors
+        );
+
+        let io_built = build.build_file(&io_vdz, None).unwrap();
+        eprintln!(
+            "Build All (McpCarpetasIo): errors={}, warnings={}, duration_ms={}, messages={:#?}",
+            io_built.errors, io_built.warnings, io_built.duration_ms, io_built.messages
+        );
+        assert_eq!(
+            io_built.errors, io_base.errors,
+            "I/O offline introdujo errores en Build All (base={}, after={}): {:#?}",
+            io_base.errors, io_built.errors, io_built.messages
+        );
+
+        // ── 3. Usuario de seguridad offline sobre cosas.SwxCF empaquetado como .vdz ──
+        let sec_vdz = dir.join("McpCosasSec.vdz");
+        {
+            let swx_bytes = std::fs::read(&cosas_swx).unwrap();
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&sec_vdz).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1));
+            zw.start_file("cosas.SwxCF", opts).unwrap();
+            zw.write_all(&swx_bytes).unwrap();
+            zw.add_directory("DataFilesBackup/", opts).unwrap();
+            zw.add_directory("SymbolTables/", opts).unwrap();
+            zw.finish().unwrap();
+        }
+        let sec_base = build.build_file(&sec_vdz, None).unwrap();
+        assert!(
+            sec_base.messages.iter().any(|m| m.code == Some(2120) && m.text.contains("user2")),
+            "baseline cosas debería tener Error 2120 en user2: {:#?}",
+            sec_base.messages
+        );
+        eprintln!(
+            "Baseline (McpCosasSec): errors={}, warnings={}, duration_ms={}",
+            sec_base.errors, sec_base.warnings, sec_base.duration_ms
+        );
+
+        let sec_req: VdzSecurityUserEditRequest = serde_json::from_value(serde_json::json!({
+            "path": sec_vdz,
+            "operations": [
+                {
+                    "op": "add",
+                    "name": "McpOperator",
+                    "password": "McpPass123",
+                    "description": "Added offline E2E",
+                    "group": "SecurityGroup01"
+                },
+                {
+                    "op": "set",
+                    "name": "user2",
+                    "password": "User2Pass123"
+                }
+            ]
+        }))
+        .unwrap();
+        let sec_res = cfg.vdz_security_user_edit(&sec_req).unwrap();
+        assert!(sec_res.written);
+        assert_eq!(sec_res.users.len(), 4);
+        eprintln!("vdz_security_user_edit (cosas): {:?}", sec_res.changes);
+
+        let sec_val = cfg.validate_vdz(&sec_vdz, &ValidateOptions::default()).unwrap();
+        eprintln!("validate_vdz (McpCosasSec): valid={}, errors={}, warnings={}", sec_val.valid, sec_val.errors, sec_val.warnings);
+        assert!(sec_val.valid && sec_val.errors == 0, "validate_vdz falló en McpCosasSec: {sec_val:#?}");
+
+        let sec_built = build.build_file(&sec_vdz, None).unwrap();
+        eprintln!(
+            "Build All (McpCosasSec): errors={}, warnings={}, duration_ms={}, messages={:#?}",
+            sec_built.errors, sec_built.warnings, sec_built.duration_ms, sec_built.messages
+        );
+        // Añadir contraseña a user2 elimina Error 2120 y McpOperator no introduce ningún error de seguridad.
+        assert!(
+            !sec_built.messages.iter().any(|m| m.code == Some(2120) || m.text.contains("McpOperator") || m.text.contains("user2")),
+            "errores de seguridad inesperados en McpCosasSec: {:#?}",
+            sec_built.messages
+        );
+        assert_eq!(
+            sec_built.errors,
+            sec_base.errors - 1,
+            "Build All en McpCosasSec debería reducir en 1 los errores (Error 2120 resuelto): base={}, after={}",
+            sec_base.errors,
+            sec_built.errors
+        );
+
+        b.shutdown().unwrap();
+    }
+
     fn panels_insert(b: &std::sync::Arc<dyn vijeo_core::Backend>, ins: &vijeo_core::PanelInsertRequest) -> vijeo_core::PanelChangeResult {
         let r = b.panels().unwrap().insert(ins).unwrap();
         eprintln!("{:#?}\n{:?}\n{:?}", r.changes, r.warnings, r.notes);

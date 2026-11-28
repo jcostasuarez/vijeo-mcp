@@ -1006,6 +1006,12 @@ impl Font {
         w.u32(self.agfa_face);
     }
 
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.write(&mut w);
+        w.o
+    }
+
     /// Fuente GP propia de un texto, como las del corpus. `face`: índice en [`GP_FACES`]
     /// (9 = GPFontModern6x10, 10 = GPFontModern8x13, 11 = GPFontModern8x13F, 0 = GPFontSansSerif);
     /// `bold`: FontStyle Bold. Tamaño: el fijo de la cara ([`gp_size`]).

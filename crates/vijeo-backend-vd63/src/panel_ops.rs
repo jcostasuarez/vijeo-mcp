@@ -1222,8 +1222,14 @@ fn resolve_node_links(node: &mut Node, db: &TagDb) -> Result<(), String> {
 fn convert_labels_to_disk(labels: &mut LabelStorage, lang: &mut LangTable) -> Result<(), String> {
     for l in &mut labels.labels {
         if let Some(list) = l.texts.take() {
-            let txt = list.items.first().map(|d| if d.text_null { "" } else { d.text.as_str() }).unwrap_or("");
-            l.string_id = lang.add(txt)?;
+            let item = list.items.first();
+            let txt = item.map(|d| if d.text_null { "" } else { d.text.as_str() }).unwrap_or("");
+            let font_bytes = item.and_then(|d| d.font.as_ref()).map(|f| {
+                let mut w = crate::widgets::bin::Writer::new();
+                f.write(&mut w);
+                w.o
+            });
+            l.string_id = lang.add_with_font(txt, font_bytes.as_deref())?;
         }
     }
     if let Some(r) = &mut labels.numeric_font {
@@ -1262,7 +1268,12 @@ fn convert_new_node_to_disk(node: &mut Node, db: &TagDb, lang: &mut LangTable) -
         "Text" => {
             let mut t = shapes::Text::parse(node.class_data())?;
             let txt = t.text().unwrap_or("").to_owned();
-            t.string_id = lang.add(&txt)?;
+            let font_bytes = t
+                .languages
+                .as_ref()
+                .and_then(|l| l.entries.first())
+                .map(|e| e.font.as_ref().unwrap_or(&e.language_font).to_bytes());
+            t.string_id = lang.add_with_font(&txt, font_bytes.as_deref())?;
             t.save_flags = 0;
             t.languages = None;
             node.set_class_data(&t.write())?;
@@ -1338,10 +1349,8 @@ fn convert_new_node_to_disk(node: &mut Node, db: &TagDb, lang: &mut LangTable) -
 /// sus propias entradas en `LangTable` y no comparta IDs con el original.
 fn clone_node_lang_strings(node: &mut Node, lang: &mut LangTable) -> Result<(), String> {
     let mut clone_id = |id: &mut u32| -> Result<(), String> {
-        if *id != u32::MAX {
-            if let Some(txt) = lang.text(*id).map(str::to_owned) {
-                *id = lang.add(&txt)?;
-            }
+        if *id != u32::MAX && lang.has(*id) {
+            *id = lang.clone_entry(*id)?;
         }
         Ok(())
     };

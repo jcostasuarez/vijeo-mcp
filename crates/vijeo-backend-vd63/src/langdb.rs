@@ -429,25 +429,44 @@ impl LangTable {
     /// Texto nuevo (sin fuente propia, como los mensajes de alarma de Vijeo) con el siguiente id: devuelve el id.
     /// En proyectos multi-idioma soportados, inserta el mismo texto en todos los idiomas.
     pub fn add(&mut self, text: &str) -> Result<u32, String> {
+        self.add_with_font(text, None)
+    }
+
+    /// Texto nuevo con fuente `CLanguageFont` v4 opcional (necesaria para objetos `Text` en Vijeo 6.3).
+    pub fn add_with_font(&mut self, text: &str, font: Option<&[u8]>) -> Result<u32, String> {
         self.editable()?;
         let n_langs = self.languages as usize;
         let texts = vec![text; n_langs];
-        self.add_localized(&texts)
+        self.add_localized_with_font(&texts, font)
     }
 
     /// Texto nuevo con una cadena por idioma (`texts.len()` debe coincidir con `self.languages`).
     pub fn add_localized(&mut self, texts: &[&str]) -> Result<u32, String> {
+        self.add_localized_with_font(texts, None)
+    }
+
+    /// Texto nuevo por idioma con fuente `CLanguageFont` v4 opcional.
+    pub fn add_localized_with_font(&mut self, texts: &[&str], font: Option<&[u8]>) -> Result<u32, String> {
         self.editable()?;
         if texts.len() != self.languages as usize {
             return Err(format!("se esperaban {} textos (uno por idioma) y llegaron {}", self.languages, texts.len()));
         }
+        let font_tail: Vec<u8> = match font {
+            Some(f) if !f.is_empty() => {
+                let mut v = Vec::with_capacity(1 + f.len());
+                v.push(1);
+                v.extend_from_slice(f);
+                v
+            }
+            _ => vec![0],
+        };
         if let Some(st) = self.batch_state.as_mut() {
             let id = st.next_id;
             st.next_id += 1;
             for (blk, &txt) in st.blocks.iter_mut().zip(texts) {
                 let idx = blk.entries.len();
                 blk.id_index.insert(id, idx);
-                blk.entries.push(Some(BatchEntry { id, text: txt.to_owned(), font_tail: vec![0] }));
+                blk.entries.push(Some(BatchEntry { id, text: txt.to_owned(), font_tail: font_tail.clone() }));
                 blk.live_count += 1;
             }
             return Ok(id);
@@ -456,7 +475,7 @@ impl LangTable {
         put_u32(&mut self.b, NEXT_ID_AT, id + 1);
         // Bloque principal (idioma 0).
         let mut raw = Vec::new();
-        let mut entry = encode_entry(id, texts[0], &[0], &mut raw);
+        let mut entry = encode_entry(id, texts[0], &font_tail, &mut raw);
         let at = self.entries_end;
         entry.at += at;
         entry.text_at += at;
@@ -474,7 +493,7 @@ impl LangTable {
         // Bloques de idiomas adicionales (1..).
         for bi in 0..self.extra_languages.len() {
             let mut raw = Vec::new();
-            let mut entry = encode_entry(id, texts[bi + 1], &[0], &mut raw);
+            let mut entry = encode_entry(id, texts[bi + 1], &font_tail, &mut raw);
             let at = self.extra_languages[bi].entries_end;
             let count_at = self.extra_languages[bi].count_at;
             entry.at += at;
@@ -493,6 +512,40 @@ impl LangTable {
             self.shift_blocks_after(bi + 1, delta);
         }
         Ok(id)
+    }
+
+    /// Duplica una entrada existente (texto y fuente propia en todos los idiomas) bajo un nuevo id.
+    pub fn clone_entry(&mut self, id: u32) -> Result<u32, String> {
+        self.editable()?;
+        if let Some(st) = self.batch_state.as_mut() {
+            let mut cloned = Vec::with_capacity(st.blocks.len());
+            for blk in &st.blocks {
+                let &idx = blk.id_index.get(&id).ok_or_else(|| format!("no hay ningún texto {id}"))?;
+                let e = blk.entries[idx].as_ref().ok_or_else(|| format!("no hay ningún texto {id}"))?;
+                cloned.push((e.text.clone(), e.font_tail.clone()));
+            }
+            let new_id = st.next_id;
+            st.next_id += 1;
+            for (blk, (text, font_tail)) in st.blocks.iter_mut().zip(cloned) {
+                let idx = blk.entries.len();
+                blk.id_index.insert(new_id, idx);
+                blk.entries.push(Some(BatchEntry { id: new_id, text, font_tail }));
+                blk.live_count += 1;
+            }
+            return Ok(new_id);
+        }
+        let &idx0 = self.id_index.get(&id).ok_or_else(|| format!("no hay ningún texto {id}"))?;
+        let e0 = &self.entries[idx0];
+        let mut texts = Vec::with_capacity(self.languages as usize);
+        texts.push(e0.text.clone());
+        let font_tail = self.b[e0.text_end..e0.end].to_vec();
+        for blk in &self.extra_languages {
+            let &idx = blk.id_index.get(&id).ok_or_else(|| format!("no hay ningún texto {id}"))?;
+            texts.push(blk.entries[idx].text.clone());
+        }
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let font = if font_tail.first() == Some(&1) { Some(&font_tail[1..]) } else { None };
+        self.add_localized_with_font(&refs, font)
     }
 
     /// Cambia el texto `id` en todos los idiomas (conserva su fuente).
@@ -681,6 +734,17 @@ mod tests {
         let reparsed = LangTable::parse(t.b.clone()).unwrap();
         assert_eq!(reparsed.entries.len(), t.entries.len());
         assert_eq!(reparsed.text(with_font.id), Some("x"));
+
+        // add_with_font y clone_entry preservan el CLanguageFont (flag=1).
+        let id_f = t.add_with_font("ConFuente", Some(&font[1..])).unwrap();
+        let ef = t.entries.iter().find(|e| e.id == id_f).unwrap().clone();
+        assert_eq!(t.b[ef.text_end..ef.end], font[..]);
+        let id_c = t.clone_entry(id_f).unwrap();
+        let ec = t.entries.iter().find(|e| e.id == id_c).unwrap().clone();
+        assert_eq!(ec.text, "ConFuente");
+        assert_eq!(t.b[ec.text_end..ec.end], font[..]);
+        let reparsed2 = LangTable::parse(t.b.clone()).unwrap();
+        assert_eq!(reparsed2.text(id_c), Some("ConFuente"));
     }
 
     /// Lote transaccional: muchas inserciones/cambios/borrados en una sola pasada O(N) + rollback ante error.

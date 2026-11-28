@@ -730,8 +730,11 @@ fn prop_text(props: &[Prop], id: u32) -> Option<String> {
 }
 
 fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>) {
-    // 1. Nombres de carpetas
+    // 1. Nombres de carpetas (omitir carpetas de sistema/recetas generadas por Vijeo con prefijo `_`)
     for f in &db.folders {
+        if f.path.starts_with('_') {
+            continue;
+        }
         let loc = format!("Variables › Folder «{}»", f.path);
         for seg in f.path.split('.') {
             if !is_valid_ident_segment(seg) {

@@ -2,6 +2,11 @@
 
 Todos los cambios notables de `vijeo-mcp` se documentan en este fichero.
 
+## [1.2.1] - 2026-11-29
+
+### CI y empaquetado de releases
+- **Pruebas offline tolerantes a entornos sin corpus local (`GitHub Actions`)**: añadidas guardas `if !path.is_file() { return; }` en 15 pruebas de corpus (`parity_oracle`, `actions`, `swx`, `vdz_validate`, `validator::audit`, `validator::rules::hmi`) para que `CI` y `Release assets` pasen en verde sin `docs/reference/vd-6.3/corpus/` (ignorado en `.gitignore`) y adjunten automáticamente `vijeo-mcp-1.2.1.zip` + `.sha256` al release.
+
 ## [1.2.0] - 2026-11-29
 
 ### Validador estático offline con paridad 100 % y herramientas de agente

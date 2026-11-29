@@ -1204,6 +1204,9 @@ mod tests {
     fn mcp_carpetas_hmi_parity() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !path.is_file() {
+            return;
+        }
         let mut cfb = crate::swx::open_vdz(&path).unwrap();
         let targets = crate::swx::read_targets(&mut cfb, None);
         let t = &targets[0];
@@ -1237,6 +1240,9 @@ mod tests {
     fn preflight_stored_action_rejects_2061_2630_2841_and_expr_errors() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !path.is_file() {
+            return;
+        }
         let mut cfb = crate::swx::open_vdz(&path).unwrap();
         let tagdb_b = crate::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap();
         let ns_b = crate::swx::stream(&mut cfb, "/Services/NameServer").unwrap();

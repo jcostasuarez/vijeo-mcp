@@ -209,6 +209,24 @@ pub enum VariableEdit {
     SetIndirectTemplate { name: String, template: String },
     /// Renombra un grupo de alarmas existente.
     RenameAlarmGroup { old_name: String, new_name: String },
+    /// Crea un grupo de alarmas nuevo en `TagDatabase`, `NameServer`, `LangManagerData`,
+    /// `Alarms/AlarmUnitManager` y `Alarms/AlarmUnits`.
+    AddAlarmGroup { name: String },
+    /// Clona una variable simple existente (`source`) con nombre `name` (creando carpetas si hacen falta),
+    /// preservando todas sus propiedades y sustituyendo opcionalmente `scan_group`, `alarm_group`, `description`
+    /// y/o `alarm_message`.
+    Clone {
+        source: String,
+        name: String,
+        #[serde(default)]
+        scan_group: Option<String>,
+        #[serde(default)]
+        alarm_group: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        alarm_message: Option<String>,
+    },
 }
 
 /// Petición de `vdz_variable_edit`: variables y carpetas cambiadas directamente en un `.vdz`, sin Vijeo.

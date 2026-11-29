@@ -632,14 +632,20 @@ pub enum VdzBatchStep {
         #[serde(default)]
         folder: Option<String>,
     },
-    /// Clona un panel base existente (con `empty: true` lo vacía).
+    /// Clona un panel base, maestro o ventana emergente existente (con `empty: true` lo vacía en paneles base).
     PanelClone {
+        #[serde(default)]
+        group: Option<String>,
         source_panel: String,
         new_name: String,
         #[serde(default)]
         dest_folder: Option<String>,
         #[serde(default)]
         empty: bool,
+        #[serde(default)]
+        panel_id: Option<u32>,
+        #[serde(default)]
+        master_panel_id: Option<u32>,
     },
     /// Renombra un panel base, maestro o ventana emergente.
     PanelRename {

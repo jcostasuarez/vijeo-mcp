@@ -2,6 +2,18 @@
 
 Todos los cambios notables de `vijeo-mcp` se documentan en este fichero.
 
+## [1.1.0] - 2026-11-29
+
+### Nuevas capacidades offline y mejoras de flujo
+- **Sincronización automática de `vdz_equipment_add` con `TagDatabase`**: al añadir un equipo offline (tanto desde `vdz_equipment_add` como desde `vdz_batch`), su grupo de escaneo se registra automáticamente en el bloque `4010` (`0x4F`) de `TagDatabase`, permitiendo crear variables externas sobre ese equipo de inmediato con `vdz_variable_edit`.
+- **Clonación avanzada de paneles (`vdz_panel_clone` y `vdz_batch`)**: ahora admite `group` (`"Base Panels"`, `"Popup Windows"`, `"Master Panels"`), `panel_id` explícito (`PanelID`/`WindowID`) y `master_panel_id` para enlazar paneles base clonados a un panel maestro en `MasterPanelManagerStream`.
+- **Remapeo offline de `PanelID` en botones (`PanelEditOp::RemapPanelIds`)**: nueva operación `remap_panel_ids` en `panel_edit` y `vdz_batch` que actualiza en lote los `PanelID` de acciones `ChangePanel`, `PopupOpen`, `PopupOpenCentered` y `PopupClose` en todos los `Switch` del panel (incluidos los dentro de grupos y ramas `Decision`).
+- **Panel inicial editable offline (`target_config_set`)**: `props.initial_panel_id` actualiza `InitialPanelID` directamente en `PrimaryTarget\Document` (también en `vdz_batch`).
+- **Clonación de variables (`VariableEdit::Clone`)**: nueva operación `clone` en `vdz_variable_edit` para clonar variables simples preservando todas sus propiedades y sustituyendo opcionalmente `scan_group`, `alarm_group`, `description` y/o `alarm_message`.
+- **Creación offline de grupos de alarmas (`VariableEdit::AddAlarmGroup`)**: nueva operación `add_alarm_group` en `vdz_variable_edit` y `vdz_batch` que actualiza de forma byte-exacta `/Services/NameServer`, `/Services/TagDatabase` (`4010`/`0x4D`), `LangManagerData`, `Alarms/AlarmUnitManager` y `Alarms/AlarmUnits`, permitiendo asignar variables al grupo recién creado en el mismo lote.
+- **Corrección de `vdz_subsystems` para `/Document` corto y seguridad a nivel de target**: maneja proyectos sin base de datos de usuarios (`/Document` de `0x50` bytes con `has_user_db == 0`) y decodifica grupos/usuarios en `SecurityManagerStream` a nivel de target con roundtrip byte-exacto.
+- **`.gitignore`**: se ignora `print/` para galerías locales de previsualización SVG.
+
 ## [1.0.0] - 2026-11-28
 
 Primera versión estable lista para producción del servidor MCP en Rust puro (0 % Java) para **Vijeo-Designer 6.3**.

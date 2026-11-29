@@ -901,7 +901,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vijeo-backend-vd63"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "cfb",
  "roxmltree",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "vijeo-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "schemars",
  "serde",
@@ -927,11 +927,11 @@ dependencies = [
 
 [[package]]
 name = "vijeo-dat"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "vijeo-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "rmcp",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "vijeo-script-x86"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "roxmltree",
  "serde",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "vijeo-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "tracing",
  "vijeo-core",

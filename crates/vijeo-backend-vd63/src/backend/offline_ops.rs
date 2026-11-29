@@ -96,7 +96,10 @@ impl ConfigOps for Vd63Backend {
         // HMISTO531_532 de los ejemplos de Machine Expert) se trata como de una sola Ethernet.
         let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
         let swx_changes = swx_changes_from_extended(changes);
-        let edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
+        let mut edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
+        if let Some(ch) = apply_initial_panel_id(&mut cfb, &t, changes)? {
+            edit.changes.push(ch);
+        }
         let with_hmi_type = |mut t: TargetConfig| {
             t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
             t
@@ -364,8 +367,18 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
         let k = target_index(&names, req.target.as_deref())?;
-        let created = screens::clone_panel(&mut cfb, k, &req.source_panel, &req.new_name, req.dest_folder.as_deref(), req.empty)
-            .map_err(|e| VijeoError::invalid("source_panel", e))?;
+        let created = clone_panel_dispatch(
+            &mut cfb,
+            k,
+            req.group.as_deref(),
+            &req.source_panel,
+            &req.new_name,
+            req.dest_folder.as_deref(),
+            req.empty,
+            req.panel_id,
+            req.master_panel_id,
+        )
+        .map_err(|e| VijeoError::invalid("source_panel", e))?;
         let written = if req.dry_run {
             notes.push("dry_run: no se escribió nada".into());
             false
@@ -374,12 +387,17 @@ impl ConfigOps for Vd63Backend {
             notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
             true
         };
+        let panel_path = if created.group == screens::BASE {
+            format!("BP:\\{}", created.path)
+        } else {
+            created.path
+        };
         Ok(VdzPanelCreateResult {
             path: dest,
             written,
             target: names[k].clone(),
             group: created.group,
-            panel_path: format!("BP:\\{}", created.path),
+            panel_path,
             name: created.name,
             id: created.id,
             notes,
@@ -662,6 +680,7 @@ impl ConfigOps for Vd63Backend {
             scan_rate_ms: req.scan_rate_ms,
         };
         let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
+        sync_scan_group_to_tagdb(&mut cfb, &t.name, added.ns_scan_group_id, &added.scan_group.name)?;
         let scan_group = map_scan_group(added.scan_group);
         let mut equipment = added.equipment;
         equipment.scan_group_details = vec![scan_group.clone()];
@@ -1037,7 +1056,10 @@ impl ConfigOps for Vd63Backend {
                     let t = select_single_target(targets, Some(&target_name))?;
                     let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
                     let swx_changes = swx_changes_from_extended(changes);
-                    let edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
+                    let mut edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
+                    if let Some(ch) = apply_initial_panel_id(&mut cfb, &t, changes)? {
+                        edit.changes.push(ch);
+                    }
                     if let Some(new_name) = changes.props.as_ref().and_then(|p| p.new_name.as_deref()) {
                         let trimmed = new_name.trim();
                         if !trimmed.is_empty() {
@@ -1051,10 +1073,25 @@ impl ConfigOps for Vd63Backend {
                         .map_err(|e| VijeoError::invalid(&step_field, e))?;
                     step_summaries.push(format!("panel_create: BP:\\{} (id={})", created.path, created.id));
                 }
-                VdzBatchStep::PanelClone { source_panel, new_name, dest_folder, empty } => {
-                    let created = screens::clone_panel(&mut cfb, k, source_panel, new_name, dest_folder.as_deref(), *empty)
-                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    step_summaries.push(format!("panel_clone: BP:\\{} (id={})", created.path, created.id));
+                VdzBatchStep::PanelClone { group, source_panel, new_name, dest_folder, empty, panel_id, master_panel_id } => {
+                    let created = clone_panel_dispatch(
+                        &mut cfb,
+                        k,
+                        group.as_deref(),
+                        source_panel,
+                        new_name,
+                        dest_folder.as_deref(),
+                        *empty,
+                        *panel_id,
+                        *master_panel_id,
+                    )
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                    let disp = if created.group == screens::BASE {
+                        format!("BP:\\{}", created.path)
+                    } else {
+                        created.path
+                    };
+                    step_summaries.push(format!("panel_clone: {disp} (id={})", created.id));
                 }
                 VdzBatchStep::PanelRename { group, panel, new_name } => {
                     let renamed = screens::rename_panel(&mut cfb, k, group.as_deref(), panel, new_name)
@@ -1132,6 +1169,7 @@ impl ConfigOps for Vd63Backend {
                         scan_rate_ms: *scan_rate_ms,
                     };
                     let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
+                    sync_scan_group_to_tagdb(&mut cfb, &t.name, added.ns_scan_group_id, &added.scan_group.name)?;
                     step_summaries.push(format!("equipment_add: {}/{} (SG {})", added.driver, added.equipment.name, added.scan_group.name));
                 }
                 VdzBatchStep::EquipmentRemove { driver, name } => {
@@ -1340,6 +1378,84 @@ fn check_vdz_or_swx_input(field: &str, path: &Path) -> VijeoResult<()> {
     Ok(())
 }
 
+fn apply_initial_panel_id(cfb: &mut Cfb, t: &TargetConfig, changes: &ExtendedTargetConfigChanges) -> VijeoResult<Option<ConfigChange>> {
+    let Some(new_id) = changes.props.as_ref().and_then(|p| p.initial_panel_id) else {
+        return Ok(None);
+    };
+    let doc_path = format!("/Targets/{}/PrimaryTarget/Document", t.storage);
+    let mut doc = swx::stream(cfb, &doc_path).ok_or_else(|| VijeoError::Internal(format!("el target «{}» no tiene {doc_path}", t.name)))?;
+    let old_id = actions::set_initial_panel_id(&mut doc, new_id).map_err(|e| VijeoError::invalid("props.initial_panel_id", e))?;
+    if old_id == new_id {
+        return Ok(None);
+    }
+    swx::write_stream(cfb, &doc_path, &doc)?;
+    Ok(Some(ConfigChange {
+        item: "props".into(),
+        field: "initial_panel_id".into(),
+        before: Some(old_id.to_string()),
+        after: new_id.to_string(),
+    }))
+}
+
+fn sync_scan_group_to_tagdb(cfb: &mut Cfb, target_name: &str, ns_scan_group_id: u32, sg_name: &str) -> VijeoResult<()> {
+    let (mut db, _) = read_tagdb(cfb, Some(target_name))?;
+    db.add_scan_group(ns_scan_group_id, sg_name)
+        .map_err(|e| VijeoError::Internal(format!("no se pudo registrar el grupo de escaneo «{sg_name}» en TagDatabase: {e}")))?;
+    let (tagdb_bytes, _) = db.into_streams();
+    swx::write_stream(cfb, "/Services/TagDatabase", &tagdb_bytes)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_panel_dispatch(
+    cfb: &mut Cfb,
+    k: usize,
+    group: Option<&str>,
+    source_panel: &str,
+    new_name: &str,
+    dest_folder: Option<&str>,
+    empty: bool,
+    panel_id: Option<u32>,
+    master_panel_id: Option<u32>,
+) -> Result<screens::CreatedScreen, String> {
+    let g = group.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    match g.as_deref() {
+        None | Some("base") | Some("base panels") => {
+            let created = screens::clone_panel_with_id(cfb, k, source_panel, new_name, dest_folder, empty, panel_id)?;
+            if let Some(mid) = master_panel_id {
+                let (mpm_path, mut mpm) = screens::MasterPanelManager::load(cfb, k)?;
+                mpm.link(mid, created.id);
+                mpm.save(cfb, &mpm_path)?;
+            }
+            Ok(created)
+        }
+        Some("master") | Some("master panels") => {
+            let created = screens::clone_master_panel(cfb, k, source_panel, new_name, panel_id)?;
+            if let Ok((mpm_path, mut mpm)) = screens::MasterPanelManager::load(cfb, k) {
+                mpm.add_master_panel(created.id);
+                mpm.save(cfb, &mpm_path)?;
+            }
+            Ok(created)
+        }
+        Some("popup") | Some("popup windows") => {
+            let norm = source_panel.trim().replace('/', "\\");
+            let norm = norm.trim_matches('\\');
+            let (win_name, src_pnl) = if let Some((w, p)) = norm.rsplit_once('\\') {
+                (w.to_owned(), p.to_owned())
+            } else if let Some(df) = dest_folder.map(str::trim).filter(|s| !s.is_empty()) {
+                (df.to_owned(), norm.to_owned())
+            } else {
+                let all = screens::list_screens(cfb, k, false);
+                let found = screens::find_screen(&all, Some(screens::POPUP), norm)?;
+                let (w, _) = found.window.clone().ok_or("el panel origen no pertenece a una ventana emergente")?;
+                (w, found.name.clone())
+            };
+            screens::clone_popup_panel(cfb, k, &win_name, &src_pnl, new_name, panel_id)
+        }
+        Some(other) => Err(format!("grupo «{other}» no válido (usa \"Base Panels\", \"Popup Windows\" o \"Master Panels\")")),
+    }
+}
+
 fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -> swx::ExtendedTargetChanges {
     swx::ExtendedTargetChanges {
         download: changes.download.clone(),
@@ -1470,8 +1586,13 @@ fn apply_variables_on_cfb(
         Ok(())
     };
     let needs_lang = edits.iter().any(|e| {
-        matches!(e, VariableEdit::DeleteAlarm { .. } | VariableEdit::Delete { .. })
-            || matches!(e, VariableEdit::Add { settings, .. } | VariableEdit::Set { settings, .. } if settings.alarm.is_some())
+        matches!(
+            e,
+            VariableEdit::DeleteAlarm { .. }
+                | VariableEdit::Delete { .. }
+                | VariableEdit::AddAlarmGroup { .. }
+                | VariableEdit::Clone { alarm_message: Some(_), .. }
+        ) || matches!(e, VariableEdit::Add { settings, .. } | VariableEdit::Set { settings, .. } if settings.alarm.is_some())
     });
     let lang_loaded = if needs_lang { langdb::load(cfb, db.active) } else { None };
     let (lang_path, mut lang, lang_missing) = match lang_loaded {
@@ -1785,6 +1906,35 @@ fn apply_variables_on_cfb(
                     validate::identifier(&format!("{field}.new_name"), new_name.trim())?;
                     let id = db.rename_alarm_group(old_name, new_name).map_err(fail)?;
                     changes.push(format!("renombrado grupo de alarmas «{}» → «{}» (id {id})", old_name.trim(), new_name.trim()));
+                }
+                VariableEdit::AddAlarmGroup { name } => {
+                    validate::identifier(&format!("{field}.name"), name.trim())?;
+                    let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
+                    let target_idx = db.active;
+                    let added = tagdb::add_alarm_group_on_db(cfb, &mut db, t, target_idx, name).map_err(|e| fail(e.to_string()))?;
+                    changes.push(format!("creado grupo de alarmas «{}» (id {})", added.name, added.tagdb_id));
+                }
+                VariableEdit::Clone { source, name, scan_group, alarm_group, description, alarm_message } => {
+                    names(name)?;
+                    if alarm_message.is_some() && lang.is_none() {
+                        return Err(fail(lang_missing.clone()));
+                    }
+                    let new_id = db
+                        .clone_variable(
+                            source,
+                            name,
+                            scan_group.as_deref(),
+                            alarm_group.as_deref(),
+                            alarm_message.as_deref(),
+                            lang.as_mut(),
+                        )
+                        .map_err(fail)?;
+                    if let Some(desc) = description {
+                        db.set_variable(name, &tagdb::Settings { description: Some(desc.clone()), ..Default::default() })
+                            .map_err(fail)?;
+                    }
+                    changes.push(format!("clonada {} → {} (id {new_id})", source.trim(), name.trim()));
+                    touched.push(name.trim().to_owned());
                 }
             }
         }

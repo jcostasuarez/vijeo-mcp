@@ -237,6 +237,9 @@ pub struct TargetPropsConfigChanges {
     pub baud_rate: Option<u32>,
     #[serde(default)]
     pub new_name: Option<String>,
+    /// Panel inicial del target (`InitialPanelID` en `PrimaryTarget\Document`).
+    #[serde(default)]
+    pub initial_panel_id: Option<u32>,
 }
 
 /// Cambios en `DriverConfig` (`Clave=Valor`) de un driver: `Some(v)` fija/añade, `None` quita la clave.

@@ -17,12 +17,14 @@
 //!              de su carpeta (el de la raíz, el que lista las carpetas de primer nivel).
 //! ```
 
+mod alarm_groups;
 mod csv_import;
 mod edit;
 mod nameserver;
 mod props;
 mod types_indirect;
 
+pub use alarm_groups::{add_alarm_group, add_alarm_group_on_db, AlarmGroupAdded};
 pub use csv_import::{CsvImportOptions, CsvImportReport};
 pub use edit::{AlarmSettings, DataScalingSpec, ExtraSettings, InputRangeSpec, NumericAlarmSettings, Settings, CREATABLE_TYPES};
 pub use nameserver::{NameServer, NsNode};
@@ -1732,5 +1734,30 @@ mod tests {
         let all = db.variables("Target1", false, false);
         assert!(!find(&all, "TempInt").extra.keys().any(|k| k.starts_with("Alarm")));
         assert!(!find(&all, "DINT01").extra.keys().any(|k| k.starts_with("Alarm")));
+    }
+
+    #[test]
+    fn adds_scan_group_and_clones_variable() {
+        let Some(mut db) = modbus() else { return };
+        let sg_id = db.add_scan_group(9999, "PLC_EXTRA").unwrap();
+        assert_eq!(db.groups["scan"].get(&sg_id).map(String::as_str), Some("PLC_EXTRA"));
+        assert!(db.add_scan_group(9998, "PLC_EXTRA").is_err(), "duplicado debe fallar");
+
+        // Clonar una variable externa existente al nuevo grupo de escaneo.
+        let src_name = db
+            .vars
+            .iter()
+            .find(|v| !v.system && get(&v.props, prop::SCAN_GROUP).is_some() && db.elements(v).is_empty() && get(&v.props, prop::INDIRECT).is_none())
+            .unwrap()
+            .name
+            .clone();
+        let new_id = db.clone_variable(&src_name, "ClonedVar1", Some("PLC_EXTRA"), None, None, None).unwrap();
+        assert!(new_id > 0);
+        let (b, ns) = db.into_streams();
+        let again = TagDb::parse(b, ns).unwrap();
+        assert_eq!(again.groups["scan"].get(&sg_id).map(String::as_str), Some("PLC_EXTRA"));
+        let cloned = again.find_var("ClonedVar1").unwrap();
+        assert_eq!(cloned.id, new_id);
+        assert_eq!(get(&cloned.props, prop::SCAN_GROUP).and_then(Prop::int), Some(sg_id));
     }
 }

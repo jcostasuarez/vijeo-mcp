@@ -1091,6 +1091,44 @@ pub fn initial_panel_id(doc: &[u8]) -> Option<u32> {
     (id > 0 && id < 1_000_000).then_some(id)
 }
 
+/// Actualiza el `InitialPanelID` en `PrimaryTarget/Document`, devolviendo el valor anterior.
+pub fn set_initial_panel_id(doc: &mut [u8], new_id: u32) -> Result<u32, String> {
+    if new_id == 0 || new_id >= 1_000_000 {
+        return Err(format!("InitialPanelID {new_id} fuera de rango"));
+    }
+    let mut ends = Vec::new();
+    let mut i = 0;
+    while i + 4 <= doc.len() && ends.len() < 3 {
+        if doc[i..i + 3] != [0xFF, 0xFE, 0xFF] {
+            i += 1;
+            continue;
+        }
+        let (len, start) = match doc[i + 3] {
+            0xFF => match doc.get(i + 4..i + 6).map(|x| u16::from_le_bytes([x[0], x[1]])) {
+                Some(0xFFFF) => match doc.get(i + 6..i + 10) {
+                    Some(x) => (u32::from_le_bytes(x.try_into().unwrap()) as usize, i + 10),
+                    None => break,
+                },
+                Some(n) => (n as usize, i + 6),
+                None => break,
+            },
+            n => (n as usize, i + 4),
+        };
+        let end = start + 2 * len;
+        if end <= doc.len() {
+            ends.push(end);
+            i = end;
+        } else {
+            i += 3;
+        }
+    }
+    let at = *ends.get(2).ok_or("PrimaryTarget/Document sin cabecera de 3 CStrings")?;
+    let slot = doc.get_mut(at..at + 4).ok_or("PrimaryTarget/Document truncado en InitialPanelID")?;
+    let old = u32::from_le_bytes(slot.try_into().unwrap());
+    slot.copy_from_slice(&new_id.to_le_bytes());
+    Ok(old)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Edición offline de acciones globales y de panel (`ActionsManagerStream`)
 // ---------------------------------------------------------------------------------------------------------------

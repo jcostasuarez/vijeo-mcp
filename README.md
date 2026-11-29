@@ -21,7 +21,7 @@ Servidor **Model Context Protocol (MCP)** por `stdio`, escrito en Rust puro (`rm
 
 ### 1. Descargar el release
 
-Descargá **`vijeo-mcp-1.0.0.zip`** desde [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) y descomprimilo en una carpeta fija (por ejemplo `C:\tools\vijeo-mcp\`).
+Descargá **`vijeo-mcp-1.1.0.zip`** desde [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) y descomprimilo en una carpeta fija (por ejemplo `C:\tools\vijeo-mcp\`).
 
 El paquete contiene:
 - `vijeo-mcp.exe` (servidor MCP x64, CRT estático — no requiere redistribuible de VC++).
@@ -171,7 +171,7 @@ En una sola llamada podés crear variables con alarma numérica, crear una panta
 |---|---|---|
 | `vdz_variable_list` | `path` / `project` | Lista variables con filtros (`folder`, `data_type`, `has_alarm`, `include_system`, `include_elements`) y paginación (`limit`/`offset`) |
 | `variable_lookup` | `path` / `project` | Consulta existencia, tipo y dirección de una variable sin exportar `.vxml` |
-| `vdz_variable_edit` | Offline | CRUD en lote: variables, carpetas, UDTs (`add_data_type`), estructuras (`add_structure_variable`), indirectas (`add_indirect`, `set_indirect_template`), grupos de alarmas, alarmas BOOL y **numéricas** (`lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `retentive`, `sharing`, `input_range` y `data_scaling` |
+| `vdz_variable_edit` | Offline | CRUD en lote: variables (`add`, `set`, `clone`, `delete`, `rename`, `move`), carpetas, UDTs (`add_data_type`), estructuras (`add_structure_variable`), indirectas (`add_indirect`, `set_indirect_template`), grupos de alarmas (`add_alarm_group`, `rename_alarm_group`), alarmas BOOL y **numéricas** (`lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `retentive`, `sharing`, `input_range` y `data_scaling` |
 | `variables_import` | `path` / `project` | Importación masiva desde CSV (`csv`, `csv_text`) o lista `variables` (offline directo a `.vdz` u online vía Vijeo) |
 | `variables_generate_csv` | Offline / `project` | Genera un CSV en formato Export/Import de Vijeo validando palabras reservadas |
 | `vdz_cross_references` | `path` / `project` | Mapa de usos por variable, variables sin usar (`only_unused`) y enlaces rotos (`only_broken`), con paginación |
@@ -184,8 +184,8 @@ En una sola llamada podés crear variables con alarma numérica, crear una panta
 | `vdz_panel_objects` | `path` / `project` | Inspecciona objetos de paneles **base, popup o maestro** directo del `.SwxCF` (incluidos `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph` y `SmartObject`) |
 | `vdz_panel_render` | `path` / `project` | Renderiza cualquier panel a **SVG 1.1** en `< 10 ms`, detectando objetos fuera de límites o solapados (`layout_issues`), con `save_svg` opcional |
 | `panel_create`, `panel_rename`, `panel_delete` | `path` / `project` | Crea, renombra o borra paneles (offline sobre `.vdz` o vía Navigator en Vijeo-Frame) |
-| `vdz_panel_clone`, `vdz_panel_folder_create` | Offline | Clona un panel base existente (`empty: true` para vaciarlo) o crea carpetas anidadas de paneles |
-| `panel_edit`, `panel_insert` | `path` / `project` | Edita e inserta objetos (botones con scripts, lámparas, displays, textos, formas, `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, animaciones, smart objects). Con `path` opera directo sobre `.SwxCF`; con `project` usa portapapeles OLE (necesario para piezas de `toolchest`). Soporta `return_objects` y `defer_save` |
+| `vdz_panel_clone`, `vdz_panel_folder_create` | Offline | Clona paneles base, maestros o ventanas emergentes (`group`, `panel_id`, `master_panel_id`, `empty: true` en base) o crea carpetas anidadas de paneles |
+| `panel_edit`, `panel_insert` | `path` / `project` | Edita e inserta objetos (botones con scripts, remapeo de `PanelID` con `remap_panel_ids`, lámparas, displays, textos, formas, `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, animaciones, smart objects). Con `path` opera directo sobre `.SwxCF`; con `project` usa portapapeles OLE (necesario para piezas de `toolchest`). Soporta `return_objects` y `defer_save` |
 
 ### Acciones y scripts
 
@@ -200,8 +200,8 @@ En una sola llamada podés crear variables con alarma numérica, crear una panta
 | Herramienta | Modo | Qué hace |
 |---|---|---|
 | `target_config` | `path` / `project` | Descarga (ETH1/ETH2), drivers, equipos y `scan_group_details` (`scan_rate_ms`, `data_sharing`) |
-| `target_config_set` | Offline | Edita ETH1/ETH2, `DriverConfig`, equipos Modbus TCP/serie (`ProtocolConfig`) y propiedades/renombrado de target |
-| `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` | Offline | Alta/baja de equipos Modbus TCP bajo drivers existentes y edición/renombrado de grupos de escaneo |
+| `target_config_set` | Offline | Edita ETH1/ETH2, `DriverConfig`, equipos Modbus TCP/serie (`ProtocolConfig`) y propiedades/renombrado/`initial_panel_id` de target |
+| `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` | Offline | Alta/baja de equipos Modbus TCP bajo drivers existentes (con registro automático del grupo de escaneo en `TagDatabase`) y edición/renombrado de grupos de escaneo |
 | `vdz_subsystems` | `path` / `project` | Lee seguridad (grupos, usuarios, política), recetas y registro de datos (`section`: `all`/`security`/`recipes`/`data_logging`) |
 | `vdz_security_user_edit` | Offline | Alta, edición y baja de usuarios y contraseñas compatibles con Vijeo 6.3 |
 | `vdz_recipes_edit` | Offline | Alta, edición y baja de recetas y renombrado de grupos de recetas |

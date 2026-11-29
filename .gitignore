@@ -23,3 +23,6 @@
 *.vdat
 *.vxml
 *.SwxCF
+
+# Galerías locales de previsualización SVG
+print/

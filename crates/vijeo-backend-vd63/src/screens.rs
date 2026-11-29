@@ -800,7 +800,17 @@ fn save_ns(cfb: &mut Cfb, ns: &NsTree) -> Result<(), String> {
 
 fn check_screen_identifier(name: &str) -> Result<&str, String> {
     let name = name.trim();
-    crate::validate::identifier("name", name).map_err(|e| e.to_string())?;
+    if name.is_empty() || name.len() > 128 {
+        return Err("el nombre de pantalla no puede estar vacío ni superar 128 bytes".into());
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_alphabetic() || first == '_') {
+        return Err(format!("nombre de pantalla «{name}» no válido: debe empezar por letra o '_'"));
+    }
+    if !chars.all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(format!("nombre de pantalla «{name}» no válido: sólo letras, dígitos o '_'"));
+    }
     Ok(name)
 }
 
@@ -1076,6 +1086,19 @@ pub fn clone_panel(
     dest_folder: Option<&str>,
     empty: bool,
 ) -> Result<CreatedScreen, String> {
+    clone_panel_with_id(cfb, target_index, source_panel, new_name, dest_folder, empty, None)
+}
+
+/// Como [`clone_panel`], pero permite fijar explícitamente el `PanelID` (validando que no esté en uso en `Base Panels`).
+pub fn clone_panel_with_id(
+    cfb: &mut Cfb,
+    target_index: usize,
+    source_panel: &str,
+    new_name: &str,
+    dest_folder: Option<&str>,
+    empty: bool,
+    panel_id: Option<u32>,
+) -> Result<CreatedScreen, String> {
     let new_name = check_screen_identifier(new_name)?;
     let all = list_screens(cfb, target_index, false);
     if all.iter().any(|s| s.group == BASE && s.name.eq_ignore_ascii_case(new_name)) {
@@ -1088,10 +1111,124 @@ pub fn clone_panel(
         None => (format!("{comp}/WindowList/BasePanelsList"), false),
     };
 
-    // Siguiente PanelID libre en Base Panels.
-    let new_panel_id = all.iter().filter(|s| s.group == BASE).map(|s| s.id).max().unwrap_or(0) + 1;
+    // PanelID libre en Base Panels (o el solicitado si no colisiona).
+    let new_panel_id = match panel_id {
+        Some(id) => {
+            if all.iter().any(|s| s.group == BASE && s.id == id) {
+                return Err(format!("ya existe un panel base con PanelID {id}"));
+            }
+            id
+        }
+        None => all.iter().filter(|s| s.group == BASE).map(|s| s.id).max().unwrap_or(0) + 1,
+    };
 
-    // Leer e incrementar el contador de storage en el WindowEditorProperties del directorio destino.
+    let (new_panel_dir, _) = clone_panel_into_dir(cfb, &src.dir, &dest_dir, is_folder, new_name, new_panel_id, empty)?;
+
+    let out_path = match dest_folder.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => format!("{}\\{new_name}", f.replace('/', "\\").trim_matches('\\')),
+        None => new_name.to_owned(),
+    };
+    Ok(CreatedScreen { group: BASE.to_owned(), path: out_path, name: new_name.to_owned(), id: new_panel_id, storage_dir: new_panel_dir })
+}
+
+/// Copia un panel maestro existente (`source_master`) con un nombre nuevo (`new_name`) y `PanelID` libre
+/// (o `panel_id` explícito) en `Master Panels`.
+pub fn clone_master_panel(
+    cfb: &mut Cfb,
+    target_index: usize,
+    source_master: &str,
+    new_name: &str,
+    panel_id: Option<u32>,
+) -> Result<CreatedScreen, String> {
+    let new_name = check_screen_identifier(new_name)?;
+    let all = list_screens(cfb, target_index, false);
+    if all.iter().any(|s| s.group == MASTER && s.name.eq_ignore_ascii_case(new_name)) {
+        return Err(format!("ya existe un panel maestro llamado «{new_name}»"));
+    }
+    let src = find_screen(&all, Some(MASTER), source_master)?.clone();
+    let comp = target_component_dir(cfb, target_index)?;
+    let dest_dir = format!("{comp}/WindowList/MasterPanelsNodeStorage");
+
+    let new_panel_id = match panel_id {
+        Some(id) => {
+            if all.iter().any(|s| s.group == MASTER && s.id == id) {
+                return Err(format!("ya existe un panel maestro con PanelID {id}"));
+            }
+            id
+        }
+        None => all.iter().filter(|s| s.group == MASTER).map(|s| s.id).max().unwrap_or(1_000_000) + 1,
+    };
+
+    let (new_panel_dir, _) = clone_panel_into_dir(cfb, &src.dir, &dest_dir, false, new_name, new_panel_id, false)?;
+    Ok(CreatedScreen {
+        group: MASTER.to_owned(),
+        path: new_name.to_owned(),
+        name: new_name.to_owned(),
+        id: new_panel_id,
+        storage_dir: new_panel_dir,
+    })
+}
+
+/// Copia un panel dentro de una ventana emergente existente (`window_name`) con un nombre nuevo (`new_name`)
+/// y `PanelID` libre (o `panel_id` explícito).
+pub fn clone_popup_panel(
+    cfb: &mut Cfb,
+    target_index: usize,
+    window_name: &str,
+    source_panel: &str,
+    new_name: &str,
+    panel_id: Option<u32>,
+) -> Result<CreatedScreen, String> {
+    let new_name = check_screen_identifier(new_name)?;
+    let all = list_screens(cfb, target_index, false);
+    let src_query = if source_panel.contains('\\') {
+        source_panel.to_owned()
+    } else {
+        format!("{window_name}\\{source_panel}")
+    };
+    let src = find_screen(&all, Some(POPUP), &src_query)?.clone();
+    let (win_name, _) = src.window.clone().ok_or("el panel origen no pertenece a una ventana emergente")?;
+    if all.iter().any(|s| {
+        s.group == POPUP
+            && s.window.as_ref().is_some_and(|(w, _)| w.eq_ignore_ascii_case(&win_name))
+            && s.name.eq_ignore_ascii_case(new_name)
+    }) {
+        return Err(format!("ya existe un panel emergente «{win_name}\\{new_name}»"));
+    }
+    let dest_dir = src.dir.rsplit_once('/').map(|(p, _)| p.to_owned()).ok_or("ruta de popup inválida")?;
+
+    let new_panel_id = match panel_id {
+        Some(id) => {
+            if all.iter().any(|s| s.group == POPUP && s.id == id) {
+                return Err(format!("ya existe un panel emergente con PanelID {id}"));
+            }
+            id
+        }
+        None => all.iter().filter(|s| s.group == POPUP).map(|s| s.id).max().unwrap_or(10_000) + 1,
+    };
+
+    let (new_panel_dir, _) = clone_panel_into_dir(cfb, &src.dir, &dest_dir, false, new_name, new_panel_id, false)?;
+    Ok(CreatedScreen {
+        group: POPUP.to_owned(),
+        path: format!("{win_name}\\{new_name}"),
+        name: new_name.to_owned(),
+        id: new_panel_id,
+        storage_dir: new_panel_dir,
+    })
+}
+
+/// Núcleo compartido de clonación de un panel (`BasePanelsList`, `FolderN`, `MasterPanelsNodeStorage` o
+/// `PopupWindowList/UniqueNameK`): asigna storage `PanelN`, actualiza `WindowList`, `WindowEditorProperties`
+/// y `NameServer`, y copia sus streams reescribiendo `WindowObject`.
+fn clone_panel_into_dir(
+    cfb: &mut Cfb,
+    src_dir: &str,
+    dest_dir: &str,
+    is_folder: bool,
+    new_name: &str,
+    new_panel_id: u32,
+    empty: bool,
+) -> Result<(String, u32), String> {
     let wep_path = format!("{dest_dir}/WindowEditorProperties");
     let mut wep = crate::swx::stream(cfb, &wep_path).ok_or_else(|| format!("falta {wep_path}"))?;
     let dest_ns_group = u32_at(&wep, 0).ok_or("WindowEditorProperties sin grupo NameServer")?;
@@ -1109,31 +1246,28 @@ pub fn clone_panel(
     put_u32(&mut wep, counter_at, storage_num + 1);
     let new_panel_dir = format!("{dest_dir}/{new_storage}");
 
-    // Asignar nuevo name_id en el grupo de NameServer de la carpeta destino.
     let mut ns = load_ns(cfb)?;
     let new_name_id = ns.add_entry(dest_ns_group, new_name)?;
 
-    // Construir el WindowObject nuevo a partir del origen.
-    let src_wo = crate::swx::stream(cfb, &format!("{}/WindowObject", src.dir)).ok_or("falta WindowObject del panel origen")?;
+    let src_wo = crate::swx::stream(cfb, &format!("{src_dir}/WindowObject")).ok_or("falta WindowObject del panel origen")?;
     let new_wo = rewrite_window_object(&src_wo, new_name_id, new_name, new_panel_id)?;
 
-    // Copiar streams del panel origen (o crear panel vacío).
     let src_streams = if empty {
         Vec::new()
     } else {
-        crate::vdz::streams_under(cfb, &src.dir)
+        crate::vdz::streams_under(cfb, src_dir)
     };
     cfb.create_storage(&new_panel_dir).map_err(|e| format!("no se pudo crear {new_panel_dir}: {e}"))?;
     if empty {
-        let ver = crate::swx::stream(cfb, &format!("{}/Version", src.dir)).unwrap_or_else(|| 14u32.to_le_bytes().to_vec());
-        let tab = crate::swx::stream(cfb, &format!("{}/TabGroup", src.dir)).unwrap_or_else(|| vec![1, 0, 0, 0, 0, 0, 0]);
+        let ver = crate::swx::stream(cfb, &format!("{src_dir}/Version")).unwrap_or_else(|| 14u32.to_le_bytes().to_vec());
+        let tab = crate::swx::stream(cfb, &format!("{src_dir}/TabGroup")).unwrap_or_else(|| vec![1, 0, 0, 0, 0, 0, 0]);
         let empty_sf: [u8; 13] = [6, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
         crate::swx::write_stream(cfb, &format!("{new_panel_dir}/Version"), &ver).map_err(|e| e.to_string())?;
         crate::swx::write_stream(cfb, &format!("{new_panel_dir}/TabGroup"), &tab).map_err(|e| e.to_string())?;
         crate::swx::write_stream(cfb, &format!("{new_panel_dir}/StatusFlags"), &empty_sf).map_err(|e| e.to_string())?;
         crate::swx::write_stream(cfb, &format!("{new_panel_dir}/WindowObject"), &new_wo).map_err(|e| e.to_string())?;
     } else {
-        let src_prefix = format!("{}/", src.dir);
+        let src_prefix = format!("{src_dir}/");
         for (p, data) in src_streams {
             let Some(rel) = p.strip_prefix(&src_prefix) else { continue };
             let target_p = format!("{new_panel_dir}/{rel}");
@@ -1151,12 +1285,146 @@ pub fn clone_panel(
     crate::swx::write_stream(cfb, &wl_path, &encode_name_list(&wl_items, &wl_tail)).map_err(|e| e.to_string())?;
     crate::swx::write_stream(cfb, &wep_path, &wep).map_err(|e| e.to_string())?;
     save_ns(cfb, &ns)?;
+    Ok((new_panel_dir, new_name_id))
+}
 
-    let out_path = match dest_folder.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(f) => format!("{}\\{new_name}", f.replace('/', "\\").trim_matches('\\')),
-        None => new_name.to_owned(),
-    };
-    Ok(CreatedScreen { group: BASE.to_owned(), path: out_path, name: new_name.to_owned(), id: new_panel_id, storage_dir: new_panel_dir })
+/// Nodo de `MasterPanelManagerStream` (panel base de 5 bytes o panel maestro de 16 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MasterPanelNode {
+    Base(u32),
+    Master { id: u32, tail: [u8; 12] },
+}
+
+/// Enlace panel maestro → panel base en `MasterPanelManagerStream` (13 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterPanelLink {
+    pub master_id: u32,
+    pub base_id: u32,
+    pub tail: [u8; 5],
+}
+
+/// Stream `MasterPanelManagerStorage/MasterPanelManagerStream`: registro de paneles base/maestros y
+/// enlaces `master_id → base_id` que determinan qué panel maestro hereda cada panel base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterPanelManager {
+    pub version: u8,
+    pub nodes: Vec<MasterPanelNode>,
+    pub links: Vec<MasterPanelLink>,
+    pub trailer: Vec<u8>,
+}
+
+impl MasterPanelManager {
+    pub fn parse(b: &[u8]) -> Result<Self, String> {
+        if b.len() < 9 {
+            return Err("MasterPanelManagerStream demasiado corto".into());
+        }
+        let version = b[0];
+        let node_count = u32_at(b, 1).ok_or("MasterPanelManagerStream sin contador de nodos")? as usize;
+        let mut p = 5;
+        let mut nodes = Vec::with_capacity(node_count);
+        for _ in 0..node_count {
+            let id = u32_at(b, p).ok_or("nodo MasterPanelManagerStream truncado")?;
+            let is_master = *b.get(p + 4).ok_or("flag de nodo MasterPanelManagerStream truncado")?;
+            if is_master == 0 {
+                nodes.push(MasterPanelNode::Base(id));
+                p += 5;
+            } else {
+                let tail: [u8; 12] = b
+                    .get(p + 4..p + 16)
+                    .ok_or("nodo maestro MasterPanelManagerStream truncado")?
+                    .try_into()
+                    .unwrap();
+                nodes.push(MasterPanelNode::Master { id, tail });
+                p += 16;
+            }
+        }
+        let link_count = u32_at(b, p).ok_or("MasterPanelManagerStream sin contador de enlaces")? as usize;
+        p += 4;
+        let mut links = Vec::with_capacity(link_count);
+        for _ in 0..link_count {
+            let master_id = u32_at(b, p).ok_or("enlace MasterPanelManagerStream truncado")?;
+            let base_id = u32_at(b, p + 4).ok_or("enlace MasterPanelManagerStream truncado")?;
+            let tail: [u8; 5] = b
+                .get(p + 8..p + 13)
+                .ok_or("cola de enlace MasterPanelManagerStream truncada")?
+                .try_into()
+                .unwrap();
+            links.push(MasterPanelLink { master_id, base_id, tail });
+            p += 13;
+        }
+        Ok(Self { version, nodes, links, trailer: b[p..].to_vec() })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.nodes.len() * 16 + self.links.len() * 13 + self.trailer.len());
+        out.push(self.version);
+        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        for n in &self.nodes {
+            match n {
+                MasterPanelNode::Base(id) => {
+                    out.extend_from_slice(&id.to_le_bytes());
+                    out.push(0);
+                }
+                MasterPanelNode::Master { id, tail } => {
+                    out.extend_from_slice(&id.to_le_bytes());
+                    out.extend_from_slice(tail);
+                }
+            }
+        }
+        out.extend_from_slice(&(self.links.len() as u32).to_le_bytes());
+        for l in &self.links {
+            out.extend_from_slice(&l.master_id.to_le_bytes());
+            out.extend_from_slice(&l.base_id.to_le_bytes());
+            out.extend_from_slice(&l.tail);
+        }
+        out.extend_from_slice(&self.trailer);
+        out
+    }
+
+    pub fn load(cfb: &mut Cfb, target_index: usize) -> Result<(String, Self), String> {
+        let comp = target_component_dir(cfb, target_index)?;
+        let path = format!("{comp}/MasterPanelManagerStorage/MasterPanelManagerStream");
+        let raw = crate::swx::stream(cfb, &path).ok_or_else(|| format!("falta {path}"))?;
+        Ok((path, Self::parse(&raw)?))
+    }
+
+    pub fn save(&self, cfb: &mut Cfb, path: &str) -> Result<(), String> {
+        crate::swx::write_stream(cfb, path, &self.encode()).map_err(|e| e.to_string())
+    }
+
+    pub fn add_base_panel(&mut self, panel_id: u32) {
+        if !self.nodes.iter().any(|n| matches!(n, MasterPanelNode::Base(id) if *id == panel_id)) {
+            self.nodes.push(MasterPanelNode::Base(panel_id));
+        }
+    }
+
+    pub fn add_master_panel(&mut self, master_id: u32) {
+        if !self.nodes.iter().any(|n| matches!(n, MasterPanelNode::Master { id, .. } if *id == master_id)) {
+            let default_tail = self
+                .nodes
+                .iter()
+                .find_map(|n| match n {
+                    MasterPanelNode::Master { tail, .. } => Some(*tail),
+                    _ => None,
+                })
+                .unwrap_or([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            self.nodes.push(MasterPanelNode::Master { id: master_id, tail: default_tail });
+        }
+    }
+
+    pub fn link(&mut self, master_id: u32, base_id: u32) {
+        self.add_master_panel(master_id);
+        self.add_base_panel(base_id);
+        if let Some(existing) = self.links.iter_mut().find(|l| l.base_id == base_id) {
+            existing.master_id = master_id;
+        } else {
+            self.links.push(MasterPanelLink { master_id, base_id, tail: [0; 5] });
+        }
+    }
+
+    pub fn master_of(&self, base_id: u32) -> Option<u32> {
+        self.links.iter().find(|l| l.base_id == base_id).map(|l| l.master_id)
+    }
 }
 
 /// Crea un panel base vacío con `name` en `Base Panels` (o dentro de `folder`, creándola si falta), sin abrir Vijeo.
@@ -1335,5 +1603,36 @@ mod tests {
         assert!(final_screens.iter().any(|s| s.group == POPUP && s.window.as_ref().is_some_and(|(w, _)| w == "ErroresCom")));
         // NameServer sigue siendo parseable por swx y tagdb.
         assert_eq!(crate::swx::target_names(&mut reopened).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn clones_master_and_popup_panels_and_roundtrips_master_manager() {
+        let p = std::path::Path::new(CORPUS).join("../McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+
+        // Roundtrip MasterPanelManagerStream si existe.
+        if let Ok((mpm_path, mut mpm)) = MasterPanelManager::load(&mut cfb, 0) {
+            let orig_raw = crate::swx::stream(&mut cfb, &mpm_path).unwrap();
+            assert_eq!(mpm.encode(), orig_raw);
+
+            let cloned_m = clone_master_panel(&mut cfb, 0, "Standard", "StandardCopy", None).unwrap();
+            assert_eq!(cloned_m.group, MASTER);
+            assert_eq!(cloned_m.name, "StandardCopy");
+            mpm.add_master_panel(cloned_m.id);
+            mpm.save(&mut cfb, &mpm_path).unwrap();
+            let (_, mpm2) = MasterPanelManager::load(&mut cfb, 0).unwrap();
+            assert!(mpm2.nodes.iter().any(|n| matches!(n, MasterPanelNode::Master { id, .. } if *id == cloned_m.id)));
+        }
+
+        // Clonar panel dentro de popup ComErrorCodes.
+        let pop_src = list_screens(&mut cfb, 0, false).into_iter().find(|s| s.group == POPUP).unwrap();
+        let (win_name, _) = pop_src.window.clone().unwrap();
+        let cloned_p = clone_popup_panel(&mut cfb, 0, &win_name, &pop_src.name, "PopupCopy", None).unwrap();
+        assert_eq!(cloned_p.group, POPUP);
+        assert_eq!(cloned_p.name, "PopupCopy");
+        assert!(find_screen(&list_screens(&mut cfb, 0, false), Some("popup"), &format!("{win_name}\\PopupCopy")).is_ok());
     }
 }

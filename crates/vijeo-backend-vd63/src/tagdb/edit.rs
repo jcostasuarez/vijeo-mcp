@@ -1225,4 +1225,238 @@ impl TagDb {
         self.reindex()?;
         Ok(target_id)
     }
+
+    /// Registra un grupo de alarmas nuevo en `NameServer` (en el nodo con `group == ns_group_id`,
+    /// leído de `Alarms/AlarmUnitManager` en offset `0x04`) y en `TagDatabase` bloque `4010`
+    /// sección `0x4D`. Devuelve `(tagdb_group_id, ns_name_id)`.
+    ///
+    /// Para crear un grupo de alarmas completo en un `.vdz`/`.SwxCF` (actualizando también
+    /// `LangManagerData`, `AlarmUnitManager` y `AlarmUnits`), usar [`super::add_alarm_group`] o
+    /// [`super::add_alarm_group_on_db`].
+    pub fn add_alarm_group_entry(&mut self, ns_group_id: u32, name: &str) -> Result<(u32, u32), String> {
+        let name = name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("None") || name.chars().any(char::is_control) {
+            return Err(format!("nombre de grupo de alarmas no válido: «{name}»"));
+        }
+        if self.groups.get("alarm").is_some_and(|m| m.values().any(|n| n.eq_ignore_ascii_case(name))) {
+            return Err(format!("ya existe un grupo de alarmas «{name}»"));
+        }
+        let ns_node = self
+            .names
+            .node_of_group(ns_group_id)
+            .ok_or_else(|| format!("no se encontró el nodo de grupos de alarmas (group={ns_group_id}) en NameServer"))?;
+        if self.taken(ns_node, name) {
+            return Err(format!("ya existe «{name}» en el nodo de alarmas de NameServer"));
+        }
+        self.batch(|db| {
+            let k = db.active;
+            let g0 = *find_all(&db.b, &class_header(CLS_GROUPS)).get(k).ok_or("no se encontró el bloque 4010")?;
+            let g1 = *find_all(&db.b, &class_header(CLS_FOLDERS)).get(k).ok_or("no se encontró el bloque 4011")?;
+            if g1 <= g0 + 16 {
+                return Err("bloque 4010/4011 inválido".into());
+            }
+            let next_id_stored = u32_at(&db.b, g0 + 8).ok_or("cabecera 4010 truncada")?;
+            let n_sections = u32_at(&db.b, g0 + 12).ok_or("cabecera 4010 truncada")?;
+            let mut p = g0 + 16;
+            let mut max_id = next_id_stored;
+            let mut target_sec: Option<(usize, u32, usize)> = None;
+            for _ in 0..n_sections {
+                let kind = u32_at(&db.b, p).ok_or("sección 4010 truncada")?;
+                let count = u32_at(&db.b, p + 4).ok_or("sección 4010 truncada")?;
+                let count_at = p + 4;
+                p += 8;
+                for _ in 0..count {
+                    let id = u32_at(&db.b, p).ok_or("entrada 4010 truncada")?;
+                    max_id = max_id.max(id);
+                    let chars = u32_at(&db.b, p + 8).ok_or("entrada 4010 truncada")? as usize;
+                    p += 12 + 2 * chars;
+                    if p > g1 {
+                        return Err("entrada 4010 fuera de límites".into());
+                    }
+                }
+                if kind == prop::ALARM_GROUP {
+                    target_sec = Some((count_at, count, p));
+                }
+            }
+            let (count_at, count, insert_at) = target_sec.ok_or("no se encontró la sección de grupos de alarmas (0x4D) en 4010")?;
+            let new_group_id = max_id + 1;
+            let new_name_id = db.new_name_id();
+            let mut entry = Vec::with_capacity(12 + name.len() * 2);
+            entry.extend_from_slice(&new_group_id.to_le_bytes());
+            entry.extend_from_slice(&new_name_id.to_le_bytes());
+            entry.extend_from_slice(&(name.encode_utf16().count() as u32).to_le_bytes());
+            entry.extend_from_slice(&utf16_bytes(name));
+            let delta = entry.len() as isize;
+            splice(&mut db.b, insert_at, insert_at, &entry);
+            put_u32(&mut db.b, count_at, count + 1);
+            put_u32(&mut db.b, g0 + 8, new_group_id);
+            db.shift_b(insert_at, delta);
+            db.ns_add_entry(ns_node, new_name_id, name)?;
+            db.groups.entry("alarm").or_default().insert(new_group_id, name.to_owned());
+            db.reindex()?;
+            Ok((new_group_id, new_name_id))
+        })
+    }
+
+    /// Añade un grupo de escaneo al bloque `4010` (sección `0x4F`) del target activo, enlazado al
+    /// `ns_scan_group_id` ya registrado en `NameServer` (p. ej. por `swx::add_equipment_offline`).
+    /// Devuelve el `id` asignado en `TagDatabase`.
+    pub fn add_scan_group(&mut self, ns_scan_group_id: u32, name: &str) -> Result<u32, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(format!("nombre de grupo de escaneo no válido: «{name}»"));
+        }
+        if self.groups.get("scan").is_some_and(|m| m.values().any(|n| n.eq_ignore_ascii_case(name))) {
+            return Err(format!("ya existe un grupo de escaneo «{name}»"));
+        }
+        let k = self.active;
+        let g0 = *find_all(&self.b, &class_header(CLS_GROUPS)).get(k).ok_or("no se encontró el bloque 4010")?;
+        let g1 = *find_all(&self.b, &class_header(CLS_FOLDERS)).get(k).ok_or("no se encontró el bloque 4011")?;
+        if g1 <= g0 + 16 {
+            return Err("bloque 4010/4011 inválido".into());
+        }
+        let next_id_stored = u32_at(&self.b, g0 + 8).ok_or("cabecera 4010 truncada")?;
+        let n_sections = u32_at(&self.b, g0 + 12).ok_or("cabecera 4010 truncada")?;
+        let mut p = g0 + 16;
+        let mut max_id = next_id_stored;
+        let mut target_sec: Option<(usize, u32, usize)> = None;
+        for _ in 0..n_sections {
+            let kind = u32_at(&self.b, p).ok_or("sección 4010 truncada")?;
+            let count = u32_at(&self.b, p + 4).ok_or("sección 4010 truncada")?;
+            let count_at = p + 4;
+            p += 8;
+            for _ in 0..count {
+                let id = u32_at(&self.b, p).ok_or("entrada 4010 truncada")?;
+                max_id = max_id.max(id);
+                let chars = u32_at(&self.b, p + 8).ok_or("entrada 4010 truncada")? as usize;
+                p += 12 + 2 * chars;
+                if p > g1 {
+                    return Err("entrada 4010 fuera de límites".into());
+                }
+            }
+            if kind == prop::SCAN_GROUP {
+                target_sec = Some((count_at, count, p));
+            }
+        }
+        let (count_at, count, insert_at) = target_sec.ok_or("no se encontró la sección de grupos de escaneo (0x4F) en 4010")?;
+        let new_id = max_id + 1;
+        let mut entry = Vec::with_capacity(12 + name.len() * 2);
+        entry.extend_from_slice(&new_id.to_le_bytes());
+        entry.extend_from_slice(&ns_scan_group_id.to_le_bytes());
+        entry.extend_from_slice(&(name.encode_utf16().count() as u32).to_le_bytes());
+        entry.extend_from_slice(&utf16_bytes(name));
+        let delta = entry.len() as isize;
+        splice(&mut self.b, insert_at, insert_at, &entry);
+        put_u32(&mut self.b, count_at, count + 1);
+        put_u32(&mut self.b, g0 + 8, new_id);
+        self.shift_b(insert_at, delta);
+        self.groups.entry("scan").or_default().insert(new_id, name.to_owned());
+        self.reindex()?;
+        Ok(new_id)
+    }
+
+    /// Clona una variable simple existente (`src_name`) con nombre `new_name` (creando carpetas si hacen falta),
+    /// preservando todas sus propiedades (tipo, dirección, sharing, escalado, alarma, etc.) y sustituyendo
+    /// opcionalmente el grupo de escaneo, el grupo de alarma y/o el mensaje de alarma en `LangTable`.
+    /// Devuelve el nuevo OID (`var.id`) asignado en `TagDatabase`.
+    pub fn clone_variable(
+        &mut self,
+        src_name: &str,
+        new_name: &str,
+        scan_group: Option<&str>,
+        alarm_group: Option<&str>,
+        alarm_message: Option<&str>,
+        lang: Option<&mut crate::langdb::LangTable>,
+    ) -> Result<u32, String> {
+        let new_name = new_name.trim();
+        let src = self.find_var(src_name.trim()).cloned().ok_or_else(|| format!("no hay ninguna variable «{}»", src_name.trim()))?;
+        if src.system {
+            return Err(format!("«{}» es una variable del sistema", src.name));
+        }
+        if !self.elements(&src).is_empty() || get(&src.props, prop::INDIRECT).is_some() {
+            return Err(format!("«{}» es una estructura o referencia indirecta: no se clona con clone_variable", src.name));
+        }
+        if self.find_var(new_name).is_some() || self.find_folder(new_name).is_some() {
+            return Err(format!("ya existe «{new_name}»"));
+        }
+        let (folder_path, short) = match new_name.rsplit_once('.') {
+            Some((p, s)) => (Some(p), s),
+            None => (None, new_name),
+        };
+        let folder = match folder_path {
+            Some(p) => {
+                self.add_folder(p)?;
+                self.find_folder(p).map(|f| f.id).unwrap_or(0)
+            }
+            None => 0,
+        };
+        let node = self.container_of(folder)?;
+        if self.taken(node, short) {
+            return Err(format!("ya existe «{new_name}»"));
+        }
+        let mut props = src.props.clone();
+        let name_id = self.new_name_id();
+        set(&mut props, Prop::u32_value(prop::NAME, 0x10, name_id));
+        if folder != 0 {
+            set(&mut props, Prop::u32_value(prop::PARENT, 0x15, folder));
+        } else {
+            props.retain(|p| p.id != prop::PARENT);
+        }
+        if let Some(sg) = scan_group {
+            let sg_id = self.group_id("scan", sg)?;
+            set(&mut props, Prop::u32_value(prop::SCAN_GROUP, 0x14, sg_id));
+        }
+        if let Some(ag) = alarm_group {
+            if ag.trim().is_empty() || ag.eq_ignore_ascii_case("None") {
+                props.retain(|p| p.id != prop::ALARM_GROUP);
+            } else {
+                let ag_id = self.group_id("alarm", ag)?;
+                set(&mut props, Prop::u32_value(prop::ALARM_GROUP, 0x14, ag_id));
+            }
+        }
+        if let Some(msg) = alarm_message {
+            let lt = lang.ok_or("se indicó alarm_message pero no LangTable")?;
+            let msg_id = lt.add(msg)?;
+            set(&mut props, Prop::u32_value(prop::ALARM_MESSAGE, 6, msg_id));
+            self.messages.insert(msg_id, msg.to_owned());
+        }
+        let id = u32_at(&self.b, self.next_id_at).unwrap_or_default();
+        let enc_props = encode_props(&props);
+        let mut rec = id.to_le_bytes().to_vec();
+        rec.extend(class_header(CLS_VAR));
+        let props_len = enc_props.len();
+        rec.extend(enc_props);
+        rec.extend([0u8; 8]);
+        rec.extend(MARK);
+        let at = self.list_end;
+        let rec_len = rec.len();
+        splice(&mut self.b, at, at, &rec);
+        let next_at = self.next_id_at + rec_len;
+        put_u32(&mut self.b, next_at, id + 1);
+        let count_at = self.count_at;
+        let n = u32_at(&self.b, count_at).unwrap_or_default() + 1;
+        put_u32(&mut self.b, count_at, n);
+        self.shift_b(at, rec_len as isize);
+        let full_name = match folder_path {
+            Some(p) => {
+                let fp = self.find_folder(p).map(|f| f.path.as_str()).unwrap_or(p);
+                format!("{fp}.{short}")
+            }
+            None => short.to_owned(),
+        };
+        let v_idx = self.vars.len();
+        self.var_by_name.insert(full_name.to_ascii_lowercase(), v_idx);
+        self.vars.push(Var {
+            id,
+            at,
+            end: at + rec_len,
+            props,
+            props_end: at + 12 + props_len,
+            name: full_name,
+            system: false,
+        });
+        self.ns_add_entry(node, name_id, short)?;
+        self.reindex()?;
+        Ok(id)
+    }
 }

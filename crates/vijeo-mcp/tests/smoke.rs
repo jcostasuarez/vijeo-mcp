@@ -1068,6 +1068,214 @@ fn smoke_vdz_batch_and_subsystems_crud() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Pruebas v1.1.0: `vdz_equipment_add` + variable externa en el nuevo scan group, `VariableEdit::Clone`,
+/// `vdz_panel_clone` (base con `panel_id`/`master_panel_id`, popup y master), `target_config_set` `initial_panel_id`
+/// y `PanelEditOp::RemapPanelIds`.
+#[test]
+fn smoke_v110_features() {
+    let mut c = Client::start();
+    let (_, inst) = c.call("vijeo_installations", json!({}));
+    if inst["installations"].as_array().unwrap().is_empty() {
+        eprintln!("sin Vijeo: se omite");
+        return;
+    }
+
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+    if !corpus.is_file() {
+        eprintln!("sin corpus McpCarpetas.vdz: se omite");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-v110");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = dir.join("McpCarpetas_v110.vdz");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    let (err, base_val) = c.call("vdz_validate", json!({"path": work, "include_scripts": false}));
+    assert!(!err, "{base_val}");
+    let baseline_errors = base_val["errors"].as_u64().unwrap();
+
+    // 1. vdz_equipment_add registra el scan group en TagDatabase y permite crear variables External de inmediato.
+    let (err, eq) = c.call(
+        "vdz_equipment_add",
+        json!({
+            "path": work,
+            "driver": "ModbusTCP",
+            "name": "PLC_V110",
+            "ip_address": "10.0.1.50",
+            "scan_group_name": "PLC_V110_SG"
+        }),
+    );
+    assert!(!err && eq["written"] == true, "{eq}");
+
+    let (err, v_add) = c.call(
+        "vdz_variable_edit",
+        json!({
+            "path": work,
+            "edits": [{
+                "op": "add",
+                "name": "V110.Speed",
+                "data_type": "INT",
+                "source": "External",
+                "scan_group": "PLC_V110_SG",
+                "address": "%MW100"
+            }]
+        }),
+    );
+    assert!(!err && v_add["written"] == true, "{v_add}");
+    assert_eq!(v_add["variables"][0]["name"], "V110.Speed", "{v_add}");
+    assert_eq!(v_add["variables"][0]["source"], "External", "{v_add}");
+    assert_eq!(v_add["variables"][0]["address"], "%MW100", "{v_add}");
+
+    // 2. VariableEdit::Clone + VariableEdit::AddAlarmGroup (crear grupo y asignar variable con alarma en el mismo lote).
+    let (err, v_clone) = c.call(
+        "vdz_variable_edit",
+        json!({
+            "path": work,
+            "edits": [
+                {
+                    "op": "clone",
+                    "source": "V110.Speed",
+                    "name": "V110.SpeedCopy",
+                    "scan_group": "PLC_V110_SG",
+                    "description": "Clonada v1.1.0"
+                },
+                {
+                    "op": "add_alarm_group",
+                    "name": "V110Alarms"
+                },
+                {
+                    "op": "add",
+                    "name": "V110.Fault",
+                    "data_type": "BOOL",
+                    "alarm": {
+                        "enabled": true,
+                        "message": "Fallo v1.1.0",
+                        "group": "V110Alarms"
+                    }
+                }
+            ]
+        }),
+    );
+    assert!(!err && v_clone["written"] == true, "{v_clone}");
+    let v_copy = v_clone["variables"].as_array().unwrap().iter().find(|v| v["name"] == "V110.SpeedCopy").expect("V110.SpeedCopy");
+    assert_eq!(v_copy["address"], "%MW100", "{v_copy}");
+    assert_eq!(v_copy["description"], "Clonada v1.1.0", "{v_copy}");
+    let v_fault = v_clone["variables"].as_array().unwrap().iter().find(|v| v["name"] == "V110.Fault").expect("V110.Fault");
+    assert_eq!(v_fault["extra"]["AlarmGroup"], "V110Alarms", "{v_fault}");
+    assert_eq!(v_fault["extra"]["AlarmMessage"], "Fallo v1.1.0", "{v_fault}");
+
+    // 3. vdz_panel_clone: master, base con panel_id + master_panel_id, y popup.
+    let (err, cl_master) = c.call(
+        "vdz_panel_clone",
+        json!({
+            "path": work,
+            "group": "Master Panels",
+            "source_panel": "Standard",
+            "new_name": "MasterV110",
+            "panel_id": 1000099
+        }),
+    );
+    assert!(!err && cl_master["written"] == true && cl_master["id"] == 1000099 && cl_master["group"] == "Master Panels", "{cl_master}");
+
+    let (err, cl_base) = c.call(
+        "vdz_panel_clone",
+        json!({
+            "path": work,
+            "group": "Base Panels",
+            "source_panel": "Energy",
+            "new_name": "EnergyV110",
+            "panel_id": 500,
+            "master_panel_id": 1000099
+        }),
+    );
+    assert!(!err && cl_base["written"] == true && cl_base["id"] == 500 && cl_base["group"] == "Base Panels", "{cl_base}");
+
+    let (err, cl_popup) = c.call(
+        "vdz_panel_clone",
+        json!({
+            "path": work,
+            "group": "Popup Windows",
+            "source_panel": "ComErrorCodes",
+            "new_name": "PopupV110",
+            "panel_id": 10099
+        }),
+    );
+    assert!(!err && cl_popup["written"] == true && cl_popup["id"] == 10099 && cl_popup["group"] == "Popup Windows", "{cl_popup}");
+
+    let (err, plist) = c.call("vdz_panel_list", json!({"path": work}));
+    assert!(!err, "{plist}");
+    let panels = plist["panels"].as_array().unwrap();
+    assert!(panels.iter().any(|p| p["name"] == "MasterV110" && p["number"] == 1000099), "{plist}");
+    assert!(panels.iter().any(|p| p["name"] == "EnergyV110" && p["number"] == 500), "{plist}");
+    assert!(panels.iter().any(|p| p["name"] == "PopupV110" && p["number"] == 10099), "{plist}");
+
+    // 4. target_config_set con props.initial_panel_id.
+    let (err, cfg) = c.call(
+        "target_config_set",
+        json!({
+            "path": work,
+            "props": { "initial_panel_id": 500 }
+        }),
+    );
+    assert!(!err && cfg["written"] == true, "{cfg}");
+    assert!(
+        cfg["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ch| ch["field"] == "initial_panel_id" && ch["after"] == "500"),
+        "{cfg}"
+    );
+
+    // 5. PanelEditOp::RemapPanelIds sobre EnergyV110 (inserta un Switch con ChangePanel P1 + OpenPopup 10001 y remapea ambos).
+    let (err, ins) = c.call(
+        "panel_insert",
+        json!({
+            "path": work,
+            "panel": "EnergyV110",
+            "return_objects": false,
+            "items": [{
+                "create": {
+                    "type": "switch",
+                    "label": "NavTest",
+                    "on_touch": [
+                        {"op": "change_panel", "panel": "Start"},
+                        {"op": "open_popup", "popup": "ComErrorCodes\\Panel1"}
+                    ]
+                },
+                "x": 10,
+                "y": 10,
+                "name": "SwNavV110"
+            }]
+        }),
+    );
+    assert!(!err && ins["written"] == true, "{ins}");
+
+    let (err, remap) = c.call(
+        "panel_edit",
+        json!({
+            "path": work,
+            "panel": "EnergyV110",
+            "return_objects": false,
+            "operations": [{
+                "op": "remap_panel_ids",
+                "mapping": { "1": 500, "10001": 10099 }
+            }]
+        }),
+    );
+    assert!(!err && remap["written"] == true, "{remap}");
+    let ch0 = remap["changes"][0].as_str().unwrap();
+    assert!(ch0.contains("remap_panel_ids: 2 acción(es) en 1 botón(es)"), "{remap}");
+
+    // Validación offline tras todas las mutaciones: cero errores nuevos respecto a la línea base.
+    let (err, val) = c.call("vdz_validate", json!({"path": work, "include_scripts": false}));
+    assert!(!err && val["errors"].as_u64() == Some(baseline_errors), "{val}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "live-vijeo")]
 #[test]
 fn live_project_roundtrip_over_mcp() {

@@ -239,6 +239,29 @@ pub enum PanelEditOp {
     /// ruta (`Carpeta.Var`, vacía para quitarla; tienen que existir), colores `RRGGBB`, combos por valor o
     /// etiqueta, números, booleanos (`true`/`false`), caracteres y cadenas.
     SetProperties { object: String, properties: std::collections::BTreeMap<String, String> },
+    /// Remapea los `PanelID` de las acciones `ChangePanel`, `PopupOpen`, `PopupOpenCentered` y `PopupClose`
+    /// en todos los botones (`Switch`) del panel (incluidos los dentro de grupos). Útil tras clonar paneles.
+    RemapPanelIds {
+        #[serde(deserialize_with = "deserialize_u32_map")]
+        mapping: std::collections::BTreeMap<u32, u32>,
+    },
+}
+
+fn deserialize_u32_map<'de, D>(deserializer: D) -> Result<std::collections::BTreeMap<u32, u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: std::collections::BTreeMap<String, u32> = Deserialize::deserialize(deserializer)?;
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in raw {
+        let s = k.trim();
+        let digits = s.strip_prefix('P').or_else(|| s.strip_prefix('p')).unwrap_or(s);
+        let id = digits
+            .parse::<u32>()
+            .map_err(|_| serde::de::Error::custom(format!("clave de PanelID inválida: «{k}»")))?;
+        out.insert(id, v);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -930,12 +953,21 @@ pub struct VdzPanelCloneRequest {
     pub path: PathBuf,
     #[serde(default)]
     pub target: Option<String>,
+    /// Grupo de paneles: `"Base Panels"` (por defecto), `"Popup Windows"` o `"Master Panels"`.
+    #[serde(default)]
+    pub group: Option<String>,
     pub source_panel: String,
     pub new_name: String,
     #[serde(default)]
     pub dest_folder: Option<String>,
     #[serde(default)]
     pub empty: bool,
+    /// `PanelID` explícito para el panel clonado (si se omite, asigna el siguiente libre).
+    #[serde(default)]
+    pub panel_id: Option<u32>,
+    /// Con paneles base: `PanelID` del panel maestro a enlazar en `MasterPanelManagerStream`.
+    #[serde(default)]
+    pub master_panel_id: Option<u32>,
     #[serde(default)]
     pub save_as: Option<PathBuf>,
     #[serde(default)]

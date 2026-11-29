@@ -393,6 +393,10 @@ struct RawUserRecord {
 #[derive(Debug, Clone)]
 struct ParsedUserDb {
     prefix: Vec<u8>,
+    /// Value of the `/Document` user-database presence flag (`0` when no project-level
+    /// `CUserDatabase` is serialized, `1` when present, `None` for truncated headers).
+    user_db_flag: Option<u32>,
+    has_user_db: bool,
     next_user_id: u32,
     users: Vec<RawUserRecord>,
     suffix: Vec<u8>,
@@ -400,19 +404,51 @@ struct ParsedUserDb {
 
 fn parse_user_db(doc: &[u8]) -> VijeoResult<ParsedUserDb> {
     let mut r = Reader::new(doc);
-    // Document header: 16-byte GUID, 6×u32, 4×CString, 3×u32, f32, u32.
-    r.bytes(16).map_err(|e| VijeoError::Internal(format!("/Document header: {e}")))?;
-    for _ in 0..6 {
-        r.u32().map_err(|e| VijeoError::Internal(format!("/Document header: {e}")))?;
-    }
-    for _ in 0..4 {
-        r.cstring().map_err(|e| VijeoError::Internal(format!("/Document header string: {e}")))?;
-    }
-    for _ in 0..5 {
-        r.u32().map_err(|e| VijeoError::Internal(format!("/Document header tail: {e}")))?;
+    // Document header: 16-byte GUID, 6×u32, 4×CString, 3×u32, f32, u32(has_user_db).
+    let header_ok = (|| -> Result<u32, String> {
+        r.bytes(16)?;
+        for _ in 0..6 {
+            r.u32()?;
+        }
+        for _ in 0..4 {
+            r.cstring()?;
+        }
+        for _ in 0..4 {
+            r.u32()?;
+        }
+        r.u32()
+    })();
+
+    let flag = match header_ok {
+        Ok(f) => f,
+        Err(_) => {
+            // Truncated /Document header without serialized user database.
+            return Ok(ParsedUserDb {
+                prefix: doc.to_vec(),
+                user_db_flag: None,
+                has_user_db: false,
+                next_user_id: 0,
+                users: Vec::new(),
+                suffix: Vec::new(),
+            });
+        }
+    };
+
+    let prefix = doc[..r.p - 4].to_vec();
+    // When has_user_db == 0 (e.g. projects without project-level UserDatabase, where /Document
+    // ends at 0x50 with a single trailing u32) or when EOF occurs before next_user_id + user_count,
+    // treat as an empty user database rather than failing.
+    if flag == 0 || r.left() < 8 {
+        return Ok(ParsedUserDb {
+            prefix,
+            user_db_flag: Some(flag),
+            has_user_db: false,
+            next_user_id: 0,
+            users: Vec::new(),
+            suffix: doc[r.p..].to_vec(),
+        });
     }
 
-    let prefix = doc[..r.p].to_vec();
     let next_user_id = r.u32().map_err(|e| VijeoError::Internal(format!("/Document next_user_id: {e}")))?;
     let user_count = r.u32().map_err(|e| VijeoError::Internal(format!("/Document user_count: {e}")))? as usize;
     if user_count > 10_000 {
@@ -429,12 +465,20 @@ fn parse_user_db(doc: &[u8]) -> VijeoResult<ParsedUserDb> {
     }
     let suffix = doc[r.p..].to_vec();
 
-    Ok(ParsedUserDb { prefix, next_user_id, users, suffix })
+    Ok(ParsedUserDb { prefix, user_db_flag: Some(flag), has_user_db: true, next_user_id, users, suffix })
 }
 
 fn serialize_user_db(db: &ParsedUserDb) -> Vec<u8> {
     let mut w = Writer::new();
     w.bytes(&db.prefix);
+    if !db.has_user_db && db.users.is_empty() {
+        if let Some(flag) = db.user_db_flag {
+            w.u32(flag);
+        }
+        w.bytes(&db.suffix);
+        return w.o;
+    }
+    w.u32(db.user_db_flag.filter(|&f| f != 0).unwrap_or(1));
     w.u32(db.next_user_id);
     w.u32(db.users.len() as u32);
     for u in &db.users {
@@ -443,8 +487,19 @@ fn serialize_user_db(db: &ParsedUserDb) -> Vec<u8> {
         write_cstring(&mut w, &u.description);
         write_cstring(&mut w, &u.password_hash);
     }
+    if !db.has_user_db {
+        // Upgraded from empty/absent UserDatabase: emit fp_count = 0 before original trailing bytes.
+        w.u32(0);
+    }
     w.bytes(&db.suffix);
     w.o
+}
+
+#[derive(Debug, Clone)]
+struct InlineSecurityUser {
+    name: String,
+    password_hash: String,
+    group: String,
 }
 
 #[derive(Debug, Clone)]
@@ -452,8 +507,13 @@ struct ParsedSecurityManager {
     version: u16,
     key_encrypted: String,
     header_flags: [u8; 25],
+    /// `true` when users are stored inline inside `SecurityManagerStream` (target-level security,
+    /// where each group carries 7 flag bytes and `/Document` has no `CUserDatabase`);
+    /// `false` when users live in `/Document` (project-level security, 8 flag bytes per group).
+    inline_users_mode: bool,
     groups: Vec<SecurityGroup>,
     assignments: Vec<(u32, String)>,
+    inline_users: Vec<InlineSecurityUser>,
     tail: Vec<u8>,
     password_policy: Option<PasswordPolicy>,
 }
@@ -466,29 +526,60 @@ fn parse_security_manager(data: &[u8]) -> VijeoResult<ParsedSecurityManager> {
     let mut header_flags = [0u8; 25];
     header_flags.copy_from_slice(flags_slice);
 
+    let inline_users_mode = header_flags[0] == 0;
+    let group_flag_len = if inline_users_mode { 7 } else { 8 };
+
     let group_count = r.u8().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream group_count: {e}")))? as usize;
     let mut groups = Vec::with_capacity(group_count);
     for _ in 0..group_count {
         let name = r.bstr().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream group name: {e}")))?;
-        let raw = r.bytes(8).map_err(|e| VijeoError::Internal(format!("SecurityManagerStream group flags: {e}")))?;
+        let raw = r
+            .bytes(group_flag_len)
+            .map_err(|e| VijeoError::Internal(format!("SecurityManagerStream group flags: {e}")))?;
         let mut raw_flags = [0u8; 8];
-        raw_flags.copy_from_slice(raw);
+        raw_flags[..group_flag_len].copy_from_slice(raw);
         let level = u16::from_le_bytes([raw_flags[0], raw_flags[1]]);
         groups.push(SecurityGroup { name, level, raw_flags });
     }
 
-    let assign_count = r.u8().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream user_count: {e}")))? as usize;
-    let mut assignments = Vec::with_capacity(assign_count);
-    for _ in 0..assign_count {
-        let uid = r.u32().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream user_id: {e}")))?;
-        let gname = r.bstr().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream user group: {e}")))?;
-        assignments.push((uid, gname));
+    let user_count = r.u8().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream user_count: {e}")))? as usize;
+    let mut assignments = Vec::new();
+    let mut inline_users = Vec::new();
+    if inline_users_mode {
+        inline_users.reserve(user_count);
+        for _ in 0..user_count {
+            let name = r.bstr().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream inline user name: {e}")))?;
+            let password_hash = r
+                .bstr()
+                .map_err(|e| VijeoError::Internal(format!("SecurityManagerStream inline user password: {e}")))?;
+            let group = r
+                .bstr()
+                .map_err(|e| VijeoError::Internal(format!("SecurityManagerStream inline user group: {e}")))?;
+            inline_users.push(InlineSecurityUser { name, password_hash, group });
+        }
+    } else {
+        assignments.reserve(user_count);
+        for _ in 0..user_count {
+            let uid = r.u32().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream user_id: {e}")))?;
+            let gname = r.bstr().map_err(|e| VijeoError::Internal(format!("SecurityManagerStream user group: {e}")))?;
+            assignments.push((uid, gname));
+        }
     }
 
     let tail = data[r.p..].to_vec();
     let password_policy = parse_password_policy(&tail);
 
-    Ok(ParsedSecurityManager { version, key_encrypted, header_flags, groups, assignments, tail, password_policy })
+    Ok(ParsedSecurityManager {
+        version,
+        key_encrypted,
+        header_flags,
+        inline_users_mode,
+        groups,
+        assignments,
+        inline_users,
+        tail,
+        password_policy,
+    })
 }
 
 fn parse_password_policy(tail: &[u8]) -> Option<PasswordPolicy> {
@@ -529,15 +620,25 @@ fn serialize_security_manager(mgr: &ParsedSecurityManager) -> Vec<u8> {
     w.u16(mgr.version);
     w.bstr(&mgr.key_encrypted);
     w.bytes(&mgr.header_flags);
+    let group_flag_len = if mgr.inline_users_mode { 7 } else { 8 };
     w.u8(mgr.groups.len() as u8);
     for g in &mgr.groups {
         w.bstr(&g.name);
-        w.bytes(&g.raw_flags);
+        w.bytes(&g.raw_flags[..group_flag_len]);
     }
-    w.u8(mgr.assignments.len() as u8);
-    for (uid, gname) in &mgr.assignments {
-        w.u32(*uid);
-        w.bstr(gname);
+    if mgr.inline_users_mode {
+        w.u8(mgr.inline_users.len() as u8);
+        for u in &mgr.inline_users {
+            w.bstr(&u.name);
+            w.bstr(&u.password_hash);
+            w.bstr(&u.group);
+        }
+    } else {
+        w.u8(mgr.assignments.len() as u8);
+        for (uid, gname) in &mgr.assignments {
+            w.u32(*uid);
+            w.bstr(gname);
+        }
     }
     w.bytes(&mgr.tail);
     w.o
@@ -557,35 +658,59 @@ pub fn read_security(cfb: &mut Cfb, target_index: usize) -> VijeoResult<Security
         .transpose()?;
 
     let mut group_by_uid: HashMap<u32, String> = HashMap::new();
-    let (key_encrypted, groups, password_policy, mgr_enabled_flag) = match mgr {
+    let (key_encrypted, groups, password_policy, mgr_enabled_flag, inline_users) = match mgr {
         Some(m) => {
             for (uid, gname) in &m.assignments {
                 group_by_uid.insert(*uid, gname.clone());
             }
-            (m.key_encrypted, m.groups, m.password_policy, m.header_flags[0] != 0)
+            let inline = if m.inline_users_mode && !m.inline_users.is_empty() {
+                Some(m.inline_users)
+            } else {
+                None
+            };
+            (m.key_encrypted, m.groups, m.password_policy, m.header_flags[0] != 0, inline)
         }
-        None => (String::new(), Vec::new(), None, false),
+        None => (String::new(), Vec::new(), None, false, None),
     };
 
-    let users: Vec<SecurityUser> = user_db
-        .map(|db| {
-            db.users
-                .into_iter()
-                .map(|u| {
-                    let has_password = !u.password_hash.is_empty();
-                    let group = group_by_uid.get(&u.id).cloned();
-                    SecurityUser {
-                        id: u.id,
-                        name: u.name,
-                        description: u.description,
-                        password_hash: u.password_hash,
-                        has_password,
-                        group,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let users: Vec<SecurityUser> = if let Some(inlines) = inline_users {
+        inlines
+            .into_iter()
+            .enumerate()
+            .map(|(idx, u)| {
+                let has_password = !u.password_hash.is_empty();
+                let group = if u.group.is_empty() { None } else { Some(u.group) };
+                SecurityUser {
+                    id: idx as u32,
+                    name: u.name,
+                    description: String::new(),
+                    password_hash: u.password_hash,
+                    has_password,
+                    group,
+                }
+            })
+            .collect()
+    } else {
+        user_db
+            .map(|db| {
+                db.users
+                    .into_iter()
+                    .map(|u| {
+                        let has_password = !u.password_hash.is_empty();
+                        let group = group_by_uid.get(&u.id).cloned();
+                        SecurityUser {
+                            id: u.id,
+                            name: u.name,
+                            description: u.description,
+                            password_hash: u.password_hash,
+                            has_password,
+                            group,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
 
     let enabled = mgr_enabled_flag || !groups.is_empty() || !users.is_empty();
     Ok(SecurityReport { enabled, key_encrypted, groups, users, password_policy })
@@ -2543,5 +2668,83 @@ mod tests {
         let dl_after = read_data_logging(&mut cfb, 0).unwrap();
         assert_eq!(dl_after.groups.len(), 2);
         assert!(dl_after.groups.iter().all(|g| g.name != "LoggingGroup03"));
+    }
+
+    #[test]
+    fn short_document_without_user_database_handled_gracefully() {
+        // Build a synthetic 0x50-byte /Document (matching projects without project-level UserDatabase):
+        // 16B GUID + 6×u32 + 4×empty CString (4B each) + 3×u32 + f32(1.0) + u32(0) + u32(1) = 0x50 bytes.
+        let mut short_doc = Vec::with_capacity(0x50);
+        short_doc.extend_from_slice(&[0x11; 16]);
+        for v in [0u32, 0x0e16, 4, 2, 0, 1] {
+            short_doc.extend_from_slice(&v.to_le_bytes());
+        }
+        for _ in 0..4 {
+            short_doc.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0x00]);
+        }
+        short_doc.extend_from_slice(&0u32.to_le_bytes());
+        short_doc.extend_from_slice(&1u32.to_le_bytes());
+        short_doc.extend_from_slice(&0u32.to_le_bytes());
+        short_doc.extend_from_slice(&1.0f32.to_le_bytes());
+        short_doc.extend_from_slice(&0u32.to_le_bytes()); // has_user_db = 0
+        short_doc.extend_from_slice(&1u32.to_le_bytes()); // trailing u32
+        assert_eq!(short_doc.len(), 0x50);
+
+        let parsed = parse_user_db(&short_doc).expect("short 0x50 /Document should parse");
+        assert!(!parsed.has_user_db);
+        assert!(parsed.users.is_empty());
+        assert_eq!(serialize_user_db(&parsed), short_doc, "byte-exact roundtrip for 0x50 /Document");
+
+        // Even if flag at 0x48 is 1 but stream hits EOF at 0x50 (before user_count), treat as empty.
+        let mut eof_before_count = short_doc.clone();
+        eof_before_count[0x48..0x4C].copy_from_slice(&1u32.to_le_bytes());
+        let parsed_eof = parse_user_db(&eof_before_count).expect("EOF before user_count should parse");
+        assert!(!parsed_eof.has_user_db);
+        assert!(parsed_eof.users.is_empty());
+
+        // Truncated header without users also degrades gracefully.
+        let parsed_trunc = parse_user_db(&short_doc[..0x20]).expect("truncated header should parse");
+        assert!(!parsed_trunc.has_user_db);
+        assert!(parsed_trunc.users.is_empty());
+
+        // End-to-end read_security on an in-memory CFB with 0x50 /Document and no SecurityManagerStream.
+        let mut cfb = CompoundFile::create(Cursor::new(Vec::new())).expect("create cfb");
+        cfb.create_storage("/Targets").unwrap();
+        cfb.create_storage("/Targets/Target 1").unwrap();
+        swx::write_stream(&mut cfb, "/Document", &short_doc).unwrap();
+        let sec = read_security(&mut cfb, 0).expect("read_security on short /Document");
+        assert!(!sec.enabled);
+        assert!(sec.users.is_empty());
+        assert!(sec.groups.is_empty());
+    }
+
+    #[test]
+    fn real_ezeiza_set1_subsystems_no_crash() {
+        let path = PathBuf::from(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET1_VJD6.3_20261110.vdz");
+        if !path.exists() {
+            return;
+        }
+        let mut cfb = swx::open_vdz(&path).expect("open EZEIZA_SET1_VJD6.3_20261110.vdz");
+        let doc = swx::stream(&mut cfb, "/Document").expect("/Document stream");
+        assert_eq!(doc.len(), 0x50);
+        let parsed = parse_user_db(&doc).expect("parse_user_db on EZEIZA_SET1");
+        assert!(!parsed.has_user_db);
+        assert!(parsed.users.is_empty());
+        assert_eq!(serialize_user_db(&parsed), doc);
+
+        let mgr_path = find_target_stream(&cfb, 0, "/SecurityManagerStorage/SecurityManagerStream")
+            .unwrap()
+            .expect("EZEIZA_SET1 SecurityManagerStream");
+        let orig_mgr = swx::stream(&mut cfb, &mgr_path).unwrap();
+        let parsed_mgr = parse_security_manager(&orig_mgr).expect("parse EZEIZA_SET1 SecurityManagerStream");
+        assert!(parsed_mgr.inline_users_mode);
+        assert_eq!(serialize_security_manager(&parsed_mgr), orig_mgr, "byte-exact roundtrip for target-level SecurityManagerStream");
+
+        let report = read_subsystems(&mut cfb, 0).expect("read_subsystems on EZEIZA_SET1");
+        assert!(report.security.enabled);
+        assert_eq!(report.security.groups.len(), 5);
+        assert_eq!(report.security.users.len(), 5);
+        assert!(report.security.users.iter().any(|u| u.name == "admin" && u.group.as_deref() == Some("ADMINISTRADOR")));
+        assert!(report.security.password_policy.is_some());
     }
 }

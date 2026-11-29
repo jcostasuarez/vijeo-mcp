@@ -298,6 +298,19 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
                 let done = set_properties(clip.node_mut(&p), properties).map_err(err)?;
                 format!("«{object}»: {}", done.join(", "))
             }
+            PanelEditOp::RemapPanelIds { mapping } => {
+                if mapping.is_empty() {
+                    return Err(err("mapping está vacío".into()));
+                }
+                let mut total_actions = 0;
+                let mut total_switches = 0;
+                for n in &mut clip.objects {
+                    let (a, s) = remap_panel_ids_in_node(n, mapping).map_err(err)?;
+                    total_actions += a;
+                    total_switches += s;
+                }
+                format!("remap_panel_ids: {total_actions} acción(es) en {total_switches} botón(es)")
+            }
         };
         changes.push(done);
     }
@@ -413,6 +426,67 @@ pub fn insert_variables(item: &PanelInsertItem) -> Vec<String> {
     v.extend(item.visibility.iter().map(|s| s.trim().to_owned()));
     v.extend(item.animations.iter().map(|a| build::animation_variables(a).trim().to_owned()));
     v
+}
+
+fn remap_panel_id_str(target: &mut String, mapping: &BTreeMap<u32, u32>) -> bool {
+    let trimmed = target.trim();
+    let (has_p, digits) = if let Some(rest) = trimmed.strip_prefix('P').or_else(|| trimmed.strip_prefix('p')) {
+        (true, rest)
+    } else {
+        (false, trimmed)
+    };
+    let Ok(id) = digits.parse::<u32>() else { return false };
+    let Some(&new_id) = mapping.get(&id) else { return false };
+    if new_id == id {
+        return false;
+    }
+    *target = if has_p { format!("P{new_id}") } else { new_id.to_string() };
+    true
+}
+
+fn remap_actions_panel_ids(actions: &mut [Action], mapping: &BTreeMap<u32, u32>) -> usize {
+    let mut count = 0;
+    for a in actions {
+        match &mut a.op {
+            Op::ChangePanel(t) | Op::PopupOpen { target: t, .. } | Op::PopupOpenCentered(t) | Op::PopupClose(t) => {
+                if remap_panel_id_str(t, mapping) {
+                    count += 1;
+                }
+            }
+            Op::Decision { if_true, if_false, .. } => {
+                count += remap_actions_panel_ids(if_true, mapping);
+                count += remap_actions_panel_ids(if_false, mapping);
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn remap_panel_ids_in_node(node: &mut Node, mapping: &BTreeMap<u32, u32>) -> Result<(usize, usize), String> {
+    let mut actions_hit = 0;
+    let mut switches_hit = 0;
+    if node.kind() == "Switch" {
+        if let Ok(mut sw) = Switch::parse(node.class_data()) {
+            let mut n = 0;
+            n += remap_actions_panel_ids(&mut sw.on_touch, mapping);
+            n += remap_actions_panel_ids(&mut sw.on_release, mapping);
+            n += remap_actions_panel_ids(&mut sw.while_pressed, mapping);
+            if n > 0 {
+                node.set_class_data(&sw.to_bytes())?;
+                actions_hit += n;
+                switches_hit += 1;
+            }
+        }
+    }
+    if let Node::Group { children, .. } = node {
+        for (_, child) in children {
+            let (a, s) = remap_panel_ids_in_node(child, mapping)?;
+            actions_hit += a;
+            switches_hit += s;
+        }
+    }
+    Ok((actions_hit, switches_hit))
 }
 
 /// Variables que usan las operaciones de panel_edit.
@@ -1955,6 +2029,19 @@ pub fn edit_panel_offline_with_frame(
                     let done = set_properties_offline(panel_node_mut(&mut po, &p), properties, &db, &so_items)
                         .map_err(|e| format!("{prefix}: {e}"))?;
                     format!("«{object}»: {}", done.join(", "))
+                }
+                PanelEditOp::RemapPanelIds { mapping } => {
+                    if mapping.is_empty() {
+                        return Err(format!("{prefix}: mapping está vacío"));
+                    }
+                    let mut total_actions = 0;
+                    let mut total_switches = 0;
+                    for (_, node) in &mut po.objects {
+                        let (a, s) = remap_panel_ids_in_node(node, mapping).map_err(|e| format!("{prefix}: {e}"))?;
+                        total_actions += a;
+                        total_switches += s;
+                    }
+                    format!("remap_panel_ids: {total_actions} acción(es) en {total_switches} botón(es)")
                 }
             };
             changes.push(done);

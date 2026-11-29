@@ -542,7 +542,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Clona un panel base en un `.vdz` sin abrir Vijeo (con `empty: true` lo vacía).
+    /// Clona un panel base, maestro o ventana emergente en un `.vdz` sin abrir Vijeo (admite `group`, `panel_id`, `master_panel_id` y `empty: true` en paneles base).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_panel_clone(&self, Parameters(p): Parameters<VdzPanelCloneRequest>) -> ToolResult<VdzPanelCreateResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_clone(&p)).await
@@ -704,7 +704,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edita offline en un `.vdz`: ETH1 (`download`), ETH2 (`eth2`), propiedades/renombre del target (`props`), ajustes de driver (`drivers`) y equipos (`equipment`, incl. serie/IEC/backup). Soporta `dry_run`.
+    /// Edita offline en un `.vdz`: ETH1 (`download`), ETH2 (`eth2`), propiedades/renombre/panel inicial del target (`props`, incl. `initial_panel_id`), ajustes de driver (`drivers`) y equipos (`equipment`, incl. serie/IEC/backup). Soporta `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn target_config_set(&self, Parameters(p): Parameters<TargetConfigSetParams>) -> ToolResult<ConfigEditResult> {
         self.blocking(move |b| {
@@ -761,7 +761,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edita variables y carpetas offline en un `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, alarmas BOOL y numéricas `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `rename_alarm_group`. Ver recurso `vijeo://guide/variables-and-scripts`.
+    /// Edita variables y carpetas offline en un `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, alarmas BOOL y numéricas `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `clone`, `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `add_alarm_group`, `rename_alarm_group`. Ver recurso `vijeo://guide/variables-and-scripts`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_variable_edit(&self, Parameters(p): Parameters<VariablesEditRequest>) -> ToolResult<VariablesEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.edit_file_variables(&p)).await
@@ -1122,7 +1122,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edita objetos de un panel (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`): offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`.
+    /// Edita objetos de un panel (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`): offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_edit(&self, Parameters(p): Parameters<PanelEditParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.offline_only;

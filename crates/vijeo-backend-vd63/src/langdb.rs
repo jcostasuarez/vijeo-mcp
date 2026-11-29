@@ -440,6 +440,26 @@ impl LangTable {
         self.add_localized_with_font(&texts, font)
     }
 
+    /// Bytes de la `CLanguageFont` v4 asociada a la entrada `id` (idioma principal), si tiene fuente.
+    pub fn font_of(&self, id: u32) -> Option<Vec<u8>> {
+        if let Some(st) = &self.batch_state {
+            let blk = st.blocks.first()?;
+            let &idx = blk.id_index.get(&id)?;
+            let tail = &blk.entries[idx].as_ref()?.font_tail;
+            return (tail.first() == Some(&1) && tail.len() > 1).then(|| tail[1..].to_vec());
+        }
+        let &idx = self.id_index.get(&id)?;
+        let e = &self.entries[idx];
+        let tail = self.b.get(e.text_end..e.end)?;
+        (tail.first() == Some(&1) && tail.len() > 1).then(|| tail[1..].to_vec())
+    }
+
+    /// Crea una nueva entrada con `new_text` preservando la fuente `CLanguageFont` (si la tiene) de `src_id`.
+    pub fn clone_entry_with_text(&mut self, src_id: u32, new_text: &str) -> Result<u32, String> {
+        let font = self.font_of(src_id);
+        self.add_with_font(new_text, font.as_deref())
+    }
+
     /// Texto nuevo con una cadena por idioma (`texts.len()` debe coincidir con `self.languages`).
     pub fn add_localized(&mut self, texts: &[&str]) -> Result<u32, String> {
         self.add_localized_with_font(texts, None)

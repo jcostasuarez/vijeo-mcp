@@ -84,8 +84,28 @@ pub struct PanelReportsOut {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub struct PanelObjectsOut {
+    pub target: String,
+    /// Ruta de vdz_panel_list (`BP:\...`).
+    pub panel: String,
+    /// Número de objetos devueltos (o total incluyendo hijos si no se aplican filtros ni paginación).
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    pub objects: Vec<PanelObject>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct ActionsOut {
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     pub actions: Vec<ActionInfo>,
 }
 
@@ -203,6 +223,9 @@ pub struct PanelChangeOut {
     pub objects: Vec<PanelObject>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true` en modo offline (`path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_diff: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

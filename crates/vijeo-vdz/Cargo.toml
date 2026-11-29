@@ -1,0 +1,20 @@
+[package]
+name = "vijeo-vdz"
+description = "Motor binario offline puro en Rust para proyectos Vijeo-Designer (.vdz / .SwxCF)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vijeo-core.workspace = true
+vijeo-dat.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+roxmltree.workspace = true
+cfb.workspace = true
+zip.workspace = true
+resvg.workspace = true
+base64.workspace = true

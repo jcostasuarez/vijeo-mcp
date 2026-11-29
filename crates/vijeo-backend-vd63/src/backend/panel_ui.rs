@@ -177,6 +177,23 @@ impl Vd63Backend {
             .collect())
     }
 
+    /// Carga rápida (`<10ms`) de `TagDb` + `HmiCapabilities` del target desde `.SwxCF` para validar
+    /// expresiones y acciones en pre-flight antes de ejecutar Cut+Paste en la UI de Vijeo.
+    fn load_preflight_context(
+        &self,
+        inst: &Instance,
+        target: &str,
+    ) -> Option<(vijeo_vdz::tagdb::TagDb, vijeo_vdz::validator::rules::hmi::HmiCapabilities)> {
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path).ok()?;
+        let targets = swx::read_targets(&mut cfb, None);
+        let tcfg = targets
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(target))?;
+        let caps = vijeo_vdz::validator::rules::hmi::capabilities_for_model(tcfg.model.as_deref());
+        let (db, _) = read_tagdb(&mut cfb, Some(target)).ok()?;
+        Some((db, caps))
+    }
+
     /// Nombres de todas las variables (incluyendo miembros de estructuras) del target leídos de `TagDatabase`.
     fn swx_variable_names(&self, inst: &Instance, target: &str) -> VijeoResult<Vec<String>> {
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
@@ -352,6 +369,7 @@ impl PanelOps for Vd63Backend {
         // contra TagDatabase (.SwxCF), sin exportar .vxml.
         let known = if panel_ops::has_property_edits(&req.operations) { Some(self.swx_variable_names(&inst, &t)?) } else { None };
         let mut touched = false;
+        let preflight_ctx = self.load_preflight_context(&inst, &t);
         let r = {
             let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             let mut backup = vijeo_ui::clipboard::TextBackup::take();
@@ -363,6 +381,12 @@ impl PanelOps for Vd63Backend {
                     check_variables(known, &panel_ops::edit_property_variables(&edited, &req.operations)?, &t)?;
                 }
                 let changes = panel_ops::apply(&mut edited, &req.operations, &lookup)?;
+                if let Some((ref db, ref caps)) = preflight_ctx {
+                    for node in &edited.objects {
+                        vijeo_vdz::validator::rules::hmi::preflight_widget_node(&found.path, node, db, caps)
+                            .map_err(|e| VijeoError::invalid("preflight", e))?;
+                    }
+                }
                 if req.dry_run {
                     let objs = if req.return_objects { panel_ops::to_objects(&edited) } else { Vec::new() };
                     return Ok((false, changes, objs, Vec::new()));
@@ -475,6 +499,7 @@ impl PanelOps for Vd63Backend {
         let compiled = self.compile_scripts(req.project, &t, &scripts)?;
         let lookup = |k: RefKind, p: &str| resolve_ref(&ids, &compiled, k, p);
         let mut touched = false;
+        let preflight_ctx = self.load_preflight_context(&inst, &t);
         let r = {
             let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             let mut backup = vijeo_ui::clipboard::TextBackup::take();
@@ -520,6 +545,14 @@ impl PanelOps for Vd63Backend {
                     }
                 }
                 let prepared: Vec<objects::Clip> = slots.into_iter().flatten().collect();
+                if let Some((ref db, ref caps)) = preflight_ctx {
+                    for clip in &prepared {
+                        for node in &clip.objects {
+                            vijeo_vdz::validator::rules::hmi::preflight_widget_node(&found.path, node, db, caps)
+                                .map_err(|e| VijeoError::invalid("preflight", e))?;
+                        }
+                    }
+                }
                 let changes: Vec<String> = changes.into_iter().flatten().collect();
                 touched = true;
                 // Agrupación en un solo Paste cuando todos los clips comparten un DetachedTagSet compatible.

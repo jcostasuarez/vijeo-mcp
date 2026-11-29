@@ -246,6 +246,9 @@ pub struct VariablesEditRequest {
     /// Sólo comprobar y decir qué cambiaría.
     #[serde(default)]
     pub dry_run: bool,
+    /// Si es `true`, valida offline antes y después de escribir y devuelve `validation_diff`.
+    #[serde(default)]
+    pub validate: Option<bool>,
     /// Se aplican en orden; si una falla no se escribe nada.
     pub edits: Vec<VariableEdit>,
 }
@@ -259,6 +262,9 @@ pub struct VariablesEditResult {
     pub changes: Vec<String>,
     /// Las variables creadas o cambiadas como quedan (releídas del fichero escrito).
     pub variables: Vec<VariableInfo>,
+    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_diff: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

@@ -287,6 +287,35 @@ pub trait ConfigOps: Send + Sync {
     fn validate_project(&self, _p: ProjectId, _opts: &ValidateOptions, _sync_from_ui: bool) -> VijeoResult<ValidationReport> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_project no soportado".into() })
     }
+    /// Validación estática offline con paridad 100% con el compilador de Vijeo-Designer 6.3
+    /// (Feedback Zone + `BuildResult` + `ScriptEngine.dll`), sin abrir `Vijeo-Frame.exe`.
+    fn validate_offline(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<BuildResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_offline no soportado".into() })
+    }
+    /// Compara los diagnósticos offline entre dos `.vdz` (`before` vs `after`).
+    fn validate_diff(&self, _before: &Path, _after: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_diff no soportado".into() })
+    }
+    /// Diagnóstico offline con sugerencias accionables (Levenshtein, ExprMgr, capacidades, I/O, seguridad).
+    fn diagnose_offline(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "diagnose_offline no soportado".into() })
+    }
+    /// Auditoría rápida de variables, paneles y popups sin usar + referencias cruzadas.
+    fn audit_unused(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "audit_unused no soportado".into() })
+    }
+    /// Simula la migración de un target a otro modelo HMI y reporta nuevos errores/capacidades.
+    fn check_target_migration(&self, _vdz: &Path, _target: &str, _new_model: &str) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "check_target_migration no soportado".into() })
+    }
+    /// Simula el cambio de tipo de una variable y reporta expresiones/acciones rotas.
+    fn check_variable_type_impact(&self, _vdz: &Path, _variable: &str, _new_type: &str, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "check_variable_type_impact no soportado".into() })
+    }
+    /// Previsualiza el impacto de renombrar una variable (validez, colisiones, referencias).
+    fn preview_variable_rename(&self, _vdz: &Path, _old_name: &str, _new_name: &str) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "preview_variable_rename no soportado".into() })
+    }
     /// Crea un panel base vacío en un `.vdz` sin abrir Vijeo.
     fn vdz_panel_create(&self, _req: &VdzPanelCreateRequest) -> VijeoResult<VdzPanelCreateResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_create no soportado".into() })
@@ -378,6 +407,14 @@ pub trait ConfigOps: Send + Sync {
     /// Ejecuta un lote transaccional multi-paso sobre un `.vdz` abriendo y escribiendo el `.SwxCF` una sola vez.
     fn vdz_batch(&self, _req: &VdzBatchRequest) -> VijeoResult<VdzBatchResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_batch no soportado".into() })
+    }
+    /// Resumen ejecutivo offline de un `.vdz`/`.SwxCF` en una sola llamada.
+    fn overview_file(&self, _path: &Path, _target: Option<&str>) -> VijeoResult<VdzOverviewResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "overview_file no soportado".into() })
+    }
+    /// Resumen ejecutivo de un proyecto abierto (desde su `.SwxCF` de trabajo) en una sola llamada.
+    fn overview_project(&self, _id: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<VdzOverviewResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "overview_project no soportado".into() })
     }
 }
 

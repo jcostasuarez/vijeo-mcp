@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vijeo_core::{MessageSeverity, VijeoError, VijeoResult, XmlIssue, XmlIssueGroup, XmlValidation};
 
-const SCRIPT: &str = include_str!("xsd_validate.ps1");
+const SCRIPT: &str = include_str!("../scripts/xsd_validate.ps1");
 const TIMEOUT: Duration = Duration::from_secs(120);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -323,7 +323,7 @@ fn to_validation(raw: Raw, xml: &Path, xsd: &Path) -> XmlValidation {
         .into_iter()
         .map(|g| XmlIssueGroup { severity: severity(&g.severity), message: g.message, count: g.count, first_line: g.first_line })
         .collect();
-    summary.sort_by(|a, b| (a.severity != MessageSeverity::Error, std::cmp::Reverse(a.count)).cmp(&(b.severity != MessageSeverity::Error, std::cmp::Reverse(b.count))));
+    summary.sort_by_key(|a| (a.severity != MessageSeverity::Error, std::cmp::Reverse(a.count)));
     XmlValidation {
         path: xml.to_path_buf(),
         schema: xsd.to_path_buf(),

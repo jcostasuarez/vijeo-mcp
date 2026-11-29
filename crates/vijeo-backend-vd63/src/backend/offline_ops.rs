@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use vijeo_core::*;
 
-use crate::{actions, diff, langdb, objects, panel_ops, render, screens, subsystems, swx, tagdb, usage, validate, varcsv, vdz, vdz_validate};
+use crate::{actions, diff, langdb, objects, panel_ops, render, screens, script, subsystems, swx, tagdb, usage, validate, validator, varcsv, vdz, vdz_validate};
 
 use super::cache::unique_tmp_path;
 use super::{check_vdz_input, same_path, select_target, Cfb, Vd63Backend};
@@ -106,7 +106,7 @@ impl ConfigOps for Vd63Backend {
         };
         if edit.changes.is_empty() || dry_run {
             notes.push(if edit.changes.is_empty() { "ya tenía esos valores: no se escribió nada".into() } else { "dry_run: no se escribió nada".into() });
-            return Ok(ConfigEditResult { path: dest, written: false, changes: edit.changes, target: with_hmi_type(edit.expected), notes });
+            return Ok(ConfigEditResult { path: dest, written: false, changes: edit.changes, target: with_hmi_type(edit.expected), validation_diff: None, notes });
         }
 
         // Se escribe al lado del destino y sólo se reemplaza si al releerlo todo es como se esperaba.
@@ -130,7 +130,7 @@ impl ConfigOps for Vd63Backend {
         }
         self.swx_cache.invalidate(&dest);
         notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta".into());
-        Ok(ConfigEditResult { path: dest, written: true, changes: edit.changes, target: with_hmi_type(edit.expected), notes })
+        Ok(ConfigEditResult { path: dest, written: true, changes: edit.changes, target: with_hmi_type(edit.expected), validation_diff: None, notes })
     }
 
     fn file_variables(&self, vdz: &Path, target: Option<&str>, elements: bool, system: bool) -> VijeoResult<Vec<VariableInfo>> {
@@ -209,7 +209,7 @@ impl ConfigOps for Vd63Backend {
         let pick = |all: &[VariableInfo]| -> Vec<VariableInfo> { all.iter().filter(|v| touched.iter().any(|t| t.eq_ignore_ascii_case(&v.name))).cloned().collect() };
         if req.dry_run {
             notes.push("dry_run: no se escribió nada".into());
-            return Ok(VariablesEditResult { path: dest, written: false, changes, variables: pick(&expected), notes });
+            return Ok(VariablesEditResult { path: dest, written: false, changes, variables: pick(&expected), validation_diff: None, notes });
         }
         // Se escribe al lado del destino y sólo se reemplaza si al releerlo las variables son las esperadas.
         let tmp = unique_tmp_path(&dest);
@@ -232,7 +232,7 @@ impl ConfigOps for Vd63Backend {
         };
         self.swx_cache.invalidate(&dest);
         notes.push("compílalo con project_build (path) para comprobar que Vijeo lo acepta; project_show_in_vijeo lo abre en Vijeo".into());
-        Ok(VariablesEditResult { path: dest, written: true, changes, variables: pick(&again.variables(&target, true, false)), notes })
+        Ok(VariablesEditResult { path: dest, written: true, changes, variables: pick(&again.variables(&target, true, false)), validation_diff: None, notes })
     }
 
     fn file_panel_objects(&self, vdz: &Path, target: Option<&str>, group: Option<&str>, panel: &str) -> VijeoResult<PanelObjectsResult> {
@@ -330,6 +330,58 @@ impl ConfigOps for Vd63Backend {
         };
         let rep = vdz_validate::validate_cfb(&mut cfb, self.catalog.get().ok(), &vopts)?;
         Ok(map_validation_report(rep))
+    }
+
+    fn validate_offline(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<BuildResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let mut cfb = self.swx_cache.open_vdz(vdz)?;
+        self.validate_cfb_offline(&mut cfb, target)
+    }
+
+    fn validate_diff(&self, before: &Path, after: &Path, target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        self.require(Capability::OfflineVariables)?;
+        let b = self.validate_offline(before, target)?;
+        let a = self.validate_offline(after, target)?;
+        let d = validator::diff::diff_build_results(&b, &a);
+        serde_json::to_value(d).map_err(|e| VijeoError::Internal(format!("serializando DiagnosticDiff: {e}")))
+    }
+
+    fn diagnose_offline(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        self.require(Capability::OfflineVariables)?;
+        let res = self.validate_offline(vdz, target)?;
+        let rep = validator::autofix::diagnose_from_result(vdz, &res);
+        serde_json::to_value(rep).map_err(|e| VijeoError::Internal(format!("serializando DiagnoseReport: {e}")))
+    }
+
+    fn audit_unused(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let rep = validator::audit::audit_unused(vdz, target)?;
+        serde_json::to_value(rep).map_err(|e| VijeoError::Internal(format!("serializando UnusedAuditReport: {e}")))
+    }
+
+    fn check_target_migration(&self, vdz: &Path, target: &str, new_model: &str) -> VijeoResult<serde_json::Value> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let ti = self.inst.frame_dir.join("TargetInfo");
+        let models_dir = ti.is_dir().then_some(ti.as_path());
+        let rep = validator::audit::check_target_migration(vdz, target, new_model, models_dir)?;
+        serde_json::to_value(rep).map_err(|e| VijeoError::Internal(format!("serializando TargetMigrationReport: {e}")))
+    }
+
+    fn check_variable_type_impact(&self, vdz: &Path, variable: &str, new_type: &str, target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let rep = validator::audit::check_variable_type_impact(vdz, variable, new_type, target)?;
+        serde_json::to_value(rep).map_err(|e| VijeoError::Internal(format!("serializando VariableTypeImpactReport: {e}")))
+    }
+
+    fn preview_variable_rename(&self, vdz: &Path, old_name: &str, new_name: &str) -> VijeoResult<serde_json::Value> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", vdz)?;
+        let rep = validator::autofix::preview_variable_rename(vdz, old_name, new_name)?;
+        serde_json::to_value(rep).map_err(|e| VijeoError::Internal(format!("serializando RenameImpactReport: {e}")))
     }
 
     fn vdz_panel_create(&self, req: &VdzPanelCreateRequest) -> VijeoResult<VdzPanelCreateResult> {
@@ -872,6 +924,7 @@ impl ConfigOps for Vd63Backend {
             changes: outcome.changes,
             warnings: outcome.warnings,
             global_count: outcome.global_count,
+            validation_diff: None,
             notes,
         })
     }
@@ -923,6 +976,17 @@ impl ConfigOps for Vd63Backend {
                         return Err(VijeoError::invalid(format!("operations[{i}]"), format!("no existe ningún usuario «{}»", name.trim())));
                     }
                     changes.push(format!("eliminado usuario «{}»", name.trim()));
+                }
+                SecurityUserEditOp::AddGroup { name, level } => {
+                    let g = subsystems::add_group(&mut cfb, k, name, *level)?;
+                    changes.push(format!("añadido grupo de seguridad «{}» (nivel={})", g.name, g.level));
+                }
+                SecurityUserEditOp::RemoveGroup { name } => {
+                    let removed = subsystems::remove_group(&mut cfb, k, name)?;
+                    if !removed {
+                        return Err(VijeoError::invalid(format!("operations[{i}]"), format!("no existe ningún grupo de seguridad «{}»", name.trim())));
+                    }
+                    changes.push(format!("eliminado grupo de seguridad «{}»", name.trim()));
                 }
             }
         }
@@ -1011,284 +1075,39 @@ impl ConfigOps for Vd63Backend {
     }
 
     fn vdz_batch(&self, req: &VdzBatchRequest) -> VijeoResult<VdzBatchResult> {
+        self.run_vdz_batch(req)
+    }
+
+    fn overview_file(&self, path: &Path, target: Option<&str>) -> VijeoResult<VdzOverviewResult> {
         self.require(Capability::OfflineVariables)?;
-        check_vdz_input("path", &req.path)?;
-        if req.steps.is_empty() {
-            return Err(VijeoError::invalid("steps", "no hay ningún paso que ejecutar"));
+        check_vdz_or_swx_input("path", path)?;
+        let mut cfb = self.open_vdz_or_swx(path)?;
+        self.overview_cfb(&mut cfb, path.to_path_buf(), target)
+    }
+
+    fn overview_project(&self, id: ProjectId, target: Option<&str>, sync_from_ui: bool) -> VijeoResult<VdzOverviewResult> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(id)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_overview", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
         }
-        let (dest, mut warnings) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
-        let total_progress = (req.steps.len() + if req.validate_after { 2 } else { 1 }) as u64;
-        report_progress(0, total_progress, "Abriendo .vdz en memoria...");
-        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
-        let names = swx::target_names(&mut cfb).unwrap_or_default();
-        let k = target_index(&names, req.target.as_deref())?;
-        let mut target_name = names[k].clone();
-
-        // Contar errores previos si fail_on_validation_errors está activo para sólo fallar ante errores nuevos.
-        let pre_errors = if req.validate_after && req.fail_on_validation_errors {
-            let vopts = vdz_validate::ValidateOptions {
-                target: Some(target_name.clone()),
-                include_unused: false,
-                include_scripts: true,
-            };
-            vdz_validate::validate_cfb(&mut cfb, self.catalog.get().ok(), &vopts).map(|r| r.errors).unwrap_or(0)
-        } else {
-            0
-        };
-
-        let mut step_summaries = Vec::with_capacity(req.steps.len());
-        for (idx, step) in req.steps.iter().enumerate() {
-            let step_field = format!("steps[{idx}]");
-            report_progress((idx + 1) as u64, total_progress, &format!("Ejecutando paso {}/{}...", idx + 1, req.steps.len()));
-            match step {
-                VdzBatchStep::Variables { operations } => {
-                    if operations.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
-                    }
-                    let (_, changes, _, _) = apply_variables_on_cfb(&mut cfb, Some(&target_name), operations, &format!("{step_field}.operations"), &mut warnings, true)?;
-                    step_summaries.push(format!("variables: {} operación(es) ({})", changes.len(), changes.join("; ")));
-                }
-                VdzBatchStep::Config { changes } => {
-                    if changes.download.is_none() && changes.eth2.is_none() && changes.props.is_none() && changes.drivers.is_empty() && changes.equipment.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "config no tiene cambios"));
-                    }
-                    let targets = swx::read_targets(&mut cfb, None);
-                    let t = select_single_target(targets, Some(&target_name))?;
-                    let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
-                    let swx_changes = swx_changes_from_extended(changes);
-                    let mut edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
-                    if let Some(ch) = apply_initial_panel_id(&mut cfb, &t, changes)? {
-                        edit.changes.push(ch);
-                    }
-                    if let Some(new_name) = changes.props.as_ref().and_then(|p| p.new_name.as_deref()) {
-                        let trimmed = new_name.trim();
-                        if !trimmed.is_empty() {
-                            target_name = trimmed.to_owned();
-                        }
-                    }
-                    step_summaries.push(format!("config: {} cambio(s)", edit.changes.len()));
-                }
-                VdzBatchStep::PanelCreate { name, folder } => {
-                    let created = screens::create_panel(&mut cfb, k, name, folder.as_deref())
-                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    step_summaries.push(format!("panel_create: BP:\\{} (id={})", created.path, created.id));
-                }
-                VdzBatchStep::PanelClone { group, source_panel, new_name, dest_folder, empty, panel_id, master_panel_id } => {
-                    let created = clone_panel_dispatch(
-                        &mut cfb,
-                        k,
-                        group.as_deref(),
-                        source_panel,
-                        new_name,
-                        dest_folder.as_deref(),
-                        *empty,
-                        *panel_id,
-                        *master_panel_id,
-                    )
-                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    let disp = if created.group == screens::BASE {
-                        format!("BP:\\{}", created.path)
-                    } else {
-                        created.path
-                    };
-                    step_summaries.push(format!("panel_clone: {disp} (id={})", created.id));
-                }
-                VdzBatchStep::PanelRename { group, panel, new_name } => {
-                    let renamed = screens::rename_panel(&mut cfb, k, group.as_deref(), panel, new_name)
-                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    step_summaries.push(format!("panel_rename: {} → {}", renamed.old_path, renamed.path));
-                }
-                VdzBatchStep::PanelDelete { group, panel, force } => {
-                    let deleted = screens::delete_panel(&mut cfb, k, group.as_deref(), panel, *force)
-                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    if !deleted.dangling_references.is_empty() {
-                        warnings.push(format!("{step_field}: {} referencia(s) colgante(s) al borrar {}", deleted.dangling_references.len(), deleted.path));
-                    }
-                    step_summaries.push(format!("panel_delete: {} (id={})", deleted.path, deleted.id));
-                }
-                VdzBatchStep::PanelFolderCreate { path } => {
-                    let created = screens::create_folder(&mut cfb, k, path)
-                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    step_summaries.push(format!("panel_folder_create: {}", created.path));
-                }
-                VdzBatchStep::PanelEdit { group, panel, operations } => {
-                    if operations.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
-                    }
-                    let res = panel_ops::edit_panel_offline_with_frame(
-                        &mut cfb,
-                        k,
-                        group.as_deref(),
-                        panel,
-                        operations,
-                        Some(&self.inst.frame_dir),
-                        false,
-                    )
-                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    warnings.extend(res.warnings);
-                    step_summaries.push(format!("panel_edit ({}): {} cambio(s)", res.screen.path(), res.changes.len()));
-                }
-                VdzBatchStep::PanelInsert { group, panel, items } => {
-                    if items.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "items está vacío"));
-                    }
-                    let res = panel_ops::insert_panel_offline(
-                        &mut cfb,
-                        k,
-                        group.as_deref(),
-                        panel,
-                        items,
-                        Some(&self.inst.frame_dir),
-                        false,
-                    )
-                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    warnings.extend(res.warnings);
-                    step_summaries.push(format!("panel_insert ({}): {} cambio(s)", res.screen.path(), res.changes.len()));
-                }
-                VdzBatchStep::Actions { operations } => {
-                    if operations.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
-                    }
-                    let ops: Vec<actions::ActionEditOp> = operations.iter().map(map_action_edit_op).collect();
-                    let outcome = actions::edit_actions_offline(&mut cfb, k, &ops, Some(&self.inst.frame_dir), false)
-                        .map_err(|e| VijeoError::invalid(&step_field, e))?;
-                    warnings.extend(outcome.warnings);
-                    step_summaries.push(format!("actions: {} cambio(s) (global_count={})", outcome.changes.len(), outcome.global_count));
-                }
-                VdzBatchStep::EquipmentAdd { driver, name, ip, port, unit_id, scan_rate_ms } => {
-                    let targets = swx::read_targets(&mut cfb, None);
-                    let t = select_single_target(targets, Some(&target_name))?;
-                    let swx_req = swx::OfflineEquipmentAdd {
-                        driver: driver.clone(),
-                        name: name.clone(),
-                        clone_from: None,
-                        ip_address: ip.clone(),
-                        port: *port,
-                        unit_id: *unit_id,
-                        scan_group_name: None,
-                        scan_rate_ms: *scan_rate_ms,
-                    };
-                    let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
-                    sync_scan_group_to_tagdb(&mut cfb, &t.name, added.ns_scan_group_id, &added.scan_group.name)?;
-                    step_summaries.push(format!("equipment_add: {}/{} (SG {})", added.driver, added.equipment.name, added.scan_group.name));
-                }
-                VdzBatchStep::EquipmentRemove { driver, name } => {
-                    let targets = swx::read_targets(&mut cfb, None);
-                    let t = select_single_target(targets, Some(&target_name))?;
-                    let removed = swx::remove_equipment_offline(&mut cfb, &t.storage, driver, name)?;
-                    step_summaries.push(format!("equipment_remove: {}/{}", removed.driver, removed.equipment));
-                }
-                VdzBatchStep::ScanGroupEdit { driver, equipment, scan_group, scan_rate_ms, new_name } => {
-                    let targets = swx::read_targets(&mut cfb, None);
-                    let t = select_single_target(targets, Some(&target_name))?;
-                    let sg_needle = scan_group.trim();
-                    let (_, drv_storage, _, eq_storage) =
-                        resolve_scan_group_location(&mut cfb, &t, driver.as_deref(), equipment.as_deref(), sg_needle)?;
-                    let swx_changes = swx::ScanGroupChanges { new_name: new_name.clone(), scan_rate_ms: *scan_rate_ms };
-                    let changes = swx::edit_scan_group(&mut cfb, &t.storage, &drv_storage, &eq_storage, sg_needle, &swx_changes)?;
-                    step_summaries.push(format!("scan_group_edit ({sg_needle}): {} cambio(s)", changes.len()));
-                }
-                VdzBatchStep::SecurityUsers { operations } => {
-                    if operations.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
-                    }
-                    let mut count = 0usize;
-                    for (oi, op) in operations.iter().enumerate() {
-                        match op {
-                            SecurityUserEditOp::Add { name, password, description, group } => {
-                                subsystems::add_user(&mut cfb, k, name, password, description, group.as_deref())?;
-                                count += 1;
-                            }
-                            SecurityUserEditOp::Set { name, password, description, group } => {
-                                let grp = group.as_ref().map(|g| g.as_deref());
-                                subsystems::set_user(&mut cfb, k, name, password.as_deref(), description.as_deref(), grp)?;
-                                count += 1;
-                            }
-                            SecurityUserEditOp::Remove { name } => {
-                                if !subsystems::remove_user(&mut cfb, k, name)? {
-                                    return Err(VijeoError::invalid(format!("{step_field}.operations[{oi}]"), format!("no existe ningún usuario «{}»", name.trim())));
-                                }
-                                count += 1;
-                            }
-                        }
-                    }
-                    step_summaries.push(format!("security_users: {count} operación(es)"));
-                }
-                VdzBatchStep::Recipes { operations } => {
-                    if operations.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
-                    }
-                    let ops: Vec<subsystems::RecipeEditOp> = operations.iter().map(map_recipe_edit_op).collect();
-                    let outcome = subsystems::edit_recipes_offline(&mut cfb, k, &ops, false)?;
-                    warnings.extend(outcome.warnings);
-                    step_summaries.push(format!("recipes: {} cambio(s)", outcome.changes.len()));
-                }
-                VdzBatchStep::DataLogging { operations } => {
-                    if operations.is_empty() {
-                        return Err(VijeoError::invalid(&step_field, "operations está vacío"));
-                    }
-                    let ops: Vec<subsystems::DataLogEditOp> = operations.iter().map(map_datalog_edit_op).collect();
-                    let outcome = subsystems::edit_data_logging_offline(&mut cfb, k, &ops, false)?;
-                    warnings.extend(outcome.warnings);
-                    step_summaries.push(format!("data_logging: {} cambio(s)", outcome.changes.len()));
-                }
-            }
-        }
-
-        let validation = if req.validate_after {
-            report_progress((req.steps.len() + 1) as u64, total_progress, "Validando resultado del lote...");
-            let vopts = vdz_validate::ValidateOptions {
-                target: Some(target_name.clone()),
-                include_unused: false,
-                include_scripts: true,
-            };
-            let rep = map_validation_report(vdz_validate::validate_cfb(&mut cfb, self.catalog.get().ok(), &vopts)?);
-            if req.fail_on_validation_errors && rep.errors > pre_errors {
-                let err_msgs: Vec<String> = rep
-                    .diagnostics
-                    .iter()
-                    .filter(|d| d.severity == DiagnosticSeverity::Error)
-                    .take(5)
-                    .map(|d| format!("[{}] {}: {}", d.rule, d.location, d.message))
-                    .collect();
-                return Err(VijeoError::invalid(
-                    "validate_after",
-                    format!(
-                        "la validación tras el lote introdujo {} error(es) nuevo(s) (total: {}): {}; no se escribió nada",
-                        rep.errors - pre_errors,
-                        rep.errors,
-                        err_msgs.join("; ")
-                    ),
-                ));
-            }
-            Some(rep)
-        } else {
-            None
-        };
-
-        let written = if req.dry_run {
-            warnings.push("dry_run: no se escribió nada".into());
-            false
-        } else {
-            report_progress(total_progress, total_progress, "Escribiendo .vdz atómicamente...");
-            self.write_modified_vdz(&req.path, &dest, cfb)?;
-            true
-        };
-
-        Ok(VdzBatchResult {
-            path: dest,
-            written,
-            target: target_name,
-            steps_executed: step_summaries.len(),
-            step_summaries,
-            validation,
-            warnings,
-        })
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        self.overview_cfb(&mut cfb, inst.swx_path.clone(), target)
     }
 }
 
-fn map_recipe_edit_op(op: &RecipeEditOp) -> subsystems::RecipeEditOp {
+pub(super) fn map_recipe_edit_op(op: &RecipeEditOp) -> subsystems::RecipeEditOp {
     match op {
+        RecipeEditOp::AddGroup { name, label, ingredients } => subsystems::RecipeEditOp::AddGroup {
+            name: name.clone(),
+            label: label.clone(),
+            ingredients: ingredients
+                .iter()
+                .map(|ing| subsystems::NewRecipeIngredient { label: ing.label.clone(), variable: ing.variable.clone() })
+                .collect(),
+        },
         RecipeEditOp::AddRecipe { group, name, label, values } => subsystems::RecipeEditOp::AddRecipe {
             group: group.clone(),
             name: name.clone(),
@@ -1313,7 +1132,7 @@ fn map_recipe_edit_op(op: &RecipeEditOp) -> subsystems::RecipeEditOp {
     }
 }
 
-fn map_datalog_edit_op(op: &DataLogEditOp) -> subsystems::DataLogEditOp {
+pub(super) fn map_datalog_edit_op(op: &DataLogEditOp) -> subsystems::DataLogEditOp {
     match op {
         DataLogEditOp::AddGroup {
             name,
@@ -1378,7 +1197,7 @@ fn check_vdz_or_swx_input(field: &str, path: &Path) -> VijeoResult<()> {
     Ok(())
 }
 
-fn apply_initial_panel_id(cfb: &mut Cfb, t: &TargetConfig, changes: &ExtendedTargetConfigChanges) -> VijeoResult<Option<ConfigChange>> {
+pub(super) fn apply_initial_panel_id(cfb: &mut Cfb, t: &TargetConfig, changes: &ExtendedTargetConfigChanges) -> VijeoResult<Option<ConfigChange>> {
     let Some(new_id) = changes.props.as_ref().and_then(|p| p.initial_panel_id) else {
         return Ok(None);
     };
@@ -1397,7 +1216,7 @@ fn apply_initial_panel_id(cfb: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
     }))
 }
 
-fn sync_scan_group_to_tagdb(cfb: &mut Cfb, target_name: &str, ns_scan_group_id: u32, sg_name: &str) -> VijeoResult<()> {
+pub(super) fn sync_scan_group_to_tagdb(cfb: &mut Cfb, target_name: &str, ns_scan_group_id: u32, sg_name: &str) -> VijeoResult<()> {
     let (mut db, _) = read_tagdb(cfb, Some(target_name))?;
     db.add_scan_group(ns_scan_group_id, sg_name)
         .map_err(|e| VijeoError::Internal(format!("no se pudo registrar el grupo de escaneo «{sg_name}» en TagDatabase: {e}")))?;
@@ -1407,7 +1226,7 @@ fn sync_scan_group_to_tagdb(cfb: &mut Cfb, target_name: &str, ns_scan_group_id: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clone_panel_dispatch(
+pub(super) fn clone_panel_dispatch(
     cfb: &mut Cfb,
     k: usize,
     group: Option<&str>,
@@ -1456,7 +1275,7 @@ fn clone_panel_dispatch(
     }
 }
 
-fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -> swx::ExtendedTargetChanges {
+pub(super) fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -> swx::ExtendedTargetChanges {
     swx::ExtendedTargetChanges {
         download: changes.download.clone(),
         eth2: changes.eth2.as_ref().map(|e| swx::Eth2Changes {
@@ -1498,7 +1317,7 @@ fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -> swx::Exte
     }
 }
 
-fn resolve_scan_group_location(
+pub(super) fn resolve_scan_group_location(
     cfb: &mut Cfb,
     t: &TargetConfig,
     driver: Option<&str>,
@@ -1556,14 +1375,16 @@ fn panel_objects_of(cfb: &mut Cfb, target: Option<&str>, group: Option<&str>, pa
     Ok(PanelObjectsResult { target: names[k].clone(), panel: panel_path, count: res.count, objects: res.objects, notes })
 }
 
-fn apply_variables_on_cfb(
+pub(super) type AppliedVariables = (String, Vec<String>, Vec<String>, Vec<VariableInfo>);
+
+pub(super) fn apply_variables_on_cfb(
     cfb: &mut Cfb,
     target: Option<&str>,
     edits: &[VariableEdit],
     field_prefix: &str,
     notes: &mut Vec<String>,
     write_to_cfb: bool,
-) -> VijeoResult<(String, Vec<String>, Vec<String>, Vec<VariableInfo>)> {
+) -> VijeoResult<AppliedVariables> {
     let (mut db, target) = read_tagdb(cfb, target)?;
     let need_streams = edits.iter().any(|e| {
         matches!(
@@ -1976,15 +1797,11 @@ fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection)
     let (security, recipes, data_logging) = match section {
         SubsystemSection::All => {
             let rep = subsystems::read_subsystems(cfb, k)?;
-            (
-                Some(serde_json::to_value(rep.security).unwrap_or_default()),
-                Some(serde_json::to_value(rep.recipes).unwrap_or_default()),
-                Some(serde_json::to_value(rep.data_logging).unwrap_or_default()),
-            )
+            (Some(rep.security), Some(rep.recipes), Some(rep.data_logging))
         }
-        SubsystemSection::Security => (Some(serde_json::to_value(subsystems::read_security(cfb, k)?).unwrap_or_default()), None, None),
-        SubsystemSection::Recipes => (None, Some(serde_json::to_value(subsystems::read_recipes(cfb, k)?).unwrap_or_default()), None),
-        SubsystemSection::DataLogging => (None, None, Some(serde_json::to_value(subsystems::read_data_logging(cfb, k)?).unwrap_or_default())),
+        SubsystemSection::Security => (Some(subsystems::read_security(cfb, k)?), None, None),
+        SubsystemSection::Recipes => (None, Some(subsystems::read_recipes(cfb, k)?), None),
+        SubsystemSection::DataLogging => (None, None, Some(subsystems::read_data_logging(cfb, k)?)),
     };
     Ok(VdzSubsystemsResult { target: names[k].clone(), section, security, recipes, data_logging })
 }
@@ -2039,7 +1856,7 @@ fn map_action_trigger(t: &ActionTriggerSpec) -> actions::ActionTriggerSpec {
     }
 }
 
-fn map_action_edit_op(op: &ActionEditOp) -> actions::ActionEditOp {
+pub(super) fn map_action_edit_op(op: &ActionEditOp) -> actions::ActionEditOp {
     match op {
         ActionEditOp::AddGlobal { trigger, interlock, description, operations } => actions::ActionEditOp::AddGlobal {
             trigger: map_action_trigger(trigger),
@@ -2078,7 +1895,7 @@ fn map_action_edit_op(op: &ActionEditOp) -> actions::ActionEditOp {
     }
 }
 
-fn select_single_target(targets: Vec<TargetConfig>, target: Option<&str>) -> VijeoResult<TargetConfig> {
+pub(super) fn select_single_target(targets: Vec<TargetConfig>, target: Option<&str>) -> VijeoResult<TargetConfig> {
     match target {
         Some(n) => Ok(select_target(targets, Some(n))?.remove(0)),
         None if targets.len() == 1 => Ok(targets.into_iter().next().unwrap()),
@@ -2106,8 +1923,70 @@ fn map_scan_group(sg: swx::ScanGroupConfig) -> ScanGroupInfo {
 }
 
 impl Vd63Backend {
+    /// Valida un `.SwxCF` en memoria con paridad 100% (reglas estáticas + `ExprMgr` + `ScriptEngine.dll`).
+    pub(super) fn validate_cfb_offline(&self, cfb: &mut Cfb, target: Option<&str>) -> VijeoResult<BuildResult> {
+        let t0 = std::time::Instant::now();
+        let mut collected = validator::collect_cfb(cfb, self.catalog.get().ok(), target)?;
+
+        if !collected.script_batches.is_empty() && script::is_available(&self.inst.frame_dir) {
+            let norm_sources: Vec<Vec<String>> = collected
+                .script_batches
+                .iter()
+                .map(|b| b.scripts.iter().map(|s| script::normalize(&s.source)).collect())
+                .collect();
+            let wire_batches: Vec<script::CompileBatch<'_>> = collected
+                .script_batches
+                .iter()
+                .zip(norm_sources.iter())
+                .map(|(b, srcs)| script::CompileBatch {
+                    symbols: &b.symbols,
+                    objects: &b.objects,
+                    scripts: srcs,
+                })
+                .collect();
+            match script::compile_batch(&self.inst.frame_dir, &wire_batches) {
+                Ok(results) => {
+                    for (batch, compiled_list) in collected.script_batches.iter().zip(results) {
+                        let sec = validator::catalog::hmi_section(&batch.target);
+                        for (es, comp) in batch.scripts.iter().zip(compiled_list) {
+                            for e in comp.errors {
+                                let body = format!("[{}] ({}:{}) {}", es.location, e.line, e.column, e.message);
+                                collected.diagnostics.push(validator::catalog::raw_diag(
+                                    validator::catalog::Severity::Error,
+                                    e.code,
+                                    &sec,
+                                    body,
+                                ));
+                            }
+                            for w in comp.warnings {
+                                let body = format!("[{}] ({}:{}) {}", es.location, w.line, w.column, w.message);
+                                collected.diagnostics.push(validator::catalog::raw_diag(
+                                    validator::catalog::Severity::Warning,
+                                    w.code,
+                                    &sec,
+                                    body,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    collected.notes.push(format!("ScriptEngine.dll no disponible durante validación offline: {e}"));
+                }
+            }
+        }
+
+        Ok(validator::render_build_result(
+            collected.validate_all,
+            &collected.targets,
+            &collected.diagnostics,
+            t0.elapsed().as_millis() as u64,
+            collected.notes,
+        ))
+    }
+
     /// Valida el destino `.vdz` para una escritura offline y comprueba que ningún proyecto abierto lo use.
-    fn prepare_vdz_write(&self, vdz: &Path, save_as: Option<&Path>, overwrite: bool) -> VijeoResult<(PathBuf, Vec<String>)> {
+    pub(super) fn prepare_vdz_write(&self, vdz: &Path, save_as: Option<&Path>, overwrite: bool) -> VijeoResult<(PathBuf, Vec<String>)> {
         let dest = match save_as {
             Some(s) => {
                 let d = validate::vdz_path("save_as", s, &self.protected)?;
@@ -2139,7 +2018,7 @@ impl Vd63Backend {
     }
 
     /// Reemplaza el `.SwxCF` dentro de `src_vdz` escribiendo primero a un temporal único y verificando la relectura.
-    fn write_modified_vdz(&self, src_vdz: &Path, dest: &Path, cfb: Cfb) -> VijeoResult<()> {
+    pub(super) fn write_modified_vdz(&self, src_vdz: &Path, dest: &Path, cfb: Cfb) -> VijeoResult<()> {
         let tmp = unique_tmp_path(dest);
         let r = (|| {
             vdz::replace_swx(src_vdz, &tmp, &swx::into_bytes(cfb)?)?;
@@ -2193,6 +2072,10 @@ impl Vd63Backend {
             Some(p) => Some(self.validate_safe_output_path("save_svg", p, Some("svg"), opts.overwrite)?),
             None => None,
         };
+        let png_dest = match &opts.save_png {
+            Some(p) => Some(self.validate_safe_output_path("save_png", p, Some("png"), opts.overwrite)?),
+            None => None,
+        };
         let names = swx::target_names(cfb).unwrap_or_default();
         let k = target_index(&names, opts.target.as_deref())?;
         let ropts = render::RenderOptions {
@@ -2209,7 +2092,20 @@ impl Vd63Backend {
         if let Some(dest) = &save_dest {
             Self::write_atomic_bytes(dest, rendered.svg.as_bytes())?;
         }
-        let include_svg = opts.include_svg.unwrap_or(save_dest.is_none());
+        let png_base64 = if png_dest.is_some() || opts.include_image {
+            let png_bytes = crate::render_png::svg_to_png(&rendered.svg)
+                .map_err(|e| VijeoError::Internal(format!("error al rasterizar PNG: {e}")))?;
+            if let Some(dest) = &png_dest {
+                Self::write_atomic_bytes(dest, &png_bytes)?;
+            }
+            opts.include_image
+                .then(|| crate::render_png::encode_png_base64(&png_bytes))
+        } else {
+            None
+        };
+        let include_svg = opts
+            .include_svg
+            .unwrap_or(save_dest.is_none() && png_dest.is_none() && !opts.include_image);
         let layout_issues = rendered
             .layout_issues
             .into_iter()
@@ -2224,7 +2120,9 @@ impl Vd63Backend {
             object_count: rendered.object_count,
             svg_bytes,
             saved_path: save_dest,
+            png_path: png_dest,
             svg: include_svg.then_some(rendered.svg),
+            png_base64,
             layout_issues,
         })
     }
@@ -2259,9 +2157,145 @@ impl Vd63Backend {
             markdown: include_markdown.then_some(doc.markdown),
         })
     }
+    fn overview_cfb(&self, cfb: &mut Cfb, source: PathBuf, target: Option<&str>) -> VijeoResult<VdzOverviewResult> {
+        let all_targets = swx::read_targets(cfb, None);
+        let names: Vec<String> = all_targets.iter().map(|t| t.name.clone()).collect();
+        let wanted: Vec<usize> = match target {
+            Some(t) => vec![target_index(&names, Some(t))?],
+            None => (0..all_targets.len()).collect(),
+        };
+        let mut tagdb = open_tagdb(cfb).ok().map(|(db, _)| db);
+        let mut out_targets = Vec::with_capacity(wanted.len());
+        for k in wanted {
+            let t = &all_targets[k];
+            let hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
+            let eth2_ip = swx::read_eth2(cfb, &t.storage).map(|e| e.ip_address).filter(|ip| !ip.is_empty());
+            let doc_path = format!("/Targets/{}/PrimaryTarget/Document", t.storage);
+            let initial_panel_id = swx::stream(cfb, &doc_path).and_then(|d| actions::initial_panel_id(&d));
+
+            // Variables
+            let mut var_summary = OverviewVariables {
+                total: 0,
+                internal: 0,
+                external: 0,
+                with_alarm: 0,
+                folders: 0,
+                by_type: BTreeMap::new(),
+            };
+            if let Some(db) = tagdb.as_mut() {
+                if db.select(k).is_ok() {
+                    var_summary.folders = db.folders.len();
+                    for v in db.variables(&t.name, false, false) {
+                        var_summary.total += 1;
+                        if v.source.eq_ignore_ascii_case("External") {
+                            var_summary.external += 1;
+                        } else {
+                            var_summary.internal += 1;
+                        }
+                        if v.extra.contains_key("Alarm") || v.extra.contains_key("AlarmMessage") {
+                            var_summary.with_alarm += 1;
+                        }
+                        *var_summary.by_type.entry(v.data_type).or_default() += 1;
+                    }
+                }
+            }
+
+            // Equipment + scan groups
+            let mut equipment = Vec::new();
+            for drv in &t.drivers {
+                for eq in &drv.equipment {
+                    let scan_groups = if !eq.scan_groups.is_empty() {
+                        eq.scan_groups.clone()
+                    } else {
+                        swx::read_scan_groups(cfb, &t.storage, &drv.storage, &eq.storage)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|sg| sg.name)
+                            .collect()
+                    };
+                    equipment.push(OverviewEquipment {
+                        driver: drv.name.clone(),
+                        name: eq.name.clone(),
+                        ip_address: eq.ip_address.clone(),
+                        scan_groups,
+                    });
+                }
+            }
+
+            // Panels
+            let mut base = 0usize;
+            let mut popup = 0usize;
+            let mut master = 0usize;
+            let mut list = Vec::new();
+            for s in screens::list_screens(cfb, k, true) {
+                let path = if s.group == screens::BASE {
+                    base += 1;
+                    format!("BP:\\{}", s.path())
+                } else if s.group == screens::POPUP {
+                    popup += 1;
+                    s.path()
+                } else if s.group == screens::MASTER {
+                    master += 1;
+                    s.path()
+                } else {
+                    s.path()
+                };
+                list.push(OverviewPanelEntry {
+                    group: s.group.to_owned(),
+                    path,
+                    id: s.id,
+                    objects: s.objects,
+                });
+            }
+            let panels = OverviewPanels { total: list.len(), base, popup, master, list };
+
+            // Actions
+            let global_actions = actions_of(cfb, Some(&t.name)).map(|v| v.len()).unwrap_or(0);
+            let panel_actions = panel_reports_of(cfb, Some(&t.name))
+                .map(|reps| reps.iter().map(|r| r.actions.len()).sum())
+                .unwrap_or(0);
+
+            // Subsystems
+            let subs = match subsystems::read_subsystems(cfb, k) {
+                Ok(rep) => OverviewSubsystems {
+                    security_enabled: rep.security.enabled,
+                    security_groups: rep.security.groups.len(),
+                    security_users: rep.security.users.len(),
+                    recipe_groups: rep.recipes.groups.len(),
+                    recipes: rep.recipes.groups.iter().map(|g| g.recipes.len()).sum(),
+                    data_logging_groups: rep.data_logging.groups.len(),
+                },
+                Err(_) => OverviewSubsystems {
+                    security_enabled: false,
+                    security_groups: 0,
+                    security_users: 0,
+                    recipe_groups: 0,
+                    recipes: 0,
+                    data_logging_groups: 0,
+                },
+            };
+
+            out_targets.push(OverviewTarget {
+                name: t.name.clone(),
+                model: t.model.clone(),
+                hmi_type,
+                resolution: t.resolution.clone(),
+                ip_address: t.download.ip_address.clone(),
+                eth2_ip,
+                initial_panel_id,
+                variables: var_summary,
+                equipment,
+                panels,
+                global_actions,
+                panel_actions,
+                subsystems: subs,
+            });
+        }
+        Ok(VdzOverviewResult { source, targets: out_targets })
+    }
 }
 
-fn map_validation_report(r: vdz_validate::ValidationReport) -> ValidationReport {
+pub(super) fn map_validation_report(r: vdz_validate::ValidationReport) -> ValidationReport {
     ValidationReport {
         valid: r.valid,
         errors: r.errors,
@@ -2506,4 +2540,46 @@ fn numeric_alarm_of(a: &vijeo_core::AlarmSettings) -> tagdb::NumericAlarmSetting
 /// ¿Trae `set` algo además de la alarma?
 fn has_plain_settings(s: &VariableSettings) -> bool {
     s.source.is_some() || s.scan_group.is_some() || s.address.is_some() || s.description.is_some() || s.initial_value.is_some() || s.logging_group.is_some() || s.string_bytes.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Vd63Factory;
+
+    #[test]
+    fn overview_file_returns_compact_summary_on_real_vdz() {
+        let backend = Vd63Factory::create_offline(&BackendConfig::default()).expect("offline backend");
+        let cfg = backend.config().expect("ConfigOps");
+
+        // Rejects missing file cleanly.
+        let missing = std::env::temp_dir().join("vijeo-overview-nonexistent.vdz");
+        assert!(cfg.overview_file(&missing, None).is_err());
+
+        let sample = Path::new(r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz");
+        if !sample.is_file() {
+            return;
+        }
+        let ov = cfg.overview_file(sample, None).expect("overview_file should succeed");
+        assert_eq!(ov.source, sample);
+        assert!(!ov.targets.is_empty());
+        let t = &ov.targets[0];
+        assert!(!t.name.is_empty());
+        assert!(t.variables.total > 0);
+        assert_eq!(t.variables.total, t.variables.internal + t.variables.external);
+        assert!(!t.variables.by_type.is_empty());
+        assert!(t.panels.total > 0);
+        assert_eq!(t.panels.total, t.panels.base + t.panels.popup + t.panels.master);
+        assert_eq!(t.panels.list.len(), t.panels.total);
+        assert!(!t.equipment.is_empty());
+
+        // Single-target filter works and matches.
+        let filtered = cfg.overview_file(sample, Some(&t.name)).expect("filtered overview");
+        assert_eq!(filtered.targets.len(), 1);
+        assert_eq!(filtered.targets[0], *t);
+
+        // Output JSON stays compact (well under 32 KB even for a full real project).
+        let json = serde_json::to_string(&ov).expect("serialize overview");
+        assert!(json.len() < 32 * 1024, "overview JSON unexpectedly large: {} bytes", json.len());
+    }
 }

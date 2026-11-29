@@ -43,7 +43,7 @@ fn tean_encode(y: &mut u32, z: &mut u32, k: &[u32; 4]) {
 
 fn for_each_block(buf: &mut [u8], f: impl Fn(&mut u32, &mut u32, &[u32; 4])) {
     let k = key_words();
-    for block in buf.chunks_exact_mut(8) {
+    for block in buf.as_chunks_mut::<8>().0 {
         let mut y = u32::from_le_bytes(block[0..4].try_into().unwrap());
         let mut z = u32::from_le_bytes(block[4..8].try_into().unwrap());
         f(&mut y, &mut z, &k);
@@ -88,8 +88,10 @@ pub fn decrypt_dat(raw: &[u8]) -> Result<String, DatError> {
     buf.resize(raw.len().div_ceil(8) * 8, 0);
     decrypt_in_place(&mut buf);
     let units: Vec<u16> = buf[2..]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&u| u != 0)
         .collect();
     String::from_utf16(&units).map_err(|_| DatError::InvalidUtf16)

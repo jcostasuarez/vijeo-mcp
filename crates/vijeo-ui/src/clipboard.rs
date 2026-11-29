@@ -158,7 +158,7 @@ pub fn get_text() -> Option<String> {
     let _open = Open::new().ok()?;
     let h = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }.ok()?;
     let bytes = global_bytes(HGLOBAL(h.0))?;
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&u| u != 0).collect();
     Some(String::from_utf16_lossy(&units))
 }
 

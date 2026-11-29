@@ -245,6 +245,12 @@ pub enum PanelEditOp {
         #[serde(deserialize_with = "deserialize_u32_map")]
         mapping: std::collections::BTreeMap<u32, u32>,
     },
+    /// Enlaza o desenlaza un panel base con un panel maestro en `MasterPanelManagerStream` (sólo offline;
+    /// `master_panel_id: null` desenlaza el panel maestro actual).
+    SetMasterPanel {
+        #[serde(default)]
+        master_panel_id: Option<u32>,
+    },
 }
 
 fn deserialize_u32_map<'de, D>(deserializer: D) -> Result<std::collections::BTreeMap<u32, u32>, D::Error>
@@ -695,6 +701,89 @@ pub enum NewObject {
         #[serde(default)]
         pattern: Option<u16>,
     },
+    /// Gráfico de tendencias (`TrendGraph`) de 1 a 8 canales de variables. Tamaño por defecto 400×240.
+    /// Nota Vijeo 6.3: `TrendGraph` siempre lee valores registrados (Data Logging), por lo que cada variable
+    /// de canal debe tener asignado un `logging_group` (p.ej. `LoggingGroup1`) o `project_build` dará `Error 1392`.
+    TrendGraph {
+        /// Canales activos (1 a 8 variables).
+        channels: Vec<TrendChannelSpec>,
+        /// Valor mínimo del eje de datos (por defecto `0.0`).
+        #[serde(default)]
+        min: Option<f64>,
+        /// Valor máximo del eje de datos (por defecto `100.0`).
+        #[serde(default)]
+        max: Option<f64>,
+        /// Número de muestras visibles en el eje temporal (por defecto 480).
+        #[serde(default)]
+        num_samples: Option<u16>,
+        /// Paso de desplazamiento en muestras (por defecto 10).
+        #[serde(default)]
+        scroll: Option<u16>,
+        /// Color de fondo de la placa (`RRGGBB`; por defecto `000000`).
+        #[serde(default)]
+        plate_color: Option<String>,
+        /// Color del borde (`RRGGBB`; por defecto `FFFFFF`).
+        #[serde(default)]
+        border_color: Option<String>,
+        /// Descripción opcional del gráfico.
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Visor de alarmas (`AlarmSummary`). Tamaño por defecto 400×200.
+    AlarmSummary {
+        /// Grupo de alarmas al que enlaza (p.ej. `AlarmGroup1`; si se omite en modo offline, usa el primer grupo del target).
+        #[serde(default)]
+        alarm_group: Option<String>,
+        /// Mostrar botones de reconocimiento/navegación (`true` por defecto).
+        #[serde(default = "default_true")]
+        show_buttons: bool,
+        /// Mostrar fila de títulos de columna (`true` por defecto).
+        #[serde(default = "default_true")]
+        show_column_titles: bool,
+        /// Modo de fila: `false` = línea simple (por defecto), `true` = doble línea.
+        #[serde(default)]
+        double_line: bool,
+        /// Color de fondo del área de alarmas (`RRGGBB`; por defecto `FFFFFF`).
+        #[serde(default)]
+        back_color: Option<String>,
+        /// Color del texto de los títulos de columna (`RRGGBB`; por defecto `FFFFFF`).
+        #[serde(default)]
+        title_text_color: Option<String>,
+        /// Color de fondo de los títulos de columna (`RRGGBB`; por defecto `000000`).
+        #[serde(default)]
+        title_back_color: Option<String>,
+        /// Color de fondo de alarmas activas (`RRGGBB`; por defecto `C0C0C0`).
+        #[serde(default)]
+        active_back_color: Option<String>,
+        /// Color de fondo de alarmas no reconocidas (`RRGGBB`; por defecto `01FF01`).
+        #[serde(default)]
+        unack_back_color: Option<String>,
+        /// Fuente de títulos y mensajes.
+        #[serde(default)]
+        font: FontSize,
+        #[serde(default)]
+        bold: bool,
+    },
+}
+
+/// Especificación de un canal de `TrendGraph` (1..=8 canales).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrendChannelSpec {
+    /// Variable mostrada en el canal (ruta completa `Carpeta.Variable`).
+    pub variable: String,
+    /// Color de la línea (`RRGGBB`; por defecto paleta estándar por índice de canal).
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Valor mínimo propio del canal (por defecto el `min` del gráfico o `0.0`).
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Valor máximo propio del canal (por defecto el `max` del gráfico o `100.0`).
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// Grosor de línea en píxeles (por defecto `1.0`).
+    #[serde(default)]
+    pub line_width: Option<f64>,
 }
 
 /// Dirección de crecimiento de un `BarGraph`.

@@ -52,8 +52,9 @@ fn is_section(line: &str) -> bool {
     t.contains(" - ") && !t.contains(':') && !t.contains("Error(s)") && t.len() < 120
 }
 
-/// Resumen sin errores ni warnings (`Main.ENU` de 6.3).
+/// Resumen sin errores ni warnings (`Main.ENU` de 6.3: `0x5d9` / `0x5dc`).
 const BUILD_COMPLETE: &str = "Build Complete";
+const VALIDATION_COMPLETE: &str = "Validation Complete";
 
 /// `N palabra(s)`: empieza por el número y no tiene más cifras.
 fn counted(part: &str) -> Option<i32> {
@@ -89,7 +90,7 @@ pub fn summary(lines: &[String]) -> Option<Summary> {
     lines.iter().rev().find_map(|l| {
         let t = split_marker(l).1.trim();
         let build = t.starts_with("Build ");
-        if t == BUILD_COMPLETE {
+        if t == BUILD_COMPLETE || t == VALIDATION_COMPLETE {
             return Some(Summary { errors: 0, warnings: 0, build });
         }
         counts(t).map(|(errors, warnings)| Summary { errors, warnings, build })

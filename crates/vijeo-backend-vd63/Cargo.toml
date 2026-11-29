@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 vijeo-core.workspace = true
+vijeo-vdz.workspace = true
 vijeo-ui.workspace = true
 vijeo-dat.workspace = true
 thiserror.workspace = true

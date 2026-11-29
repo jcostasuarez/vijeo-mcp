@@ -18,8 +18,9 @@ Opciones:
   --protect <dir>           Carpeta donde nunca se abre ni se guarda (repetible)
   --cache-dir <dir>         Caché de --probe-models (%LOCALAPPDATA%\\vijeo-mcp)
   --log-file <ruta>         Log a fichero en vez de a stderr
-  --offline-only            Oculta todas las herramientas que requieren Vijeo-Frame UI y expone
-                            sólo herramientas offline (.vdz/.SwxCF) y catálogos/utilidades
+  --profile <perfil>        Perfil de herramientas MCP: `full` (por defecto), `offline` (sin UI
+                            Vijeo-Frame) o `compact` (~16 herramientas principales offline)
+  --offline-only            Alias de `--profile offline` (oculta herramientas que requieren UI)
   --probe-models            No arranca el servidor: crea y borra en Vijeo un target de cada modelo,
                             guarda qué modelos se pueden crear y sale (unos 15 s por modelo)
   --probe-only <texto>      Con --probe-models, sólo los modelos cuyo código, nombre o pantalla
@@ -29,22 +30,52 @@ Opciones:
   --bench <ruta.vdz>        No arranca el servidor: ejecuta un benchmark offline frío vs caliente
                             sobre un .vdz (o .SwxCF) y muestra latencias
   --json                    Con --doctor o --bench, imprime la salida en formato JSON
+  -V, --version             Muestra la versión y sale
   -h, --help                Esta ayuda
 
 Log: variable RUST_LOG (por defecto info). Como servidor nunca escribe en stdout; con --doctor,
 --bench o --probe-models escribe ahí el resultado y el progreso/log en stderr.";
+
+/// Perfil de herramientas expuestas por el servidor MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    /// Todas las herramientas soportadas por el backend.
+    #[default]
+    Full,
+    /// Oculta herramientas que requieren `Vijeo-Frame.exe` UI (equivalente a `--offline-only`).
+    Offline,
+    /// Expone sólo el conjunto compacto de ~16 herramientas principales offline.
+    Compact,
+}
+
+impl ToolProfile {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "offline" => Ok(Self::Offline),
+            "compact" => Ok(Self::Compact),
+            other => Err(format!("--profile: valor desconocido «{other}» (usa full, offline o compact)")),
+        }
+    }
+
+    /// Devuelve `true` si el perfil deshabilita operaciones online con Vijeo-Frame UI.
+    pub fn is_offline_only(self) -> bool {
+        matches!(self, Self::Offline | Self::Compact)
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub vijeo_version: Option<String>,
     pub backend: BackendConfig,
     pub log_file: Option<PathBuf>,
-    pub offline_only: bool,
+    pub profile: ToolProfile,
     pub probe_models: bool,
     pub probe_only: Option<String>,
     pub doctor: bool,
     pub bench: Option<PathBuf>,
     pub json: bool,
+    pub version: bool,
 }
 
 impl Config {
@@ -56,6 +87,7 @@ impl Config {
             let num = |name: &str, v: String| v.parse::<u64>().map_err(|_| format!("{name}: «{v}» no es un número"));
             match a.as_str() {
                 "-h" | "--help" => return Ok(None),
+                "-V" | "--version" => cfg.version = true,
                 "--vijeo-version" => cfg.vijeo_version = Some(val(&a)?),
                 "--max-instances" => cfg.backend.max_instances = num(&a, val(&a)?)?.max(1) as usize,
                 "--start-timeout" => cfg.backend.start_timeout = Duration::from_secs(num(&a, val(&a)?)?),
@@ -65,7 +97,8 @@ impl Config {
                 "--protect" => cfg.backend.protected_dirs.push(PathBuf::from(val(&a)?)),
                 "--log-file" => cfg.log_file = Some(PathBuf::from(val(&a)?)),
                 "--cache-dir" => cfg.backend.cache_dir = Some(PathBuf::from(val(&a)?)),
-                "--offline-only" => cfg.offline_only = true,
+                "--profile" => cfg.profile = ToolProfile::parse(&val(&a)?)?,
+                "--offline-only" => cfg.profile = ToolProfile::Offline,
                 "--probe-models" => cfg.probe_models = true,
                 "--probe-only" => cfg.probe_only = Some(val(&a)?),
                 "--doctor" => cfg.doctor = true,
@@ -112,7 +145,21 @@ mod tests {
         assert_eq!(c.backend.cache_dir, Some(PathBuf::from("C:\\c")));
         assert!(parse("--probe-only X").is_err(), "sin --probe-models");
         let c = parse("--offline-only").unwrap().unwrap();
-        assert!(c.offline_only);
+        assert_eq!(c.profile, ToolProfile::Offline);
+        assert!(c.profile.is_offline_only());
+    }
+
+    #[test]
+    fn parses_profile() {
+        assert_eq!(parse("").unwrap().unwrap().profile, ToolProfile::Full);
+        assert_eq!(parse("--profile full").unwrap().unwrap().profile, ToolProfile::Full);
+        assert_eq!(parse("--profile offline").unwrap().unwrap().profile, ToolProfile::Offline);
+        assert_eq!(parse("--profile compact").unwrap().unwrap().profile, ToolProfile::Compact);
+        assert_eq!(parse("--profile COMPACT").unwrap().unwrap().profile, ToolProfile::Compact);
+        assert!(parse("--profile compact").unwrap().unwrap().profile.is_offline_only());
+        assert!(!parse("--profile full").unwrap().unwrap().profile.is_offline_only());
+        assert!(parse("--profile").is_err());
+        assert!(parse("--profile invalid").is_err());
     }
 
     #[test]
@@ -136,5 +183,17 @@ mod tests {
         assert!(parse("--doctor --bench demo.vdz").is_err(), "modos mutuamente excluyentes");
         assert!(parse("--doctor --probe-models").is_err(), "modos mutuamente excluyentes");
         assert!(parse("--bench demo.vdz --probe-models").is_err(), "modos mutuamente excluyentes");
+    }
+
+    #[test]
+    fn parses_version() {
+        let c = parse("").unwrap().unwrap();
+        assert!(!c.version);
+
+        let c = parse("-V").unwrap().unwrap();
+        assert!(c.version);
+
+        let c = parse("--version").unwrap().unwrap();
+        assert!(c.version);
     }
 }

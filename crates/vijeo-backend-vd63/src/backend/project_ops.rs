@@ -24,14 +24,14 @@ impl Vd63Backend {
         let t0 = Instant::now();
         let r = match project.clone() {
             None => self.launch_new(PROJECT, BASE, &resolved).map(|inst| *project = Some(inst)),
-            Some(inst) => self.add_resolved(&inst, TRIAL, &resolved).and_then(|_| {
+            Some(inst) => self.add_resolved(&inst, TRIAL, &resolved).map(|_| {
                 // Si no se puede borrar, el modelo sí se creó: sólo se descarta el proyecto.
                 if let Err(e) = inst.with_ui("borrar el target de prueba", |u| u.delete_target(TRIAL)) {
                     tracing::warn!(model = %m.internal_name, "no se pudo borrar el target de prueba: {e}");
                     self.discard(&inst);
                     *project = None;
                 }
-                Ok(())
+                
             }),
         };
         let (outcome, detail) = match r {

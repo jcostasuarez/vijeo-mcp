@@ -820,8 +820,10 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
             show_grid: false,
             highlight_issues: true,
             save_svg: None,
+            save_png: None,
             overwrite: false,
             include_svg: Some(true),
+            include_image: false,
         };
         let (entry, _) = measure_pair(
             &backend,
@@ -846,7 +848,7 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
     let (entry, _) = measure_pair(
         &backend,
         "script_lint",
-        || script::shutdown_worker(),
+        script::shutdown_worker,
         || backend.lint_file_scripts(&vdz_path, None, None),
         |lints| {
             let compiled = lints.iter().filter(|l| l.compiles == Some(true)).count();
@@ -884,7 +886,7 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
             report.script_bridge
         );
         println!("{}", "-".repeat(86));
-        println!("{:<22} {:>10} {:>10} {:>9}   {}", "Herramienta", "Frío (ms)", "Cal. (ms)", "Mejora", "Resultado");
+        println!("{:<22} {:>10} {:>10} {:>9}   Resultado", "Herramienta", "Frío (ms)", "Cal. (ms)", "Mejora");
         println!("{}", "-".repeat(86));
         for b in &report.benchmarks {
             if let Some(err) = &b.error {

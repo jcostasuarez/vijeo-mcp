@@ -48,13 +48,14 @@ pub struct ProjectNewParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ProjectOpenParams {
     /// Ruta absoluta de un .vdz.
+    #[serde(alias = "vdz_path", alias = "file")]
     pub path: PathBuf,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ProjectShowParams {
     /// Ruta absoluta del .vdz que se abre (o `project`).
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP: se abre su .vdz tal como está guardado (o `path`).
     #[serde(default)]
@@ -64,6 +65,7 @@ pub struct ProjectShowParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzCopyParams {
     /// Ruta absoluta del .vdz de origen (sólo se lee).
+    #[serde(alias = "vdz_path", alias = "file")]
     pub path: PathBuf,
     /// Ruta absoluta del .vdz nuevo.
     pub dest: PathBuf,
@@ -78,6 +80,7 @@ pub struct VdzCopyParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzRenameParams {
     /// Ruta absoluta del .vdz.
+    #[serde(alias = "vdz_path", alias = "file")]
     pub path: PathBuf,
     /// Ruta nueva del fichero (misma carpeta u otra). Sin ella, sólo cambia el nombre del proyecto.
     #[serde(default)]
@@ -93,6 +96,7 @@ pub struct VdzRenameParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzDeleteParams {
     /// Ruta absoluta del .vdz que se manda a la Papelera.
+    #[serde(alias = "vdz_path", alias = "file")]
     pub path: PathBuf,
 }
 
@@ -135,7 +139,7 @@ pub struct ExportXmlParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzVariableListParams {
     /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
@@ -194,7 +198,7 @@ pub struct TargetRenameParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzTargetSourceParams {
     /// Ruta absoluta del `.vdz` (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
@@ -208,9 +212,31 @@ pub struct VdzTargetSourceParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzActionListParams {
+    /// Ruta absoluta del `.vdz` (offline). Indica `path` o `project`.
+    #[serde(default, alias = "vdz_path", alias = "file")]
+    pub path: Option<PathBuf>,
+    /// Proyecto abierto en el MCP. Indica `path` o `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// Con `project`, si es `true` fuerza guardar la copia en Vijeo antes de leer (por defecto `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
+    /// Sólo este target (por defecto, todos).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Máximo de acciones a devolver (paginación).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Desplazamiento inicial (paginación, por defecto 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzPanelObjectsParams {
     /// Ruta absoluta del `.vdz` (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP (lee directo del `.SwxCF`, sin portapapeles). Indica `path` o `project`.
     #[serde(default)]
@@ -225,13 +251,26 @@ pub struct VdzPanelObjectsParams {
     #[serde(default)]
     pub group: Option<String>,
     /// Panel (`BP:\Carpeta\Panel`, `Carpeta\Panel`, `Ventana\Panel` o nombre único).
+    #[serde(alias = "panel_name")]
     pub panel: String,
+    /// Filtrar por tipo de objeto (`Switch`, `Text`, `DataDisplay`, `Group`…; sin distinguir mayúsculas).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Filtrar por texto en nombre, ruta, cadenas o variables (sin distinguir mayúsculas).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Máximo de objetos de primer nivel a devolver (paginación).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Desplazamiento inicial (paginación, por defecto 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzValidateParams {
     /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
@@ -251,16 +290,99 @@ pub struct VdzValidateParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct OfflineValidateParams {
+    /// Ruta absoluta del `.vdz` a validar offline.
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Sólo este target (por defecto, todos).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Incluir la salida cruda `output` completa estilo Feedback Zone (por defecto `true`).
+    #[serde(default)]
+    pub include_output: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ValidateDiffParams {
+    /// Ruta absoluta del `.vdz` original (antes del cambio).
+    pub before_path: PathBuf,
+    /// Ruta absoluta del `.vdz` modificado (después del cambio).
+    pub after_path: PathBuf,
+    /// Sólo este target (por defecto, todos).
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiagnoseParams {
+    /// Ruta absoluta del `.vdz` a diagnosticar offline.
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Sólo este target (por defecto, todos).
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UnusedAuditParams {
+    /// Ruta absoluta del `.vdz` a auditar offline.
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Sólo este target (por defecto, todos).
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TargetMigrateCheckParams {
+    /// Ruta absoluta del `.vdz`.
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Nombre del target a migrar.
+    pub target: String,
+    /// Nuevo modelo HMI destino (p. ej. `Model_HMIGTO6310`, `Model_HMISTO531_532`).
+    pub new_model: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VariableTypeImpactParams {
+    /// Ruta absoluta del `.vdz`.
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Nombre completo de la variable (p. ej. `Carpeta.Var`).
+    pub variable: String,
+    /// Nuevo tipo de dato (`BOOL`, `INT`, `UINT`, `DINT`, `UDINT`, `REAL`, `STRING`).
+    pub new_type: String,
+    /// Sólo este target (por defecto, todos).
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VariableRenamePreviewParams {
+    /// Ruta absoluta del `.vdz`.
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Nombre actual de la variable.
+    pub old_name: String,
+    /// Nuevo nombre propuesto para la variable.
+    pub new_name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct BuildParams {
     /// Proyecto abierto. Indica `project` o `path`.
     #[serde(default)]
     pub project: Option<u32>,
     /// Ruta absoluta de un .vdz: compila una copia aparte y la descarta.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Incluir la salida cruda `output` completa. Por defecto se omite cuando `messages` se parsea bien (ahorra tokens).
     #[serde(default)]
     pub include_output: Option<bool>,
+    /// Si es `true` con `path`, ejecuta primero el validador offline (<100 ms) y devuelve sus errores sin lanzar Vijeo-Frame si hay errores.
+    #[serde(default)]
+    pub preflight: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -269,13 +391,16 @@ pub struct TargetBuildParams {
     #[serde(default)]
     pub project: Option<u32>,
     /// Ruta absoluta de un .vdz. Indica `project` o `path`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Nombre del target (sin distinguir mayúsculas).
     pub target: String,
     /// Incluir la salida cruda `output` completa. Por defecto se omite cuando `messages` se parsea bien.
     #[serde(default)]
     pub include_output: Option<bool>,
+    /// Si es `true` con `path`, ejecuta primero el validador offline (<100 ms) y devuelve sus errores sin lanzar Vijeo-Frame si hay errores.
+    #[serde(default)]
+    pub preflight: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -284,7 +409,7 @@ pub struct TargetConfigParams {
     #[serde(default)]
     pub project: Option<u32>,
     /// Ruta absoluta de un .vdz (offline). Indica `project` o `path`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Sólo este target (por defecto, todos).
     #[serde(default)]
@@ -294,6 +419,7 @@ pub struct TargetConfigParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TargetConfigSetParams {
     /// Ruta absoluta del .vdz (offline; no puede estar abierto con project_open).
+    #[serde(alias = "vdz_path", alias = "file")]
     pub path: PathBuf,
     /// Guardar en otro .vdz (ruta absoluta). Sin él, reescribe `path`.
     #[serde(default)]
@@ -304,6 +430,9 @@ pub struct TargetConfigSetParams {
     /// Sólo calcular los cambios, sin escribir nada.
     #[serde(default)]
     pub dry_run: bool,
+    /// Si es `true`, valida offline antes y después de escribir y devuelve `validation_diff`.
+    #[serde(default)]
+    pub validate: Option<bool>,
     /// Target a cambiar (opcional si el proyecto sólo tiene uno).
     #[serde(default)]
     pub target: Option<String>,
@@ -317,7 +446,7 @@ pub struct ScriptLintParams {
     #[serde(default)]
     pub project: Option<u32>,
     /// Ruta absoluta de un .vdz (offline). Indica `project` o `path`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Sólo este target (por defecto, todos). Obligatorio con `script` si hay varios.
     #[serde(default)]
@@ -335,13 +464,14 @@ pub struct GotoParams {
     pub project: u32,
     pub target: String,
     /// Panel base: ruta de vdz_panel_list (`BP:\Carpeta\Panel`), ruta sin `BP:\` o sólo el nombre si no se repite.
+    #[serde(alias = "panel_name")]
     pub panel: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelCreateParams {
     /// Ruta absoluta del `.vdz` (modo offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP (modo online Vijeo-Frame). Indica `path` o `project`.
     #[serde(default)]
@@ -353,7 +483,7 @@ pub struct PanelCreateParams {
     #[serde(default)]
     pub kind: PanelKind,
     /// Nombre del panel o de la ventana nueva (obligatorio con `path`; opcional con `project`).
-    #[serde(default)]
+    #[serde(default, alias = "panel_name")]
     pub name: Option<String>,
     /// Con `path`: carpeta de paneles base donde crear el panel (opcional).
     #[serde(default)]
@@ -372,7 +502,7 @@ pub struct PanelCreateParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelRenameParams {
     /// Ruta absoluta del `.vdz` (modo offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP (modo online Vijeo-Frame). Indica `path` o `project`.
     #[serde(default)]
@@ -387,6 +517,7 @@ pub struct PanelRenameParams {
     #[serde(default)]
     pub group: Option<String>,
     /// Panel base (`BP:\Carpeta\Panel`, `Carpeta\Panel` o nombre único) o ventana emergente.
+    #[serde(alias = "panel_name")]
     pub panel: String,
     /// Nombre nuevo: una letra y luego letras, dígitos o `_` (la convención de Vijeo).
     pub new_name: String,
@@ -404,7 +535,7 @@ pub struct PanelRenameParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelDeleteParams {
     /// Ruta absoluta del `.vdz` (modo offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP (modo online Vijeo-Frame). Indica `path` o `project`.
     #[serde(default)]
@@ -419,6 +550,7 @@ pub struct PanelDeleteParams {
     #[serde(default)]
     pub group: Option<String>,
     /// Panel o ventana emergente (como en `panel_rename`).
+    #[serde(alias = "panel_name")]
     pub panel: String,
     /// Borrar aunque haya acciones u otras referencias a la pantalla (quedan sin destino y se devuelven).
     #[serde(default)]
@@ -437,7 +569,7 @@ pub struct PanelDeleteParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelEditParams {
     /// Ruta absoluta del `.vdz` (modo offline directo sobre `.SwxCF`). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP (modo online vía portapapeles de Vijeo). Indica `path` o `project`.
     #[serde(default)]
@@ -449,9 +581,10 @@ pub struct PanelEditParams {
     #[serde(default)]
     pub group: Option<String>,
     /// Panel (`BP:\Carpeta\Panel`, `Carpeta\Panel`, `Ventana\Panel` o nombre único).
+    #[serde(alias = "panel_name")]
     pub panel: String,
     /// Operaciones de edición, en orden.
-    #[serde(alias = "ops")]
+    #[serde(alias = "ops", alias = "edits")]
     pub operations: Vec<PanelEditOp>,
     /// Con `path`: guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
     #[serde(default)]
@@ -468,12 +601,15 @@ pub struct PanelEditParams {
     /// Si es `false`, omite la lista completa de objetos del panel en la respuesta para ahorrar tokens.
     #[serde(default = "default_true")]
     pub return_objects: bool,
+    /// Con `path`: si es `true`, valida offline antes y después de escribir y devuelve `validation_diff`.
+    #[serde(default)]
+    pub validate: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PanelInsertParams {
     /// Ruta absoluta del `.vdz` (modo offline directo sobre `.SwxCF`). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP (modo online vía portapapeles de Vijeo; necesario para `toolchest`). Indica `path` o `project`.
     #[serde(default)]
@@ -485,6 +621,7 @@ pub struct PanelInsertParams {
     #[serde(default)]
     pub group: Option<String>,
     /// Panel de destino (`BP:\Carpeta\Panel`, `Carpeta\Panel`, `Ventana\Panel` o nombre único).
+    #[serde(alias = "panel_name")]
     pub panel: String,
     /// Objetos a insertar (`create`, `from_panel` + `object` o, con `project`, `toolchest`).
     pub items: Vec<PanelInsertItem>,
@@ -503,12 +640,15 @@ pub struct PanelInsertParams {
     /// Si es `false`, omite la lista completa de objetos del panel en la respuesta para ahorrar tokens.
     #[serde(default = "default_true")]
     pub return_objects: bool,
+    /// Con `path`: si es `true`, valida offline antes y después de escribir y devuelve `validation_diff`.
+    #[serde(default)]
+    pub validate: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VariablesImportParams {
     /// Ruta absoluta del `.vdz` (modo offline directo en `TagDatabase`). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP (modo online vía UI `Import Variables`). Indica `path` o `project`.
     #[serde(default)]
@@ -557,7 +697,7 @@ pub struct VariableLookupParams {
     #[serde(default)]
     pub project: Option<u32>,
     /// Ruta absoluta de un .vdz (offline). Indica `project` o `path`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Target (obligatorio con `project`; opcional con `path` si sólo hay uno).
     #[serde(default)]
@@ -569,7 +709,7 @@ pub struct VariableLookupParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzPanelListParams {
     /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
@@ -588,7 +728,7 @@ pub struct VdzPanelListParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzCrossReferencesParams {
     /// Ruta absoluta del .vdz (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
@@ -622,7 +762,7 @@ pub struct VdzCrossReferencesParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzPanelRenderParams {
     /// Ruta absoluta del `.vdz` o `.SwxCF` (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
@@ -649,12 +789,15 @@ pub struct VdzDiffParams {
     /// Comparar acciones y scripts extraídos (por defecto `true`).
     #[serde(default = "default_true")]
     pub include_scripts: bool,
+    /// Si es `true`, desactiva `include_objects` e `include_scripts` para un diff rápido de alto nivel.
+    #[serde(default)]
+    pub summary_only: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzDocExportParams {
     /// Ruta absoluta del `.vdz` o `.SwxCF` (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]
@@ -669,7 +812,7 @@ pub struct VdzDocExportParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzSubsystemsParams {
     /// Ruta absoluta del `.vdz` o `.SwxCF` (offline). Indica `path` o `project`.
-    #[serde(default)]
+    #[serde(default, alias = "vdz_path", alias = "file")]
     pub path: Option<PathBuf>,
     /// Proyecto abierto en el MCP. Indica `path` o `project`.
     #[serde(default)]

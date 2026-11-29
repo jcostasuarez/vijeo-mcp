@@ -2407,8 +2407,10 @@ mod live {
             show_grid: false,
             highlight_issues: true,
             save_svg: Some(svg_path.clone()),
+            save_png: None,
             overwrite: true,
             include_svg: Some(true),
+            include_image: false,
         };
         let rendered = cfg.render_file_panel(&vdz, &render_opts).unwrap();
         assert_eq!(rendered.object_count, 6);

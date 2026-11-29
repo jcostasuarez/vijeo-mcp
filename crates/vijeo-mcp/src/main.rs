@@ -2,6 +2,7 @@
 
 mod cli;
 mod config;
+mod prompts;
 mod resources;
 mod server;
 
@@ -43,7 +44,13 @@ fn build_state(cfg: &Config) -> State {
                 let found: Vec<String> = installations.iter().map(|i| i.product_version.to_string()).collect();
                 format!("ningún backend soporta las versiones instaladas ({})", found.join(", "))
             };
-            (None, Some(msg))
+            match vijeo_backend_vd63::Vd63Factory::create_offline(&cfg.backend) {
+                Ok(b) => {
+                    tracing::warn!("{msg}; iniciando en modo offline puro (.vdz/.SwxCF)");
+                    (Some(b), Some(format!("{msg}; usando modo offline puro (.vdz/.SwxCF)")))
+                }
+                Err(e) => (None, Some(format!("{msg} (fallback offline falló: {e})"))),
+            }
         }
         Some(sel) => {
             tracing::info!(version = %sel.installation.product_version, backend = sel.factory.id(), support = ?sel.support, "instalación elegida");
@@ -53,10 +60,12 @@ fn build_state(cfg: &Config) -> State {
             }
         }
     };
-    if let Some(e) = &backend_error {
-        tracing::error!("{e}");
+    if backend.is_none() {
+        if let Some(e) = &backend_error {
+            tracing::error!("{e}");
+        }
     }
-    State { registry, installations, backend, backend_error, offline_only: cfg.offline_only }
+    State { registry, installations, backend, backend_error, profile: cfg.profile }
 }
 
 /// `--probe-models` (D5): prueba los modelos en Vijeo, guarda la caché y sale. Aquí stdout no es el canal
@@ -106,9 +115,154 @@ async fn probe_models(cfg: &Config) -> ExitCode {
     }
 }
 
+/// Subcomando CI/headless: `vijeo-mcp check <path.vdz> [--target <T>] [--format vijeo|json|sarif] [--fail-on-warnings]`.
+fn run_check_cli(args: &[String]) -> ExitCode {
+    let mut path: Option<std::path::PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut format = "vijeo".to_owned();
+    let mut fail_on_warnings = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "Uso: vijeo-mcp check <path.vdz> [--target <T>] [--format vijeo|json|sarif] [--fail-on-warnings]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--target" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("check: falta el valor de --target");
+                    return ExitCode::from(2);
+                };
+                target = Some(v.clone());
+            }
+            "--format" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("check: falta el valor de --format");
+                    return ExitCode::from(2);
+                };
+                let f = v.to_ascii_lowercase();
+                if !matches!(f.as_str(), "vijeo" | "json" | "sarif") {
+                    eprintln!("check: formato desconocido «{v}» (usa vijeo, json o sarif)");
+                    return ExitCode::from(2);
+                }
+                format = f;
+            }
+            "--fail-on-warnings" => fail_on_warnings = true,
+            other if other.starts_with('-') => {
+                eprintln!("check: opción desconocida «{other}»");
+                return ExitCode::from(2);
+            }
+            p => {
+                if path.is_some() {
+                    eprintln!("check: argumento posicional inesperado «{p}»");
+                    return ExitCode::from(2);
+                }
+                path = Some(std::path::PathBuf::from(p));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(vdz_path) = path else {
+        eprintln!("check: falta la ruta del fichero .vdz");
+        return ExitCode::from(2);
+    };
+
+    // Intenta usar el backend instalado (con catálogo + ScriptEngine.dll), o fallback offline puro.
+    let cfg = Config::default();
+    let state = build_state(&cfg);
+    let result = match state.backend.as_ref().and_then(|b| b.config()) {
+        Some(c) => c.validate_offline(&vdz_path, target.as_deref()),
+        None => vijeo_backend_vd63::validator::validate_vdz_offline(&vdz_path, None, target.as_deref()),
+    };
+
+    let build = match result {
+        Ok(b) => b,
+        Err(e) => {
+            vijeo_backend_vd63::script::shutdown_worker();
+            eprintln!("check: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    vijeo_backend_vd63::script::shutdown_worker();
+
+    match format.as_str() {
+        "vijeo" => {
+            for line in &build.output {
+                println!("{line}");
+            }
+        }
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(&build).unwrap_or_default());
+        }
+        "sarif" => {
+            let results: Vec<serde_json::Value> = build
+                .messages
+                .iter()
+                .map(|m| {
+                    let level = match m.severity {
+                        vijeo_core::MessageSeverity::Error => "error",
+                        vijeo_core::MessageSeverity::Warning => "warning",
+                    };
+                    let rule_id = m.code.map(|c| format!("VD{c}")).unwrap_or_else(|| "VD0000".to_owned());
+                    let msg_text = match &m.context {
+                        Some(ctx) => format!("[{ctx}] {}", m.text),
+                        None => m.text.clone(),
+                    };
+                    serde_json::json!({
+                        "ruleId": rule_id,
+                        "level": level,
+                        "message": { "text": msg_text },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": vdz_path.to_string_lossy() }
+                            }
+                        }]
+                    })
+                })
+                .collect();
+            let sarif = serde_json::json!({
+                "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+                "version": "2.1.0",
+                "runs": [{
+                    "tool": {
+                        "driver": {
+                            "name": "vijeo-mcp",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "informationUri": "https://github.com/vijeo-mcp"
+                        }
+                    },
+                    "results": results
+                }]
+            });
+            println!("{}", serde_json::to_string_pretty(&sarif).unwrap_or_default());
+        }
+        _ => unreachable!(),
+    }
+
+    if build.errors > 0 || (fail_on_warnings && build.warnings > 0) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cfg = match Config::parse(std::env::args().skip(1)) {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("check") {
+        let rest = raw_args[1..].to_vec();
+        return tokio::task::spawn_blocking(move || run_check_cli(&rest))
+            .await
+            .unwrap_or_else(|_| ExitCode::from(2));
+    }
+
+    let cfg = match Config::parse(raw_args) {
         Ok(Some(c)) => c,
         Ok(None) => {
             eprintln!("{USAGE}");
@@ -119,6 +273,10 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if cfg.version {
+        println!("vijeo-mcp {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if let Err(e) = init_logging(&cfg) {
         eprintln!("no se pudo abrir el log: {e}");
         return ExitCode::FAILURE;

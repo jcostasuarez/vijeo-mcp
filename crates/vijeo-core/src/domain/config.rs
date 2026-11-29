@@ -207,6 +207,9 @@ pub struct ConfigEditResult {
     pub changes: Vec<ConfigChange>,
     /// Configuración del target tal como queda (releída del fichero escrito).
     pub target: TargetConfig,
+    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_diff: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

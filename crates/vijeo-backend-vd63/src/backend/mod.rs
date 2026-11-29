@@ -6,6 +6,7 @@
 //! interfaz: menús, asistentes, el Navigator y Export Project para leer variables, paneles y acciones del
 //! `.vxml`. El nombre del proyecto es sólo el de la entrada `.SwxCF` del `.vdz`: lo pone el MCP al empaquetar.
 
+mod batch;
 mod cache;
 mod file_ops;
 mod offline_ops;
@@ -118,6 +119,8 @@ impl Drop for Slot<'_> {
 pub struct Vd63Backend {
     inst: Installation,
     support: Support,
+    /// `true` cuando se arranca sin instalación de Vijeo-Designer (sólo operaciones offline sobre `.vdz`).
+    offline_only: bool,
     cfg: BackendConfig,
     caps: CapabilitySet,
     catalog: LazyCatalog,
@@ -289,6 +292,7 @@ impl Vd63Backend {
         Ok(Self {
             inst: inst.clone(),
             support,
+            offline_only: false,
             cfg: cfg.clone(),
             caps,
             catalog,
@@ -302,6 +306,63 @@ impl Vd63Backend {
             toolchest: OnceLock::new(),
             swx_cache: SwxCache::default(),
         })
+    }
+
+    /// Crea un backend 6.3 en modo exclusivamente offline, sin requerir instalación de Vijeo-Designer en disco.
+    ///
+    /// Anuncia únicamente las capacidades que operan sobre ficheros `.vdz`/`.SwxCF` sin `frame_dir`
+    /// (`ScriptLint` en modo estático de Rust) y desactiva `projects()`, `targets()`, `build()`, `catalog()` y `panels()`.
+    pub fn new_offline(cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
+        let inst = Installation {
+            product_version: Version::new(6, 3, 0, 0),
+            frame_dir: PathBuf::new(),
+            registry_key: String::new(),
+        };
+        let catalog = LazyCatalog::new(inst.clone(), cfg.cache_dir.clone());
+        let workspace = workspace_dir(inst.product_version);
+        let protected = cfg.protected_dirs.clone();
+
+        const OFFLINE_CAPS: &[Capability] = &[
+            Capability::OfflineVariables,
+            Capability::VdzFiles,
+            Capability::ConfigEdit,
+            Capability::ProjectConfig,
+            Capability::VariableLookup,
+            Capability::VariableCsv,
+            Capability::VariableImport,
+            Capability::PanelCreate,
+            Capability::PanelManage,
+            Capability::PanelObjects,
+            Capability::ScriptLint,
+        ];
+        const REASON: &str = "Vijeo-Designer no está instalado (modo offline)";
+
+        let mut caps = CapabilitySet::new();
+        for cap in Capability::ALL {
+            caps = if OFFLINE_CAPS.contains(&cap) {
+                caps.supported(cap)
+            } else {
+                caps.unsupported(cap, REASON)
+            };
+        }
+
+        Ok(Arc::new(Self {
+            inst,
+            support: Support::Exact,
+            offline_only: true,
+            cfg: cfg.clone(),
+            caps,
+            catalog,
+            drivers: Vec::new(),
+            probe_cache: None,
+            workspace,
+            protected,
+            pool: Mutex::new(Pool::default()),
+            launching: Mutex::new(()),
+            next_id: AtomicU32::new(1),
+            toolchest: OnceLock::new(),
+            swx_cache: SwxCache::default(),
+        }))
     }
 
     /// Limpia la caché en memoria de `.SwxCF` (útil para `--bench`).
@@ -557,7 +618,7 @@ impl Drop for Vd63Backend {
 impl Backend for Vd63Backend {
     fn info(&self) -> BackendInfo {
         BackendInfo {
-            id: "vd63".into(),
+            id: if self.offline_only { "vd63-offline".into() } else { "vd63".into() },
             product_version: self.inst.product_version,
             support: self.support,
             frame_dir: self.inst.frame_dir.clone(),
@@ -570,6 +631,9 @@ impl Backend for Vd63Backend {
     }
 
     fn status(&self) -> BackendStatus {
+        if self.offline_only {
+            return BackendStatus { instances: Vec::new(), max_instances: 0, orphan_temp_dirs: Vec::new() };
+        }
         let instances = {
             let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             let mut instances: Vec<InstanceStatus> = pool
@@ -596,13 +660,13 @@ impl Backend for Vd63Backend {
     }
 
     fn projects(&self) -> Option<&dyn ProjectOps> {
-        Some(self)
+        (!self.offline_only).then_some(self)
     }
     fn targets(&self) -> Option<&dyn TargetOps> {
-        Some(self)
+        (!self.offline_only).then_some(self)
     }
     fn build(&self) -> Option<&dyn BuildOps> {
-        Some(self)
+        (!self.offline_only).then_some(self)
     }
     fn reports(&self) -> Option<&dyn ReportOps> {
         Some(self)
@@ -611,7 +675,7 @@ impl Backend for Vd63Backend {
         Some(self)
     }
     fn catalog(&self) -> Option<&dyn CatalogOps> {
-        Some(self)
+        (!self.offline_only).then_some(self)
     }
     fn config(&self) -> Option<&dyn ConfigOps> {
         Some(self)
@@ -620,7 +684,7 @@ impl Backend for Vd63Backend {
         Some(self)
     }
     fn panels(&self) -> Option<&dyn PanelOps> {
-        Some(self)
+        (!self.offline_only).then_some(self)
     }
 
     fn shutdown(&self) -> VijeoResult<()> {
@@ -640,6 +704,13 @@ impl Backend for Vd63Backend {
 
 /// Factoría del backend 6.3.
 pub struct Vd63Factory;
+
+impl Vd63Factory {
+    /// Crea un backend 6.3 en modo offline cuando no hay instalación de Vijeo-Designer en el equipo.
+    pub fn create_offline(cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
+        Vd63Backend::new_offline(cfg)
+    }
+}
 
 impl BackendFactory for Vd63Factory {
     fn id(&self) -> &'static str {
@@ -763,5 +834,121 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0], (1, 2, "step1".into()));
         assert_eq!(events[1], (2, 2, "step2".into()));
+    }
+
+    #[test]
+    fn offline_backend_capabilities_and_ops() {
+        let cfg = BackendConfig::default();
+        let backend = Vd63Backend::new_offline(&cfg).expect("new_offline succeeds without Vijeo installation");
+        let info = backend.info();
+        assert_eq!(info.id, "vd63-offline");
+        assert!(info.frame_dir.as_os_str().is_empty());
+        assert!(!script::is_available(&info.frame_dir));
+
+        let status = backend.status();
+        assert!(status.instances.is_empty());
+        assert_eq!(status.max_instances, 0);
+        assert!(status.orphan_temp_dirs.is_empty());
+
+        assert!(backend.projects().is_none());
+        assert!(backend.targets().is_none());
+        assert!(backend.build().is_none());
+        assert!(backend.catalog().is_none());
+        assert!(backend.panels().is_none());
+        assert!(backend.config().is_some());
+        assert!(backend.files().is_some());
+        assert!(backend.reports().is_some());
+        assert!(backend.variables().is_some());
+
+        let expected_supported = [
+            Capability::OfflineVariables,
+            Capability::VdzFiles,
+            Capability::ConfigEdit,
+            Capability::ProjectConfig,
+            Capability::VariableLookup,
+            Capability::VariableCsv,
+            Capability::VariableImport,
+            Capability::PanelCreate,
+            Capability::PanelManage,
+            Capability::PanelObjects,
+            Capability::ScriptLint,
+        ];
+        let caps = backend.capabilities();
+        for cap in Capability::ALL {
+            let should_be_supported = expected_supported.contains(&cap);
+            assert_eq!(
+                caps.is_supported(cap),
+                should_be_supported,
+                "capability {cap} expected supported={should_be_supported}"
+            );
+        }
+
+        // Factory helper delegates cleanly as well.
+        let via_factory = Vd63Factory::create_offline(&cfg).expect("create_offline succeeds");
+        assert_eq!(via_factory.info().id, "vd63-offline");
+    }
+
+    #[test]
+    fn vdz_subsystems_result_strongly_typed_roundtrip() {
+        let original = VdzSubsystemsResult {
+            target: "Target1".into(),
+            section: SubsystemSection::All,
+            security: Some(SecurityReport {
+                enabled: true,
+                key_encrypted: "abc".into(),
+                groups: vec![SecurityGroup { name: "Admin".into(), level: 100, raw_flags: [100, 0, 0, 0, 0, 0, 0, 0] }],
+                users: vec![SecurityUser {
+                    id: 1,
+                    name: "op".into(),
+                    description: "Operator".into(),
+                    password_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+                    has_password: true,
+                    group: Some("Admin".into()),
+                }],
+                password_policy: Some(PasswordPolicy {
+                    expire_after_days: 90,
+                    max_attempts: 5,
+                    min_length: 8,
+                    compare_previous: 3,
+                    min_uppercase: 1,
+                    min_lowercase: 1,
+                    min_digits_or_special: 1,
+                }),
+            }),
+            recipes: Some(RecipesReport {
+                groups: vec![RecipeGroup {
+                    stream_name: "UniqueName0".into(),
+                    id: 1,
+                    name: "Mix".into(),
+                    label: Some("Mixtures".into()),
+                    is_parison: false,
+                    ingredients: vec![RecipeIngredient { index: 0, label_id: 10, label: Some("Water".into()) }],
+                    recipes: vec![Recipe { id: 1, name: "R1".into(), label: None, values: vec!["42".into()] }],
+                }],
+                controls: vec![RecipeControl { name: "RC1".into(), is_parison: false, control_index: 0 }],
+            }),
+            data_logging: Some(DataLoggingReport {
+                flush_time: "00:00".into(),
+                start_of_day: "00:00".into(),
+                groups: vec![DataLogGroup {
+                    name: "Log1".into(),
+                    sampling_type: "Periodic".into(),
+                    deviation: 0.5,
+                    trigger_condition: None,
+                    trigger_variable: None,
+                    status_variable: None,
+                    interval_seconds: 10,
+                    storage_type: "SRAM".into(),
+                    ram_records: 500,
+                    file_limit: "Days".into(),
+                    num_days: 7,
+                    num_files_to_keep: 10,
+                }],
+            }),
+        };
+
+        let json = serde_json::to_string(&original).expect("serialize VdzSubsystemsResult");
+        let decoded: VdzSubsystemsResult = serde_json::from_str(&json).expect("deserialize VdzSubsystemsResult");
+        assert_eq!(decoded, original);
     }
 }

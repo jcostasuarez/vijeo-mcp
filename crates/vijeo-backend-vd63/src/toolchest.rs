@@ -55,7 +55,7 @@ pub fn libraries(frame_dir: &Path) -> Vec<Library> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -324,7 +324,7 @@ impl ToolchestIndex {
         if !by_file.is_empty() {
             dirty = true;
         }
-        libs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        libs.sort_by_key(|a| a.name.to_lowercase());
         let idx = Self { toolchest_dir: tc_dir, cache_file, libs: RwLock::new(libs) };
         if dirty {
             idx.persist();

@@ -60,12 +60,18 @@ pub struct PanelRenderOptions {
     /// Ruta absoluta `.svg` donde guardar el resultado (opcional).
     #[serde(default)]
     pub save_svg: Option<PathBuf>,
-    /// Reemplazar `save_svg` si ya existe.
+    /// Ruta absoluta `.png` donde guardar el render rasterizado (opcional).
+    #[serde(default)]
+    pub save_png: Option<PathBuf>,
+    /// Reemplazar `save_svg` / `save_png` si ya existen.
     #[serde(default)]
     pub overwrite: bool,
-    /// Incluir la cadena SVG en la respuesta JSON (por defecto `false` si se pasa `save_svg`, `true` en caso contrario).
+    /// Incluir la cadena SVG en la respuesta JSON (por defecto `false` si se pasa `save_svg`, `save_png` o `include_image: true`; `true` en caso contrario).
     #[serde(default)]
     pub include_svg: Option<bool>,
+    /// Incluir vista previa visual PNG como bloque `image/png` en la respuesta MCP (por defecto `false`).
+    #[serde(default)]
+    pub include_image: bool,
 }
 
 /// Resultado de `vdz_panel_render`.
@@ -81,7 +87,12 @@ pub struct VdzPanelRenderResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub png_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub svg: Option<String>,
+    /// PNG en base64 para el bloque `ContentBlock::image` de MCP (no se serializa en el JSON de texto).
+    #[serde(skip)]
+    pub png_base64: Option<String>,
     pub layout_issues: Vec<LayoutIssue>,
 }
 
@@ -346,6 +357,9 @@ pub struct VdzActionEditRequest {
     /// Sólo validar y compilar scripts sin escribir el fichero.
     #[serde(default)]
     pub dry_run: bool,
+    /// Si es `true`, valida offline antes y después de escribir y devuelve `validation_diff`.
+    #[serde(default)]
+    pub validate: Option<bool>,
 }
 
 /// Resultado de `vdz_action_edit`.
@@ -358,6 +372,9 @@ pub struct VdzActionEditResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub global_count: usize,
+    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_diff: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
@@ -375,17 +392,138 @@ pub enum SubsystemSection {
     DataLogging,
 }
 
+/// Informe de seguridad / usuarios de un target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecurityReport {
+    pub enabled: bool,
+    pub key_encrypted: String,
+    pub groups: Vec<SecurityGroup>,
+    pub users: Vec<SecurityUser>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password_policy: Option<PasswordPolicy>,
+}
+
+/// Grupo de seguridad de un target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecurityGroup {
+    pub name: String,
+    pub level: u16,
+    pub raw_flags: [u8; 8],
+}
+
+/// Usuario de seguridad del proyecto/target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecurityUser {
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    pub password_hash: String,
+    pub has_password: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Política de contraseñas de seguridad.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PasswordPolicy {
+    pub expire_after_days: u16,
+    pub max_attempts: u32,
+    pub min_length: u32,
+    pub compare_previous: u32,
+    pub min_uppercase: u32,
+    pub min_lowercase: u32,
+    pub min_digits_or_special: u32,
+}
+
+/// Informe de recetas y grupos de recetas de un target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecipesReport {
+    pub groups: Vec<RecipeGroup>,
+    pub controls: Vec<RecipeControl>,
+}
+
+/// Control de recetas registrado en el gestor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecipeControl {
+    pub name: String,
+    pub is_parison: bool,
+    pub control_index: u32,
+}
+
+/// Grupo de recetas de un target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecipeGroup {
+    pub stream_name: String,
+    pub id: u32,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub is_parison: bool,
+    pub ingredients: Vec<RecipeIngredient>,
+    pub recipes: Vec<Recipe>,
+}
+
+/// Ingrediente de un grupo de recetas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecipeIngredient {
+    pub index: usize,
+    pub label_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Receta individual dentro de un grupo de recetas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Recipe {
+    pub id: u32,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub values: Vec<String>,
+}
+
+/// Informe de registro de datos (Data Logging) de un target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DataLoggingReport {
+    pub flush_time: String,
+    pub start_of_day: String,
+    pub groups: Vec<DataLogGroup>,
+}
+
+/// Grupo individual de registro de datos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DataLogGroup {
+    pub name: String,
+    /// `"Periodic"` or `"Trigger"`.
+    pub sampling_type: String,
+    pub deviation: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_condition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_variable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_variable: Option<String>,
+    pub interval_seconds: u32,
+    /// `"SRAM"`, `"FILE"`, or `"SRAMANDFILE"`.
+    pub storage_type: String,
+    pub ram_records: u16,
+    /// `"Days"` or `"Records"`.
+    pub file_limit: String,
+    pub num_days: u16,
+    pub num_files_to_keep: u16,
+}
+
 /// Resultado de `vdz_subsystems`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzSubsystemsResult {
     pub target: String,
     pub section: SubsystemSection,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub security: Option<serde_json::Value>,
+    pub security: Option<SecurityReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub recipes: Option<serde_json::Value>,
+    pub recipes: Option<RecipesReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_logging: Option<serde_json::Value>,
+    pub data_logging: Option<DataLoggingReport>,
 }
 
 /// Operación sobre usuarios de seguridad en `vdz_security_user_edit`.
@@ -415,6 +553,16 @@ pub enum SecurityUserEditOp {
     },
     /// Elimina un usuario existente.
     Remove {
+        name: String,
+    },
+    /// Añade un grupo de seguridad (inicializando el gestor de seguridad del target si no existe).
+    AddGroup {
+        name: String,
+        #[serde(default)]
+        level: Option<u16>,
+    },
+    /// Elimina un grupo de seguridad existente (y limpia sus asignaciones de usuarios).
+    RemoveGroup {
         name: String,
     },
 }
@@ -454,10 +602,28 @@ pub struct VdzSecurityUserEditResult {
 
 // ---------------------------------------------------------------- vdz_recipes_edit & vdz_datalogging_edit
 
+/// Especificación de ingrediente al crear un grupo de recetas offline (`RecipeEditOp::AddGroup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecipeIngredientSpec {
+    /// Etiqueta del ingrediente en la tabla de idiomas del target.
+    #[serde(alias = "name")]
+    pub label: String,
+    /// Variable del target vinculada al ingrediente (obligatoria para que Vijeo compile sin `Error 4309`).
+    #[serde(default)]
+    pub variable: Option<String>,
+}
+
 /// Operación CRUD offline sobre recetas y grupos de recetas (`vdz_recipes_edit`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecipeEditOp {
+    /// Crea un grupo de recetas nuevo con sus ingredientes (inicializando `RecipeGroups` si no existe).
+    AddGroup {
+        name: String,
+        #[serde(default)]
+        label: Option<String>,
+        ingredients: Vec<RecipeIngredientSpec>,
+    },
     /// Añade una receta a un grupo de recetas existente.
     AddRecipe {
         group: String,
@@ -760,6 +926,137 @@ pub struct VdzBatchResult {
     pub step_summaries: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationReport>,
+    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate_after: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_diff: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+// ---------------------------------------------------------------- vdz_overview
+
+/// Resumen compacto de una pantalla en `vdz_overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OverviewPanelEntry {
+    pub group: String,
+    pub path: String,
+    pub id: u32,
+    pub objects: usize,
+}
+
+/// Resumen de pantallas de un target en `vdz_overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OverviewPanels {
+    pub base: usize,
+    pub popup: usize,
+    pub master: usize,
+    pub total: usize,
+    pub list: Vec<OverviewPanelEntry>,
+}
+
+/// Resumen de variables de un target en `vdz_overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OverviewVariables {
+    pub total: usize,
+    pub internal: usize,
+    pub external: usize,
+    pub with_alarm: usize,
+    pub folders: usize,
+    pub by_type: std::collections::BTreeMap<String, usize>,
+}
+
+/// Resumen de un equipo de comunicación y sus grupos de escaneo en `vdz_overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OverviewEquipment {
+    pub driver: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_groups: Vec<String>,
+}
+
+/// Contadores de subsistemas de un target en `vdz_overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OverviewSubsystems {
+    pub security_enabled: bool,
+    pub security_groups: usize,
+    pub security_users: usize,
+    pub recipe_groups: usize,
+    pub recipes: usize,
+    pub data_logging_groups: usize,
+}
+
+/// Resumen ejecutivo de un target en `vdz_overview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OverviewTarget {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hmi_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eth2_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_panel_id: Option<u32>,
+    pub variables: OverviewVariables,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equipment: Vec<OverviewEquipment>,
+    pub panels: OverviewPanels,
+    pub global_actions: usize,
+    pub panel_actions: usize,
+    pub subsystems: OverviewSubsystems,
+}
+
+/// Resultado de `vdz_overview`: resumen ejecutivo de un `.vdz`/`.SwxCF` o proyecto abierto en una sola llamada.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzOverviewResult {
+    pub source: PathBuf,
+    pub targets: Vec<OverviewTarget>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vdz_subsystems_result_json_schema_is_strongly_typed() {
+        let schema = schemars::schema_for!(VdzSubsystemsResult);
+        let json = serde_json::to_string(&schema).expect("serialize schema");
+        for expected in [
+            "SecurityReport",
+            "SecurityGroup",
+            "SecurityUser",
+            "PasswordPolicy",
+            "RecipesReport",
+            "RecipeControl",
+            "RecipeGroup",
+            "RecipeIngredient",
+            "Recipe",
+            "DataLoggingReport",
+            "DataLogGroup",
+        ] {
+            assert!(json.contains(expected), "schema missing strongly-typed definition {expected}");
+        }
+    }
+
+    #[test]
+    fn vdz_overview_result_json_schema_is_strongly_typed() {
+        let schema = schemars::schema_for!(VdzOverviewResult);
+        let json = serde_json::to_string(&schema).expect("serialize overview schema");
+        for expected in [
+            "OverviewTarget",
+            "OverviewVariables",
+            "OverviewPanels",
+            "OverviewPanelEntry",
+            "OverviewEquipment",
+            "OverviewSubsystems",
+        ] {
+            assert!(json.contains(expected), "schema missing definition {expected}");
+        }
+    }
 }

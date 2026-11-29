@@ -11,13 +11,16 @@ use std::sync::Arc;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ListResourcesResult, PaginatedRequestParams, ProgressNotificationParam,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+    CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, Implementation, ListPromptsResult,
+    ListResourcesResult, PaginatedRequestParams, ProgressNotificationParam, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, Json, RoleServer, ServerHandler};
 use serde::Serialize;
 use vijeo_core::*;
+
+use crate::config::ToolProfile;
 
 type ToolResult<T> = Result<Json<T>, CallToolResult>;
 
@@ -53,6 +56,13 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_action_list", Capability::OfflineVariables),
     ("vdz_panel_report", Capability::OfflineVariables),
     ("vdz_validate", Capability::OfflineVariables),
+    ("project_validate_offline", Capability::OfflineVariables),
+    ("project_validate_diff", Capability::OfflineVariables),
+    ("project_diagnose", Capability::OfflineVariables),
+    ("project_unused_audit", Capability::OfflineVariables),
+    ("target_migrate_check", Capability::OfflineVariables),
+    ("variable_type_impact", Capability::OfflineVariables),
+    ("variable_rename_preview", Capability::OfflineVariables),
     ("vdz_panel_clone", Capability::OfflineVariables),
     ("vdz_panel_folder_create", Capability::OfflineVariables),
     ("vdz_equipment_add", Capability::OfflineVariables),
@@ -67,6 +77,7 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_recipes_edit", Capability::OfflineVariables),
     ("vdz_datalogging_edit", Capability::OfflineVariables),
     ("vdz_batch", Capability::OfflineVariables),
+    ("vdz_overview", Capability::OfflineVariables),
     ("project_export_xml", Capability::Reports),
     ("variable_lookup", Capability::VariableLookup),
     ("script_lint", Capability::ScriptLint),
@@ -105,17 +116,42 @@ const ONLINE_ONLY_TOOLS: &[&str] = &[
     "equipment_add",
 ];
 
+/// Conjunto compacto de herramientas principales expuestas con `--profile compact`.
+const COMPACT_TOOLS: &[&str] = &[
+    "vijeo_installations",
+    "vijeo_status",
+    "vdz_overview",
+    "vdz_batch",
+    "project_validate_offline",
+    "project_diagnose",
+    "vdz_validate",
+    "vdz_panel_render",
+    "vdz_variable_list",
+    "vdz_panel_list",
+    "vdz_panel_objects",
+    "vdz_cross_references",
+    "vdz_diff",
+    "vdz_doc_export",
+    "vdz_subsystems",
+    "vdz_action_list",
+    "script_lint",
+    "target_config",
+    "variable_lookup",
+];
+
 const INSTRUCTIONS: &str = "\
 Controla Vijeo-Designer (HMI Schneider Electric) sin COM: combina edición rápida offline directa sobre `.vdz` y automatización de UI cuando hace falta.
 
 Reglas clave:
+- Empieza siempre por `vdz_overview` para orientarte sobre cualquier `.vdz` en una sola llamada (targets, modelo/resolución, red, equipos, totales de variables, pantallas, acciones y subsistemas) antes de consultar detalles.
 - Prefiere herramientas offline (`vdz_*`, `vdz_batch`, `target_config*`, y `panel_*`/`variables_import`/`script_lint`/`variable_lookup` con `path`) siempre que baste: tardan milisegundos y no lanzan Vijeo.
-- Para cambios multi-paso sobre un `.vdz` (variables + paneles + objetos + acciones + seguridad), usa `vdz_batch` para ejecutar todo en memoria y validar/escribir atómicamente una sola vez.
+- Para cambios multi-paso sobre un `.vdz` (variables + paneles + objetos + acciones + seguridad), usa `vdz_batch` para ejecutar todo en memoria y validar/escribir atómicamente una sola vez (en clientes con límite de herramientas, usa `--profile compact`).
+- Tras crear o editar una pantalla, usa `vdz_panel_render` con `include_image: true` para inspeccionar visualmente el resultado en PNG y revisar `layout_issues`.
 - No escribas sobre un `.vdz` que esté abierto con `project_open` (`project_save` + `project_close` antes), ni trabajes dentro de `Vijeo-Manager` o carpetas protegidas.
 - Flujo UI (cuando necesitas insertar piezas de Toolchest, añadir drivers nuevos o compilar): `project_open` / `project_new` → `project` (id) → operaciones → `project_save` → `project_close`.
 - Los `.vdz` creados/guardados con el MCP no salen en la lista de Vijeo-Manager hasta abrirlos con `project_show_in_vijeo`. Al terminar, indica al usuario la ruta del `.vdz`.
-- Antes de compilar (`project_build` / `target_build`), puedes pasar `vdz_validate` (estático, offline). `project_build` no compila fuentes de scripts de acción: usa `script_lint` o `vdz_validate`.
-- En `vdz_variable_list` y `vdz_cross_references`, usa filtros (`folder`, `data_type`, `has_alarm`, `only_unused`, `only_broken`) y paginación (`limit`/`offset`) en proyectos grandes. En `panel_edit`/`panel_insert`, usa `defer_save: true` y `return_objects: false` al encadenar cambios.
+- Antes de dar por terminada cualquier edición de un `.vdz`, ejecuta `project_validate_offline` o `project_diagnose` (<150 ms, paridad 100% con el compilador de Vijeo 6.3 + `ScriptEngine.dll` + sugerencias accionables; también disponible con `validate: true` en mutadores offline y `validate_after: true` en `vdz_batch`). Si necesitas verificación final en el IDE, usa `project_build(path, preflight: true)`.
+- En `vdz_variable_list`, `vdz_cross_references`, `vdz_panel_objects` y `vdz_action_list`, usa filtros (`folder`, `data_type`, `has_alarm`, `kind`, `text`, `only_unused`, `only_broken`) y paginación (`limit`/`offset`) en proyectos grandes. En `panel_edit`/`panel_insert`, usa `defer_save: true` y `return_objects: false` al encadenar cambios.
 - Sin herramientas de descarga a HMIs reales. Pide confirmación al usuario antes de `vdz_delete`.
 
 Guías detalladas disponibles como recursos MCP (`resources/read`):
@@ -129,8 +165,8 @@ pub struct State {
     pub backend: Option<Arc<dyn Backend>>,
     /// Por qué no hay backend (sin instalación, versión no soportada…).
     pub backend_error: Option<String>,
-    /// Si es `true` (`--offline-only`), oculta todas las herramientas que requieren Vijeo-Frame UI.
-    pub offline_only: bool,
+    /// Perfil de herramientas activas (`--profile full|offline|compact`, o `--offline-only`).
+    pub profile: ToolProfile,
 }
 
 #[derive(Clone)]
@@ -152,6 +188,7 @@ fn recovery_hint(e: &VijeoError) -> Option<&'static str> {
         VijeoError::NotInstalled(_) => Some("Comprueba con vijeo_installations las versiones instaladas."),
         VijeoError::Timeout { .. } => Some("Revisa el estado con project_info o vijeo_status, o cierra el proyecto con discard=true."),
         VijeoError::ModalDialog { .. } => Some("Cierra el diálogo en la ventana de Vijeo o reinicia el proyecto con project_close(discard=true)."),
+        VijeoError::InvalidArgument { .. } => Some("Revisa los nombres/parámetros exactos (consulta vdz_panel_list, vdz_variable_list o target_config si aplica)."),
         VijeoError::ProjectNotFound(_) => Some("Consulta los proyectos abiertos con vijeo_status o ábrelo con project_open."),
         VijeoError::TargetNotFound(_) => Some("Consulta los targets disponibles con target_list o target_config."),
         VijeoError::Limit(_) => Some("Cierra proyectos abiertos con project_close antes de abrir uno nuevo."),
@@ -172,6 +209,16 @@ fn error_result(e: &VijeoError) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
+fn cancelled_result() -> CallToolResult {
+    let payload = StructuredError {
+        code: "cancelled",
+        message: "[cancelled] operación cancelada por el cliente MCP".to_owned(),
+        hint: Some("La operación se canceló antes de completarse; comprueba el estado si modificaba un proyecto abierto."),
+    };
+    let text = serde_json::to_string(&payload).unwrap_or(payload.message);
+    CallToolResult::error(vec![ContentBlock::text(text)])
+}
+
 // ---------- servidor ----------
 
 impl VijeoServer {
@@ -183,9 +230,20 @@ impl VijeoServer {
                 router = router.with_disabled(*tool);
             }
         }
-        if state.offline_only {
-            for tool in ONLINE_ONLY_TOOLS {
-                router = router.with_disabled(*tool);
+        match state.profile {
+            ToolProfile::Full => {}
+            ToolProfile::Offline => {
+                for tool in ONLINE_ONLY_TOOLS {
+                    router = router.with_disabled(*tool);
+                }
+            }
+            ToolProfile::Compact => {
+                let all_names: Vec<String> = router.list_all().into_iter().map(|t| t.name.to_string()).collect();
+                for name in all_names {
+                    if !COMPACT_TOOLS.contains(&name.as_str()) {
+                        router = router.with_disabled(name);
+                    }
+                }
             }
         }
         Self { state: Arc::new(state), tool_router: router }
@@ -216,41 +274,61 @@ impl VijeoServer {
     }
 
     /// Como `blocking`, pero si el cliente envía `progressToken` en `_meta`, reenvía
-    /// `vijeo_core::report_progress` como notificaciones MCP `notifications/progress`.
+    /// `vijeo_core::report_progress` como notificaciones MCP `notifications/progress`,
+    /// y respeta la cancelación cooperativa mediante `ctx.ct.cancelled()`.
     async fn blocking_with_progress<T, F>(&self, ctx: RequestContext<RoleServer>, f: F) -> ToolResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&dyn Backend) -> VijeoResult<T> + Send + 'static,
     {
-        let Some(token) = ctx.meta.get_progress_token() else {
-            return self.blocking(f).await;
-        };
+        if ctx.ct.is_cancelled() {
+            tracing::info!("operación cancelada antes de iniciarse por el cliente MCP");
+            return Err(cancelled_result());
+        }
         let Some(b) = self.state.backend.clone() else {
             let msg = self.state.backend_error.clone().unwrap_or_else(|| "no hay backend".into());
             return Err(error_result(&VijeoError::NotInstalled(msg)));
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, String)>();
-        let peer = ctx.peer.clone();
-        let forwarder = tokio::spawn(async move {
-            while let Some((progress, total, message)) = rx.recv().await {
-                let mut param = ProgressNotificationParam::new(token.clone(), progress as f64);
-                if total > 0 {
-                    param = param.with_total(total as f64);
+        let (forwarder, handle) = if let Some(token) = ctx.meta.get_progress_token() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, String)>();
+            let peer = ctx.peer.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some((progress, total, message)) = rx.recv().await {
+                    let mut param = ProgressNotificationParam::new(token.clone(), progress as f64);
+                    if total > 0 {
+                        param = param.with_total(total as f64);
+                    }
+                    if !message.is_empty() {
+                        param = param.with_message(message);
+                    }
+                    let _ = peer.notify_progress(param).await;
                 }
-                if !message.is_empty() {
-                    param = param.with_message(message);
-                }
-                let _ = peer.notify_progress(param).await;
-            }
-        });
-        let res = tokio::task::spawn_blocking(move || {
-            let cb: ProgressCallback = Arc::new(move |progress, total, msg| {
-                let _ = tx.send((progress, total, msg.to_owned()));
             });
-            vijeo_core::with_progress(cb, || f(b.as_ref()))
-        })
-        .await;
-        let _ = forwarder.await;
+            let h = tokio::task::spawn_blocking(move || {
+                let cb: ProgressCallback = Arc::new(move |progress, total, msg| {
+                    let _ = tx.send((progress, total, msg.to_owned()));
+                });
+                vijeo_core::with_progress(cb, || f(b.as_ref()))
+            });
+            (Some(fwd), h)
+        } else {
+            let h = tokio::task::spawn_blocking(move || f(b.as_ref()));
+            (None, h)
+        };
+        let res = tokio::select! {
+            biased;
+            _ = ctx.ct.cancelled() => {
+                if let Some(fwd) = forwarder {
+                    fwd.abort();
+                }
+                tracing::info!("operación cancelada por el cliente MCP");
+                return Err(cancelled_result());
+            }
+            r = handle => r,
+        };
+        if let Some(fwd) = forwarder {
+            let _ = fwd.await;
+        }
         match res {
             Ok(Ok(v)) => Ok(Json(v)),
             Ok(Err(e)) => {
@@ -283,6 +361,17 @@ fn paginate<T>(items: Vec<T>, offset: Option<usize>, limit: Option<usize>) -> (V
     };
     let truncated = start + out.len() < total;
     (out, total, truncated)
+}
+
+fn panel_object_matches(obj: &PanelObject, kind: Option<&str>, text: Option<&str>) -> bool {
+    let kind_ok = kind.is_none_or(|k| obj.kind.to_lowercase().contains(k));
+    let text_ok = text.is_none_or(|t| {
+        obj.name.to_lowercase().contains(t)
+            || obj.path.to_lowercase().contains(t)
+            || obj.strings.iter().any(|s| s.to_lowercase().contains(t))
+            || obj.variables.iter().any(|v| v.to_lowercase().contains(t))
+    });
+    (kind_ok && text_ok) || obj.children.iter().any(|c| panel_object_matches(c, kind, text))
 }
 
 fn ops<'a, T: ?Sized>(o: Option<&'a T>, cap: Capability, b: &dyn Backend) -> VijeoResult<&'a T> {
@@ -462,6 +551,20 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.targets(), Capability::TargetManage, b)?.rename(ProjectId(p.project), &p.target, &p.new_name)).await
     }
 
+    /// Resumen compacto de orientación de un `.vdz`/`.SwxCF` (`path`) o proyecto abierto (`project`) en una sola llamada: targets, modelo/resolución/IP, totales de variables por tipo, equipos y grupos de escaneo, pantallas (base/popup/maestro), acciones y subsistemas.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_overview(&self, Parameters(p): Parameters<VdzTargetSourceParams>) -> ToolResult<VdzOverviewResult> {
+        self.blocking(move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            match (p.project, &p.path) {
+                (Some(id), None) => cfg.overview_project(ProjectId(id), p.target.as_deref(), p.sync_from_ui),
+                (None, Some(path)) => cfg.overview_file(path, p.target.as_deref()),
+                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            }
+        })
+        .await
+    }
+
     /// Lista pantallas (base con carpetas, maestros y popups) directamente del `.vdz` (`path`) o de un proyecto abierto (`project`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_panel_list(&self, Parameters(p): Parameters<VdzPanelListParams>) -> ToolResult<ScreensOut> {
@@ -483,31 +586,69 @@ impl VijeoServer {
         .await
     }
 
-    /// Lee los objetos de un panel base, maestro o popup directamente del `.vdz` (`path`) o del `.SwxCF` de un proyecto abierto (`project`), sin usar el portapapeles.
+    /// Lee los objetos de un panel base, maestro o popup directamente del `.vdz` (`path`) o del `.SwxCF` de un proyecto abierto (`project`), sin usar el portapapeles. Admite filtros (`kind`, `text`) y paginación (`limit`/`offset`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_panel_objects(&self, Parameters(p): Parameters<VdzPanelObjectsParams>) -> ToolResult<PanelObjectsResult> {
+    async fn vdz_panel_objects(&self, Parameters(p): Parameters<VdzPanelObjectsParams>) -> ToolResult<PanelObjectsOut> {
         self.blocking(move |b| {
             let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
-            match (p.project, &p.path) {
-                (Some(id), None) => cfg.project_panel_objects_sync(ProjectId(id), p.target.as_deref(), p.group.as_deref(), &p.panel, p.sync_from_ui),
-                (None, Some(path)) => cfg.file_panel_objects(path, p.target.as_deref(), p.group.as_deref(), &p.panel),
-                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            let res = match (p.project, &p.path) {
+                (Some(id), None) => cfg.project_panel_objects_sync(ProjectId(id), p.target.as_deref(), p.group.as_deref(), &p.panel, p.sync_from_ui)?,
+                (None, Some(path)) => cfg.file_panel_objects(path, p.target.as_deref(), p.group.as_deref(), &p.panel)?,
+                _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+            };
+            let filtered_or_paged = p.kind.is_some() || p.text.is_some() || p.limit.is_some() || p.offset.is_some();
+            if !filtered_or_paged {
+                return Ok(PanelObjectsOut {
+                    target: res.target,
+                    panel: res.panel,
+                    count: res.count,
+                    total: None,
+                    truncated: None,
+                    objects: res.objects,
+                    notes: res.notes,
+                });
             }
+            let kind = p.kind.as_deref().map(str::to_lowercase);
+            let text = p.text.as_deref().map(str::to_lowercase);
+            let matched: Vec<PanelObject> = res
+                .objects
+                .into_iter()
+                .filter(|obj| panel_object_matches(obj, kind.as_deref(), text.as_deref()))
+                .collect();
+            let (objects, total, truncated) = paginate(matched, p.offset, p.limit);
+            Ok(PanelObjectsOut {
+                target: res.target,
+                panel: res.panel,
+                count: objects.len(),
+                total: Some(total),
+                truncated: Some(truncated),
+                objects,
+                notes: res.notes,
+            })
         })
         .await
     }
 
-    /// Lista acciones globales directamente del `.vdz` (`path`) o de un proyecto abierto (`project`), sin exportar XML.
+    /// Lista acciones globales directamente del `.vdz` (`path`) o de un proyecto abierto (`project`), sin exportar XML. Admite paginación (`limit`/`offset`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_action_list(&self, Parameters(p): Parameters<VdzTargetSourceParams>) -> ToolResult<ActionsOut> {
+    async fn vdz_action_list(&self, Parameters(p): Parameters<VdzActionListParams>) -> ToolResult<ActionsOut> {
         self.blocking(move |b| {
             let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
-            let actions = match (p.project, &p.path) {
+            let all = match (p.project, &p.path) {
                 (Some(id), None) => cfg.project_actions_sync(ProjectId(id), p.target.as_deref(), p.sync_from_ui)?,
                 (None, Some(path)) => cfg.file_actions(path, p.target.as_deref())?,
                 _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
             };
-            Ok(ActionsOut { count: actions.len(), actions })
+            if p.limit.is_none() && p.offset.is_none() {
+                return Ok(ActionsOut { count: all.len(), total: None, truncated: None, actions: all });
+            }
+            let (actions, total, truncated) = paginate(all, p.offset, p.limit);
+            Ok(ActionsOut {
+                count: actions.len(),
+                total: Some(total),
+                truncated: Some(truncated),
+                actions,
+            })
         })
         .await
     }
@@ -542,6 +683,53 @@ impl VijeoServer {
         .await
     }
 
+    /// Valida un `.vdz` offline en <1s con paridad con el compilador de Vijeo-Designer 6.3 (Feedback Zone + `BuildResult` + `ScriptEngine.dll`), sin abrir `Vijeo-Frame.exe`.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn project_validate_offline(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<OfflineValidateParams>) -> ToolResult<BuildResult> {
+        self.blocking_with_progress(ctx, move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let res = cfg.validate_offline(&p.path, p.target.as_deref())?;
+            Ok(trim_build_output(res, p.include_output))
+        })
+        .await
+    }
+
+    /// Compara diagnósticos offline entre dos `.vdz` (`before_path` vs `after_path`): añadidos, resueltos, sin cambios y `regression`.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn project_validate_diff(&self, Parameters(p): Parameters<ValidateDiffParams>) -> ToolResult<serde_json::Value> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.validate_diff(&p.before_path, &p.after_path, p.target.as_deref())).await
+    }
+
+    /// Diagnostica un `.vdz` offline (incl. `ScriptEngine.dll`) y devuelve sugerencias accionables (Levenshtein, ExprMgr, capacidades, I/O, seguridad).
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn project_diagnose(&self, Parameters(p): Parameters<DiagnoseParams>) -> ToolResult<serde_json::Value> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.diagnose_offline(&p.path, p.target.as_deref())).await
+    }
+
+    /// Audita offline variables, paneles y popups sin usar + mapa compacto de referencias cruzadas.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn project_unused_audit(&self, Parameters(p): Parameters<UnusedAuditParams>) -> ToolResult<serde_json::Value> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.audit_unused(&p.path, p.target.as_deref())).await
+    }
+
+    /// Simula la migración de un target a otro modelo HMI (`new_model`) y reporta cambios de capacidades y nuevos errores/warnings.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn target_migrate_check(&self, Parameters(p): Parameters<TargetMigrateCheckParams>) -> ToolResult<serde_json::Value> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.check_target_migration(&p.path, &p.target, &p.new_model)).await
+    }
+
+    /// Simula cambiar el tipo de dato de una variable (`new_type`) y reporta expresiones/acciones que se romperían.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn variable_type_impact(&self, Parameters(p): Parameters<VariableTypeImpactParams>) -> ToolResult<serde_json::Value> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.check_variable_type_impact(&p.path, &p.variable, &p.new_type, p.target.as_deref())).await
+    }
+
+    /// Previsualiza el impacto de renombrar una variable (validez del nombre, colisiones y todas las referencias).
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn variable_rename_preview(&self, Parameters(p): Parameters<VariableRenamePreviewParams>) -> ToolResult<serde_json::Value> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.preview_variable_rename(&p.path, &p.old_name, &p.new_name)).await
+    }
+
     /// Clona un panel base, maestro o ventana emergente en un `.vdz` sin abrir Vijeo (admite `group`, `panel_id`, `master_panel_id` y `empty: true` en paneles base).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_panel_clone(&self, Parameters(p): Parameters<VdzPanelCloneRequest>) -> ToolResult<VdzPanelCreateResult> {
@@ -554,7 +742,7 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_folder_create(&p)).await
     }
 
-    /// Lote transaccional multi-paso sobre un `.vdz`: abre el `.SwxCF` una sola vez en memoria, ejecuta `steps` en orden (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`), valida opcionalmente con `validate_after` y escribe atómicamente una sola vez (rollback limpio si cualquier paso o validación falla).
+    /// Lote transaccional multi-paso sobre un `.vdz`: abre el `.SwxCF` una sola vez en memoria, ejecuta `steps` en orden (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`), valida opcionalmente con `validate_after` y escribe atómicamente una sola vez (rollback limpio si cualquier paso o validación falla). Ejemplo: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Bombas"},{"step":"panel_insert","panel":"Bombas","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_batch(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzBatchRequest>) -> ToolResult<VdzBatchResult> {
         self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_batch(&p)).await
@@ -578,25 +766,42 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_scangroup_edit(&p)).await
     }
 
-    /// Renderiza a SVG 1.1 un panel (base, popup o maestro) de un `.vdz`/`.SwxCF` (`path`) o proyecto abierto (`project`), detectando objetos fuera de límites o solapados (`layout_issues`). Con `save_svg` guarda el fichero y omite el SVG del JSON salvo `include_svg: true`.
+    /// Renderiza a SVG 1.1 (y opcionalmente PNG con `save_png` o `include_image: true`) un panel (base, popup o maestro) de un `.vdz`/`.SwxCF` (`path`) o proyecto abierto (`project`), detectando objetos fuera de límites o solapados (`layout_issues`). Con `save_svg`, `save_png` o `include_image: true` omite el SVG del JSON salvo `include_svg: true`.
     #[tool(annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false))]
-    async fn vdz_panel_render(&self, Parameters(p): Parameters<VdzPanelRenderParams>) -> ToolResult<VdzPanelRenderResult> {
-        self.blocking(move |b| {
-            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
-            match (p.project, &p.path) {
-                (Some(id), None) => cfg.render_project_panel(ProjectId(id), &p.options, p.sync_from_ui),
-                (None, Some(path)) => cfg.render_file_panel(path, &p.options),
-                _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
-            }
-        })
-        .await
+    async fn vdz_panel_render(&self, Parameters(p): Parameters<VdzPanelRenderParams>) -> Result<CallToolResult, CallToolResult> {
+        let Json(mut res) = self
+            .blocking(move |b| {
+                let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+                match (p.project, &p.path) {
+                    (Some(id), None) => cfg.render_project_panel(ProjectId(id), &p.options, p.sync_from_ui),
+                    (None, Some(path)) => cfg.render_file_panel(path, &p.options),
+                    _ => Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
+                }
+            })
+            .await?;
+        let png_base64 = res.png_base64.take();
+        let value = serde_json::to_value(&res)
+            .map_err(|e| error_result(&VijeoError::Internal(format!("error al serializar resultado: {e}"))))?;
+        let json = serde_json::to_string(&value)
+            .map_err(|e| error_result(&VijeoError::Internal(format!("error al serializar resultado: {e}"))))?;
+        let mut content = vec![ContentBlock::text(json)];
+        if let Some(b64) = png_base64 {
+            content.push(ContentBlock::image(b64, "image/png"));
+        }
+        let mut out = CallToolResult::success(content);
+        out.structured_content = Some(value);
+        Ok(out)
     }
 
-    /// Comparación semántica offline entre dos `.vdz`/`.SwxCF` (`path_a` vs `path_b`): targets, configuración de red/drivers/equipos, variables, pantallas, objetos gráficos, acciones y scripts.
+    /// Comparación semántica offline entre dos `.vdz`/`.SwxCF` (`path_a` vs `path_b`): targets, configuración de red/drivers/equipos, variables, pantallas, objetos gráficos, acciones y scripts. Usa `summary_only: true` para un resumen rápido sin objetos ni scripts.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_diff(&self, Parameters(p): Parameters<VdzDiffParams>) -> ToolResult<VdzDiffResult> {
         self.blocking(move |b| {
-            let opts = VdzDiffOptions { target: p.target, include_objects: p.include_objects, include_scripts: p.include_scripts };
+            let opts = VdzDiffOptions {
+                target: p.target,
+                include_objects: !p.summary_only && p.include_objects,
+                include_scripts: !p.summary_only && p.include_scripts,
+            };
             ops(b.config(), Capability::OfflineVariables, b)?.diff_vdz(&p.path_a, &p.path_b, &opts)
         })
         .await
@@ -616,10 +821,29 @@ impl VijeoServer {
         .await
     }
 
-    /// Crea, actualiza o elimina acciones globales y acciones de panel (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`) directamente en un `.vdz`, resolviendo OIDs y compilando scripts vía `vijeo-script-x86.exe`. Soporta `save_as`, `overwrite` y `dry_run`.
+    /// Crea, actualiza o elimina acciones globales y acciones de panel (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`) directamente en un `.vdz`, resolviendo OIDs y compilando scripts vía `vijeo-script-x86.exe`. Soporta `save_as`, `overwrite`, `dry_run` y `validate: true` (devuelve `validation_diff`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_action_edit(&self, Parameters(p): Parameters<VdzActionEditRequest>) -> ToolResult<VdzActionEditResult> {
-        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_action_edit(&p)).await
+        self.blocking(move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let want_validate = p.validate.unwrap_or(false) && !p.dry_run;
+            let before = if want_validate {
+                cfg.validate_offline(&p.path, p.target.as_deref()).ok()
+            } else {
+                None
+            };
+            let mut res = cfg.vdz_action_edit(&p)?;
+            if let Some(before_res) = before {
+                if res.written {
+                    if let Ok(after_res) = cfg.validate_offline(&res.path, p.target.as_deref()) {
+                        let diff = vijeo_backend_vd63::validator::diff::diff_build_results(&before_res, &after_res);
+                        res.validation_diff = serde_json::to_value(diff).ok();
+                    }
+                }
+            }
+            Ok(res)
+        })
+        .await
     }
 
     /// Lee subsistemas del target offline desde un `.vdz`/`.SwxCF` (`path`) o proyecto abierto (`project`): seguridad (grupos, usuarios, política de contraseñas), recetas (grupos, ingredientes, recetas) y registro de datos (`data_logging`). Filtra con `section`.
@@ -654,14 +878,25 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_datalogging_edit(&p)).await
     }
 
-    /// Compila todo el proyecto (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo).
+    /// Compila todo el proyecto (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo; con `preflight: true` y `path`, valida offline en <100 ms y evita lanzar Vijeo-Frame si hay errores).
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
     async fn project_build(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<BuildParams>) -> ToolResult<BuildResult> {
         self.blocking_with_progress(ctx, move |b| {
-            let ops = ops(b.build(), Capability::Build, b)?;
+            let ops_b = ops(b.build(), Capability::Build, b)?;
             let res = match (p.project, &p.path) {
-                (Some(id), None) => ops.build_project(ProjectId(id))?,
-                (None, Some(path)) => ops.build_file(path, None)?,
+                (Some(id), None) => ops_b.build_project(ProjectId(id))?,
+                (None, Some(path)) => {
+                    if p.preflight.unwrap_or(false) {
+                        if let Some(cfg) = b.config() {
+                            let mut pre = cfg.validate_offline(path, None)?;
+                            if pre.errors > 0 {
+                                pre.notes.push("preflight offline falló: se omitió el lanzamiento de Vijeo-Frame.exe".into());
+                                return Ok(trim_build_output(pre, p.include_output));
+                            }
+                        }
+                    }
+                    ops_b.build_file(path, None)?
+                }
                 _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
             };
             Ok(trim_build_output(res, p.include_output))
@@ -669,14 +904,25 @@ impl VijeoServer {
         .await
     }
 
-    /// Compila un target (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo).
+    /// Compila un target (`project` o `path`). Devuelve errores, warnings y mensajes (pasa `include_output: true` para el log crudo; con `preflight: true` y `path`, valida offline en <100 ms y evita lanzar Vijeo-Frame si hay errores).
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
     async fn target_build(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<TargetBuildParams>) -> ToolResult<BuildResult> {
         self.blocking_with_progress(ctx, move |b| {
-            let ops = ops(b.build(), Capability::Build, b)?;
+            let ops_b = ops(b.build(), Capability::Build, b)?;
             let res = match (p.project, &p.path) {
-                (Some(id), None) => ops.build_target(ProjectId(id), &p.target)?,
-                (None, Some(path)) => ops.build_file(path, Some(&p.target))?,
+                (Some(id), None) => ops_b.build_target(ProjectId(id), &p.target)?,
+                (None, Some(path)) => {
+                    if p.preflight.unwrap_or(false) {
+                        if let Some(cfg) = b.config() {
+                            let mut pre = cfg.validate_offline(path, Some(&p.target))?;
+                            if pre.errors > 0 {
+                                pre.notes.push("preflight offline falló: se omitió el lanzamiento de Vijeo-Frame.exe".into());
+                                return Ok(trim_build_output(pre, p.include_output));
+                            }
+                        }
+                    }
+                    ops_b.build_file(path, Some(&p.target))?
+                }
                 _ => return Err(VijeoError::invalid("project/path", "indica exactamente uno de los dos")),
             };
             Ok(trim_build_output(res, p.include_output))
@@ -704,11 +950,28 @@ impl VijeoServer {
         .await
     }
 
-    /// Edita offline en un `.vdz`: ETH1 (`download`), ETH2 (`eth2`), propiedades/renombre/panel inicial del target (`props`, incl. `initial_panel_id`), ajustes de driver (`drivers`) y equipos (`equipment`, incl. serie/IEC/backup). Soporta `dry_run`.
+    /// Edita offline en un `.vdz`: ETH1 (`download`), ETH2 (`eth2`), propiedades/renombre/panel inicial del target (`props`, incl. `initial_panel_id`), ajustes de driver (`drivers`) y equipos (`equipment`, incl. serie/IEC/backup). Soporta `dry_run` y `validate: true` (devuelve `validation_diff`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn target_config_set(&self, Parameters(p): Parameters<TargetConfigSetParams>) -> ToolResult<ConfigEditResult> {
         self.blocking(move |b| {
-            ops(b.config(), Capability::ConfigEdit, b)?.edit_file_config_extended(&p.path, p.target.as_deref(), &p.changes, p.save_as.as_deref(), p.overwrite, p.dry_run)
+            let cfg = ops(b.config(), Capability::ConfigEdit, b)?;
+            let want_validate = p.validate.unwrap_or(false) && !p.dry_run;
+            let before = if want_validate {
+                cfg.validate_offline(&p.path, p.target.as_deref()).ok()
+            } else {
+                None
+            };
+            let mut res = cfg.edit_file_config_extended(&p.path, p.target.as_deref(), &p.changes, p.save_as.as_deref(), p.overwrite, p.dry_run)?;
+            if let Some(before_res) = before {
+                if res.written {
+                    let after_target = p.target.as_ref().map(|_| res.target.name.as_str());
+                    if let Ok(after_res) = cfg.validate_offline(&res.path, after_target) {
+                        let diff = vijeo_backend_vd63::validator::diff::diff_build_results(&before_res, &after_res);
+                        res.validation_diff = serde_json::to_value(diff).ok();
+                    }
+                }
+            }
+            Ok(res)
         })
         .await
     }
@@ -761,10 +1024,29 @@ impl VijeoServer {
         .await
     }
 
-    /// Edita variables y carpetas offline en un `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, alarmas BOOL y numéricas `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `clone`, `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `add_alarm_group`, `rename_alarm_group`. Ver recurso `vijeo://guide/variables-and-scripts`.
+    /// Edita variables y carpetas offline en un `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, alarmas BOOL y numéricas `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `clone`, `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `add_alarm_group`, `rename_alarm_group`. Soporta `validate: true` (devuelve `validation_diff`). Ver recurso `vijeo://guide/variables-and-scripts`. Ejemplo: `{"path":"C:\\p.vdz","edits":[{"op":"add","name":"Planta.Temp","data_type":"REAL","initial_value":20.0}],"dry_run":true}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_variable_edit(&self, Parameters(p): Parameters<VariablesEditRequest>) -> ToolResult<VariablesEditResult> {
-        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.edit_file_variables(&p)).await
+        self.blocking(move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let want_validate = p.validate.unwrap_or(false) && !p.dry_run;
+            let before = if want_validate {
+                cfg.validate_offline(&p.path, p.target.as_deref()).ok()
+            } else {
+                None
+            };
+            let mut res = cfg.edit_file_variables(&p)?;
+            if let Some(before_res) = before {
+                if res.written {
+                    if let Ok(after_res) = cfg.validate_offline(&res.path, p.target.as_deref()) {
+                        let diff = vijeo_backend_vd63::validator::diff::diff_build_results(&before_res, &after_res);
+                        res.validation_diff = serde_json::to_value(diff).ok();
+                    }
+                }
+            }
+            Ok(res)
+        })
+        .await
     }
 
     /// Comprueba si existe una variable y su tipo en un proyecto abierto (`project`) o directamente en un `.vdz` (`path`).
@@ -871,7 +1153,7 @@ impl VijeoServer {
     /// Crea un panel base vacío en un `.vdz` offline (`path`, con `folder`/`save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`, `kind`: `base` o `popup`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_create(&self, Parameters(p): Parameters<PanelCreateParams>) -> ToolResult<PanelCreateOut> {
-        let offline_only = self.state.offline_only;
+        let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
@@ -921,7 +1203,7 @@ impl VijeoServer {
     /// Renombra un panel o ventana emergente offline en un `.vdz` (`path`, con `save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`). Su ID no cambia.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_rename(&self, Parameters(p): Parameters<PanelRenameParams>) -> ToolResult<PanelRenameOut> {
-        let offline_only = self.state.offline_only;
+        let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
@@ -976,7 +1258,7 @@ impl VijeoServer {
     /// Borra un panel o ventana emergente offline en un `.vdz` (`path`, con `save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`). Rechaza si tiene referencias salvo `force: true`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_delete(&self, Parameters(p): Parameters<PanelDeleteParams>) -> ToolResult<PanelDeleteOut> {
-        let offline_only = self.state.offline_only;
+        let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
@@ -1055,7 +1337,7 @@ impl VijeoServer {
     /// Importa variables masivamente desde CSV (`csv` / `csv_text`) o `variables`: offline en un `.vdz` (`path`, con `save_as`/`overwrite`/`dry_run`) o en un proyecto abierto (`project`, vía UI `Import Variables`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VariablesImportParams>) -> ToolResult<VariablesImportOut> {
-        let offline_only = self.state.offline_only;
+        let offline_only = self.state.profile.is_offline_only();
         self.blocking_with_progress(ctx, move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
@@ -1122,10 +1404,10 @@ impl VijeoServer {
         .await
     }
 
-    /// Edita objetos de un panel (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`): offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`.
+    /// Edita objetos de un panel (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`): offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`. Ejemplo: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"move","object":"Btn1","dx":10,"dy":0}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_edit(&self, Parameters(p): Parameters<PanelEditParams>) -> ToolResult<PanelChangeOut> {
-        let offline_only = self.state.offline_only;
+        let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
@@ -1152,13 +1434,21 @@ impl VijeoServer {
                     changes: r.changes,
                     objects: r.objects,
                     warnings: r.warnings,
+                    validation_diff: None,
                     notes: r.notes,
                 })
             }
             (None, Some(path)) => {
+                let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+                let want_validate = p.validate.unwrap_or(false) && !p.dry_run;
+                let before = if want_validate {
+                    cfg.validate_offline(&path, p.target.as_deref()).ok()
+                } else {
+                    None
+                };
                 let req = VdzPanelEditRequest {
                     path,
-                    target: p.target,
+                    target: p.target.clone(),
                     group: p.group,
                     panel: p.panel,
                     operations: p.operations,
@@ -1167,7 +1457,19 @@ impl VijeoServer {
                     dry_run: p.dry_run,
                     return_objects: p.return_objects,
                 };
-                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_edit(&req)?;
+                let r = cfg.vdz_panel_edit(&req)?;
+                let validation_diff = if let Some(before_res) = before {
+                    if r.written {
+                        cfg.validate_offline(&r.path, p.target.as_deref()).ok().and_then(|after_res| {
+                            let diff = vijeo_backend_vd63::validator::diff::diff_build_results(&before_res, &after_res);
+                            serde_json::to_value(diff).ok()
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 Ok(PanelChangeOut {
                     target: r.target,
                     group: Some(r.group),
@@ -1178,6 +1480,7 @@ impl VijeoServer {
                     changes: r.changes,
                     objects: r.objects,
                     warnings: r.warnings,
+                    validation_diff,
                     notes: r.notes,
                 })
             }
@@ -1186,10 +1489,10 @@ impl VijeoServer {
         .await
     }
 
-    /// Inserta objetos (`create`, `from_panel` + `object` o, con `project`, `toolchest`) en un panel: offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`.
+    /// Inserta objetos (`create`, `from_panel` + `object` o, con `project`, `toolchest`) en un panel: offline en un `.vdz` (`path`, base/maestro/popup, con `save_as`/`overwrite`/`dry_run`) o online en un proyecto abierto (`project`, vía portapapeles de Vijeo). Soporta `return_objects`. Ejemplo: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hola"},"x":20,"y":20}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertParams>) -> ToolResult<PanelChangeOut> {
-        let offline_only = self.state.offline_only;
+        let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
@@ -1215,13 +1518,21 @@ impl VijeoServer {
                     changes: r.changes,
                     objects: r.objects,
                     warnings: r.warnings,
+                    validation_diff: None,
                     notes: r.notes,
                 })
             }
             (None, Some(path)) => {
+                let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+                let want_validate = p.validate.unwrap_or(false) && !p.dry_run;
+                let before = if want_validate {
+                    cfg.validate_offline(&path, p.target.as_deref()).ok()
+                } else {
+                    None
+                };
                 let req = VdzPanelInsertRequest {
                     path,
-                    target: p.target,
+                    target: p.target.clone(),
                     group: p.group,
                     panel: p.panel,
                     items: p.items,
@@ -1230,7 +1541,19 @@ impl VijeoServer {
                     dry_run: p.dry_run,
                     return_objects: p.return_objects,
                 };
-                let r = ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_insert(&req)?;
+                let r = cfg.vdz_panel_insert(&req)?;
+                let validation_diff = if let Some(before_res) = before {
+                    if r.written {
+                        cfg.validate_offline(&r.path, p.target.as_deref()).ok().and_then(|after_res| {
+                            let diff = vijeo_backend_vd63::validator::diff::diff_build_results(&before_res, &after_res);
+                            serde_json::to_value(diff).ok()
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 Ok(PanelChangeOut {
                     target: r.target,
                     group: Some(r.group),
@@ -1241,6 +1564,7 @@ impl VijeoServer {
                     changes: r.changes,
                     objects: r.objects,
                     warnings: r.warnings,
+                    validation_diff,
                     notes: r.notes,
                 })
             }
@@ -1265,9 +1589,15 @@ impl VijeoServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for VijeoServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
-            .with_server_info(Implementation::new("vijeo-mcp", env!("CARGO_PKG_VERSION")).with_title("Vijeo-Designer"))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("vijeo-mcp", env!("CARGO_PKG_VERSION")).with_title("Vijeo-Designer"))
+        .with_instructions(INSTRUCTIONS)
     }
 
     async fn list_resources(
@@ -1284,6 +1614,22 @@ impl ServerHandler for VijeoServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         crate::resources::read_resource(&request.uri).map(ReadResourceResponse::from)
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(crate::prompts::list_prompts())
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        crate::prompts::get_prompt(&request).map(GetPromptResponse::from)
     }
 }
 
@@ -1310,7 +1656,7 @@ mod tests {
             installations: vec![],
             backend: None,
             backend_error: Some("x".into()),
-            offline_only: false,
+            profile: ToolProfile::Full,
         });
         let names: Vec<String> = s.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
         assert_eq!(names, vec!["vijeo_installations", "vijeo_status"]);
@@ -1354,7 +1700,7 @@ mod tests {
             installations: vec![],
             backend: Some(Arc::new(FullCapsBackend(caps.clone()))),
             backend_error: None,
-            offline_only: false,
+            profile: ToolProfile::Full,
         });
         let full_names: Vec<String> = full.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
 
@@ -1363,7 +1709,7 @@ mod tests {
             installations: vec![],
             backend: Some(Arc::new(FullCapsBackend(caps))),
             backend_error: None,
-            offline_only: true,
+            profile: ToolProfile::Offline,
         });
         let off_names: Vec<String> = off.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
 
@@ -1390,6 +1736,35 @@ mod tests {
             "variables_import",
         ] {
             assert!(off_names.iter().any(|n| n == keep), "--offline-only debe conservar {keep}");
+        }
+    }
+
+    #[test]
+    fn compact_profile_exposes_only_core_tools() {
+        let mut caps = CapabilitySet::new();
+        for (_, cap) in TOOL_CAPS {
+            caps = caps.supported(*cap);
+        }
+        let all_router_names: Vec<String> = VijeoServer::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect();
+        for t in COMPACT_TOOLS {
+            assert!(all_router_names.iter().any(|n| n == t), "{t} en COMPACT_TOOLS no existe");
+        }
+
+        let compact = VijeoServer::new(State {
+            registry: BackendRegistry::new(),
+            installations: vec![],
+            backend: Some(Arc::new(FullCapsBackend(caps))),
+            backend_error: None,
+            profile: ToolProfile::Compact,
+        });
+        let compact_names: Vec<String> = compact.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
+
+        assert_eq!(compact_names.len(), COMPACT_TOOLS.len());
+        for t in COMPACT_TOOLS {
+            assert!(compact_names.iter().any(|n| n == t), "--profile compact debe incluir {t}");
+        }
+        for hidden in ["project_open", "project_build", "panel_create", "vdz_delete", "vdz_equipment_add"] {
+            assert!(!compact_names.iter().any(|n| n == hidden), "--profile compact debe ocultar {hidden}");
         }
     }
 }

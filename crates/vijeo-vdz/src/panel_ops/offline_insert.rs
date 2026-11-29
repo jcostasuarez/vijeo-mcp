@@ -1,0 +1,226 @@
+//! Inserción offline de objetos nuevos (create) o copiados (rom_panel) directamente sobre .SwxCF.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use vijeo_core::{NewObject, PanelInsertItem};
+
+use crate::objects::PanelObjects;
+use crate::screens;
+use crate::widgets::build::{self, RefKind};
+
+use super::clip::{animate_insert, create_insert, free_name, insert_variables};
+use super::disk::{clone_node_lang_strings, convert_new_node_to_disk, replace_offline};
+use super::links::{resolve_node_links, resolve_var_link};
+use super::status::{
+    assign_object_ids, collect_panel_var_ids, compile_offline_scripts, load_tagdb, max_object_id, panel_node,
+    panel_resolve, panel_walk, resolve_offline_ref, StatusFlags,
+};
+use super::{Cfb, OfflinePanelInsertResult};
+
+/// Inserta objetos nuevos (`create`) o copiados de otro panel del mismo target (`from_panel` + `object`)
+/// directamente en el `.SwxCF` (paneles base, popups o maestros), sin abrir Vijeo ni usar el portapapeles.
+///
+/// Resuelve OIDs reales desde `TagDb`, asigna `string_id` en `LangTable`, asigna `ObjectID` únicos por panel,
+/// actualiza `StatusFlags` y verifica la ida y vuelta exacta de `PanelObjects::parse` antes de escribir.
+///
+/// Límite documentado: las piezas de `toolchest` (SmartObjects que requieren registro en `SOManagerData`,
+/// imágenes en `BitmapManager` o clases sin serializador en disco verificado) se rechazan con un mensaje claro
+/// indicando usar `panel_insert` online.
+#[allow(dead_code)]
+pub fn insert_panel_offline(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel: &str,
+    items: &[PanelInsertItem],
+    frame_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<OfflinePanelInsertResult, String> {
+    if items.is_empty() {
+        return Err("no hay nada que insertar".into());
+    }
+    let all_screens = screens::list_screens(cfb, target_index, false);
+    let mut screen = screens::find_screen(&all_screens, group, panel)?.clone();
+    let go_path = format!("{}/GraphicalObject", screen.dir);
+    let sf_path = format!("{}/StatusFlags", screen.dir);
+
+    let mut po = match crate::swx::stream(cfb, &go_path) {
+        Some(raw) if !raw.is_empty() => PanelObjects::parse(&raw)?,
+        _ => PanelObjects { version: 2, objects: Vec::new(), footer: vec![0, 0, 0, 0, 0] },
+    };
+    let (lang_path, lang_res) = crate::langdb::load(cfb, target_index).ok_or("el target no tiene LangManager/LangManagerData")?;
+    let mut lang = lang_res?;
+    let db = load_tagdb(cfb, target_index)?;
+    let target_model = crate::swx::read_targets(cfb, None)
+        .get(target_index)
+        .and_then(|t| t.model.clone());
+    let caps = crate::validator::rules::hmi::capabilities_for_model(target_model.as_deref());
+
+    // Validar fuentes, variables y compilar scripts antes de mutar.
+    let mut script_sources = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let field = format!("items[{i}]");
+        if item.toolchest.is_some() {
+            return Err(format!(
+                "{field}: insertar piezas de la Toolchest en modo offline aún no está soportado (requiere registrar SOManagerData/BitmapManager); usa `panel_insert` online"
+            ));
+        }
+        match (&item.create, &item.from_panel, &item.object) {
+            (Some(o), None, None) => {
+                if !item.properties.is_empty() {
+                    return Err(format!("{field}: `properties` sólo vale para smart objects"));
+                }
+                if let NewObject::Switch { on_touch, on_release, while_pressed, .. } = o {
+                    for l in [on_touch, on_release, while_pressed] {
+                        script_sources.extend(build::scripts(l));
+                    }
+                }
+            }
+            (None, Some(_), Some(_)) => {
+                if item.width.is_some() || item.height.is_some() {
+                    return Err(format!("{field}: `width` y `height` sólo valen con `create`"));
+                }
+                if !item.properties.is_empty() {
+                    return Err(format!("{field}: `properties` no vale con `from_panel` (usa `edit` con `set_properties`)"));
+                }
+            }
+            _ => return Err(format!("{field}: indica `create`, o `from_panel` y `object`")),
+        }
+        for v in insert_variables(item) {
+            resolve_var_link(&db, &v)?;
+        }
+    }
+
+    let compiled = compile_offline_scripts(&db, &all_screens, &script_sources, frame_dir)?;
+    let lookup = |k: RefKind, q: &str| resolve_offline_ref(&all_screens, &compiled, k, q);
+
+    // Cachear paneles fuente para `from_panel`.
+    let mut src_panels: BTreeMap<String, PanelObjects> = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Some(src_q) = item.from_panel.as_deref() {
+            let src_scr = screens::find_screen(&all_screens, None, src_q).map_err(|e| format!("items[{i}].from_panel: {e}"))?;
+            if !src_panels.contains_key(&src_scr.dir) {
+                let raw = crate::swx::stream(cfb, &format!("{}/GraphicalObject", src_scr.dir))
+                    .ok_or_else(|| format!("items[{i}].from_panel: el panel «{}» no tiene objetos", src_scr.path()))?;
+                src_panels.insert(src_scr.dir.clone(), PanelObjects::parse(&raw)?);
+            }
+        }
+    }
+
+    let mut sf = match crate::swx::stream(cfb, &sf_path) {
+        Some(raw) => StatusFlags::parse(&raw)?,
+        None => StatusFlags::empty(),
+    };
+
+    let mut taken: Vec<String> = panel_walk(&po)
+        .into_iter()
+        .map(|(_, p)| p.rsplit('/').next().unwrap_or(&p).to_owned())
+        .collect();
+    let mut next_oid = max_object_id(&po) + 1;
+    let mut changes = Vec::new();
+    let mut notes = Vec::new();
+    let mut used_lang = false;
+
+    lang.begin_batch()?;
+    let insert_res: Result<(), String> = (|| {
+        for (i, item) in items.iter().enumerate() {
+            let field = format!("items[{i}]");
+            if item.create.is_some() {
+                let mut clip = create_insert(item, &field, &lookup, &mut taken).map_err(|e| e.to_string())?;
+                let mut node = clip.objects.remove(0);
+                if matches!(node.kind().as_str(), "Text" | "Switch" | "Lamp" | "DataDisplay" | "BarGraph" | "Meter" | "AlarmSummary") {
+                    used_lang = true;
+                }
+                convert_new_node_to_disk(&mut node, &db, &mut lang).map_err(|e| format!("{field}: {e}"))?;
+                crate::validator::rules::hmi::preflight_widget_node(&screen.name, &node, &db, &caps)
+                    .map_err(|e| format!("{field}: {e}"))?;
+                assign_object_ids(&mut node, &mut next_oid);
+                changes.push(format!("{} nuevo «{}» en ({}, {})", node.kind(), node.name(), item.x, item.y));
+                po.objects.push(([0u8; 16], node));
+            } else if let (Some(src_q), Some(obj_q)) = (item.from_panel.as_deref(), item.object.as_deref()) {
+                let src_scr = screens::find_screen(&all_screens, None, src_q).map_err(|e| format!("{field}.from_panel: {e}"))?;
+                let src_po = &src_panels[&src_scr.dir];
+                let at = panel_resolve(src_po, obj_q).map_err(|e| format!("{field}.object: {e}"))?;
+                let mut node = panel_node(src_po, &at).clone();
+                let r = node.rect();
+                node.shift(item.x - r[0], item.y - r[1]).map_err(|e| format!("{field}: {e}"))?;
+                let name = match item.name.as_deref().map(str::trim) {
+                    Some(n) if !n.is_empty() => {
+                        if taken.iter().any(|t| t.eq_ignore_ascii_case(n)) {
+                            return Err(format!("{field}: ya hay un objeto «{n}» en el panel"));
+                        }
+                        taken.push(n.to_owned());
+                        n.to_owned()
+                    }
+                    _ => {
+                        let cur = node.name();
+                        if taken.iter().any(|t| t.eq_ignore_ascii_case(&cur)) {
+                            free_name(&cur, &mut taken)
+                        } else {
+                            taken.push(cur.clone());
+                            cur
+                        }
+                    }
+                };
+                node.rename(&name).map_err(|e| format!("{field}: {e}"))?;
+                clone_node_lang_strings(&mut node, &mut lang).map_err(|e| format!("{field}: {e}"))?;
+                used_lang = true;
+                for rep in &item.replace {
+                    let hits = replace_offline(&mut node, &mut lang, &db, &rep.old, &rep.new).map_err(|e| format!("{field}: {e}"))?;
+                    if hits == 0 {
+                        return Err(format!("{field}: «{}» no aparece en el objeto", rep.old));
+                    }
+                }
+                let mut nodes = vec![node];
+                animate_insert(&mut nodes, item, item.visibility.as_deref(), &field).map_err(|e| e.to_string())?;
+                let mut node = nodes.remove(0);
+                resolve_node_links(&mut node, &db).map_err(|e| format!("{field}: {e}"))?;
+                crate::validator::rules::hmi::preflight_widget_node(&screen.name, &node, &db, &caps)
+                    .map_err(|e| format!("{field}: {e}"))?;
+                assign_object_ids(&mut node, &mut next_oid);
+                changes.push(format!("«{obj_q}» de {} insertado como «{}» en ({}, {})", src_scr.path(), node.name(), item.x, item.y));
+                po.objects.push(([0u8; 16], node));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = insert_res {
+        lang.abort_batch();
+        return Err(e);
+    }
+    lang.commit_batch()?;
+
+    if used_lang && items.iter().any(|i| i.create.is_some()) {
+        notes.push("los textos de objetos creados offline usan la fuente por defecto del idioma en LangManagerData".into());
+    }
+
+    // Verificación estricta de roundtrip binario antes de escribir.
+    let new_go = po.stream();
+    PanelObjects::parse(&new_go).map_err(|e| format!("verificación interna fallida tras insertar en GraphicalObject: {e}"))?;
+    let var_ids = collect_panel_var_ids(&po);
+    sf.update_var_deps(&var_ids);
+    let new_sf = sf.encode();
+    StatusFlags::parse(&new_sf).map_err(|e| format!("verificación interna fallida tras actualizar StatusFlags: {e}"))?;
+
+    let objects = screens::parse_panel_objects(&new_go, Some(&lang))?;
+    screen.objects = objects.len();
+
+    if !dry_run {
+        crate::swx::write_stream(cfb, &go_path, &new_go).map_err(|e| e.to_string())?;
+        crate::swx::write_stream(cfb, &sf_path, &new_sf).map_err(|e| e.to_string())?;
+        if used_lang {
+            crate::swx::write_stream(cfb, &lang_path, &lang.b).map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(OfflinePanelInsertResult {
+        screen,
+        applied: !dry_run,
+        changes,
+        objects,
+        warnings: Vec::new(),
+        notes,
+    })
+}

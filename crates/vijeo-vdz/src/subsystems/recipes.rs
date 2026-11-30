@@ -1070,7 +1070,7 @@ pub fn edit_recipes_offline(
                             let hint = format_suggestions(var_name, db.vars.iter().filter(|v| !v.system).map(|v| v.name.as_str()));
                             VijeoError::invalid(
                                 "ingredients",
-                                format!("no existe la variable «{var_name}» para el ingrediente «{}»{hint}", ing.label),
+                                format!("variable '{var_name}' does not exist for ingredient '{}'{}", ing.label, hint),
                             )
                         })?;
                         Some(format!("({}){}", target_index + 1, var.id))

@@ -1,11 +1,11 @@
-//! Validación de un XML contra el `public.xsd` de la instalación, sin Vijeo.
+//! XML validation against the installation's `public.xsd`, without Vijeo.
 //!
-//! Se valida con `System.Xml` de .NET (XSD 1.0) desde Windows PowerShell, que está en todo Windows: no hay
-//! en Rust un validador XSD completo. Para evitar relanzar PowerShell y recompilar `public.xsd` en cada
-//! llamada, el script (`xsd_validate.ps1`, incrustado con `-EncodedCommand`) corre como un worker persistente
-//! atado al proceso (`tie_child`), comunicándose por NDJSON en stdin/stdout y cacheando el `XmlSchemaSet`
-//! compilado en memoria por ruta, fecha de modificación y tamaño.
-//! `public.xsd` 6.3 no es XSD 1.0 válido en dos sitios: el script los corrige en memoria y lo dice (`relaxed`).
+//! Validates with .NET's `System.Xml` (XSD 1.0) via Windows PowerShell, which is present on every Windows
+//! system (there is no complete XSD validator in Rust). To avoid relaunching PowerShell and recompiling
+//! `public.xsd` on every call, the script (`xsd_validate.ps1`, embedded with `-EncodedCommand`) runs as a
+//! persistent worker tied to the process (`tie_child`), communicating over NDJSON on stdin/stdout and caching
+//! the compiled `XmlSchemaSet` in memory by path, modification time, and size.
+//! `public.xsd` 6.3 is invalid XSD 1.0 in two places: the script patches them in memory and reports them (`relaxed`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -86,7 +86,7 @@ fn severity(s: &str) -> MessageSeverity {
     }
 }
 
-/// Base64 estándar (para `-EncodedCommand`).
+/// Standard Base64 (for `-EncodedCommand`).
 fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -103,7 +103,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// `-EncodedCommand` espera el script en UTF-16 LE y base64 (sin BOM inicial).
+/// `-EncodedCommand` expects the script in UTF-16 LE and Base64 (without a leading BOM).
 fn encoded_command(script: &str) -> String {
     let clean = script.trim_start_matches('\u{feff}');
     let utf16: Vec<u8> = clean.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -125,7 +125,7 @@ impl XsdWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar powershell.exe para validar el XML: {e}")))?;
+            .map_err(|e| VijeoError::Internal(format!("failed to launch powershell.exe to validate XML: {e}")))?;
         vijeo_ui::process::tie_child(&child);
 
         let stdin = child.stdin.take().expect("stdin");
@@ -179,27 +179,27 @@ impl XsdWorker {
                     Ok(m) => {
                         let why = m.error.unwrap_or_else(|| worker.last_stderr());
                         worker.kill();
-                        Err(VijeoError::Internal(format!("el validador XSD (System.Xml) falló al iniciar: {why}")))
+                        Err(VijeoError::Internal(format!("XSD validator (System.Xml) failed to start: {why}")))
                     }
                     Err(e) => {
                         let why = worker.last_stderr();
                         worker.kill();
-                        Err(VijeoError::Internal(format!("respuesta inicial inesperada del validador XSD: {e} ({why})")))
+                        Err(VijeoError::Internal(format!("unexpected initial response from XSD validator: {e} ({why})")))
                     }
                 }
             }
             Ok(Err(e)) => {
                 worker.kill();
-                Err(VijeoError::Internal(format!("error leyendo del validador XSD al iniciar: {e}")))
+                Err(VijeoError::Internal(format!("error reading from XSD validator on startup: {e}")))
             }
             Err(RecvTimeoutError::Timeout) => {
                 worker.kill();
-                Err(VijeoError::Timeout { op: "iniciar validador XSD".into(), ms: STARTUP_TIMEOUT.as_millis() as u64 })
+                Err(VijeoError::Timeout { op: "start XSD validator".into(), ms: STARTUP_TIMEOUT.as_millis() as u64 })
             }
             Err(RecvTimeoutError::Disconnected) => {
                 let why = worker.last_stderr();
                 worker.kill();
-                Err(VijeoError::Internal(format!("la validación con System.Xml terminó al iniciar: {why}")))
+                Err(VijeoError::Internal(format!("System.Xml validator exited on startup: {why}")))
             }
         }
     }
@@ -209,7 +209,7 @@ impl XsdWorker {
             .lock()
             .ok()
             .and_then(|g| g.last().cloned())
-            .unwrap_or_else(|| "sin salida".to_owned())
+            .unwrap_or_else(|| "no output".to_owned())
     }
 
     fn is_alive(&mut self) -> bool {
@@ -218,15 +218,15 @@ impl XsdWorker {
 
     fn request(&mut self, json_line: &[u8]) -> Result<Raw, WorkerError> {
         if let Err(e) = self.stdin.write_all(json_line).and_then(|()| self.stdin.write_all(b"\n")).and_then(|()| self.stdin.flush()) {
-            return Err(WorkerError::Dead(format!("escribir petición: {e}")));
+            return Err(WorkerError::Dead(format!("writing request: {e}")));
         }
         match self.rx.recv_timeout(TIMEOUT) {
             Ok(Ok(line)) => {
                 let trimmed = line.trim().trim_start_matches('\u{feff}');
                 serde_json::from_str::<Raw>(trimmed)
-                    .map_err(|e| WorkerError::Protocol(format!("resultado de la validación no reconocido: {e}")))
+                    .map_err(|e| WorkerError::Protocol(format!("unrecognized validation result: {e}")))
             }
-            Ok(Err(e)) => Err(WorkerError::Dead(format!("leer respuesta: {e}"))),
+            Ok(Err(e)) => Err(WorkerError::Dead(format!("reading response: {e}"))),
             Err(RecvTimeoutError::Timeout) => Err(WorkerError::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(WorkerError::Dead(self.last_stderr())),
         }
@@ -246,7 +246,7 @@ enum WorkerError {
 
 static WORKER: Mutex<Option<XsdWorker>> = Mutex::new(None);
 
-/// Cierra el worker persistente de validación XSD (si está activo).
+/// Shuts down the persistent XSD validation worker (if running).
 #[allow(dead_code)]
 pub fn shutdown_worker() {
     if let Ok(mut slot) = WORKER.lock() {
@@ -261,7 +261,7 @@ pub fn shutdown_worker() {
     }
 }
 
-/// Valida `xml` contra `xsd`. Los errores de validación no son un error de la llamada: van en el resultado.
+/// Validates `xml` against `xsd`. Validation errors are returned in the result rather than as a call error.
 pub fn validate(xml: &Path, xsd: &Path, max_issues: usize) -> VijeoResult<XmlValidation> {
     let xml_s = xml.to_string_lossy();
     let xsd_s = xsd.to_string_lossy();
@@ -278,12 +278,12 @@ pub fn validate(xml: &Path, xsd: &Path, max_issues: usize) -> VijeoResult<XmlVal
             }
             *slot = Some(XsdWorker::spawn()?);
         }
-        let worker = slot.as_mut().expect("worker recién creado");
+        let worker = slot.as_mut().expect("freshly spawned worker");
         match worker.request(&payload) {
             Ok(raw) => {
                 if !raw.ok {
-                    let why = raw.error.unwrap_or_else(|| "error desconocido".to_owned());
-                    return Err(VijeoError::Internal(format!("la validación con System.Xml falló: {why}")));
+                    let why = raw.error.unwrap_or_else(|| "unknown error".to_owned());
+                    return Err(VijeoError::Internal(format!("System.Xml validation failed: {why}")));
                 }
                 return Ok(to_validation(raw, xml, xsd));
             }
@@ -291,7 +291,7 @@ pub fn validate(xml: &Path, xsd: &Path, max_issues: usize) -> VijeoResult<XmlVal
                 if let Some(mut w) = slot.take() {
                     w.kill();
                 }
-                return Err(VijeoError::Timeout { op: "validar el XML".into(), ms: TIMEOUT.as_millis() as u64 });
+                return Err(VijeoError::Timeout { op: "validate XML".into(), ms: TIMEOUT.as_millis() as u64 });
             }
             Err(WorkerError::Protocol(msg)) => {
                 if let Some(mut w) = slot.take() {
@@ -306,7 +306,7 @@ pub fn validate(xml: &Path, xsd: &Path, max_issues: usize) -> VijeoResult<XmlVal
                 if attempt == 0 && !need_spawn {
                     continue;
                 }
-                return Err(VijeoError::Internal(format!("la validación con System.Xml falló: {why}")));
+                return Err(VijeoError::Internal(format!("System.Xml validation failed: {why}")));
             }
         }
     }
@@ -316,7 +316,7 @@ pub fn validate(xml: &Path, xsd: &Path, max_issues: usize) -> VijeoResult<XmlVal
 fn to_validation(raw: Raw, xml: &Path, xsd: &Path) -> XmlValidation {
     let mut notes: Vec<String> = Vec::new();
     if !raw.relaxed.is_empty() {
-        notes.push(format!("public.xsd no es XSD 1.0 válido; para validar se corrigió en memoria: {}", raw.relaxed.join("; ")));
+        notes.push(format!("public.xsd is not valid XSD 1.0; patched in memory for validation: {}", raw.relaxed.join("; ")));
     }
     let mut summary: Vec<XmlIssueGroup> = raw
         .summary
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(r.errors, 4, "{r:?}");
         assert_eq!(r.issues.len(), 2);
         assert_eq!(r.issues[0].line, 1);
-        // Los dos N no enteros comparten mensaje salvo el valor; el atributo que falta y el elemento C van aparte.
+        // The two non-integer N values share a message except for the value; the missing attribute and element C are separate.
         assert!(r.summary.iter().map(|g| g.count).sum::<usize>() == 4);
         let r = validate(&broken, &xsd, 10).unwrap();
         assert!(!r.valid && r.fatal.is_some(), "{r:?}");
@@ -398,7 +398,7 @@ mod tests {
         let public_xsd = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame\XML\public.xsd");
         let sample_xml = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/xml/McpAlarmas.vxml");
         if !public_xsd.is_file() || !sample_xml.is_file() {
-            eprintln!("sin public.xsd o corpus McpAlarmas.vxml: se omite");
+            eprintln!("missing public.xsd or McpAlarmas.vxml corpus: skipping");
             return;
         }
         let t0 = Instant::now();
@@ -409,7 +409,7 @@ mod tests {
         let warm_ms = t1.elapsed().as_millis();
         assert_eq!(r1.errors, r2.errors);
         assert_eq!(r1.warnings, r2.warnings);
-        assert!(!r1.notes.is_empty(), "public.xsd debería reportar parches en memoria");
+        assert!(!r1.notes.is_empty(), "public.xsd should report in-memory patches");
         assert_eq!(r1.notes, r2.notes);
         eprintln!("public.xsd validate: 1st={cold_ms} ms, 2nd(cached)={warm_ms} ms");
     }

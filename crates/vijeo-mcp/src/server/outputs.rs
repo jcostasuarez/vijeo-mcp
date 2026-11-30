@@ -8,10 +8,10 @@ use vijeo_core::*;
 pub struct InstallationOut {
     #[serde(flatten)]
     pub installation: Installation,
-    /// Backend que la atendería.
+    /// Backend that would serve this installation.
     pub backend: Option<String>,
     pub support: Support,
-    /// Es la instalación que usa este servidor.
+    /// Whether this is the installation currently used by this server.
     pub selected: bool,
 }
 
@@ -86,9 +86,9 @@ pub struct PanelReportsOut {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PanelObjectsOut {
     pub target: String,
-    /// Ruta de vdz_panel_list (`BP:\...`).
+    /// Path from vdz_panel_list (`BP:\...`).
     pub panel: String,
-    /// Número de objetos devueltos (o total incluyendo hijos si no se aplican filtros ni paginación).
+    /// Number of objects returned (or total including children when no filters or pagination are applied).
     pub count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<usize>,
@@ -111,16 +111,16 @@ pub struct ActionsOut {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct XrefOut {
-    /// Variables devueltas en `references`.
+    /// Number of variables returned in `references`.
     pub count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
     pub references: Vec<CrossReference>,
-    /// Variables que no aparecen en ningún panel, acción, alarma… (`Target/Variable`).
+    /// Variables not referenced in any panel, action, alarm, etc. (`Target/Variable`).
     pub unused: Vec<String>,
-    /// Enlaces de las pantallas a variables que ya no existen (Vijeo da error al compilar).
+    /// Links from screens to variables that no longer exist (Vijeo reports a build error).
     pub broken: Vec<BrokenLink>,
 }
 
@@ -129,41 +129,41 @@ pub struct ScriptLintOut {
     pub scripts_checked: usize,
     pub errors: usize,
     pub warnings: usize,
-    /// Scripts que no se pudieron comprobar con el compilador de Vijeo (ver `compiler_note` de cada uno).
+    /// Scripts that could not be checked with the Vijeo compiler (see each entry's `compiler_note`).
     pub not_compiled: usize,
-    /// Scripts con algún problema o sin comprobar con el compilador (o todos con `include_clean`).
+    /// Scripts with issues or not compiler-checked (or all scripts when `include_clean` is true).
     pub scripts: Vec<ScriptLint>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct GotoOut {
-    /// Panel abierto en la ventana de Vijeo.
+    /// Panel opened in the Vijeo window.
     pub opened: PanelRef,
 }
 
-/// Resultado unificado de `panel_create` (modo offline `path` o modo online `project`).
+/// Unified result for `panel_create` (offline `path` mode or online `project` mode).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PanelCreateOut {
-    /// Ruta del panel (`BP:\Motores`, o nombre de la ventana emergente).
+    /// Panel path (`BP:\Motors`, or popup window name).
     pub path: String,
     pub name: String,
-    /// PanelID (paneles base) o WindowID (popups).
+    /// PanelID (base panels) or WindowID (popups).
     pub panel_id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Ruta del `.vdz` escrito (sólo modo offline `path`).
+    /// Path of the written `.vdz` (offline `path` mode only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vdz_path: Option<PathBuf>,
-    /// Si se escribió el `.vdz` en disco (sólo modo offline `path`; `false` con `dry_run`).
+    /// Whether the `.vdz` was written to disk (offline `path` mode only; `false` with `dry_run`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
-/// Resultado unificado de `panel_rename` (modo offline `path` o modo online `project`).
+/// Unified result for `panel_rename` (offline `path` mode or online `project` mode).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PanelRenameOut {
     pub target: String,
@@ -183,7 +183,7 @@ pub struct PanelRenameOut {
     pub notes: Vec<String>,
 }
 
-/// Resultado unificado de `panel_delete` (modo offline `path` o modo online `project`).
+/// Unified result for `panel_delete` (offline `path` mode or online `project` mode).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PanelDeleteOut {
     pub target: String,
@@ -206,7 +206,7 @@ pub struct PanelDeleteOut {
     pub notes: Vec<String>,
 }
 
-/// Resultado unificado de `panel_edit` y `panel_insert` (modo offline `path` o modo online `project`).
+/// Unified result for `panel_edit` and `panel_insert` (offline `path` mode or online `project` mode).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PanelChangeOut {
     pub target: String,
@@ -223,21 +223,21 @@ pub struct PanelChangeOut {
     pub objects: Vec<PanelObject>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true` en modo offline (`path`).
+    /// Offline diagnostics delta (`before` vs `after`) when `validate: true` in offline mode (`path`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_diff: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
-/// Resultado unificado de `variables_import` (modo offline `path` o modo online `project`).
+/// Unified result for `variables_import` (offline `path` mode or online `project` mode).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct VariablesImportOut {
     pub target: String,
-    /// Ruta del `.vdz` escrito (modo offline `path`).
+    /// Path of the written `.vdz` (offline `path` mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
-    /// Si se escribió el `.vdz` (modo offline `path`).
+    /// Whether the `.vdz` was written (offline `path` mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,10 +248,10 @@ pub struct VariablesImportOut {
     pub skipped: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folders_created: Option<usize>,
-    /// Ruta del CSV importado (modo online `project`).
+    /// Path of the imported CSV (online `project` mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub csv: Option<PathBuf>,
-    /// Variables importadas según Vijeo (modo online `project`).
+    /// Number of variables imported according to Vijeo (online `project` mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

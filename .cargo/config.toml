@@ -1,4 +1,4 @@
-# CRT estático: el .exe corre sin instalar el redistribuible de Visual C++ x64 (Vijeo-Designer, de 32 bits,
-# sólo instala el de x86).
+# Static CRT: the .exe runs without installing the Visual C++ x64 redistributable
+# (32-bit Vijeo-Designer only installs the x86 redistributable).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,6 +1,6 @@
 [package]
 name = "vijeo-mcp"
-description = "Servidor MCP (stdio) para Vijeo-Designer"
+description = "MCP server (stdio) for Vijeo-Designer"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 vijeo-core.workspace = true
-# Sólo para descubrir instalaciones y registrar backends (raíz de composición, main.rs).
+# Version-agnostic offline utilities (script worker diagnostics, cache paths) for CLI commands.
+vijeo-vdz.workspace = true
+# Only for discovering installations and registering backends (composition root, main.rs).
 vijeo-ui.workspace = true
 vijeo-backend-vd63.workspace = true
 rmcp.workspace = true
@@ -25,5 +27,5 @@ zip.workspace = true
 schemars = "1"
 
 [features]
-# Pruebas que lanzan Vijeo-Designer de verdad.
+# Tests that launch the real Vijeo-Designer application.
 live-vijeo = []

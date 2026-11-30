@@ -104,7 +104,7 @@ pub fn render_panel_svg(
     let targets = swx::read_targets(cfb, None);
     let target_cfg = targets
         .get(target_index)
-        .ok_or_else(|| format!("no existe el target #{target_index} (hay {})", targets.len()))?;
+        .ok_or_else(|| format!("target #{target_index} does not exist (found {})", targets.len()))?;
     let target_name = target_cfg.name.clone();
 
     let all_screens = screens::list_screens(cfb, target_index, false);
@@ -171,13 +171,13 @@ pub fn render_vdz_panel_svg(
         }
         None if targets.len() == 1 => 0,
         None if targets.is_empty() => {
-            return Err(VijeoError::invalid("target", "el proyecto no tiene ningún target"));
+            return Err(VijeoError::invalid("target", "project has no targets"));
         }
         None => {
             let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
             return Err(VijeoError::invalid(
                 "target",
-                format!("el proyecto tiene {} targets ({}): indica cuál", targets.len(), names.join(", ")),
+                format!("project has {} targets ({}): specify which one", targets.len(), names.join(", ")),
             ));
         }
     };

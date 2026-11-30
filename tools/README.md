@@ -1,5 +1,5 @@
-# Herramientas internas de análisis (`tools/`)
+# Internal Analysis Tools (`tools/`)
 
-Esta carpeta contiene scripts auxiliares de ingeniería inversa, inspección binaria/COM/OLE y análisis del formato de Vijeo-Designer (`*.ps1`, `*.reg` y el subproyecto `vdobj/`).
+This folder contains auxiliary scripts for reverse engineering, binary/COM/OLE inspection, and Vijeo-Designer format analysis (`*.ps1`, `*.reg`, and the `vdobj/` subproject).
 
-No son necesarios para compilar, probar ni ejecutar `vijeo-mcp` ni ninguno de los crates del workspace.
+They are not required to build, test, or run `vijeo-mcp` or any workspace crate.

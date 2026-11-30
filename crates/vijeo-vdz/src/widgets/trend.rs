@@ -1,37 +1,37 @@
-//! Gráfico de tendencias (`TrendGraph.dll`, versión 3, XML `<TrendGraph>`): configuración de ejes,
-//! muestreo, rangos y los 8 canales con sus expresiones de variable y estilo de línea.
+//! Trend graph (`TrendGraph.dll`, version 3, XML `<TrendGraph>`): axes configuration,
+//! sampling, ranges, and the 8 channels with their variable expressions and line styles.
 //!
-//! Verificado byte a byte contra `docs/reference/vd-6.3/corpus/clips/PK_Trace.bin` y `Packaging_TempCtrl_HW_M221.vxml`.
+//! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/clips/PK_Trace.bin` and `Packaging_TempCtrl_HW_M221.vxml`.
 #![allow(dead_code)]
 
 use super::bin::{Reader, Writer, R};
 use super::expr::{raw_ref, Expr};
 use super::shapes::Color;
 
-/// GUID de clase de TrendGraph (`TrendGraph.dll`).
+/// Class GUID for TrendGraph (`TrendGraph.dll`).
 pub const GUID_TREND_GRAPH: &str = "{7C30E94E-FE74-483D-A082-4E5636774390}";
 
-/// Número fijo de canales serializados en `TrendGraph` v3.
+/// Fixed number of channels serialized in `TrendGraph` v3.
 pub const CHANNEL_COUNT: usize = 8;
 
-/// Paleta por defecto de colores de línea (COLORREF `0x00BBGGRR`) para los 8 canales.
+/// Default line color palette (COLORREF `0x00BBGGRR`) for the 8 channels.
 pub const DEFAULT_CHANNEL_COLORS: [u32; CHANNEL_COUNT] = [
-    0x0000_00FF, // #FF0000 rojo
-    0x0000_FF00, // #00FF00 verde
-    0x00FF_8000, // #0080FF azul
-    0x0000_FFFF, // #FFFF00 amarillo
+    0x0000_00FF, // #FF0000 red
+    0x0000_FF00, // #00FF00 green
+    0x00FF_8000, // #0080FF blue
+    0x0000_FFFF, // #FFFF00 yellow
     0x00FF_00FF, // #FF00FF magenta
-    0x00FF_FF00, // #00FFFF cian
-    0x0000_80FF, // #FF8000 naranja
-    0x00FF_FFFF, // #FFFFFF blanco
+    0x00FF_FF00, // #00FFFF cyan
+    0x0000_80FF, // #FF8000 orange
+    0x00FF_FFFF, // #FFFFFF white
 ];
 
-/// Bloque de layout/etiqueta del eje de datos de Vijeo 6.3 (`PK_Trace.bin`, 51 bytes).
+/// Vijeo 6.3 data-axis layout/label block (`PK_Trace.bin`, 51 bytes).
 const DEFAULT_AXIS_LABEL_BLOCK: [u8; 51] = [
     37, 0, 0, 0, // plot left (37 px)
     3, 0, 0, 0, // plot top (3 px)
-    232, 1, 0, 0, // plot width (488 px para width=521)
-    54, 1, 0, 0, // plot height (310 px para height=320)
+    232, 1, 0, 0, // plot width (488 px for width=521)
+    54, 1, 0, 0, // plot height (310 px for height=320)
     13, 0, 0, 0, // font height (GPFontModern8x13)
     9, 0, 0, 0, // font face
     8, 0, 0, 0, // font width
@@ -42,7 +42,7 @@ const DEFAULT_AXIS_LABEL_BLOCK: [u8; 51] = [
     3, 0, 104, 0, 0, 0, 1, 0, 0, 0, 0,
 ];
 
-/// Estilo de línea/relleno de un canal (`<Color LineForeColor BackColor LineBlink BackBlink LineWidth LineStyle FillPattern>`).
+/// Line/fill style of a channel (`<Color LineForeColor BackColor LineBlink BackBlink LineWidth LineStyle FillPattern>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelStyle {
     pub version: u32,
@@ -93,22 +93,22 @@ impl ChannelStyle {
     }
 }
 
-/// Un canal del gráfico de tendencias (XML `<Channel ChannelIndex="1..8">`).
+/// A trend graph channel (XML `<Channel ChannelIndex="1..8">`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrendChannel {
     pub version: u32,
-    /// `0xFFFF` si el canal está habilitado, `0` si está inactivo.
+    /// `0xFFFF` if the channel is enabled, `0` if inactive.
     pub enabled: u16,
     pub mark: u16,
     pub base_line: u16,
     /// 0 = Line, etc.
     pub display_format: u16,
-    /// Expresión de la variable del canal.
+    /// Channel variable expression.
     pub variable: Expr,
     pub pre_style: u32,
-    /// Estilo principal de la curva.
+    /// Primary curve style.
     pub style: ChannelStyle,
-    /// Estilo secundario (línea base / marcado).
+    /// Secondary style (base line / mark).
     pub secondary_style: ChannelStyle,
     pub tail: u32,
 }
@@ -117,7 +117,7 @@ impl TrendChannel {
     fn parse(r: &mut Reader) -> R<TrendChannel> {
         let version = r.u32()?;
         if version != 3 {
-            return Err(format!("TrendChannel: versión {version} no soportada en {:#x}", r.p - 4));
+            return Err(format!("TrendChannel: unsupported version {version} at {:#x}", r.p - 4));
         }
         let enabled = r.u16()?;
         let mark = r.u16()?;
@@ -148,7 +148,7 @@ impl TrendChannel {
         self.enabled != 0
     }
 
-    /// Nombre de la variable configurada en este canal (si está habilitado y tiene expresión).
+    /// Name of the variable configured on this channel (if enabled and has an expression).
     pub fn variable_name(&self) -> Option<String> {
         if !self.is_enabled() {
             return None;
@@ -164,7 +164,7 @@ impl TrendChannel {
     }
 }
 
-/// Escala o cuadrícula de un eje (`DataAxisScale`, `DataAxisGridLine`, `TimeAxisScale`, `TimeAxisGridLine`).
+/// Axis scale or grid (`DataAxisScale`, `DataAxisGridLine`, `TimeAxisScale`, `TimeAxisGridLine`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxisStyle {
     pub version: u32,
@@ -179,7 +179,7 @@ impl AxisStyle {
     fn parse(r: &mut Reader) -> R<AxisStyle> {
         let version = r.u32()?;
         if version != 4 {
-            return Err(format!("TrendGraph AxisStyle: versión {version} en {:#x}", r.p - 4));
+            return Err(format!("TrendGraph AxisStyle: unsupported version {version} at {:#x}", r.p - 4));
         }
         Ok(AxisStyle {
             version,
@@ -201,7 +201,7 @@ impl AxisStyle {
     }
 }
 
-/// Datos de clase de un `TrendGraph` (`TrendGraph.dll`, versión 3).
+/// Class data for a `TrendGraph` (`TrendGraph.dll`, version 3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrendGraph {
     pub version: u32,
@@ -211,17 +211,17 @@ pub struct TrendGraph {
     pub graph_type: u16,
     pub reserved0: u16,
     pub reserved1: u16,
-    /// Dirección del desplazamiento (0 = Right, 1 = Left…).
+    /// Scroll direction (0 = Right, 1 = Left, ...).
     pub direction: u16,
-    /// Ubicación del eje de datos (2 = Left…).
+    /// Data axis location (2 = Left, ...).
     pub data_location: u16,
-    /// Ubicación del eje de tiempo (1 = Bottom…).
+    /// Time axis location (1 = Bottom, ...).
     pub time_location: u16,
-    /// Número de muestras (XML `NumOfSamples`).
+    /// Number of samples (XML `NumOfSamples`).
     pub num_samples: u16,
-    /// Paso en píxeles (XML `Pitch`).
+    /// Step in pixels (XML `Pitch`).
     pub pitch: u16,
-    /// Desplazamiento en muestras (XML `Scroll`).
+    /// Scroll step in samples (XML `Scroll`).
     pub scroll: u16,
     pub enable_trigger_clear: u16,
     pub trigger_clear: Expr,
@@ -229,14 +229,14 @@ pub struct TrendGraph {
     pub value_range_to: f64,
     pub display_range_min: f64,
     pub display_range_max: f64,
-    /// Bloque de layout y etiqueta del eje de datos (51 bytes en v3: dimensiones del área de trazado,
-    /// fuente del eje, color de texto, decimales y espaciado).
+    /// Data axis layout and label block (51 bytes in v3: plot area dimensions,
+    /// axis font, text color, decimals, and spacing).
     pub axis_label_block: [u8; 51],
     pub data_axis_scale: AxisStyle,
     pub data_axis_grid: AxisStyle,
     pub time_axis_scale: AxisStyle,
     pub time_axis_grid: AxisStyle,
-    /// Los 8 canales del gráfico.
+    /// The 8 channels of the graph.
     pub channels: Vec<TrendChannel>,
 }
 
@@ -245,7 +245,7 @@ impl TrendGraph {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version != 3 {
-            return Err(format!("TrendGraph: versión {version} no soportada (se esperaba 3)"));
+            return Err(format!("TrendGraph: unsupported version {version} (expected 3)"));
         }
         let description = r.bstr()?;
         let plate_color = Color(r.u32()?);
@@ -275,7 +275,7 @@ impl TrendGraph {
             channels.push(TrendChannel::parse(&mut r)?);
         }
         if r.left() != 0 {
-            return Err(format!("TrendGraph: sobran {} bytes en {:#x}", r.left(), r.p));
+            return Err(format!("TrendGraph: {} trailing bytes at {:#x}", r.left(), r.p));
         }
         Ok(TrendGraph {
             version,
@@ -338,7 +338,7 @@ impl TrendGraph {
         w.o
     }
 
-    /// Variables configuradas en los canales habilitados (más `trigger_clear` si está activo).
+    /// Variables configured on enabled channels (plus `trigger_clear` if enabled).
     pub fn variables(&self) -> Vec<String> {
         let mut vars: Vec<String> = self.channels.iter().filter_map(|c| c.variable_name()).collect();
         if self.enable_trigger_clear != 0 {
@@ -361,12 +361,12 @@ impl TrendGraph {
         vars
     }
 
-    /// Número de canales habilitados.
+    /// Number of enabled channels.
     pub fn active_channels(&self) -> usize {
         self.channels.iter().filter(|c| c.is_enabled()).count()
     }
 
-    /// Expresión vacía de `trigger_clear` tal como la serializa Vijeo 6.3.
+    /// Empty `trigger_clear` expression as serialized by Vijeo 6.3.
     pub fn empty_trigger_clear() -> Expr {
         Expr {
             raw: String::new(),
@@ -383,7 +383,7 @@ impl TrendGraph {
         }
     }
 
-    /// Expresión de variable de un canal activo de `TrendGraph` (`TagDB.Var`, atributos Vijeo 6.3).
+    /// Variable expression for an active `TrendGraph` channel (`TagDB.Var`, Vijeo 6.3 attributes).
     pub fn channel_expr(variable: &str) -> Expr {
         let var = variable.trim();
         let tag = format!("TagDB.{var}");
@@ -410,7 +410,7 @@ impl TrendGraph {
         }
     }
 
-    /// Expresión vacía de un canal inactivo de `TrendGraph`.
+    /// Empty expression for an inactive `TrendGraph` channel.
     pub fn empty_channel_expr() -> Expr {
         Expr {
             raw: String::new(),
@@ -427,7 +427,7 @@ impl TrendGraph {
         }
     }
 
-    /// Bloque de layout del eje de datos ajustado al tamaño `(width, height)` del widget.
+    /// Data-axis layout block scaled to the widget's `(width, height)`.
     pub fn default_axis_label_block(width: i32, height: i32) -> [u8; 51] {
         let mut blk = DEFAULT_AXIS_LABEL_BLOCK;
         let plot_w = (width - 33).max(20) as u32;
@@ -437,7 +437,7 @@ impl TrendGraph {
         blk
     }
 
-    /// Construye un `TrendGraph` v3 con valores por defecto de Vijeo 6.3 y 8 canales inactivos.
+    /// Builds a Vijeo 6.3 default `TrendGraph` v3 with 8 inactive channels.
     pub fn default_trend(width: i32, height: i32) -> TrendGraph {
         TrendGraph {
             version: 3,
@@ -498,7 +498,7 @@ impl TrendGraph {
 }
 
 impl TrendChannel {
-    /// Crea un canal activo de `TrendGraph` v3.
+    /// Creates an active `TrendGraph` v3 channel.
     pub fn active(variable: &str, line_color: Color, line_width: f64, min_val: f64, max_val: f64) -> TrendChannel {
         TrendChannel {
             version: 3,
@@ -540,7 +540,7 @@ impl TrendChannel {
         }
     }
 
-    /// Crea un canal inactivo de `TrendGraph` v3 (relleno hasta 8 canales).
+    /// Creates an inactive `TrendGraph` v3 channel (padding up to 8 channels).
     pub fn inactive() -> TrendChannel {
         TrendChannel {
             version: 3,

@@ -622,7 +622,7 @@ fn ensure_security_manager(cfb: &mut Cfb, target_index: usize) -> VijeoResult<(S
     let storage_path = format!("{parent}/SecurityManagerStorage");
     if !cfb.is_storage(&storage_path) {
         cfb.create_storage_all(&storage_path)
-            .map_err(|e| VijeoError::Internal(format!("no se pudo crear {storage_path}: {e}")))?;
+            .map_err(|e| VijeoError::Internal(format!("could not create {storage_path}: {e}")))?;
     }
     let stream_path = format!("{storage_path}/SecurityManagerStream");
     Ok((stream_path, default_security_manager()))

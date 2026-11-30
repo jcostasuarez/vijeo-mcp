@@ -1,6 +1,6 @@
 [package]
 name = "vijeo-vdz"
-description = "Motor binario offline puro en Rust para proyectos Vijeo-Designer (.vdz / .SwxCF)"
+description = "Pure Rust offline binary engine for Vijeo-Designer projects (.vdz / .SwxCF)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

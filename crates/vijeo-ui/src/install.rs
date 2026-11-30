@@ -1,4 +1,4 @@
-//! Instalaciones de Vijeo-Designer según el registro:
+//! Vijeo-Designer installations discovered from the Windows registry:
 //! `HKLM\SOFTWARE\(WOW6432Node\)Schneider Electric\Vijeo-Designer*\<NN.NN>`.
 
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ impl Drop for Key {
     }
 }
 
-/// Abre en la vista de 32 bits (Vijeo es x86).
+/// Opens in the 32-bit registry view (Vijeo is x86).
 fn open(root: HKEY, path: &str) -> Option<Key> {
     let mut h = HKEY::default();
     let r = unsafe { RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ | KEY_WOW64_32KEY, &mut h) };
@@ -42,7 +42,7 @@ fn subkeys(k: &Key) -> Vec<String> {
     out
 }
 
-/// Valor `REG_SZ` de `k\sub` (`value = None` → valor por defecto).
+/// `REG_SZ` value of `k\sub` (`value = None` -> default value).
 fn get_sz(k: &Key, sub: &str, value: Option<&str>) -> Option<String> {
     let sub_h = HSTRING::from(sub);
     let val_h = value.map(HSTRING::from);
@@ -63,7 +63,7 @@ fn get_sz(k: &Key, sub: &str, value: Option<&str>) -> Option<String> {
     }
 }
 
-/// `FileVersion` fija del ejecutable.
+/// Fixed `FileVersion` of the executable.
 pub(crate) fn file_version(exe: &Path) -> Option<Version> {
     let path = HSTRING::from(exe.as_os_str());
     unsafe {
@@ -93,7 +93,7 @@ fn is_version_key(s: &str) -> bool {
     b.len() == 5 && b[2] == b'.' && b.iter().enumerate().all(|(i, c)| i == 2 || c.is_ascii_digit())
 }
 
-/// Lista las instalaciones encontradas, de la versión más alta a la más baja.
+/// Lists discovered installations, sorted from highest version to lowest.
 pub fn discover_installations() -> Vec<Installation> {
     let Some(vendor) = open(HKEY_LOCAL_MACHINE, VENDOR_KEY) else {
         return Vec::new();
@@ -108,7 +108,7 @@ pub fn discover_installations() -> Vec<Installation> {
             let Some(frame_dir) = frame_dir else { continue };
             let exe = frame_dir.join("Vijeo-Frame.exe");
             if !exe.is_file() {
-                tracing::debug!("{} no existe; se ignora la clave {product}\\{ver}", exe.display());
+                tracing::debug!("{} does not exist; skipping registry key {product}\\{ver}", exe.display());
                 continue;
             }
             let product_version = file_version(&exe)
@@ -121,9 +121,9 @@ pub fn discover_installations() -> Vec<Installation> {
     out
 }
 
-/// Lee `SupportsXMLImportExport` (DWORD) en `Vijeo-Frame\Options` de la instalación.
+/// Reads `SupportsXMLImportExport` (DWORD) under `Vijeo-Frame\Options` for the installation.
 pub fn xml_import_export_enabled(inst: &Installation) -> Option<bool> {
-    // `inst.registry_key` tiene la forma `HKLM\SOFTWARE\Schneider Electric\Vijeo-Designer63\06.30`.
+    // `inst.registry_key` has the form `HKLM\SOFTWARE\Schneider Electric\Vijeo-Designer63\06.30`.
     let rel = inst.registry_key.strip_prefix(r"HKLM\").unwrap_or(&inst.registry_key);
     let product_key = rel.rsplit_once('\\')?.0;
     let opts = open(HKEY_LOCAL_MACHINE, &format!(r"{product_key}\Vijeo-Frame\Options"))?;
@@ -155,7 +155,7 @@ mod tests {
         assert!(!is_version_key("6.30"));
     }
 
-    /// Informativo: en la VM de desarrollo hay una 6.3 instalada.
+    /// Informative: the dev VM has Vijeo 6.3 installed.
     #[test]
     fn discover_does_not_panic() {
         for i in discover_installations() {

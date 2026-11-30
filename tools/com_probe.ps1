@@ -1,6 +1,6 @@
-﻿# Sondeo empírico de la API COM de automatización de Vijeo-Designer.
-# Uso: powershell -File com_probe.ps1 -Step <basic|matrix|project|open> [-WorkDir <dir>] [-ProjectPath <ruta>]
-# No ejecuta Download ni RetrieveSourceProject (actúan sobre HMIs reales).
+﻿# Empirical probe of the Vijeo-Designer COM automation API.
+# Usage: powershell -File com_probe.ps1 -Step <basic|matrix|project|open> [-WorkDir <dir>] [-ProjectPath <path>]
+# Does not invoke Download or RetrieveSourceProject (those act on real HMIs).
 param(
   [string]$Step = 'basic',
   [string]$WorkDir = "$env:TEMP\vjd_probe",
@@ -22,7 +22,7 @@ function Format-Val($v) {
   return "[" + $v.GetType().Name + "] " + $s
 }
 function Try-Call([string]$label, [scriptblock]$sb) {
-  # Nombres con prefijo para no tapar variables del llamador (ámbito dinámico de PowerShell).
+  # Prefixed names so they do not shadow caller variables (PowerShell dynamic scoping).
   $__sw = [Diagnostics.Stopwatch]::StartNew()
   try { $__r = & $sb; Log ("OK   {0} ({1} ms) -> {2}" -f $label, $__sw.ElapsedMilliseconds, (Format-Val $__r)); return , $__r }
   catch { Log ("FAIL {0} ({1} ms) -> {2}" -f $label, $__sw.ElapsedMilliseconds, $_.Exception.Message); return $null }
@@ -37,7 +37,7 @@ function Inspect-Target($t, [string]$tn) {
   $first = $true
   foreach ($pname in @($pn)) {
     if (-not $pname) { continue }
-    if (-not $first) { continue }   # inspecciona sólo el primer panel en detalle
+    if (-not $first) { continue }   # inspect only the first panel in detail
     $first = $false
     $pp = Try-Call "    GetPanel($pname)" { $t.GetPanel($pname) }
     if ($pp) {
@@ -184,7 +184,7 @@ switch ($Step) {
         Try-Call "Designer.GenericCall($x)" { $vd.GenericCall($x) } | Out-Null
       }
       Try-Call "Target.GenericCall(LookupTagCommand attr)" { $t.GenericCall("<LookupTagCommand TagName=`"$var`"/>") } | Out-Null
-      # LoadXML: fichero inexistente (sólo para ver el formato de respuesta/error)
+      # LoadXML: nonexistent file (just to see the response/error format)
       $err = Join-Path $WorkDir 'loadxml_err.txt'
       $missing = Join-Path $WorkDir 'no_such.xml'
       $x = "<LoadXMLCommand><XMLFile>$missing</XMLFile><ErrorFile>$err</ErrorFile></LoadXMLCommand>"
@@ -202,63 +202,63 @@ switch ($Step) {
     }
   }
   'multi' {
-    # D2: dos proyectos abiertos a la vez. -ProjectPath = "<a.vdz>|<b.vdz>" (copias).
+    # D2: two projects open simultaneously. -ProjectPath = "<a.vdz>|<b.vdz>" (copies).
     $paths = $ProjectPath -split '\|'
     $pa = Try-Call "A: OpenProject($($paths[0]))" { $vd.OpenProject($paths[0]) }
     if ($pa) { Try-Call 'A: Name' { $pa.Name } | Out-Null; Try-Call 'A: GetTargetNames' { $pa.GetTargetNames() } | Out-Null }
     $pb = Try-Call "B: OpenProject($($paths[1]))" { $vd.OpenProject($paths[1]) }
     if ($pb) { Try-Call 'B: Name' { $pb.Name } | Out-Null; Try-Call 'B: GetTargetNames' { $pb.GetTargetNames() } | Out-Null }
-    # ¿Sigue siendo válido A después de abrir B?
+    # Is A still valid after opening B?
     if ($pa) {
-      Try-Call 'A (tras abrir B): Name' { $pa.Name } | Out-Null
-      Try-Call 'A (tras abrir B): GetTargetNames' { $pa.GetTargetNames() } | Out-Null
-      Try-Call 'A (tras abrir B): IsDirty' { $pa.IsDirty() } | Out-Null
+      Try-Call 'A (after opening B): Name' { $pa.Name } | Out-Null
+      Try-Call 'A (after opening B): GetTargetNames' { $pa.GetTargetNames() } | Out-Null
+      Try-Call 'A (after opening B): IsDirty' { $pa.IsDirty() } | Out-Null
     }
     $pc = Try-Call "C: NewProject('MCPMultiC','','')" { $vd.NewProject('MCPMultiC', '', '') }
     if ($pc) { Try-Call 'C: Name' { $pc.Name } | Out-Null }
-    if ($pb) { Try-Call 'B (tras C): Name' { $pb.Name } | Out-Null }
-    if ($pa) { Try-Call 'A (tras C): Name' { $pa.Name } | Out-Null }
-    Log ("procesos Vijeo-Frame: " + ((Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','))
+    if ($pb) { Try-Call 'B (after C): Name' { $pb.Name } | Out-Null }
+    if ($pa) { Try-Call 'A (after C): Name' { $pa.Name } | Out-Null }
+    Log ("Vijeo-Frame processes: " + ((Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','))
     foreach ($x in @(@('C', $pc), @('B', $pb), @('A', $pa))) {
       if ($x[1]) { Try-Call "$($x[0]): Close" { $x[1].Close() } | Out-Null }
     }
-    # Segunda instancia COM: ¿mismo proceso u otro?
+    # Second COM instance: same process or a separate one?
     $vd2 = Try-Call "CreateObject #2($ProgId)" { New-Object -ComObject $ProgId }
     if ($vd2) {
       Start-Sleep -Seconds 2
       Try-Call '#2 IsAvailable' { $vd2.IsAvailable() } | Out-Null
-      Log ("procesos Vijeo-Frame con 2 objetos: " + ((Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','))
+      Log ("Vijeo-Frame processes with 2 objects: " + ((Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','))
       $p2 = Try-Call "#2 OpenProject($($paths[1]))" { $vd2.OpenProject($paths[1]) }
       $p1 = Try-Call "#1 OpenProject($($paths[0]))" { $vd.OpenProject($paths[0]) }
-      if ($p1) { Try-Call '#1 proyecto: Name' { $p1.Name } | Out-Null }
-      if ($p2) { Try-Call '#2 proyecto: Name' { $p2.Name } | Out-Null }
-      if ($p2) { Try-Call '#2 proyecto: Close' { $p2.Close() } | Out-Null }
-      if ($p1) { Try-Call '#1 proyecto: Close' { $p1.Close() } | Out-Null }
+      if ($p1) { Try-Call '#1 project: Name' { $p1.Name } | Out-Null }
+      if ($p2) { Try-Call '#2 project: Name' { $p2.Name } | Out-Null }
+      if ($p2) { Try-Call '#2 project: Close' { $p2.Close() } | Out-Null }
+      if ($p1) { Try-Call '#1 project: Close' { $p1.Close() } | Out-Null }
       Try-Call '#2 Exit' { $vd2.Exit() } | Out-Null
     }
   }
   'multi2' {
-    # D2 (2): dos instancias COM (dos procesos Vijeo-Frame), un proyecto en cada una.
+    # D2 (2): two COM instances (two Vijeo-Frame processes), one project in each.
     $paths = $ProjectPath -split '\|'
     $vd2 = Try-Call "CreateObject #2($ProgId)" { New-Object -ComObject $ProgId }
     $sw2 = [Diagnostics.Stopwatch]::StartNew(); $a2 = 0
     while ($vd2 -and $sw2.Elapsed.TotalSeconds -lt $WaitSeconds) { try { $a2 = $vd2.IsAvailable() } catch {}; if ($a2 -ne 0) { break }; Start-Sleep -Milliseconds 1000 }
-    Log ("#2 IsAvailable={0} tras {1:n1}s; procesos: {2}" -f $a2, $sw2.Elapsed.TotalSeconds, ((Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','))
+    Log ("#2 IsAvailable={0} after {1:n1}s; processes: {2}" -f $a2, $sw2.Elapsed.TotalSeconds, ((Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','))
     $p1 = Try-Call "#1 OpenProject(A)" { $vd.OpenProject($paths[0]) }
     $p2 = if ($vd2) { Try-Call "#2 OpenProject(B)" { $vd2.OpenProject($paths[1]) } }
     if ($p1) { Try-Call '#1 Name' { $p1.Name } | Out-Null; Try-Call '#1 GetTargetNames' { $p1.GetTargetNames() } | Out-Null }
     if ($p2) { Try-Call '#2 Name' { $p2.Name } | Out-Null; Try-Call '#2 GetTargetNames' { $p2.GetTargetNames() } | Out-Null }
-    # Cambios independientes: un target nuevo en cada proyecto
+    # Independent edits: a new target in each project
     if ($p1) { Try-Call '#1 NewTarget(Extra1)' { $p1.NewTarget('Extra1', 'Model_HMIGTO5310') } | Out-Null; Try-Call '#1 GetTargetNames' { $p1.GetTargetNames() } | Out-Null }
-    if ($p2) { Try-Call '#2 GetTargetNames (no debe ver Extra1)' { $p2.GetTargetNames() } | Out-Null }
+    if ($p2) { Try-Call '#2 GetTargetNames (must not see Extra1)' { $p2.GetTargetNames() } | Out-Null }
     if ($p1) { Try-Call '#1 Save' { $p1.Save((Join-Path $WorkDir 'A_saved.vdz')) } | Out-Null; Try-Call '#1 Close' { $p1.Close() } | Out-Null }
     if ($p2) { Try-Call '#2 Save' { $p2.Save((Join-Path $WorkDir 'B_saved.vdz')) } | Out-Null; Try-Call '#2 Close' { $p2.Close() } | Out-Null }
-    Log ("carpetas temporales: " + ((Get-ChildItem 'C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager' -Directory -Filter 'M5D*' | ForEach-Object { $_.Name }) -join ','))
+    Log ("temp folders: " + ((Get-ChildItem 'C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager' -Directory -Filter 'M5D*' | ForEach-Object { $_.Name }) -join ','))
     if ($vd2) { Try-Call '#2 Exit' { $vd2.Exit() } | Out-Null }
   }
   'models' {
-    # -ProjectPath = models.json (tools/extract_models.ps1). Crea y borra un target por modelo
-    # (nunca más de 2 a la vez: con 32 Vijeo abre un MessageBox modal) y escribe models_validation.csv.
+    # -ProjectPath = models.json (tools/extract_models.ps1). Creates and deletes one target per model
+    # (never more than 2 at a time: at 32 Vijeo opens a modal MessageBox) and writes models_validation.csv.
     $models = (Get-Content $ProjectPath -Raw | ConvertFrom-Json).models | Where-Object { $_.supported }
     $p = Try-Call "NewProject('MCPModels','','')" { $vd.NewProject('MCPModels', '', '') }
     $rows = @()
@@ -271,19 +271,19 @@ switch ($Step) {
       $hmiType = if ($m.hmi_type) { $m.hmi_type } else { $m.internal_name }
       try { $t = $p.NewTarget($name, $hmiType) } catch { $err = $_.Exception.Message }
       if ($t) { try { $type = $t.Type() } catch { $err = $_.Exception.Message } }
-      # SCU (con controlador) devuelve la forma compuesta "Target=<modelo>,Control=True".
+      # SCU (with controller) returns the composite form "Target=<model>,Control=True".
       $ok = [bool]$t -and ($type -eq $hmiType -or $type -like "Target=$hmiType,*")
       Log ("{0} {1,-40} -> {2} type={3} ({4} ms) {5}" -f ($(if ($ok) { 'OK  ' } else { 'FAIL' })), $hmiType, ($(if ($t) { 'obj' } else { 'null' })), $type, $sw.ElapsedMilliseconds, $err)
       $rows += [pscustomobject]@{ internal_name = $m.internal_name; hmi_type = $hmiType; name = $m.name; family = $m.family; created = [bool]$t; type = $type; ok = $ok; ms = $sw.ElapsedMilliseconds; error = $err }
-      if ($t) { try { $t.Delete() } catch { Log "  Delete falló: $($_.Exception.Message)" } }
+      if ($t) { try { $t.Delete() } catch { Log "  Delete failed: $($_.Exception.Message)" } }
     }
     $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $WorkDir 'models_validation.csv')
-    Log ("resumen: {0} OK / {1} total" -f @($rows | Where-Object { $_.ok }).Count, $rows.Count)
+    Log ("summary: {0} OK / {1} total" -f @($rows | Where-Object { $_.ok }).Count, $rows.Count)
     Try-Call 'GetTargetNames (final)' { $p.GetTargetNames() } | Out-Null
     Try-Call 'Close' { $p.Close() } | Out-Null
   }
   'hmitype' {
-    # Prueba variantes de hmi_type para NewTarget (familias modulares con DisplayUnits / Control).
+    # Tests hmi_type variants for NewTarget (modular families with DisplayUnits / Control).
     $variants = @(
       'Model_HMIG3U', 'Model_HMIG3U:HMIDT351', 'Model_HMIG3U:HMIDT351 (800x480)',
       'HMIDT351:Model_HMIG3U', 'Target_HMIGTU:Model_HMIG3U',
@@ -305,7 +305,7 @@ switch ($Step) {
     Try-Call 'Close' { $p.Close() } | Out-Null
   }
   'loadxml' {
-    # -ProjectPath = XML (formato privado) a importar con LoadXMLCommand en un proyecto nuevo.
+    # -ProjectPath = XML (private format) to import with LoadXMLCommand into a new project.
     $p = Try-Call "NewProject('MCPXmlHost','','')" { $vd.NewProject('MCPXmlHost', '', '') }
     if ($p -and $HmiName) {
       $pre = Try-Call "pre NewTarget('$HmiName','$HmiType')" { $p.NewTarget($HmiName, $HmiType) }
@@ -313,7 +313,7 @@ switch ($Step) {
     }
     $ef = Join-Path $WorkDir ((Split-Path $ProjectPath -Leaf) + '.err.txt')
     Try-Call "LoadXMLCommand($ProjectPath)" { $vd.GenericCall("<LoadXMLCommand><XMLFile>$ProjectPath</XMLFile><ErrorFile>$ef</ErrorFile></LoadXMLCommand>") } | Out-Null
-    $errText = if (Test-Path $ef) { (Get-Content $ef -Raw) -replace '\s+', ' ' } else { '<sin errorfile>' }
+    $errText = if (Test-Path $ef) { (Get-Content $ef -Raw) -replace '\s+', ' ' } else { '<no errorfile>' }
     Log "  errorfile: $errText"
     if ($p) {
       Try-Call '  host.Name' { $p.Name } | Out-Null
@@ -327,15 +327,15 @@ switch ($Step) {
         }
         $sv = Join-Path $WorkDir ((Split-Path $ProjectPath -Leaf) + '.vdz')
         Try-Call "  Save($sv)" { $p.Save($sv) } | Out-Null
-      } else { Log '  (import con errores: no se tocan más objetos para evitar el AV de DDTTagDatabase)' }
-      # Cerrar antes de Exit: salir con un proyecto abierto deja Vijeo-Manager\M5DTemPHolder<PID>.
+      } else { Log '  (import had errors: skipping further objects to avoid DDTTagDatabase AV)' }
+      # Close before Exit: exiting with an open project leaves Vijeo-Manager\M5DTemPHolder<PID>.
       Try-Call '  Close' { $p.Close() } | Out-Null
     }
   }
   'fixes' {
     $vm = 'C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager'
     $frame = Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | Select-Object -First 1
-    # 1) NewProject + NewTarget con código interno, guardar y reabrir
+    # 1) NewProject + NewTarget with internal code, save and reopen
     $p = Try-Call "NewProject('MCPFix','','')" { $vd.NewProject('MCPFix', '', '') }
     if ($p) {
       $t = Try-Call "NewTarget('HMI1','Model_HMIS5T')" { $p.NewTarget('HMI1', 'Model_HMIS5T') }
@@ -348,23 +348,23 @@ switch ($Step) {
       $p2 = Try-Call "OpenProject($np)" { $vd.OpenProject($np) }
       if ($p2) { Try-Call '  reopened GetTargetNames' { $p2.GetTargetNames() } | Out-Null; Try-Call '  Close' { $p2.Close() } | Out-Null }
     }
-    # 2) Proyecto de ejemplo (copia)
+    # 2) Sample project (copy)
     $p = Try-Call "OpenProject($ProjectPath)" { $vd.OpenProject($ProjectPath) }
     if ($p) {
       if ($frame) {
         $holder = 'M5DTemPHolder{0:X}' -f $frame.Id
-        Log ("temp holder esperado: $holder existe=" + (Test-Path (Join-Path $vm $holder)))
+        Log ("expected temp holder: $holder exists=" + (Test-Path (Join-Path $vm $holder)))
       }
       $tn = @($p.GetTargetNames())[0]
       $t = $p.GetTarget($tn)
-      Try-Call "ImportPanel(no existe)" { $t.ImportPanel((Join-Path $WorkDir 'nope.xml'), '') } | Out-Null
+      Try-Call "ImportPanel(nonexistent)" { $t.ImportPanel((Join-Path $WorkDir 'nope.xml'), '') } | Out-Null
       Try-Call "GetBindingOfVariable" { $t.GetBindingOfVariable('MyController.Alarms.xAlarmEStop_1') } | Out-Null
       $dm = Try-Call "NewTarget('DelMe','Model_HMIGTO5310')" { $p.NewTarget('DelMe', 'Model_HMIGTO5310') }
-      Try-Call 'GetTargetNames (con DelMe)' { $p.GetTargetNames() } | Out-Null
+      Try-Call 'GetTargetNames (with DelMe)' { $p.GetTargetNames() } | Out-Null
       if ($dm) { Try-Call 'DelMe.Delete' { $dm.Delete() } | Out-Null }
-      Try-Call 'GetTargetNames (tras Delete)' { $p.GetTargetNames() } | Out-Null
-      if ($dm) { Try-Call 'DelMe.Name tras Delete' { $dm.Name } | Out-Null }
-      # 3) LoadXMLCommand con distintos XML
+      Try-Call 'GetTargetNames (after Delete)' { $p.GetTargetNames() } | Out-Null
+      if ($dm) { Try-Call 'DelMe.Name after Delete' { $dm.Name } | Out-Null }
+      # 3) LoadXMLCommand with different XML variants
       $variants = [ordered]@{
         'A_variables' = '<?xml version="1.0" encoding="utf-8"?><Variables><Variable Name="MCP_A" Type="INT" Source="Internal"/></Variables>'
         'B_target'    = '<?xml version="1.0" encoding="utf-8"?><Target ID="T1" Type="HMISTU Series" Model="HMISTU855" Name="' + $tn + '"><Variables><Variable Name="MCP_B" Type="INT" Source="Internal"/></Variables></Target>'

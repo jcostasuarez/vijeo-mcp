@@ -1,6 +1,6 @@
-﻿# Validador XSD persistente con System.Xml (.NET, XSD 1.0) sobre NDJSON en stdin/stdout.
-# Lo lanza xsd.rs con -EncodedCommand. Cachea el XmlSchemaSet compilado (y sus correcciones en memoria a public.xsd)
-# por ruta + mtime + tamaño, evitando relanzar PowerShell y recompilar public.xsd en cada llamada.
+﻿# Persistent XSD validator using System.Xml (.NET, XSD 1.0) over NDJSON on stdin/stdout.
+# Spawned by xsd.rs with -EncodedCommand. Caches the compiled XmlSchemaSet (and its in-memory fixes to public.xsd)
+# by path + mtime + size, avoiding relaunching PowerShell and recompiling public.xsd on every call.
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object Text.UTF8Encoding($false)
 [Console]::InputEncoding = $utf8
@@ -10,7 +10,7 @@ $schemaCache = @{}
 
 function Get-CompiledSchema([string]$xsdPath) {
     $fi = New-Object IO.FileInfo($xsdPath)
-    if (-not $fi.Exists) { throw "no existe el esquema $xsdPath" }
+    if (-not $fi.Exists) { throw "schema file does not exist: $xsdPath" }
     $key = "$($fi.FullName.ToLowerInvariant())|$($fi.LastWriteTimeUtc.Ticks)|$($fi.Length)"
     if ($schemaCache.ContainsKey($key)) { return $schemaCache[$key] }
 
@@ -19,16 +19,16 @@ function Get-CompiledSchema([string]$xsdPath) {
     $ns = New-Object System.Xml.XmlNamespaceManager $doc.NameTable
     $ns.AddNamespace('xs', $XS)
     $relaxed = New-Object System.Collections.ArrayList
-    # public.xsd 6.3 tiene un xs:group dentro de xs:all (no válido en XSD 1.0): pasa a xs:choice repetible.
+    # public.xsd 6.3 has an xs:group inside xs:all (invalid in XSD 1.0): convert to a repeatable xs:choice.
     foreach ($all in @($doc.SelectNodes('//xs:all[xs:group]', $ns))) {
         $choice = $doc.CreateElement('xs', 'choice', $XS)
         $choice.SetAttribute('minOccurs', '0')
         $choice.SetAttribute('maxOccurs', 'unbounded')
         while ($all.FirstChild) { $choice.AppendChild($all.FirstChild) | Out-Null }
         $all.ParentNode.ReplaceChild($choice, $all) | Out-Null
-        $null = $relaxed.Add('xs:all con xs:group dentro → xs:choice repetible')
+        $null = $relaxed.Add('xs:all containing xs:group → repeatable xs:choice')
     }
-    # Y algún tipo declara dos veces el mismo atributo (DefinitionObjectID): se deja una sola declaración.
+    # Some types also declare the same attribute twice (DefinitionObjectID): keep only a single declaration.
     $groups = @{}
     foreach ($g in @($doc.SelectNodes('/xs:schema/xs:attributeGroup', $ns))) {
         $groups[$g.GetAttribute('name')] = @($g.SelectNodes('.//xs:attribute', $ns) | ForEach-Object { $_.GetAttribute('name') + $_.GetAttribute('ref') })
@@ -41,7 +41,7 @@ function Get-CompiledSchema([string]$xsdPath) {
         foreach ($c in @($ct.ChildNodes)) {
             if ($c.LocalName -ne 'attribute') { continue }
             $n = $c.GetAttribute('name') + $c.GetAttribute('ref')
-            if ($seen[$n]) { $ct.RemoveChild($c) | Out-Null; $null = $relaxed.Add("atributo $n declarado dos veces en un tipo") } else { $seen[$n] = 1 }
+            if ($seen[$n]) { $ct.RemoveChild($c) | Out-Null; $null = $relaxed.Add("attribute $n declared twice in a type") } else { $seen[$n] = 1 }
         }
     }
     $set = New-Object System.Xml.Schema.XmlSchemaSet

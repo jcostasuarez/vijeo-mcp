@@ -1,4 +1,4 @@
-//! Clasificación, espera y respuesta automática de diálogos de Vijeo-Frame.
+//! Classification, waiting, and automatic handling of Vijeo-Frame dialogs.
 
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -7,12 +7,13 @@ use vijeo_core::{VijeoError, VijeoResult};
 use vijeo_ui::tree::{RemoteTree, TreeItem};
 use vijeo_ui::ui::{UiDialog, UiInstance};
 
+use crate::profile::UiProfile;
+
 use super::{
-    UiProject, CONVERSION_CHECKBOX, DIALOG_TIMEOUT, FILE_NAME, FILE_TYPE, IDCANCEL, IDNO, IDOK, IDYES,
-    OTHER_DIALOG_GRACE, REVISION_COMMENT, REVISION_LABEL, REVISION_TEXT, WIZ_FINISH, WIZ_NEXT,
+    UiProject, DIALOG_TIMEOUT, IDCANCEL, IDNO, IDOK, IDYES, OTHER_DIALOG_GRACE, REVISION_TEXT,
 };
 
-/// Intervalos de sondeo adaptativo: rápidos al principio (25 ms) y suben hasta 300 ms en esperas largas.
+/// Adaptive polling intervals: fast initially (25 ms), ramping up to 300 ms on long waits.
 const POLL_STEPS_MS: [u64; 5] = [25, 50, 100, 200, 300];
 
 pub(super) struct Backoff(usize);
@@ -29,8 +30,8 @@ impl Backoff {
     }
 }
 
-/// Espera a que un combo o lista se actualice tras seleccionar su filtro padre; si conserva los mismos
-/// elementos (p.ej. ya estaba elegido ese valor), sale tras `unchanged_grace` sin agotar `max`.
+/// Waits for a combo box or list to update after selecting its parent filter; if the items stay identical
+/// (e.g., that value was already selected), exits after `unchanged_grace` without waiting for `max`.
 pub(super) fn wait_items_update(before: &[String], max: Duration, unchanged_grace: Duration, mut read: impl FnMut() -> Vec<String>) -> Vec<String> {
     let start = Instant::now();
     let mut backoff = Backoff::new();
@@ -46,14 +47,14 @@ pub(super) fn wait_items_update(before: &[String], max: Duration, unchanged_grac
     }
 }
 
-/// Qué hacer con un diálogo.
+/// Action to take for a dialog.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Answer {
-    /// Pulsar el botón y apuntar la nota.
+    /// Click the button and record the note.
     Click(i32, String),
-    /// Escribir el texto en el campo (id) y luego pulsar el botón y apuntar la nota.
+    /// Enter the text in the field (id), then click the button and record the note.
     Fill(i32, &'static str, i32, String),
-    /// Sin botones: progreso o pantalla de inicio.
+    /// No buttons: progress dialog or splash screen.
     Wait,
     Unknown,
 }
@@ -64,42 +65,42 @@ pub(super) fn sorted_buttons(d: &UiDialog) -> Vec<i32> {
     b
 }
 
-pub(super) fn classify(d: &UiDialog) -> Answer {
+pub(super) fn classify(ui: &UiProfile, d: &UiDialog) -> Answer {
     let buttons = d.button_ids();
     if buttons.is_empty() {
         return Answer::Wait;
     }
-    // Los asistentes y el diálogo de fichero sólo los abre el MCP, que los está rellenando: mientras
-    // cambian de página o se cierran no son un aviso (tienen estáticos con id 0xFFFF, como un MessageBox).
-    let wizard = d.has_control(WIZ_NEXT) && d.has_control(WIZ_FINISH);
-    let file = d.has_control(FILE_NAME) && d.has_control(FILE_TYPE);
-    // Un progreso con «Cancel» («Building All» en proyectos grandes como PROYC, más de 30 s): se espera.
+    // Wizards and file dialogs are only opened by the MCP while filling them out: as they switch
+    // pages or close they are not alerts (they have static controls with id 0xFFFF, like a MessageBox).
+    let wizard = d.has_control(ui.wiz_next) && d.has_control(ui.wiz_finish);
+    let file = d.has_control(ui.file_name) && d.has_control(ui.file_type);
+    // Progress dialog with "Cancel" ("Building All" on large projects like PROYC, >30 s): wait for it.
     let progress = d.controls.iter().any(|c| c.class.eq_ignore_ascii_case("msctls_progress32"));
     if wizard || file || progress {
         return Answer::Wait;
     }
-    // «Opening the project will update it to the current Vijeo Designer version…» (Yes/No/Help + casilla).
-    if d.has_control(CONVERSION_CHECKBOX) && buttons.contains(&IDYES) {
-        return Answer::Click(IDYES, "Vijeo actualizó la copia a la versión actual (el original no cambia hasta guardar)".into());
+    // "Opening the project will update it to the current Vijeo Designer version…" (Yes/No/Help + checkbox).
+    if d.has_control(ui.conversion_checkbox) && buttons.contains(&IDYES) {
+        return Answer::Click(IDYES, "Vijeo upgraded the working copy to the current version (the original is unchanged until saved)".into());
     }
-    // Save Project con historial de revisiones: pide un comentario antes de guardar. Yes = guardar con él.
-    if d.has_control(REVISION_COMMENT) && d.has_control(REVISION_LABEL) && buttons.contains(&IDYES) {
+    // Save Project with revision history enabled: prompts for a comment before saving. Yes = save with it.
+    if d.has_control(ui.revision_comment) && d.has_control(ui.revision_label) && buttons.contains(&IDYES) {
         return Answer::Fill(
-            REVISION_COMMENT,
+            ui.revision_comment,
             REVISION_TEXT,
             IDYES,
-            format!("el proyecto tiene activado el historial de revisiones: cada guardado añade una entrada con el comentario «{REVISION_TEXT}»"),
+            format!("revision history is enabled on this project: each save adds an entry with the comment \"{REVISION_TEXT}\""),
         );
     }
     let b = sorted_buttons(d);
-    // «The project was created with a Target Type that is not supported…»: No = convertir a un modelo equivalente.
+    // "The project was created with a Target Type that is not supported…": No = convert to an equivalent model.
     if d.info.message_box && b == [IDYES, IDNO] && d.info.text.contains("Target Type") {
-        return Answer::Click(IDNO, "un target tenía un modelo que esta versión no soporta y Vijeo lo convirtió a un modelo equivalente (como al abrirlo en la interfaz)".into());
+        return Answer::Click(IDNO, "a target used a model unsupported by this version and Vijeo converted it to an equivalent model (as when opening it in the UI)".into());
     }
-    // «You already have 3 instance(s) of Vijeo-Frame running. You may experience slower performance…» [OK].
-    // El id de su único botón no es fijo (un MessageBox de sólo OK puede usar IDCANCEL): se pulsa ése.
+    // "You already have 3 instance(s) of Vijeo-Frame running. You may experience slower performance…" [OK].
+    // The ID of its single button is not fixed (an OK-only MessageBox may use IDCANCEL): click whichever button it has.
     if d.info.message_box && b.len() == 1 && d.info.text.contains("instance(s) of Vijeo-Frame") {
-        return Answer::Click(b[0], "había otras 3 o más instancias de Vijeo abiertas (Vijeo avisa de que puede ir más lento)".into());
+        return Answer::Click(b[0], "3 or more other Vijeo instances were already open (Vijeo warns performance may be slower)".into());
     }
     Answer::Unknown
 }
@@ -117,23 +118,23 @@ pub(super) fn mtime(p: &Path) -> Option<SystemTime> {
 }
 
 impl UiProject {
-    /// Responde los diálogos conocidos; un desconocido que siga abierto más de `dialog_grace` es un error.
-    /// `expected` son los que espera quien llama: no se tocan.
+    /// Answers known dialogs; an unknown dialog remaining open longer than `dialog_grace` is an error.
+    /// `expected` identifies dialogs awaited by the caller, which are left untouched.
     pub(super) fn handle_dialogs(&mut self, expected: &dyn Fn(&UiDialog) -> bool) -> VijeoResult<()> {
         let mut unknown = None;
         for d in self.ui.dialogs() {
             if expected(&d) {
                 continue;
             }
-            match classify(&d) {
+            match classify(self.profile, &d) {
                 Answer::Click(id, note) => {
-                    tracing::info!(title = %d.info.title, button = id, "diálogo de Vijeo respondido");
+                    tracing::info!(title = %d.info.title, button = id, "answered Vijeo dialog");
                     if d.click(id) && !self.notes.contains(&note) {
                         self.notes.push(note);
                     }
                 }
                 Answer::Fill(field, text, id, note) => {
-                    tracing::info!(title = %d.info.title, field, button = id, "diálogo de Vijeo rellenado y respondido");
+                    tracing::info!(title = %d.info.title, field, button = id, "filled and answered Vijeo dialog");
                     if d.enter_text(field, text) && d.click(id) && !self.notes.contains(&note) {
                         self.notes.push(note);
                     }
@@ -146,12 +147,12 @@ impl UiProject {
             None => self.unknown_since = None,
             Some(d) => {
                 let since = *self.unknown_since.get_or_insert_with(Instant::now);
-                // Un diálogo con botones que no es un MessageBox puede ser un progreso con «Cancelar».
+                // A dialog with buttons that is not a MessageBox may be a progress dialog with "Cancel".
                 let grace = if d.info.message_box { self.t.dialog_grace } else { self.t.dialog_grace.max(OTHER_DIALOG_GRACE) };
                 if since.elapsed() >= grace {
                     self.unknown_since = None;
                     if d.info.message_box {
-                        // Se cierra para que la instancia siga usable; el error lleva el texto.
+                        // Dismiss so the instance remains usable; the error carries its text.
                         let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
                     }
                     return Err(VijeoError::ModalDialog { title: d.info.title, text: format!("{} [{}]", d.info.text, d.info.buttons.join("/")) });
@@ -161,7 +162,7 @@ impl UiProject {
         Ok(())
     }
 
-    /// Espera a que `f` devuelva algo, respondiendo los diálogos conocidos mientras tanto.
+    /// Waits until `f` returns `Some`, answering known dialogs in the meantime.
     pub(super) fn wait_until<R>(&mut self, op: &str, timeout: Duration, mut f: impl FnMut(&mut Self) -> Option<R>) -> VijeoResult<R> {
         let start = Instant::now();
         let mut backoff = Backoff::new();
@@ -178,7 +179,7 @@ impl UiProject {
         }
     }
 
-    /// Espera el diálogo que reconoce `is`, sin tocarlo, y lo devuelve.
+    /// Waits for the dialog matched by `is`, without touching it, and returns it.
     pub(super) fn wait_dialog(&mut self, op: &str, is: impl Fn(&UiDialog) -> bool) -> VijeoResult<UiDialog> {
         self.wait_dialog_for(op, DIALOG_TIMEOUT, is)
     }
@@ -189,20 +190,20 @@ impl UiProject {
         loop {
             alive(&mut self.ui, op)?;
             if self.ui.dialogs().iter().any(&is) {
-                // Los controles se terminan de crear justo después de que el diálogo se haga visible.
+                // Child controls finish initializing right after the dialog becomes visible.
                 std::thread::sleep(Duration::from_millis(100));
-                return self.ui.dialogs().into_iter().find(|d| is(d)).ok_or_else(|| VijeoError::Internal(format!("el diálogo de {op} se cerró solo")));
+                return self.ui.dialogs().into_iter().find(|d| is(d)).ok_or_else(|| VijeoError::Internal(format!("the {op} dialog closed unexpectedly")));
             }
             self.handle_dialogs(&is)?;
             if start.elapsed() >= timeout {
-                return Err(VijeoError::Timeout { op: format!("{op}: Vijeo no abrió el diálogo"), ms: timeout.as_millis() as u64 });
+                return Err(VijeoError::Timeout { op: format!("{op}: Vijeo did not open the dialog"), ms: timeout.as_millis() as u64 });
             }
             backoff.sleep();
         }
     }
 
-    /// Espera tras renombrar un nodo en el Navigator: devuelve un `MessageBox` si Vijeo rechazó el nombre,
-    /// o `None` en cuanto el nodo refleja el nombre esperado y pasa un breve margen sin avisos (máx. 800 ms).
+    /// Waits after renaming a node in the Navigator: returns a `MessageBox` if Vijeo rejected the name,
+    /// or `None` once the node reflects the expected name and a brief margin passes without alerts (max 800 ms).
     pub(super) fn wait_after_rename(&self, tree: &RemoteTree, item: TreeItem, accepted: impl Fn(&str) -> bool) -> Option<UiDialog> {
         let start = Instant::now();
         let mut backoff = Backoff::new();
@@ -223,19 +224,19 @@ impl UiProject {
         self.ui.dialogs().into_iter().find(|d| d.info.message_box)
     }
 
-    /// Hasta que el título del marco es el del proyecto y no queda ningún diálogo con botones.
+    /// Waits until the main frame title reflects the project and no dialogs with buttons remain.
     pub(super) fn wait_open(&mut self) -> VijeoResult<()> {
         let prefix = format!("{} - ", self.temp);
-        self.wait_until("abrir el proyecto", self.t.open, |p| {
+        self.wait_until("open project", self.t.open, |p| {
             (p.ui.title().is_some_and(|s| s.starts_with(&prefix)) && p.ui.dialogs().iter().all(|d| d.button_ids().is_empty())).then_some(())
         })
     }
 
-    /// Cancela los diálogos abiertos (diagnóstico).
+    /// Cancels open dialogs (diagnostic helper).
     pub fn cancel_dialogs(&mut self) {
         for d in self.ui.dialogs() {
             let _ = d.click(IDCANCEL);
         }
-        let _ = self.wait_until("cerrar el diálogo", self.t.call, |p| p.ui.dialogs().is_empty().then_some(()));
+        let _ = self.wait_until("close dialog", self.t.call, |p| p.ui.dialogs().is_empty().then_some(()));
     }
 }

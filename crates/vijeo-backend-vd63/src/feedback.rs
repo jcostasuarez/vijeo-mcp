@@ -1,6 +1,6 @@
-//! Interpretación de la ventana de salida de Vijeo (Feedback Zone).
+//! Parsing of Vijeo's output window (Feedback Zone).
 //!
-//! Ejemplo de una compilación con errores:
+//! Example of a build with errors:
 //! ```text
 //! -------------------------------- Build All --------------------------------
 //! Target - HMISTO531_532
@@ -10,15 +10,15 @@
 //! Build Failed - 3 Error(s), 2 Warning(s)
 //! ```
 //!
-//! Cada línea lleva delante un marcador de tipo (verificado): `\x01\x02` información, `\x01\x0D`
-//! warning, `\x01\x0B` error. Así la severidad no depende del idioma de Vijeo.
+//! Each line starts with a type marker (verified): `\x01\x02` info, `\x01\x0D`
+//! warning, `\x01\x0B` error. This way severity does not depend on Vijeo's UI language.
 
 use vijeo_core::{BuildMessage, FeedbackLog, MessageSeverity};
 
-/// Palabra inicial de un error en los idiomas de Vijeo, por si una línea llega sin marcador.
+/// Leading word of an error across Vijeo UI languages, in case a line arrives without a marker.
 const ERROR_WORDS: &[&str] = &["error", "erreur", "fehler", "errore", "erro"];
 
-/// Quita el marcador de tipo: (severidad si la indica, texto).
+/// Strips the type marker: (severity if indicated, text).
 fn split_marker(line: &str) -> (Option<MessageSeverity>, &str) {
     match line.as_bytes() {
         [0x01, 0x0B, ..] => (Some(MessageSeverity::Error), &line[2..]),
@@ -28,7 +28,7 @@ fn split_marker(line: &str) -> (Option<MessageSeverity>, &str) {
     }
 }
 
-/// `Error 1331: texto` → (severidad según la palabra, código, texto).
+/// `Error 1331: text` → (severity based on the word, code, text).
 fn diagnostic(line: &str) -> Option<(MessageSeverity, u32, String)> {
     let (word, rest) = line.trim_start().split_once(' ')?;
     let (code, text) = rest.split_once(':')?;
@@ -40,23 +40,23 @@ fn diagnostic(line: &str) -> Option<(MessageSeverity, u32, String)> {
     Some((severity, code, text.trim().to_owned()))
 }
 
-/// Separadores (`---- Build All ----`) y líneas vacías.
+/// Separators (`---- Build All ----`) and blank lines.
 fn is_noise(line: &str) -> bool {
     let t = line.trim();
     t.is_empty() || t.starts_with("---")
 }
 
-/// Cabecera de sección: `Target - X`, `X - HMI`, `X - I/O`.
+/// Section header: `Target - X`, `X - HMI`, `X - I/O`.
 fn is_section(line: &str) -> bool {
     let t = line.trim();
     t.contains(" - ") && !t.contains(':') && !t.contains("Error(s)") && t.len() < 120
 }
 
-/// Resumen sin errores ni warnings (`Main.ENU` de 6.3: `0x5d9` / `0x5dc`).
+/// Summary with neither errors nor warnings (`Main.ENU` in 6.3: `0x5d9` / `0x5dc`).
 const BUILD_COMPLETE: &str = "Build Complete";
 const VALIDATION_COMPLETE: &str = "Validation Complete";
 
-/// `N palabra(s)`: empieza por el número y no tiene más cifras.
+/// `N word(s)`: starts with the number and contains no further digits.
 fn counted(part: &str) -> Option<i32> {
     let p = part.trim();
     let digits = p.find(|c: char| !c.is_ascii_digit())?;
@@ -64,9 +64,9 @@ fn counted(part: &str) -> Option<i32> {
     (!n.is_empty() && rest.starts_with(' ') && rest.trim().chars().any(char::is_alphabetic) && !rest.contains(|c: char| c.is_ascii_digit())).then(|| n.parse().ok())?
 }
 
-/// Recuento de una línea de resumen tras el último ` - `. Formatos de `Main.ENU`:
-/// `… - %1 %2(s), %3 %4(s)` (errores, warnings) y `… - %1 %2(s)` (sólo warnings: no hubo errores).
-/// Se mira la forma y no las palabras, que dependen del idioma; descarta `SRAM - Total: 512 KB, …`.
+/// Counts from a summary line after the last ` - `. Formats in `Main.ENU`:
+/// `… - %1 %2(s), %3 %4(s)` (errors, warnings) and `… - %1 %2(s)` (warnings only: no errors).
+/// Checks the structure rather than the words, which are language-dependent; rejects `SRAM - Total: 512 KB, …`.
 fn counts(line: &str) -> Option<(i32, i32)> {
     let (_, tail) = line.rsplit_once(" - ")?;
     let nums: Option<Vec<i32>> = tail.split(',').map(counted).collect();
@@ -77,12 +77,12 @@ fn counts(line: &str) -> Option<(i32, i32)> {
     }
 }
 
-/// Último resumen de la salida.
+/// Last summary line in the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
     pub errors: i32,
     pub warnings: i32,
-    /// Es el de la compilación (`Build …`) y no uno de validación. Sólo se reconoce en inglés.
+    /// True if this is a build summary (`Build …`) rather than validation. Only recognized in English.
     pub build: bool,
 }
 
@@ -97,7 +97,7 @@ pub fn summary(lines: &[String]) -> Option<Summary> {
     })
 }
 
-/// Deja sólo los mensajes de `target`: sección `Target - <target>` o `<target> - …` (sin distinguir mayúsculas).
+/// Keeps only messages belonging to `target`: section `Target - <target>` or `<target> - …` (case-insensitive).
 pub fn only_target(messages: Vec<BuildMessage>, target: &str) -> Vec<BuildMessage> {
     let t = target.to_lowercase();
     messages
@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(summary(&raw[..7]), None);
         assert_eq!(summary(&raw[..8]), Some(Summary { errors: 2, warnings: 1, build: false }));
         assert_eq!(counts("Échec de la génération - 0 erreur(s), 4 avertissement(s)"), Some((0, 4)));
-        // Sin errores sólo se cuentan los warnings; tras el resumen va el tamaño del runtime (SET03).
+        // Without errors only warnings are counted; the runtime size follows the summary (SET03).
         let ok = [
             "\u{1}\u{d}Validation Complete - 7 Warning(s)",
             "\u{1}\u{2}Romizer successful",
@@ -207,7 +207,7 @@ mod tests {
         .map(String::from);
         assert_eq!(summary(&ok), Some(Summary { errors: 0, warnings: 7, build: true }));
         assert_eq!(summary(&["\u{1}\u{2}Build Complete".to_owned()]), Some(Summary { errors: 0, warnings: 0, build: true }));
-        // Un nombre de target con cifras no es un recuento.
+        // A target name containing digits is not a count.
         assert_eq!(counts("Target - HMI1"), None);
         assert_eq!(counts("Target - 2 Pantallas 3"), None);
         let log = parse(&raw);

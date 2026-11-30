@@ -1,8 +1,8 @@
-//! Inspección estructurada de widgets (`Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`,
+//! Structured widget inspection (`Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`,
 //! `BarGraph`, `Meter`, `Arc`).
 //!
-//! Expone resúmenes tipados (`WidgetSummary` / `WidgetDetail`) y metadatos legibles para
-//! `Node::inspect` y `Node::strings` (`vdz_panel_objects`).
+//! Exposes typed summaries (`WidgetSummary` / `WidgetDetail`) and human-readable metadata for
+//! `Node::inspect` and `Node::strings` (`vdz_panel_objects`).
 
 use crate::objects::Node;
 
@@ -15,17 +15,17 @@ use super::nativelist::NativeList;
 use super::shapes::{Polygon, Polyline};
 use super::trend::TrendGraph;
 
-/// Resumen de un canal activo de `TrendGraph`.
+/// Summary of an active `TrendGraph` channel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrendChannelInfo {
-    /// Índice 1-based del canal (1..=8).
+    /// 1-based channel index (1..=8).
     pub index: usize,
     pub variable: Option<String>,
     pub line_color: u32,
     pub line_width: f64,
 }
 
-/// Detalles específicos por tipo de widget soportado por [`inspect_node`].
+/// Widget-specific details supported by [`inspect_node`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum WidgetDetail {
     Polyline {
@@ -107,14 +107,14 @@ pub enum WidgetDetail {
     },
 }
 
-/// Resumen estructurado de un objeto de pantalla decodificado desde binario.
+/// Structured summary of a screen object decoded from binary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WidgetSummary {
     pub kind: String,
     pub detail: WidgetDetail,
-    /// Variables referenciadas por el widget (en sus propios datos y en sus animaciones).
+    /// Variables referenced by the widget (in its own class data and animations).
     pub variables: Vec<String>,
-    /// Número de animaciones presentes en la extensión de cabecera.
+    /// Number of animations present in the header extension.
     pub animations: usize,
 }
 
@@ -135,8 +135,8 @@ fn animation_info(node: &Node) -> (usize, Vec<String>) {
     (count, vars)
 }
 
-/// Inspecciona un [`Node`] hoja si pertenece a una de las clases con inspector estructurado
-/// (`Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`).
+/// Inspects a leaf [`Node`] if it belongs to one of the classes with a structured inspector
+/// (`Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`, `BarGraph`, `Meter`, `Arc`).
 pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
     if node.is_group() {
         return None;
@@ -287,7 +287,7 @@ pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
     Some(WidgetSummary { kind, detail, variables, animations })
 }
 
-/// Cadenas de resumen compacto para enriquecer `Node::strings()` (`vdz_panel_objects`).
+/// Compact summary strings used to enrich `Node::strings()` (`vdz_panel_objects`).
 pub fn summary_strings(node: &Node) -> Vec<String> {
     let Some(info) = inspect_node(node) else {
         return Vec::new();

@@ -1,56 +1,56 @@
-//! Objetos de un panel tal como los copia y pega Vijeo: formato `63INDE_VIJEO_ObjectClipboard`
-//! (inventario §13.2; prototipo en `tools/vdobj`).
+//! Panel objects as copied and pasted by Vijeo: `63INDE_VIJEO_ObjectClipboard` format
+//! (inventory §13.2; prototype in `tools/vdobj`).
 //!
-//! - El portapapeles es un compound file con el stream `ObjectData/ObjectData` y el stream `DetachedTagSet`
-//!   (las variables que usan los objetos). Las piezas de la Toolchest son lo mismo con 8 bytes delante.
-//! - `ObjectData`: ancla (2 × i32: esquina superior izquierda de la selección) y los objetos de nivel
-//!   superior seguidos, cada uno con el GUID de su clase y sus datos, hasta el final.
-//! - Cabecera común (`BaseGraphicalObject::Save`): versión u8 = 3, id u32, rectángulo 4 × i16 absoluto e
-//!   inclusivo, nombre (u32 bytes con NUL + UTF-16), flags u8 (bit 0: extensión), extensión, marca
-//!   `0x1CED50DA`. Detrás, los datos propios de la clase.
-//! - Grupos (también los smart objects): u32 versión, hijos `u32 tamaño + 16 bytes + tamaño bytes`, u32 0 y una
-//!   cola. Al editar un hijo se recalcula su tamaño al serializar.
+//! - The clipboard payload is a compound file containing the `ObjectData/ObjectData` stream and the
+//!   `DetachedTagSet` stream (variables used by the objects). Toolchest parts are identical with an 8-byte prefix.
+//! - `ObjectData`: anchor (`2 × i32`: top-left corner of the selection) followed by top-level objects in sequence,
+//!   each with its class GUID and serialized data, up to the end of the stream.
+//! - Common header (`BaseGraphicalObject::Save`): `u8` version = 3, `u32` id, `4 × i16` absolute inclusive
+//!   rectangle, name (`u32` byte length including NUL + UTF-16), `u8` flags (bit 0: extension), extension,
+//!   sentinel `0x1CED50DA`. Followed by class-specific data.
+//! - Groups (including smart objects): `u32` version, children as `u32 size + 16 bytes + size bytes`, `u32 0`,
+//!   and a tail. When editing a child, its size is recalculated on serialization.
 //!
-//! Los objetos de nivel superior no llevan tamaño: se separan buscando la siguiente cabecera válida, y
-//! [`Clip::parse`] comprueba que releer lo que escribe da los mismos objetos.
+//! Top-level objects have no length prefix: boundaries are found by scanning for the next valid header, and
+//! [`Clip::parse`] verifies that re-serializing reproduces the exact input bytes.
 
 use std::io::{Read, Write};
 
 const END_MARK: u32 = 0x1CED50DA;
-const OFF_RECT: usize = 16 + 1 + 4; // GUID, versión, id
+const OFF_RECT: usize = 16 + 1 + 4; // GUID, version, id
 const OFF_NAME: usize = OFF_RECT + 8;
 const CFB_MAGIC: [u8; 4] = [0xD0, 0xCF, 0x11, 0xE0];
 
-/// Nombre del formato de portapapeles de los objetos del editor de paneles (6.3).
+/// Clipboard format name for panel editor objects (6.3).
 pub const CLIPBOARD_FORMAT: &str = "63INDE_VIJEO_ObjectClipboard";
-/// Formato que pone Vijeo al copiar un panel entero en el Navigator.
+/// Clipboard format written by Vijeo when copying an entire panel in the Navigator.
 pub const PANEL_CLIPBOARD_FORMAT: &str = "63INDE_VIJEO_WINDOW_CLIPBOARD_COPY_DATA";
 
-/// Error de los objetos con la cabecera antigua (versión 2, rectángulo en doubles): Vijeo los carga, pero
-/// aquí no se leen (bibliotecas `Image Library` y algunas plantillas de la Toolchest).
-pub const LEGACY: &str = "cabecera de objeto antigua (versión 2), no soportada";
+/// Error for objects with the legacy header (version 2, rectangle stored as doubles): Vijeo can load them,
+/// but they are not parsed here (`Image Library` libraries and some Toolchest templates).
+pub const LEGACY: &str = "legacy object header (version 2), not supported";
 
-/// Error de las piezas de la Toolchest que son un panel entero (`WindowObject` + `GraphicalObject`).
-pub const PANEL: &str = "es un panel entero, no objetos sueltos";
+/// Error for Toolchest parts that represent an entire panel (`WindowObject` + `GraphicalObject`).
+pub const PANEL: &str = "this is an entire panel, not standalone objects";
 
-/// `DetachedTagSet` sin variables (el de las piezas de la Toolchest).
+/// Empty `DetachedTagSet` with no variables (used by Toolchest parts).
 pub const EMPTY_TAGS: [u8; 45] = [
     0x28, 0, 0, 0, 2, 0, 0, 0, 0xef, 0xef, 0xef, 0xef, 0, 0, 0, 0, 0xa2, 0x0f, 0, 0, 0xef, 0xef, 0xef, 0xef, 0, 0, 0, 0, 0x6f, 0, 0,
     0, 0xda, 0x50, 0xed, 0x1c, 0, 0, 0, 0, 0xda, 0x50, 0xed, 0x1c, 0,
 ];
 
-/// Extensión de la cabecera sin animaciones, como la escribe Vijeo.
+/// Header extension without animations, as written by Vijeo.
 pub const EMPTY_EXTENSION: [u8; 8] = [3, 0, 0, 0, 0, 0, 0, 0];
 
-/// GUID de clase en bytes (orden de `WriteClassStm`) a partir de su texto `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+/// Class GUID bytes (in `WriteClassStm` order) from its `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` text form.
 pub fn guid_bytes(s: &str) -> Result<[u8; 16], String> {
     let h: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if h.len() != 32 {
-        return Err(format!("GUID no válido: {s}"));
+        return Err(format!("invalid GUID: {s}"));
     }
     let byte = |i: usize| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
     let mut g = [0u8; 16];
-    // Data1 (4 B), Data2 (2 B), Data3 (2 B) en little-endian; Data4 tal cual.
+    // Data1 (4 B), Data2 (2 B), Data3 (2 B) in little-endian; Data4 as-is.
     for (dst, src) in [(0, 3), (1, 2), (2, 1), (3, 0), (4, 5), (5, 4), (6, 7), (7, 6)] {
         g[dst] = byte(src);
     }
@@ -83,8 +83,8 @@ pub fn guid_str(g: &[u8]) -> String {
     format!("{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}", g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15])
 }
 
-/// GUID de clase tal como aparece en el stream (traducido por `CPFUtility::CLSIDReverseLookup`) y tipo de
-/// objeto. Sólo para dar nombre a los objetos: la lectura no depende de esta tabla.
+/// Class GUID as stored in the stream (resolved via `CPFUtility::CLSIDReverseLookup`) and its object kind.
+/// Used only for display names: parsing does not depend on this table.
 const KINDS: &[(&str, &str)] = &[
     ("{3E217838-CB27-4AE0-9CBC-F7C1D1336474}", "Group"),
     ("{A75C95D0-AA7D-11D2-AA42-00A0C9CE0C40}", "Group"),
@@ -121,8 +121,8 @@ fn kind_of(guid: &str) -> Option<&'static str> {
     KINDS.iter().find(|(g, _)| *g == guid).map(|(_, k)| *k)
 }
 
-/// Cabecera común de un objeto que empieza (con su GUID) en `o`. Devuelve dónde acaban la cabecera
-/// (tras la marca de fin) y el nombre.
+/// Common header of an object starting (with its GUID) at `o`. Returns the offset right after the header
+/// (past the end marker) and the object name.
 fn header(b: &[u8], o: usize) -> Option<(usize, String)> {
     b.get(o..o + 16)?;
     if *b.get(o + 16)? != 3 {
@@ -152,7 +152,7 @@ fn header(b: &[u8], o: usize) -> Option<(usize, String)> {
     let mark = if flags & 1 == 0 {
         (rd_u32(b, p)? == END_MARK).then_some(p)?
     } else {
-        // Extensión (IPersistStream): empieza por u32 3, es corta y termina en la marca.
+        // Extension (`IPersistStream`): starts with `u32 3`, is short, and ends with the sentinel mark.
         if rd_u32(b, p)? != 3 {
             return None;
         }
@@ -161,11 +161,11 @@ fn header(b: &[u8], o: usize) -> Option<(usize, String)> {
     Some((mark + 4, name))
 }
 
-/// Hijo de un grupo: 16 bytes de cabecera de grupo que Vijeo no usa + el nodo hijo.
+/// Group child entry: 16 unused group-header bytes + the child node.
 pub type GroupChild = ([u8; 16], Node);
 
-/// Objeto serializado (GUID + datos). Los grupos se separan en cabecera (hasta la versión del grupo
-/// incluida), hijos (16 bytes que Vijeo no usa + el hijo) y cola, para recalcular los tamaños al editar.
+/// Serialized object (GUID + payload). Groups are split into header (up to and including the group version),
+/// children (16 bytes unused by Vijeo + the child node), and tail, so child sizes can be recomputed on edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Leaf(Vec<u8>),
@@ -173,8 +173,8 @@ pub enum Node {
 }
 
 impl Node {
-    /// Lee el objeto que empieza en `o` y termina como mucho en `limit`. Devuelve el nodo y, si es un grupo,
-    /// dónde acaba su lista de hijos (la cola no lleva tamaño; para un hijo, el final lo da su tamaño).
+    /// Parses an object starting at `o` and ending at or before `limit`. Returns the node and, for a group,
+    /// where its child list ends (the tail has no length prefix; for a child, its end is given by its size).
     fn parse(b: &[u8], o: usize, limit: usize, depth: usize) -> Option<(Node, Option<usize>)> {
         let (base_end, _) = header(b, o)?;
         if depth < 32 {
@@ -185,7 +185,7 @@ impl Node {
         Some((Node::Leaf(Vec::new()), None))
     }
 
-    /// Lista de hijos de grupo en `p` (versión u32 + [tamaño, 16 bytes, GUID…]… + 0).
+    /// Parses a group's child list at `p` (`u32` version + `[size, 16 bytes, GUID…]…` + `0`).
     fn parse_children(b: &[u8], p: usize, limit: usize, depth: usize) -> Option<(Vec<GroupChild>, usize)> {
         let version = rd_u32(b, p)?;
         if version == 0 || version > 32 {
@@ -212,7 +212,7 @@ impl Node {
         (!out.is_empty()).then_some((out, q))
     }
 
-    /// Rellena los bytes del nodo sabiendo dónde acaba (`end`).
+    /// Fills in the node's raw bytes once its end offset (`end`) is known.
     fn complete(self, b: &[u8], start: usize, end: usize, list_end: Option<usize>) -> Node {
         match (self, list_end) {
             (Node::Group { head, children, .. }, Some(le)) => Node::Group { head, children, tail: b[le..end].to_vec() },
@@ -257,8 +257,8 @@ impl Node {
         }
     }
 
-    /// Objeto nuevo sin hijos: cabecera común (id 0: Vijeo asigna uno al pegar) y datos de la clase.
-    /// `rect` = left, top, ancho, alto. `extension` son las animaciones (sin ellas, [`EMPTY_EXTENSION`]).
+    /// Creates a new leaf object: common header (id 0: Vijeo assigns one on paste) and class data.
+    /// `rect` = `[left, top, width, height]`. `extension` holds animations (use [`EMPTY_EXTENSION`] for none).
     pub fn new_leaf(guid: [u8; 16], name: &str, rect: [i32; 4], extension: &[u8], class_data: &[u8]) -> Result<Node, String> {
         let mut v = guid.to_vec();
         v.push(3);
@@ -274,31 +274,31 @@ impl Node {
         n.rename(name)?;
         let [l, t, w, h] = rect;
         if w < 1 || h < 1 {
-            return Err(format!("tamaño no válido: {w}×{h}"));
+            return Err(format!("invalid size: {w}×{h}"));
         }
         n.set_rect([l, t, l + w - 1, t + h - 1])?;
         Ok(n)
     }
 
-    /// Posición del byte de flags y del final de la cabecera común (tras la marca) en `own()`.
+    /// Offsets of the flags byte and the end of the common header (past the sentinel mark) inside `own()`.
     fn layout(&self) -> (usize, usize) {
         let h = self.own();
         let n = rd_u32(h, OFF_NAME).unwrap() as usize;
-        let (end, _) = header(h, 0).expect("cabecera ya validada al leer");
+        let (end, _) = header(h, 0).expect("header already validated during parse");
         (OFF_NAME + 4 + n, end)
     }
 
-    /// Extensión de la cabecera (las animaciones), si la hay.
+    /// Header extension (animations), if present.
     pub fn extension(&self) -> Option<&[u8]> {
         let (fl, end) = self.layout();
         let h = self.own();
         (h[fl] & 1 == 1).then(|| &h[fl + 1..end - 4])
     }
 
-    /// Sustituye la extensión (las animaciones).
+    /// Replaces the header extension (animations).
     pub fn set_extension(&mut self, ext: &[u8]) -> Result<(), String> {
         if rd_u32(ext, 0) != Some(3) {
-            return Err("la extensión tiene que empezar por u32 3".into());
+            return Err("extension must start with u32 3".into());
         }
         let (fl, end) = self.layout();
         let h = self.own_mut();
@@ -309,16 +309,16 @@ impl Node {
         Ok(())
     }
 
-    /// Datos propios de la clase (lo que va detrás de la cabecera común). En un grupo, la versión del grupo.
+    /// Class-specific data (following the common header). For a group, this is the group version.
     pub fn class_data(&self) -> &[u8] {
         let (_, end) = self.layout();
         &self.own()[end..]
     }
 
-    /// Sustituye los datos de la clase de un objeto que no es un grupo.
+    /// Replaces the class-specific data of a non-group object.
     pub fn set_class_data(&mut self, data: &[u8]) -> Result<(), String> {
         if self.is_group() {
-            return Err("los datos de un grupo no se sustituyen enteros".into());
+            return Err("group class data cannot be replaced wholesale".into());
         }
         let (_, end) = self.layout();
         let h = self.own_mut();
@@ -331,8 +331,8 @@ impl Node {
         guid_str(&self.own()[..16])
     }
 
-    /// Tipo de objeto (`Switch`, `Text`…); `SmartObject` para los grupos que son smart objects y el GUID
-    /// para las clases que no están en la tabla.
+    /// Object kind (`Switch`, `Text`, etc.); `SmartObject` for smart-object groups, or the raw GUID
+    /// for classes not in the lookup table.
     pub fn kind(&self) -> String {
         let g = self.guid();
         match (kind_of(&g), self) {
@@ -354,8 +354,7 @@ impl Node {
         }
     }
 
-    /// Sustituye `old` por `new` dentro de las cadenas del objeto y de todo lo que contiene.
-    /// Cambia con `f` las cadenas del objeto y de todos sus hijos; devuelve cuántas cambiaron.
+    /// Transforms strings in this object and all of its children using `f`; returns how many were changed.
     pub fn edit_all_strings(&mut self, f: &dyn Fn(&str) -> Option<String>) -> Result<usize, String> {
         let mut n = self.edit_strings(f)?;
         if let Node::Group { children, .. } = self {
@@ -366,6 +365,7 @@ impl Node {
         Ok(n)
     }
 
+    /// Replaces `old` with `new` inside strings of this object and all of its descendants.
     pub fn replace_all(&mut self, old: &str, new: &str) -> Result<usize, String> {
         let mut n = self.replace(old, new)?;
         if let Node::Group { children, .. } = self {
@@ -383,7 +383,7 @@ impl Node {
         String::from_utf16_lossy(&units)
     }
 
-    /// left, top, right, bottom (inclusivos).
+    /// `[left, top, right, bottom]` (inclusive).
     pub fn rect(&self) -> [i32; 4] {
         let h = self.own();
         std::array::from_fn(|i| rd_i16(h, OFF_RECT + 2 * i).unwrap() as i32)
@@ -392,10 +392,10 @@ impl Node {
     pub fn set_rect(&mut self, r: [i32; 4]) -> Result<(), String> {
         let mut v = [0i16; 4];
         for (i, x) in r.iter().enumerate() {
-            v[i] = i16::try_from(*x).map_err(|_| format!("coordenada fuera de rango: {x}"))?;
+            v[i] = i16::try_from(*x).map_err(|_| format!("coordinate out of range: {x}"))?;
         }
         if v[2] < v[0] || v[3] < v[1] {
-            return Err(format!("rectángulo vacío: {r:?}"));
+            return Err(format!("empty rectangle: {r:?}"));
         }
         let h = self.own_mut();
         for (i, x) in v.iter().enumerate() {
@@ -406,7 +406,7 @@ impl Node {
 
     pub fn rename(&mut self, new: &str) -> Result<(), String> {
         if new.is_empty() || new.chars().any(|c| (c as u32) < 0x20) || new.encode_utf16().count() > 250 {
-            return Err(format!("nombre de objeto no válido: «{new}»"));
+            return Err(format!("invalid object name: «{new}»"));
         }
         let h = self.own_mut();
         let n = rd_u32(h, OFF_NAME).unwrap() as usize;
@@ -418,7 +418,7 @@ impl Node {
         Ok(())
     }
 
-    /// Desplaza el objeto y todos sus hijos.
+    /// Shifts this object and all of its children by `(dx, dy)`.
     pub fn shift(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         let r = self.rect();
         self.set_rect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy])?;
@@ -430,8 +430,8 @@ impl Node {
         self.map_line(|x, y| (x + dx as f64, y + dy as f64))
     }
 
-    /// Cambia el rectángulo (left, top, right, bottom inclusivos) de un objeto suelto. Las líneas llevan sus
-    /// extremos en coordenadas absolutas dentro de los datos de la clase: se llevan al rectángulo nuevo.
+    /// Resizes a standalone object's rectangle (`[left, top, right, bottom]` inclusive). Lines store their
+    /// endpoints in absolute coordinates inside class data, so they are mapped into the new rectangle.
     pub fn resize(&mut self, r: [i32; 4]) -> Result<(), String> {
         let old = self.rect();
         self.set_rect(r)?;
@@ -445,7 +445,7 @@ impl Node {
         self.map_line(|x, y| (scale(x, old[0], old[2], r[0], r[2]), scale(y, old[1], old[3], r[1], r[3])))
     }
 
-    /// Aplica `f` a los extremos/vértices si el objeto guarda geometría absoluta (Line, Polyline, Polygon).
+    /// Applies `f` to endpoints/vertices if the object stores absolute geometry (Line, Polyline, Polygon).
     fn map_line(&mut self, f: impl Fn(f64, f64) -> (f64, f64)) -> Result<(), String> {
         if !matches!(self, Node::Leaf(_)) {
             return Ok(());
@@ -471,7 +471,7 @@ impl Node {
         }
     }
 
-    /// Ajusta el rectángulo de un grupo (y de sus subgrupos) a la unión del de sus hijos, como lo guarda Vijeo.
+    /// Adjusts a group's rectangle (and its subgroups') to the bounding box of its children, as stored by Vijeo.
     pub fn refit(&mut self) -> Result<(), String> {
         if let Node::Group { children, .. } = self {
             let mut u = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
@@ -487,13 +487,12 @@ impl Node {
         Ok(())
     }
 
-    /// Principio de los datos propios del objeto tras el nombre.
+    /// Start of the object's own data right after the name field.
     fn data_start(&self) -> usize {
         OFF_NAME + 4 + rd_u32(self.own(), OFF_NAME).unwrap() as usize
     }
 
-    /// Cadenas de los datos propios (no de los hijos), en orden.
-    /// Bytes propios del objeto, sin los de sus hijos (cabecera y cola de un grupo).
+    /// Own bytes of this object, excluding its children (header and tail for a group).
     pub fn own_bytes(&self) -> Vec<u8> {
         match self {
             Node::Leaf(v) => v.clone(),
@@ -501,6 +500,7 @@ impl Node {
         }
     }
 
+    /// Strings from this object's own data (excluding children), in order.
     pub fn strings(&self) -> Vec<String> {
         let mut out = strings_in(self.own(), self.data_start());
         if let Node::Group { tail, .. } = self {
@@ -515,21 +515,21 @@ impl Node {
         out
     }
 
-    /// Inspección estructurada del widget si pertenece a una clase soportada (`Polyline`, `Polygon`,
+    /// Structured inspection of the widget if it belongs to a supported class (`Polyline`, `Polygon`,
     /// `Image`, `NativeList`, `TrendGraph`, `BarGraph`, `Meter`, `Arc`).
     pub fn inspect(&self) -> Option<crate::widgets::inspect::WidgetSummary> {
         crate::widgets::inspect::inspect_node(self)
     }
 
-    /// Sustituye una cadena completa `old` por `new` en los datos propios. Devuelve cuántas cambió.
+    /// Replaces any exact string `old` with `new` in the object's own data. Returns how many were changed.
     pub fn set_text(&mut self, old: &str, new: &str) -> Result<usize, String> {
         self.edit_strings(&|s| (s == old).then(|| new.to_owned()))
     }
 
-    /// Sustituye `old` por `new` dentro de las cadenas de los datos propios. Devuelve cuántas cambió.
+    /// Replaces occurrences of `old` with `new` inside strings of the object's own data. Returns how many were changed.
     pub fn replace(&mut self, old: &str, new: &str) -> Result<usize, String> {
         if old.is_empty() {
-            return Err("el texto a sustituir está vacío".into());
+            return Err("text to replace is empty".into());
         }
         self.edit_strings(&|s| s.contains(old).then(|| s.replace(old, new)))
     }
@@ -544,8 +544,8 @@ impl Node {
     }
 }
 
-/// Cadena que empieza en `i`: (inicio de los caracteres, fin de la cadena, texto).
-/// Formatos: u32 bytes (con NUL) + UTF-16 + NUL, y CString de MFC (`FF FE FF` + longitud u8 + UTF-16).
+/// Reads a string starting at `i`: `(chars_start, end_offset, text, is_cstring)`.
+/// Formats: `u32` byte length (including NUL) + UTF-16 + NUL, and MFC CString (`FF FE FF` + `u8` char length + UTF-16).
 fn string_at(v: &[u8], i: usize) -> Option<(usize, usize, String, bool)> {
     let printable = |u: u16| u >= 0x20 || u == 0x09 || u == 0x0A || u == 0x0D;
     if let Some(n) = rd_u32(v, i).map(|n| n as usize) {
@@ -588,7 +588,7 @@ fn encode_string(s: &str, cstring: bool) -> Result<Vec<u8>, String> {
     if cstring {
         let n = units.len() / 2;
         if n == 0 || n >= 0xFF {
-            return Err(format!("la cadena «{s}» tiene que tener entre 1 y 254 caracteres"));
+            return Err(format!("string «{s}» must be between 1 and 254 characters long"));
         }
         let mut out = vec![0xFF, 0xFE, 0xFF, n as u8];
         out.extend_from_slice(&units);
@@ -622,7 +622,7 @@ pub fn edit_strings_in(v: &mut Vec<u8>, from: usize, f: &dyn Fn(&str) -> Option<
     Ok(n)
 }
 
-/// Contenido del portapapeles de objetos: ancla, objetos de nivel superior y `DetachedTagSet`.
+/// Contents of an object clipboard payload: anchor, top-level objects, and `DetachedTagSet`.
 #[derive(Debug, Clone)]
 pub struct Clip {
     pub anchor: (i32, i32),
@@ -630,17 +630,17 @@ pub struct Clip {
     pub tags: Vec<u8>,
 }
 
-/// Índices desde el nivel superior hasta un objeto.
+/// Index path from the top level down to a target object.
 pub type ObjPath = Vec<usize>;
 
 impl Clip {
-    /// Lee el compound file del portapapeles, una pieza de la Toolchest (8 bytes + compound file) o el
-    /// stream `ObjectData` suelto, verificando la ida y vuelta byte a byte.
+    /// Parses a clipboard compound file, a Toolchest part (8-byte prefix + compound file), or a raw
+    /// `ObjectData` stream, verifying byte-for-byte round-trip fidelity.
     pub fn from_bytes(raw: &[u8]) -> Result<Clip, String> {
         Self::from_bytes_inner(raw, true)
     }
 
-    /// Igual que [`Clip::from_bytes`] sin reserializar para verificar la ida y vuelta (lectura rápida).
+    /// Like [`Clip::from_bytes`], without re-serializing to verify round-trip fidelity (fast read path).
     pub fn from_bytes_fast(raw: &[u8]) -> Result<Clip, String> {
         Self::from_bytes_inner(raw, false)
     }
@@ -650,12 +650,12 @@ impl Clip {
         if !raw.starts_with(&CFB_MAGIC) {
             return if verify { Self::parse(raw, EMPTY_TAGS.to_vec()) } else { Self::parse_fast(raw, EMPTY_TAGS.to_vec()) };
         }
-        let mut c = cfb::CompoundFile::open(std::io::Cursor::new(raw)).map_err(|e| format!("no es un compound file válido: {e}"))?;
+        let mut c = cfb::CompoundFile::open(std::io::Cursor::new(raw)).map_err(|e| format!("not a valid compound file: {e}"))?;
         if c.is_stream("/ObjectData/WindowObject") {
             return Err(PANEL.into());
         }
         let mut od = Vec::new();
-        c.open_stream("/ObjectData/ObjectData").map_err(|e| format!("no tiene ObjectData/ObjectData: {e}"))?.read_to_end(&mut od).map_err(|e| e.to_string())?;
+        c.open_stream("/ObjectData/ObjectData").map_err(|e| format!("missing ObjectData/ObjectData: {e}"))?.read_to_end(&mut od).map_err(|e| e.to_string())?;
         let mut tags = Vec::new();
         match c.open_stream("/DetachedTagSet") {
             Ok(mut s) => {
@@ -666,19 +666,19 @@ impl Clip {
         if verify { Self::parse(&od, tags) } else { Self::parse_fast(&od, tags) }
     }
 
-    /// Lee el stream `ObjectData` sin verificar la ida y vuelta (más rápido para lecturas de sólo consulta).
+    /// Parses the `ObjectData` stream without round-trip verification (faster for read-only inspection).
     pub fn parse_fast(b: &[u8], tags: Vec<u8>) -> Result<Clip, String> {
-        let x = rd_u32(b, 0).ok_or("ObjectData demasiado corto")? as i32;
-        let y = rd_u32(b, 4).ok_or("ObjectData demasiado corto")? as i32;
+        let x = rd_u32(b, 0).ok_or("ObjectData too short")? as i32;
+        let y = rd_u32(b, 4).ok_or("ObjectData too short")? as i32;
         if b.get(8 + 16) == Some(&2) {
             return Err(LEGACY.into());
         }
         let mut objects = Vec::new();
         let mut o = 8;
         while o < b.len() {
-            let (node, list_end) = Node::parse(b, o, b.len(), 0).ok_or_else(|| format!("no hay una cabecera de objeto válida en el byte {o}"))?;
+            let (node, list_end) = Node::parse(b, o, b.len(), 0).ok_or_else(|| format!("no valid object header at byte {o}"))?;
             let (base_end, _) = header(b, o).unwrap();
-            // Fin: la siguiente cabecera válida tras la cola del grupo o los datos del objeto.
+            // End boundary: the next valid header after the group tail or object payload.
             let from = list_end.unwrap_or(base_end);
             let next = (from..b.len().saturating_sub(16)).find(|&q| header(b, q).is_some()).unwrap_or(b.len());
             objects.push(node.complete(b, o, next, list_end));
@@ -687,16 +687,16 @@ impl Clip {
         Ok(Clip { anchor: (x, y), objects, tags })
     }
 
-    /// Lee el stream `ObjectData` y comprueba que releerlo reproduce los bytes exactos (rutas de escritura).
+    /// Parses the `ObjectData` stream and verifies that re-serializing reproduces the exact bytes (write paths).
     pub fn parse(b: &[u8], tags: Vec<u8>) -> Result<Clip, String> {
         let clip = Self::parse_fast(b, tags)?;
         if clip.stream() != b {
-            return Err("los objetos leídos no reproducen el stream (formato no reconocido)".into());
+            return Err("parsed objects do not reproduce the stream (unrecognized format)".into());
         }
         Ok(clip)
     }
 
-    /// Stream `ObjectData`.
+    /// Serializes the `ObjectData` stream.
     pub fn stream(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.anchor.0.to_le_bytes());
@@ -707,7 +707,7 @@ impl Clip {
         out
     }
 
-    /// Compound file para el portapapeles (v3, como el que crea Vijeo con `StgCreateDocfileOnILockBytes`).
+    /// Builds a clipboard compound file (v3, matching what Vijeo creates via `StgCreateDocfileOnILockBytes`).
     pub fn to_cfb(&self) -> Result<Vec<u8>, String> {
         let cur = std::io::Cursor::new(Vec::new());
         let mut c = cfb::CompoundFile::create_with_version(cfb::Version::V3, cur).map_err(|e| e.to_string())?;
@@ -718,7 +718,7 @@ impl Clip {
         Ok(c.into_inner().into_inner())
     }
 
-    /// Recalcula el ancla: esquina superior izquierda de todos los objetos (Vijeo comprueba que caiga en el panel).
+    /// Recomputes the anchor as the top-left corner of all objects (Vijeo checks that it falls within the panel).
     pub fn reanchor(&mut self) {
         if self.objects.is_empty() {
             return;
@@ -741,13 +741,13 @@ impl Clip {
         for &i in &path[1..] {
             n = match n {
                 Node::Group { children, .. } => &mut children[i].1,
-                Node::Leaf(_) => unreachable!("ruta a través de un objeto que no es un grupo"),
+                Node::Leaf(_) => unreachable!("path traverses a non-group object"),
             };
         }
         n
     }
 
-    /// Todos los objetos con su ruta de índices y de nombres (`Grupo/Objeto`).
+    /// Lists all objects with their index path and name path (`Group/Object`).
     pub fn walk(&self) -> Vec<(ObjPath, String)> {
         fn go(n: &Node, idx: ObjPath, prefix: &str, out: &mut Vec<(ObjPath, String)>) {
             let path = if prefix.is_empty() { n.name() } else { format!("{prefix}/{}", n.name()) };
@@ -765,7 +765,7 @@ impl Clip {
         out
     }
 
-    /// Busca un objeto por ruta de nombres (`Grupo/Objeto`) o por un nombre que no se repita.
+    /// Resolves an object by name path (`Group/Object`) or by a unique leaf name.
     pub fn resolve(&self, want: &str) -> Result<ObjPath, String> {
         let want = want.trim().trim_matches('/');
         let all = self.walk();
@@ -778,20 +778,20 @@ impl Clip {
             1 => Ok(by_name[0].0.clone()),
             0 => {
                 let some: Vec<&str> = all.iter().take(40).map(|(_, p)| p.as_str()).collect();
-                Err(format!("no hay ningún objeto «{want}» en el panel (hay: {})", some.join(", ")))
+                Err(format!("no object «{want}» in panel (available: {})", some.join(", ")))
             }
             _ => {
                 let paths: Vec<&str> = by_name.iter().map(|(_, p)| p.as_str()).collect();
-                Err(format!("«{want}» se repite: indica la ruta ({})", paths.join(", ")))
+                Err(format!("«{want}» is ambiguous: specify the full path ({})", paths.join(", ")))
             }
         }
     }
 
-    /// Ajusta los grupos que contienen el objeto `path` a sus hijos.
+    /// Refits all ancestor groups containing `path` to match their children.
     pub fn refit_ancestors(&mut self, path: &[usize]) -> Result<(), String> {
         for len in (1..path.len()).rev() {
             let n = self.node_mut(&path[..len]);
-            // Sólo este nivel: los hijos ya están bien.
+            // Only this level: children are already refitted.
             if let Node::Group { children, .. } = n {
                 let mut u = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
                 for (_, c) in children.iter() {
@@ -804,7 +804,7 @@ impl Clip {
         Ok(())
     }
 
-    /// Quita el objeto `path`. No deja grupos vacíos.
+    /// Removes the object at `path`. Refuses to leave an empty group.
     pub fn remove(&mut self, path: &[usize]) -> Result<Node, String> {
         if path.len() == 1 {
             return Ok(self.objects.remove(path[0]));
@@ -812,7 +812,7 @@ impl Clip {
         let parent = self.node_mut(&path[..path.len() - 1]);
         let Node::Group { children, .. } = parent else { unreachable!() };
         if children.len() == 1 {
-            return Err(format!("es el único objeto del grupo «{}»: borra el grupo", parent.name()));
+            return Err(format!("it is the only object in group «{}»: delete the group instead", parent.name()));
         }
         let (_, n) = children.remove(*path.last().unwrap());
         self.refit_ancestors(&path[..path.len() - 1].iter().copied().chain([0]).collect::<Vec<_>>())?;
@@ -820,8 +820,8 @@ impl Clip {
     }
 }
 
-/// Objetos de un panel tal como los guarda el `.vdz` (stream `…/PanelN/GraphicalObject`): un byte de versión, la
-/// lista `u32 tamaño | 16 bytes | objeto` de los hijos de un grupo (acabada en `u32 0`) y un pie.
+/// Panel objects as stored in a `.vdz` (`…/PanelN/GraphicalObject` stream): a version byte, a
+/// `u32 size | 16 bytes | object` list matching group children (terminated by `u32 0`), and a footer.
 #[derive(Debug, Clone)]
 pub struct PanelObjects {
     pub version: u8,
@@ -830,32 +830,32 @@ pub struct PanelObjects {
 }
 
 impl PanelObjects {
-    /// Lee `GraphicalObject` sin reserializar para verificar la ida y vuelta (más rápido para lecturas).
+    /// Parses `GraphicalObject` without re-serializing for round-trip verification (faster for reads).
     pub fn parse_fast(b: &[u8]) -> Result<PanelObjects, String> {
-        let version = *b.first().ok_or("GraphicalObject vacío")?;
+        let version = *b.first().ok_or("empty GraphicalObject")?;
         let mut q = 1;
         let mut objects = Vec::new();
         loop {
-            let size = rd_u32(b, q).ok_or_else(|| format!("GraphicalObject cortado en el byte {q}"))? as usize;
+            let size = rd_u32(b, q).ok_or_else(|| format!("truncated GraphicalObject at byte {q}"))? as usize;
             if size == 0 {
                 q += 4;
                 break;
             }
             let start = q + 4 + 16;
-            let end = start.checked_add(size).filter(|&e| e <= b.len()).ok_or_else(|| format!("objeto de {size} bytes fuera del stream en el byte {q}"))?;
+            let end = start.checked_add(size).filter(|&e| e <= b.len()).ok_or_else(|| format!("{size}-byte object extends past end of stream at byte {q}"))?;
             let junk: [u8; 16] = b[q + 4..start].try_into().unwrap();
-            let (node, list_end) = Node::parse(b, start, end, 1).ok_or_else(|| format!("no hay una cabecera de objeto válida en el byte {start}"))?;
+            let (node, list_end) = Node::parse(b, start, end, 1).ok_or_else(|| format!("no valid object header at byte {start}"))?;
             objects.push((junk, node.complete(b, start, end, list_end)));
             q = end;
         }
         Ok(PanelObjects { version, objects, footer: b[q..].to_vec() })
     }
 
-    /// Lee `GraphicalObject` verificando que reescribirlo reproduce los bytes exactos (rutas de escritura).
+    /// Parses `GraphicalObject` and verifies that re-serializing reproduces the exact bytes (write paths).
     pub fn parse(b: &[u8]) -> Result<PanelObjects, String> {
         let p = Self::parse_fast(b)?;
         if p.stream() != b {
-            return Err("los objetos leídos no reproducen el stream del panel (formato no reconocido)".into());
+            return Err("parsed objects do not reproduce the panel stream (unrecognized format)".into());
         }
         Ok(p)
     }
@@ -873,7 +873,7 @@ impl PanelObjects {
         out
     }
 
-    /// Todos los objetos (también los de dentro de los grupos) con su ruta de nombres (`Grupo/Objeto`).
+    /// Lists all objects (including those inside groups) with their name path (`Group/Object`).
     pub fn walk(&self) -> Vec<(String, &Node)> {
         fn go<'a>(n: &'a Node, prefix: &str, out: &mut Vec<(String, &'a Node)>) {
             let path = if prefix.is_empty() { n.name() } else { format!("{prefix}/{}", n.name()) };
@@ -890,7 +890,7 @@ impl PanelObjects {
     }
 }
 
-/// Objetos sintéticos para los tests (con la misma forma que los de Vijeo, sin datos de Schneider).
+/// Synthetic objects for tests (same binary layout as Vijeo's, with no Schneider data).
 #[doc(hidden)]
 pub mod tests_support {
     use super::*;
@@ -946,7 +946,7 @@ pub mod tests_support {
         v
     }
 
-    /// Un grupo con un Rectangle y un Text, y un Text suelto.
+    /// A group containing a Rectangle and a Text, plus a standalone Text.
     pub fn sample() -> Vec<u8> {
         let mut od = Vec::new();
         od.extend_from_slice(&5i32.to_le_bytes());
@@ -985,7 +985,7 @@ mod tests {
         let back = Clip::from_bytes(&bytes).unwrap();
         assert_eq!(back.stream(), c.stream());
         assert_eq!(back.tags, EMPTY_TAGS);
-        // Pieza de la Toolchest: 8 bytes delante.
+        // Toolchest part: 8-byte prefix.
         let mut part = vec![2, 0, 0, 0, 0, 0, 1, 0];
         part.extend_from_slice(&bytes);
         assert_eq!(Clip::from_bytes(&part).unwrap().stream(), c.stream());
@@ -999,17 +999,17 @@ mod tests {
         c.node_mut(&p).rename("Titulo largo").unwrap();
         assert_eq!(c.node_mut(&p).set_text("Date and Time", "Fecha y hora").unwrap(), 1);
         assert_eq!(c.node_mut(&p).replace("xVar", "xOtraVariable").unwrap(), 1);
-        assert_eq!(c.node_mut(&p).replace("bc", "XYZ").unwrap(), 1, "también en CString");
+        assert_eq!(c.node_mut(&p).replace("bc", "XYZ").unwrap(), 1, "also in CString");
         c.node_mut(&p).shift(0, -10).unwrap();
         c.refit_ancestors(&p).unwrap();
-        // El grupo se ajusta a sus hijos: ahora empieza 10 px más arriba.
+        // The group refits to its children: it now starts 10 px higher.
         assert_eq!(c.objects[0].rect(), [5, 25, 314, 181]);
         let s = c.stream();
         let back = Clip::parse(&s, EMPTY_TAGS.to_vec()).unwrap();
         let t = back.node(&back.resolve("Grupo01/Titulo largo").unwrap());
         assert_eq!(t.strings(), ["Language1", "Fecha y hora", "TagDB.Carpeta.xOtraVariable", "aXYZ"]);
         assert_eq!(t.rect(), [12, 25, 120, 39]);
-        // Mover el grupo mueve a sus hijos.
+        // Moving the group moves its children.
         let mut back = back;
         back.objects[0].shift(100, 0).unwrap();
         assert_eq!(back.objects[0].children()[0].1.rect(), [105, 42, 414, 181]);
@@ -1018,13 +1018,13 @@ mod tests {
     #[test]
     fn resolve_and_remove() {
         let mut c = Clip::parse(&sample(), EMPTY_TAGS.to_vec()).unwrap();
-        assert!(c.resolve("Nada").unwrap_err().contains("no hay"));
+        assert!(c.resolve("Nada").unwrap_err().contains("no object"));
         let p = c.resolve("Grupo01/Rect03").unwrap();
         c.remove(&p).unwrap();
         assert_eq!(c.objects[0].children().len(), 1);
         assert_eq!(c.objects[0].rect(), [12, 35, 120, 49]);
         let p = c.resolve("Text07").unwrap();
-        assert!(c.remove(&p).unwrap_err().contains("único"));
+        assert!(c.remove(&p).unwrap_err().contains("only object"));
         c.remove(&[0]).unwrap();
         c.reanchor();
         assert_eq!(c.anchor, (5, 200));
@@ -1041,7 +1041,7 @@ mod tests {
         assert_eq!(n.rect(), [10, 20, 89, 49]);
         assert_eq!(n.extension(), Some(&EMPTY_EXTENSION[..]));
         assert_eq!(n.class_data(), &[6, 0, 0, 0, 9]);
-        // Se relee como un objeto válido dentro de un portapapeles.
+        // Re-parses as a valid object inside a clipboard payload.
         let mut od = vec![0u8; 8];
         od.extend_from_slice(&n.bytes());
         let c = Clip::parse(&od, EMPTY_TAGS.to_vec()).unwrap();
@@ -1137,12 +1137,12 @@ mod tests {
             }
             assert!(!before_poly.is_empty(), "{file} should contain at least one Polyline");
 
-            // Desplaza todos los objetos de nivel superior (incluyendo grupos con Polylines/Polygons).
+            // Shift all top-level objects (including groups containing Polylines/Polygons).
             let (dx, dy) = (37, -11);
             for obj in &mut clip.objects {
                 obj.shift(dx, dy).unwrap();
             }
-            // Roundtrip del stream completo tras el desplazamiento.
+            // Full stream round-trip after shifting.
             let shifted = Clip::parse(&clip.stream(), clip.tags.clone()).unwrap();
 
             let mut after_poly = Vec::new();
@@ -1165,11 +1165,11 @@ mod tests {
                 assert_eq!(p.points, want, "{file} polygon vertices must shift by ({dx},{dy})");
             }
 
-            // Resize de un Polyline y un Polygon (escala proporcional de vértices).
+            // Resize a Polyline and a Polygon (proportional vertex scaling).
             let mut pl_node = after_poly[0].clone();
             let gon_opt = after_gon.first().map(|n| (*n).clone());
 
-            // Desplazar de vuelta (-dx, -dy) debe reproducir los bytes exactos originales.
+            // Shifting back by (-dx, -dy) must reproduce the exact original bytes.
             let mut back = shifted;
             for obj in &mut back.objects {
                 obj.shift(-dx, -dy).unwrap();

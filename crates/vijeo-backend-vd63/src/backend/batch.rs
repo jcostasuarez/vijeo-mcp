@@ -1,4 +1,4 @@
-//! Ejecución transaccional multi-paso en memoria de `vdz_batch`.
+//! In-memory multi-step transactional execution for `vdz_batch`.
 
 use vijeo_core::*;
 
@@ -63,7 +63,7 @@ fn build_result_to_validation_report(res: &BuildResult, target_name: &str) -> Va
 }
 
 fn enrich_step_error(idx: usize, total: usize, kind: &str, err: VijeoError) -> VijeoError {
-    let prefix = format!("paso {}/{total} ({kind}) falló tras {idx} paso(s) previo(s) OK", idx + 1);
+    let prefix = format!("step {}/{total} ({kind}) failed after {idx} previous OK step(s)", idx + 1);
     match err {
         VijeoError::InvalidArgument { field, reason } => VijeoError::InvalidArgument {
             field,
@@ -78,18 +78,18 @@ impl Vd63Backend {
         self.require(Capability::OfflineVariables)?;
         check_vdz_input("path", &req.path)?;
         if req.steps.is_empty() {
-            return Err(VijeoError::invalid("steps", "no hay ningún paso que ejecutar"));
+            return Err(VijeoError::invalid("steps", "no steps to execute"));
         }
         let (dest, mut warnings) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
         let total_steps = req.steps.len();
         let total_progress = (total_steps + if req.validate_after { 2 } else { 1 }) as u64;
-        report_progress(0, total_progress, "Abriendo .vdz en memoria...");
+        report_progress(0, total_progress, "Opening .vdz in memory...");
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
         let k = target_index(&names, req.target.as_deref())?;
         let mut target_name = names[k].clone();
 
-        // Capturar diagnóstico offline previo (paridad 100% + ScriptEngine.dll) para calcular delta/regresión.
+        // Capture prior offline diagnostics (100% parity + ScriptEngine.dll) to compute delta/regression.
         let pre_build = if req.validate_after {
             Some(self.validate_cfb_offline(&mut cfb, Some(target_name.as_str()))?)
         } else {
@@ -98,7 +98,7 @@ impl Vd63Backend {
 
         let mut step_summaries = Vec::with_capacity(total_steps);
         for (idx, step) in req.steps.iter().enumerate() {
-            report_progress((idx + 1) as u64, total_progress, &format!("Ejecutando paso {}/{total_steps}...", idx + 1));
+            report_progress((idx + 1) as u64, total_progress, &format!("Executing step {}/{total_steps}...", idx + 1));
             let summary = self
                 .execute_batch_step(&mut cfb, k, &mut target_name, idx, step, &mut warnings)
                 .map_err(|e| enrich_step_error(idx, total_steps, batch_step_kind(step), e))?;
@@ -106,7 +106,7 @@ impl Vd63Backend {
         }
 
         let (validation, validation_diff) = if let Some(pre) = pre_build {
-            report_progress((total_steps + 1) as u64, total_progress, "Validando resultado del lote...");
+            report_progress((total_steps + 1) as u64, total_progress, "Validating batch result...");
             let post = self.validate_cfb_offline(&mut cfb, Some(target_name.as_str()))?;
             let diff = validator::diff::diff_build_results(&pre, &post);
             let rep = build_result_to_validation_report(&post, &target_name);
@@ -128,7 +128,7 @@ impl Vd63Backend {
                 return Err(VijeoError::invalid(
                     "validate_after",
                     format!(
-                        "la validación tras el lote introdujo {new_errs} error(es) nuevo(s) (total: {}): {}; no se escribió nada",
+                        "post-batch validation introduced {new_errs} new error(s) (total: {}): {}; nothing was written",
                         diff.after_errors,
                         err_msgs.join("; ")
                     ),
@@ -140,10 +140,10 @@ impl Vd63Backend {
         };
 
         let written = if req.dry_run {
-            warnings.push("dry_run: no se escribió nada".into());
+            warnings.push("dry_run: nothing was written".into());
             false
         } else {
-            report_progress(total_progress, total_progress, "Escribiendo .vdz atómicamente...");
+            report_progress(total_progress, total_progress, "Writing .vdz atomically...");
             self.write_modified_vdz(&req.path, &dest, cfb)?;
             true
         };
@@ -173,11 +173,11 @@ impl Vd63Backend {
         match step {
             VdzBatchStep::Variables { operations } => {
                 if operations.is_empty() {
-                    return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let (_, changes, _, _) =
                     apply_variables_on_cfb(cfb, Some(target_name.as_str()), operations, &format!("{step_field}.operations"), warnings, true)?;
-                Ok(format!("variables: {} operación(es) ({})", changes.len(), changes.join("; ")))
+                Ok(format!("variables: {} operation(s) ({})", changes.len(), changes.join("; ")))
             }
             VdzBatchStep::Config { changes } => {
                 if changes.download.is_none()
@@ -186,7 +186,7 @@ impl Vd63Backend {
                     && changes.drivers.is_empty()
                     && changes.equipment.is_empty()
                 {
-                    return Err(VijeoError::invalid(&step_field, "config no tiene cambios"));
+                    return Err(VijeoError::invalid(&step_field, "config has no changes"));
                 }
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
@@ -202,7 +202,7 @@ impl Vd63Backend {
                         *target_name = trimmed.to_owned();
                     }
                 }
-                Ok(format!("config: {} cambio(s)", edit.changes.len()))
+                Ok(format!("config: {} change(s)", edit.changes.len()))
             }
             VdzBatchStep::PanelCreate { name, folder } => {
                 let created = screens::create_panel(cfb, k, name, folder.as_deref()).map_err(|e| VijeoError::invalid(&step_field, e))?;
@@ -243,7 +243,7 @@ impl Vd63Backend {
             VdzBatchStep::PanelDelete { group, panel, force } => {
                 let deleted = screens::delete_panel(cfb, k, group.as_deref(), panel, *force).map_err(|e| VijeoError::invalid(&step_field, e))?;
                 if !deleted.dangling_references.is_empty() {
-                    warnings.push(format!("{step_field}: {} referencia(s) colgante(s) al borrar {}", deleted.dangling_references.len(), deleted.path));
+                    warnings.push(format!("{step_field}: {} dangling reference(s) left after deleting {}", deleted.dangling_references.len(), deleted.path));
                 }
                 Ok(format!("panel_delete: {} (id={})", deleted.path, deleted.id))
             }
@@ -253,7 +253,7 @@ impl Vd63Backend {
             }
             VdzBatchStep::PanelEdit { group, panel, operations } => {
                 if operations.is_empty() {
-                    return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let res = panel_ops::edit_panel_offline_with_frame(
                     cfb,
@@ -266,11 +266,11 @@ impl Vd63Backend {
                 )
                 .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 warnings.extend(res.warnings);
-                Ok(format!("panel_edit ({}): {} cambio(s)", res.screen.path(), res.changes.len()))
+                Ok(format!("panel_edit ({}): {} change(s)", res.screen.path(), res.changes.len()))
             }
             VdzBatchStep::PanelInsert { group, panel, items } => {
                 if items.is_empty() {
-                    return Err(VijeoError::invalid(&step_field, "items está vacío"));
+                    return Err(VijeoError::invalid(&step_field, "items is empty"));
                 }
                 let res = panel_ops::insert_panel_offline(
                     cfb,
@@ -283,17 +283,17 @@ impl Vd63Backend {
                 )
                 .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 warnings.extend(res.warnings);
-                Ok(format!("panel_insert ({}): {} cambio(s)", res.screen.path(), res.changes.len()))
+                Ok(format!("panel_insert ({}): {} change(s)", res.screen.path(), res.changes.len()))
             }
             VdzBatchStep::Actions { operations } => {
                 if operations.is_empty() {
-                    return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let ops: Vec<actions::ActionEditOp> = operations.iter().map(map_action_edit_op).collect();
                 let outcome = actions::edit_actions_offline(cfb, k, &ops, Some(&self.inst.frame_dir), false)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 warnings.extend(outcome.warnings);
-                Ok(format!("actions: {} cambio(s) (global_count={})", outcome.changes.len(), outcome.global_count))
+                Ok(format!("actions: {} change(s) (global_count={})", outcome.changes.len(), outcome.global_count))
             }
             VdzBatchStep::EquipmentAdd {
                 driver,
@@ -339,11 +339,11 @@ impl Vd63Backend {
                     resolve_scan_group_location(cfb, &t, driver.as_deref(), equipment.as_deref(), sg_needle)?;
                 let swx_changes = swx::ScanGroupChanges { new_name: new_name.clone(), scan_rate_ms: *scan_rate_ms };
                 let changes = swx::edit_scan_group(cfb, &t.storage, &drv_storage, &eq_storage, sg_needle, &swx_changes)?;
-                Ok(format!("scan_group_edit ({sg_needle}): {} cambio(s)", changes.len()))
+                Ok(format!("scan_group_edit ({sg_needle}): {} change(s)", changes.len()))
             }
             VdzBatchStep::SecurityUsers { operations } => {
                 if operations.is_empty() {
-                    return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let mut count = 0usize;
                 for (oi, op) in operations.iter().enumerate() {
@@ -361,7 +361,7 @@ impl Vd63Backend {
                             if !subsystems::remove_user(cfb, k, name)? {
                                 return Err(VijeoError::invalid(
                                     format!("{step_field}.operations[{oi}]"),
-                                    format!("no existe ningún usuario «{}»", name.trim()),
+                                    format!("no user named \"{}\"", name.trim()),
                                 ));
                             }
                             count += 1;
@@ -374,32 +374,32 @@ impl Vd63Backend {
                             if !subsystems::remove_group(cfb, k, name)? {
                                 return Err(VijeoError::invalid(
                                     format!("{step_field}.operations[{oi}]"),
-                                    format!("no existe ningún grupo de seguridad «{}»", name.trim()),
+                                    format!("no security group named \"{}\"", name.trim()),
                                 ));
                             }
                             count += 1;
                         }
                     }
                 }
-                Ok(format!("security_users: {count} operación(es)"))
+                Ok(format!("security_users: {count} operation(s)"))
             }
             VdzBatchStep::Recipes { operations } => {
                 if operations.is_empty() {
-                    return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let ops: Vec<subsystems::RecipeEditOp> = operations.iter().map(map_recipe_edit_op).collect();
                 let outcome = subsystems::edit_recipes_offline(cfb, k, &ops, false)?;
                 warnings.extend(outcome.warnings);
-                Ok(format!("recipes: {} cambio(s)", outcome.changes.len()))
+                Ok(format!("recipes: {} change(s)", outcome.changes.len()))
             }
             VdzBatchStep::DataLogging { operations } => {
                 if operations.is_empty() {
-                    return Err(VijeoError::invalid(&step_field, "operations está vacío"));
+                    return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let ops: Vec<subsystems::DataLogEditOp> = operations.iter().map(map_datalog_edit_op).collect();
                 let outcome = subsystems::edit_data_logging_offline(cfb, k, &ops, false)?;
                 warnings.extend(outcome.warnings);
-                Ok(format!("data_logging: {} cambio(s)", outcome.changes.len()))
+                Ok(format!("data_logging: {} change(s)", outcome.changes.len()))
             }
         }
     }
@@ -411,18 +411,18 @@ mod tests {
 
     #[test]
     fn enriches_batch_step_errors_with_position_and_kind() {
-        let err = enrich_step_error(2, 5, "panel_edit", VijeoError::invalid("steps[2]", "no existe el panel «Foo»"));
+        let err = enrich_step_error(2, 5, "panel_edit", VijeoError::invalid("steps[2]", "panel \"Foo\" does not exist"));
         match err {
             VijeoError::InvalidArgument { field, reason } => {
                 assert_eq!(field, "steps[2]");
-                assert_eq!(reason, "paso 3/5 (panel_edit) falló tras 2 paso(s) previo(s) OK: no existe el panel «Foo»");
+                assert_eq!(reason, "step 3/5 (panel_edit) failed after 2 previous OK step(s): panel \"Foo\" does not exist");
             }
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
 
         let err2 = enrich_step_error(0, 3, "config", VijeoError::TargetNotFound("Missing".into()));
         let msg = err2.to_string();
-        assert!(msg.contains("paso 1/3 (config) falló tras 0 paso(s) previo(s) OK"), "{msg}");
+        assert!(msg.contains("step 1/3 (config) failed after 0 previous OK step(s)"), "{msg}");
         assert!(msg.contains("Missing"), "{msg}");
     }
 
@@ -442,8 +442,8 @@ mod tests {
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
         let cfg = backend.config().unwrap();
 
-        // Borrar un panel referenciado con force=true deja referencias colgantes (Error 2010),
-        // lo que provoca una regresión en el validador de paridad y debe hacer rollback atómico.
+        // Deleting a referenced panel with force=true leaves dangling references (Error 2010),
+        // which triggers a regression in the parity validator and must perform an atomic rollback.
         let req = VdzBatchRequest {
             path: work.clone(),
             target: None,
@@ -458,10 +458,10 @@ mod tests {
             fail_on_validation_errors: true,
             dry_run: false,
         };
-        let err = cfg.vdz_batch(&req).expect_err("debería hacer rollback por regresión de validación");
+        let err = cfg.vdz_batch(&req).expect_err("should roll back on validation regression");
         let msg = err.to_string();
-        assert!(msg.contains("no se escribió nada") && msg.contains("error(es) nuevo(s)"), "{msg}");
-        assert_eq!(std::fs::read(&work).unwrap(), before_bytes, "el .vdz no debe modificarse tras rollback");
+        assert!(msg.contains("nothing was written") && msg.contains("new error(s)"), "{msg}");
+        assert_eq!(std::fs::read(&work).unwrap(), before_bytes, "the .vdz must not be modified after rollback");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,10 +1,11 @@
-//! Motor binario offline puro en Rust para leer, validar, editar y renderizar proyectos
-//! de Vijeo-Designer 6.3 (`.vdz` / `.SwxCF`) sin dependencias de UI ni del crate `windows`.
+//! Pure Rust offline binary engine to read, validate, edit, and render
+//! Vijeo-Designer 6.3 projects (`.vdz` / `.SwxCF`) without UI dependencies or the `windows` crate.
 
 pub mod actions;
 pub mod catalog;
 pub mod diff;
 pub mod drivers;
+pub mod format;
 pub mod langdb;
 pub mod lint;
 pub mod objects;

@@ -1,6 +1,6 @@
-﻿# Vuelca el portapapeles OLE (OleGetClipboard): cada formato con su medio (HGLOBAL, IStream o IStorage) a
-# ficheros. Vijeo ofrece sus formatos 63INDE_VIJEO_* en diferido: GetClipboardData no los da.
-# Uso: clip_ole_dump.ps1 -OutDir <dir>   (§13.1 del inventario de APIs)
+﻿# Dumps the OLE clipboard (OleGetClipboard): writes each format with its medium (HGLOBAL, IStream, or IStorage) to
+# files. Vijeo offers its 63INDE_VIJEO_* formats via delayed rendering: GetClipboardData does not return them.
+# Usage: clip_ole_dump.ps1 -OutDir <dir>   (§13.1 of the API inventory)
 param([Parameter(Mandatory)][string]$OutDir)
 Add-Type -TypeDefinition @'
 using System;

@@ -1,34 +1,33 @@
-//! CNativeAction (HMIManagers.dll, `CNativeAction::Save/Load`): una acción de un botón
-//! (Switch: listas «al tocar», «al soltar», «mientras se pulsa»).
+//! CNativeAction (HMIManagers.dll, `CNativeAction::Save/Load`): an action on a switch
+//! (Switch: "on touch", "on release", and "while pressed" lists).
 //!
-//! Gramática:
+//! Grammar:
 //! ```text
-//! u32  version        7 (Load acepta 1..7; con 6+ lleva InternalID al final)
-//! u32  reserved       Save escribe una variable local (0 en todo el corpus); Load lo lee y lo ignora
+//! u32  version        7 (Load accepts 1..7; 6+ includes InternalID at the end)
+//! u32  reserved       Save writes a local variable (0 across the corpus); Load reads and ignores it
 //! u32  kind           eNP_ACTION_TYPE
-//! ...  cuerpo según kind (tabla `layout`): k × CExpression, s × BSTR
-//! u32  internal_id    InternalID del XML (orden de la acción dentro del objeto, desde 1)
+//! ...  body by kind   (`layout` table): k × CExpression, s × BSTR
+//! u32  internal_id    XML InternalID (1-based action order within the object)
 //! ```
-//! El cuerpo lo decide `CNativeAction::Load` por el tipo (Save escribe las expresiones que existan,
-//! que para un objeto bien formado son las mismas):
-//! - 1 expresión (destino): bit 0..4, 100, 0x70..0x7C, 0x81..0x86, 0x88, 0x8A..0x8C, 0xEC
-//! - 2 expresiones (destino, origen): palabra 10..15, 0x6E, 0x6F
-//! - nada: 0x14, 0x3E, 0x50..0x57, 0xE6, 0xE7, 0xED, 0xEE, 0xFA, 0xFB
+//! The body layout is determined by `CNativeAction::Load` based on kind (Save writes whichever expressions
+//! exist, which for a well-formed object is identical):
+//! - 1 expression (dest): bit 0..4, 100, 0x70..0x7C, 0x81..0x86, 0x88, 0x8A..0x8C, 0xEC
+//! - 2 expressions (dest, src): word 10..15, 0x6E, 0x6F
+//! - none: 0x14, 0x3E, 0x50..0x57, 0xE6, 0xE7, 0xED, 0xEE, 0xFA, 0xFB
 //! - 1 BSTR: 0x15, 0x1E, 0x22, 0x23, 0x28..0x2D, 0x2F..0x37, 0x3C, 0x3D, 0x46, 0x47, 0xC8..0xD1,
-//!   0xDC..0xE3 (0xE0: además 1 expresión delante), 0xEB, 0xF2, 0xF3, 0xF4, 0xF6
-//! - 1 expresión + BSTR: 0x1F, 0x2E, 0xF5, 0xF9
-//! - 2 expresiones + BSTR: 0x20 (abrir popup: X, Y), 0xEF, 0xF0, 0xF1
-//! - 3 expresiones + BSTR: 0x21, 0xF8, 0xFC
-//! - 2 BSTR: 0x5A (script: texto y segunda cadena)
-//! - 0xF7 (decisión): 1 expresión (condición) + 2 CActionList (u8 n + n CNativeAction): si se
-//!   cumple / si no.
+//!   0xDC..0xE3 (0xE0 also has 1 leading expression), 0xEB, 0xF2, 0xF3, 0xF4, 0xF6
+//! - 1 expression + BSTR: 0x1F, 0x2E, 0xF5, 0xF9
+//! - 2 expressions + BSTR: 0x20 (open popup: X, Y), 0xEF, 0xF0, 0xF1
+//! - 3 expressions + BSTR: 0x21, 0xF8, 0xFC
+//! - 2 BSTR: 0x5A (script: source text and second string)
+//! - 0xF7 (decision): 1 expression (condition) + 2 CActionList (u8 n + n CNativeAction): true / false branches.
 
 use super::bin::{Reader, Writer, R};
 use super::expr::Expr;
 
 pub const ACTION_VERSION: u32 = 7;
 
-/// Tipos de acción con nombre (eNP_ACTION_TYPE; nombres del XML).
+/// Named action types (`eNP_ACTION_TYPE`; XML names).
 pub mod kind {
     pub const BIT_SET: u32 = 0;
     pub const BIT_RESET: u32 = 1;
@@ -53,7 +52,7 @@ pub mod kind {
     pub const DECISION: u32 = 0xF7;
 }
 
-/// Número de expresiones y de BSTR del cuerpo según el tipo (versión 7).
+/// Number of expressions and BSTRs in the body for each action kind (version 7).
 pub fn layout(k: u32) -> Option<(usize, usize)> {
     Some(match k {
         0..=4 | 100 | 0x70..=0x7C | 0x81..=0x86 | 0x88 | 0x8A..=0x8C | 0xEC => (1, 0),
@@ -70,7 +69,7 @@ pub fn layout(k: u32) -> Option<(usize, usize)> {
     })
 }
 
-/// Operación de una acción.
+/// Action operation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     BitSet(Expr),
@@ -78,26 +77,26 @@ pub enum Op {
     BitToggle(Expr),
     BitMomentaryOn(Expr),
     BitMomentaryOff(Expr),
-    /// `dest := value` (value: constante con `Expr::constant` o variable con `Expr::int_value`).
+    /// `dest := value` (value: constant via `Expr::constant` or variable via `Expr::int_value`).
     WordSet { dest: Expr, value: Expr },
     WordAdd { dest: Expr, value: Expr },
     WordSubtract { dest: Expr, value: Expr },
-    /// Cambiar de panel: número del panel base como texto («2» para P2).
+    /// Change panel: base panel number as text ("2" for P2).
     ChangePanel(String),
     PreviousPanel,
-    /// Abrir popup en una posición (`PopupPanelPosition="AtPosition"`): expresiones X e Y y el PanelID del popup
-    /// como texto («10001» para P10001).
+    /// Open popup at a position (`PopupPanelPosition="AtPosition"`): X and Y expressions and the popup PanelID
+    /// as text ("10001" for P10001).
     PopupOpen { x: Expr, y: Expr, target: String },
-    /// Abrir popup centrado (`Centered`, tipo 0x1E): PanelID del popup como texto.
+    /// Open centered popup (`Centered`, kind 0x1E): popup PanelID as text.
     PopupOpenCentered(String),
-    /// Cerrar popup: PanelID como texto; «-1» (`P4294967295` en el XML) es el popup en el que está el botón.
+    /// Close popup: PanelID as text; "-1" (`P4294967295` in XML) closes the popup containing the switch.
     PopupClose(String),
-    /// Script de acción (0x5A): el texto fuente (variables como `{F,2:2.<id>,Carpeta}.{T,2:2.<id>,Var}`) y el Java
-    /// compilado (`end:{…}`).
+    /// Action script (0x5A): source text (variables as `{F,2:2.<id>,Folder}.{T,2:2.<id>,Var}`) and compiled Java
+    /// (`end:{...}`).
     Script { source: String, compiled: String },
-    /// Decisión: condición y dos listas anidadas (`<Decision>`, `<DecisionTrueList>`, `<DecisionFalseList>`).
+    /// Decision: condition and two nested lists (`<Decision>`, `<DecisionTrueList>`, `<DecisionFalseList>`).
     Decision { cond: Expr, if_true: Vec<Action>, if_false: Vec<Action> },
-    /// Cualquier otro tipo: expresiones y cadenas en el orden del flujo.
+    /// Any other kind: expressions and strings in stream order.
     Other { kind: u32, exprs: Vec<Expr>, strings: Vec<String> },
 }
 
@@ -132,7 +131,7 @@ impl Op {
         }
     }
 
-    /// Expresiones y cadenas del cuerpo, en orden de flujo.
+    /// Body expressions and strings, in stream order.
     fn parts(&self) -> (Vec<&Expr>, Vec<&str>) {
         match self {
             Op::BitSet(e) | Op::BitReset(e) | Op::BitToggle(e) | Op::BitMomentaryOn(e) | Op::BitMomentaryOff(e) => {
@@ -194,7 +193,7 @@ impl Action {
         let at = r.p;
         let version = r.u32()?;
         if !(1..=ACTION_VERSION).contains(&version) {
-            return Err(format!("CNativeAction versión {version} en {at:#x} (sólo se soportan 1..={ACTION_VERSION})"));
+            return Err(format!("CNativeAction version {version} at {at:#x} (only 1..={ACTION_VERSION} supported)"));
         }
         let reserved = r.u32()?;
         let k = r.u32()?;
@@ -205,7 +204,7 @@ impl Action {
             let internal_id = if version >= 6 { r.u32()? } else { 0 };
             return Ok(Action { version, reserved, op: Op::Decision { cond, if_true, if_false }, internal_id });
         }
-        let (ne, ns) = layout(k).ok_or_else(|| format!("CNativeAction de tipo {k:#x} no soportado en {at:#x}"))?;
+        let (ne, ns) = layout(k).ok_or_else(|| format!("unsupported CNativeAction kind {k:#x} at {at:#x}"))?;
         let mut exprs = Vec::with_capacity(ne);
         for _ in 0..ne {
             exprs.push(Expr::parse(r)?);
@@ -239,7 +238,7 @@ impl Action {
     }
 }
 
-/// CActionList::Save (listas de una decisión): u8 n + n acciones.
+/// CActionList::Save (decision branch lists): u8 n + n actions.
 fn parse_nested(r: &mut Reader) -> R<Vec<Action>> {
     let n = r.u8()?;
     (0..n).map(|_| Action::parse(r)).collect()
@@ -252,12 +251,12 @@ fn write_nested(w: &mut Writer, l: &[Action]) {
     }
 }
 
-/// Lista de acciones (`CArray<CNativeAction>`): u32 n + n acciones.
+/// Action list (`CArray<CNativeAction>`): u32 n + n actions.
 pub fn parse_list(r: &mut Reader) -> R<Vec<Action>> {
     let at = r.p;
     let n = r.u32()?;
     if n > 256 {
-        return Err(format!("lista de {n} acciones en {at:#x}"));
+        return Err(format!("action list with {n} items at {at:#x}"));
     }
     (0..n).map(|_| Action::parse(r)).collect()
 }

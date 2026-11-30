@@ -1,13 +1,14 @@
-//! Lectura de la configuración de un proyecto directamente de su `.vdz`, sin Vijeo, y escritura de las IP
-//! de descarga y de la dirección de los equipos ([`edit_target`]).
+//! Reads project configuration directly from a `.vdz` file without Vijeo, and writes download IP
+//! settings and equipment addresses ([`edit_target`]).
 //!
-//! El `.vdz` es un ZIP con `<Proyecto>.SwxCF`, un fichero OLE compuesto. Lo que se lee:
-//! - `Targets\Target N\PrimaryTarget\Document`: propiedades del target, serializadas con `CArchive`
-//!   de MFC (cadenas `FF FE FF <len>` + UTF-16). Las de posición conocida se etiquetan.
-//! - `Targets\Target N\Component M` (el que tiene `DriverList`, casi siempre el 2): el I/O Manager. `DriverList` y `DriverK\ProtocolList` son
-//!   registros de cadenas `u32 bytes + UTF-16 terminada en 0`; `DriverK\DriverConfig` y
-//!   `EquipmentJ\ProtocolConfig` son `u32 versión + u32 bytes + UTF-16`.
-//! - `Services\NameServer`: empieza por el nombre del primer target.
+//! A `.vdz` file is a ZIP archive containing `<Project>.SwxCF`, an OLE compound file. What is read:
+//! - `Targets\Target N\PrimaryTarget\Document`: target properties, serialized with MFC `CArchive`
+//!   (`FF FE FF <len>` + UTF-16 strings). Strings at known positions are labelled.
+//! - `Targets\Target N\Component M` (the one containing `DriverList`, usually 2): the I/O Manager.
+//!   `DriverList` and `DriverK\ProtocolList` are records of `u32 bytes + null-terminated UTF-16`
+//!   strings; `DriverK\DriverConfig` and `EquipmentJ\ProtocolConfig` are
+//!   `u32 version + u32 bytes + UTF-16`.
+//! - `Services\NameServer`: starts with the name of the first target.
 
 mod drivers;
 mod network;
@@ -23,35 +24,35 @@ pub use network::*;
 
 pub(super) type Cfb = cfb::CompoundFile<Cursor<Vec<u8>>>;
 
-/// Lee el `.SwxCF` del `.vdz` en memoria.
+/// Reads the `.SwxCF` from the `.vdz` archive into memory.
 pub fn open_vdz(vdz: &Path) -> VijeoResult<Cfb> {
     let file = std::fs::File::open(vdz).map_err(|e| VijeoError::io(vdz, e))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| VijeoError::io(vdz, format!("no es un .vdz válido: {e}")))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| VijeoError::io(vdz, format!("not a valid .vdz: {e}")))?;
     let name = zip
         .file_names()
         .find(|n| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf"))
         .map(str::to_owned)
-        .ok_or_else(|| VijeoError::io(vdz, "el .vdz no contiene ningún .SwxCF"))?;
+        .ok_or_else(|| VijeoError::io(vdz, "the .vdz does not contain any .SwxCF file"))?;
     let mut buf = Vec::new();
     zip.by_name(&name).and_then(|mut f| f.read_to_end(&mut buf).map_err(Into::into)).map_err(|e| VijeoError::io(vdz, e))?;
-    cfb::CompoundFile::open(Cursor::new(buf)).map_err(|e| VijeoError::io(vdz, format!("{name} no es un fichero OLE válido: {e}")))
+    cfb::CompoundFile::open(Cursor::new(buf)).map_err(|e| VijeoError::io(vdz, format!("{name} is not a valid OLE compound file: {e}")))
 }
 
-/// Nombre del proyecto: el de la entrada `<nombre>.SwxCF` del `.vdz`.
+/// Project name: derived from the `<name>.SwxCF` entry in the `.vdz`.
 pub fn project_name(vdz: &Path) -> VijeoResult<String> {
     let file = std::fs::File::open(vdz).map_err(|e| VijeoError::io(vdz, e))?;
-    let zip = zip::ZipArchive::new(file).map_err(|e| VijeoError::io(vdz, format!("no es un .vdz válido: {e}")))?;
+    let zip = zip::ZipArchive::new(file).map_err(|e| VijeoError::io(vdz, format!("not a valid .vdz: {e}")))?;
     let name = zip
         .file_names()
         .find(|n| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf"))
-        .ok_or_else(|| VijeoError::io(vdz, "el .vdz no contiene ningún .SwxCF"))?;
+        .ok_or_else(|| VijeoError::io(vdz, "the .vdz does not contain any .SwxCF file"))?;
     Ok(name[..name.len() - ".swxcf".len()].to_owned())
 }
 
-/// Lee un `.SwxCF` suelto (el de la carpeta de un proyecto abierto en `Vijeo-Manager`) en memoria.
+/// Reads a standalone `.SwxCF` file (from a project folder opened in `Vijeo-Manager`) into memory.
 pub fn open_swx(path: &Path) -> VijeoResult<Cfb> {
     let buf = std::fs::read(path).map_err(|e| VijeoError::io(path, e))?;
-    cfb::CompoundFile::open(Cursor::new(buf)).map_err(|e| VijeoError::io(path, format!("no es un fichero OLE válido: {e}")))
+    cfb::CompoundFile::open(Cursor::new(buf)).map_err(|e| VijeoError::io(path, format!("not a valid OLE compound file: {e}")))
 }
 
 pub fn stream(c: &mut Cfb, path: &str) -> Option<Vec<u8>> {
@@ -60,20 +61,20 @@ pub fn stream(c: &mut Cfb, path: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Reemplaza el contenido de un stream (con la longitud exacta de `bytes`).
+/// Replaces the contents of a stream with the exact length of `bytes`.
 pub fn write_stream(c: &mut Cfb, path: &str, bytes: &[u8]) -> VijeoResult<()> {
     use std::io::Write;
-    let mut s = c.create_stream(path).map_err(|e| VijeoError::Internal(format!("no se pudo escribir {path}: {e}")))?;
-    s.write_all(bytes).map_err(|e| VijeoError::Internal(format!("no se pudo escribir {path}: {e}")))
+    let mut s = c.create_stream(path).map_err(|e| VijeoError::Internal(format!("failed to write {path}: {e}")))?;
+    s.write_all(bytes).map_err(|e| VijeoError::Internal(format!("failed to write {path}: {e}")))
 }
 
-/// Todos los streams del fichero: (ruta, contenido).
+/// All streams in the file: `(path, contents)`.
 pub fn all_streams(c: &mut Cfb) -> Vec<(String, Vec<u8>)> {
     let paths: Vec<String> = c.walk().filter(|e| e.is_stream()).map(|e| e.path().to_string_lossy().into_owned()).collect();
     paths.into_iter().filter_map(|p| stream(c, &p).map(|b| (p, b))).collect()
 }
 
-/// Subcarpetas de `path` cuyo nombre es `<prefijo><número>`, ordenadas por número.
+/// Sub-storages of `path` named `<prefix><number>`, sorted numerically.
 pub(super) fn numbered(c: &Cfb, path: &str, prefix: &str) -> Vec<String> {
     let Ok(entries) = c.read_storage(path) else { return Vec::new() };
     let mut v: Vec<(u32, String)> = entries
@@ -84,7 +85,7 @@ pub(super) fn numbered(c: &Cfb, path: &str, prefix: &str) -> Vec<String> {
     v.into_iter().map(|(_, n)| n).collect()
 }
 
-/// Almacenes de los targets (`Target1`, `Target2`…) en orden de creación.
+/// Target storages (`Target1`, `Target2`, ...) in creation order.
 pub fn target_storages(c: &Cfb) -> Vec<String> {
     numbered(c, "/Targets", "Target")
 }
@@ -98,7 +99,7 @@ pub(super) fn utf16(b: &[u8]) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-/// Cadenas `u32 bytes + UTF-16 terminada en 0` (no vacías) que aparecen en `b`, en orden.
+/// Non-empty `u32 bytes + null-terminated UTF-16` strings occurring in `b`, in order.
 pub(super) fn len_prefixed_strings(b: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -122,9 +123,9 @@ pub(super) fn len_prefixed_strings(b: &[u8]) -> Vec<String> {
 }
 
 
-/// Bytes del `.SwxCF` en memoria, con lo escrito.
+/// Returns the in-memory `.SwxCF` bytes, including any written changes.
 pub fn into_bytes(mut c: Cfb) -> VijeoResult<Vec<u8>> {
-    c.flush().map_err(|e| VijeoError::Internal(format!("no se pudo cerrar el .SwxCF: {e}")))?;
+    c.flush().map_err(|e| VijeoError::Internal(format!("failed to flush .SwxCF: {e}")))?;
     Ok(c.into_inner().into_inner())
 }
 
@@ -132,8 +133,8 @@ pub(super) fn settings(text: &str) -> BTreeMap<String, String> {
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())).filter(|(k, _)| !k.is_empty()).collect()
 }
 
-/// Registros de `DriverList` / `ProtocolList`: cada uno termina con el nombre de su carpeta
-/// (`Driver2`, `Equipment1`) precedido de sus otros campos.
+/// `DriverList` / `ProtocolList` records: each ends with its storage name
+/// (`Driver2`, `Equipment1`) preceded by its other fields.
 pub(super) fn records(b: &[u8], storage_prefix: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
@@ -147,8 +148,8 @@ pub(super) fn records(b: &[u8], storage_prefix: &str) -> Vec<Vec<String>> {
     out
 }
 
-/// I/O Manager del target: el `Component N` que tiene `DriverList`. Suele ser el 2, pero no siempre
-/// (`Compact_Hardwired_M221.vdz` lo tiene en el 4, con el editor en el 3).
+/// Target I/O Manager: the `Component N` that contains `DriverList`. Usually 2, though not always
+/// (`Compact_Hardwired_M221.vdz` has it at 4, with the editor at 3).
 pub(super) fn io_path(c: &Cfb, base: &str) -> String {
     numbered(c, base, "Component ")
         .into_iter()
@@ -163,14 +164,14 @@ fn drivers(c: &mut Cfb, base: &str) -> Vec<IoDriverConfig> {
     let mut out = Vec::new();
     for storage in numbered(c, &io, "Driver") {
         let dpath = format!("{io}/{storage}");
-        // [nombre, fabricante, id del driver, carpeta]
+        // [name, manufacturer, driver id, storage]
         let rec = list.iter().find(|r| r.last() == Some(&storage));
         let field = |i: usize| rec.filter(|r| r.len() >= 4).map(|r| r[r.len() - 4 + i].clone());
         let protocols = stream(c, &format!("{dpath}/ProtocolList")).map(|b| records(&b, "Equipment")).unwrap_or_default();
         let mut equipment = Vec::new();
         for eq in numbered(c, &dpath, "Equipment") {
             let epath = format!("{dpath}/{eq}");
-            // [nombre, protocolo, carpeta]
+            // [name, protocol, storage]
             let rec = protocols.iter().find(|r| r.last() == Some(&eq)).filter(|r| r.len() >= 3);
             let protocol_id = rec.map(|r| r[r.len() - 2].clone());
             let address = stream(c, &format!("{epath}/ProtocolConfig")).and_then(|b| versioned_text(&b)).filter(|s| !s.is_empty());
@@ -207,7 +208,7 @@ pub(super) fn u32_at(b: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?))
 }
 
-/// Cadena `u32 bytes + UTF-16 terminada en 0` en `i`: (texto, fin).
+/// `u32 bytes + null-terminated UTF-16` string at `i`: `(text, end)`.
 pub(super) fn lp_at(b: &[u8], i: usize) -> Option<(String, usize)> {
     let len = u32_at(b, i)? as usize;
     let end = i + 4 + len;
@@ -218,10 +219,10 @@ pub(super) fn lp_at(b: &[u8], i: usize) -> Option<(String, usize)> {
     Some((utf16(&body[..len - 2])?, end))
 }
 
-/// `NameServer`: `u16 1, u16 nº de raíces`, los árboles de nodos y un `u32` con el siguiente id libre.
-/// Nodo: `u16 1, u32 grupo, u16 tipo, u16 n, n entradas (`u32 id, u32 bytes, UTF-16 terminada en 0`),
-/// `u16 nº de hijos`, hijos. Detrás puede quedar basura de un guardado anterior más largo (Vijeo no trunca
-/// el stream). Devuelve los nombres de cada nodo en orden, o `None` si no encaja con ese formato.
+/// `NameServer`: `u16 1, u16 root_count`, the node trees, and a `u32` next free ID.
+/// Node: `u16 1, u32 group, u16 kind, u16 n, n entries (u32 id, u32 bytes, null-terminated UTF-16)`,
+/// `u16 child_count`, children. Trailing garbage from a longer previous save may remain (Vijeo does not
+/// truncate the stream). Returns the names of each node in order, or `None` if it does not match this format.
 pub(super) fn parse_name_server(b: &[u8]) -> Option<Vec<Vec<String>>> {
     fn node(b: &[u8], mut i: usize, depth: usize, out: &mut Vec<Vec<String>>) -> Option<usize> {
         if depth > 64 || u16_at(b, i)? != 1 {
@@ -254,15 +255,14 @@ pub(super) fn parse_name_server(b: &[u8]) -> Option<Vec<Vec<String>>> {
     u32_at(b, end)?;
     Some(nodes)
 }
-/// Nombres de los targets: las entradas del primer nodo de `NameServer`, en orden de creación (el del
-/// Navigator y el de las carpetas `Target N`; verificado con dos targets cuyo orden alfabético es el
-/// contrario).
+/// Target names: entries of the first `NameServer` node in creation order (matching the Navigator
+/// and `Target N` storages; verified with two targets whose alphabetical order is reversed).
 pub fn target_names(c: &mut Cfb) -> Option<Vec<String>> {
     parse_name_server(&stream(c, "/Services/NameServer")?)?.into_iter().next()
 }
 
-/// Configuración de cada target del fichero. `names` son los nombres de los targets en orden de
-/// creación, si se conocen; si no, se leen de `NameServer` ([`target_names`]).
+/// Configuration of each target in the file. `names` are the target names in creation order,
+/// if known; otherwise they are read from `NameServer` ([`target_names`]).
 pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> {
     let storages = numbered(c, "/Targets", "Target");
     let stored = target_names(c);
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn driver_list_records() {
-        // Cabecera real de DriverList (6 u32 + u16) seguida de un registro.
+        // Actual DriverList header (6 u32 + u16) followed by one record.
         let mut b = vec![6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x3c, 0, 0, 0, 0x3e, 0, 0, 0, 0x40, 0, 0, 0, 6, 0];
         for s in ["ModbusTCP", "Schneider Electric Industries SAS", "Schneider_Modbus_PDL_TCP", "Driver2"] {
             b.extend(lp(s));
@@ -358,16 +358,16 @@ mod tests {
     #[test]
     fn ipc_documents_are_labelled_by_model() {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<String>>();
-        // Cadenas de un HMIRSO (Model_IPC_RACK_RSO) recién creado.
+        // Strings from a newly created HMIRSO (Model_IPC_RACK_RSO).
         assert!(is_labelled(&v(&["iPC Series", "", "Model_IPC_RACK_RSO", "0.0.0.0", "255.255.0.0", "0.0.0.0", "", "COM1"])));
         assert!(is_labelled(&v(&["iPC Series", "", "TARGET_HMI_P6", "0.0.0.0", "255.255.0.0", "0.0.0.0", "", "COM1"])), "Harmony P6");
-        assert!(!is_labelled(&v(&["iPC Series", "Model_IPC_RACK_RSO", "0.0.0.0", "255.255.0.0", "0.0.0.0", "COM1", "", ""])), "sin descripción no encaja");
+        assert!(!is_labelled(&v(&["iPC Series", "Model_IPC_RACK_RSO", "0.0.0.0", "255.255.0.0", "0.0.0.0", "COM1", "", ""])), "does not match without description");
         assert!(!is_labelled(&v(&["Algo", "", "Otra cosa", "0.0.0.0", "", "", "", ""])));
     }
 
     #[test]
     fn target_document() {
-        // Forma de PrimaryTarget\Document (Packaging_TempCtrl_HW_M221, HMIGTO4310).
+        // PrimaryTarget\Document layout (Packaging_TempCtrl_HW_M221, HMIGTO4310).
         let mut d = vec![0x4d, 0, 0, 0];
         d.extend(mfc("Target_HMIGTO"));
         d.extend(mfc(""));
@@ -414,15 +414,15 @@ mod tests {
         let a = "[4]T:0:10.0.0.101:502:255:0:0.0.0.0:120:1:6:3:0:0:0";
         assert_eq!(edit_equipment_address(a, true, Some("10.0.0.7"), None, None).unwrap(), "[4]T:0:10.0.0.7:502:255:0:0.0.0.0:120:1:6:3:0:0:0");
         assert_eq!(edit_equipment_address(a, true, None, Some(5020), Some(1)).unwrap(), "[4]T:0:10.0.0.101:5020:1:0:0.0.0.0:120:1:6:3:0:0:0");
-        assert!(edit_equipment_address(a, false, None, Some(502), None).is_err(), "puerto fuera de Modbus TCP");
+        assert!(edit_equipment_address(a, false, None, Some(502), None).is_err(), "port outside Modbus TCP");
         assert_eq!(edit_equipment_address("[2]X:10.0.0.1:7", false, Some("10.0.0.2"), None, None).unwrap(), "[2]X:10.0.0.2:7");
-        assert!(edit_equipment_address("[2]S:1:9600", true, Some("10.0.0.2"), None, None).is_err(), "sin IP");
-        assert!(edit_equipment_address("[4]T:0:10.0.0.1", true, None, Some(502), None).is_err(), "sin puerto detrás de la IP");
+        assert!(edit_equipment_address("[2]S:1:9600", true, Some("10.0.0.2"), None, None).is_err(), "no IP");
+        assert!(edit_equipment_address("[4]T:0:10.0.0.1", true, None, Some(502), None).is_err(), "no port after IP");
     }
 
     #[test]
     fn rewrites_protocol_config_keeping_the_tail() {
-        // Forma real (SET03, Equipment2): versión 8, cadena con su 0, modo IEC 3, cadena vacía y contador.
+        // Real layout (SET03, Equipment2): version 8, null-terminated string, IEC mode 3, empty string, and counter.
         let mut b = vec![8, 0, 0, 0];
         b.extend(lp("[4]T:0:10.0.0.101:502:255"));
         let tail = [3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(versioned_text(&n).as_deref(), Some("[4]T:0:192.168.10.20:502:1"));
         assert_eq!(&n[..4], &[8, 0, 0, 0]);
         assert!(n.ends_with(&tail));
-        assert_eq!(n.len(), b.len() + 2, "un carácter más (+3 de la IP, −2 del unit ID)");
+        assert_eq!(n.len(), b.len() + 2, "one extra character (+3 from IP, -2 from unit ID)");
     }
 
     #[test]
@@ -443,7 +443,7 @@ mod tests {
         assert!(parse_ipv4("f", "255.0.255.0", true).is_err());
     }
 
-    /// `.SwxCF` mínimo con un target (propiedades de descarga y luego `tail`) y un driver Modbus TCP con dos equipos.
+    /// Minimal `.SwxCF` with one target (download properties followed by `tail`) and one Modbus TCP driver with two devices.
     fn sample_swx(tail: &[&str]) -> Cfb {
         use std::io::Write;
         let mut c = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn edits_a_target_and_reads_back_what_was_expected() {
-        // Como un GTU: detrás, la segunda Ethernet, con otra IP, que no se toca.
+        // Like a GTU: the second Ethernet interface follows with another IP, untouched.
         let mut c = sample_swx(&["0.0.0.0", "192.168.1.125", "0.0.0.0", "255.255.0.0", "0.0.0.0"]);
         let before = read_targets(&mut c, None).remove(0);
         assert_eq!(before.download.ip_address.as_deref(), Some("10.0.0.125"));
@@ -506,7 +506,7 @@ mod tests {
             ],
         };
         let edit = edit_target(&mut c, &before, &changes, true).unwrap();
-        // La máscara ya era esa y PM3 ya usaba el 502: no cuentan.
+        // The subnet mask already matched and PM3 was already using port 502: neither counts as a change.
         let fields: Vec<(&str, &str)> = edit.changes.iter().map(|x| (x.item.as_str(), x.field.as_str())).collect();
         assert_eq!(fields, [("download", "ip_address"), ("download", "default_gateway"), ("MODBUS_TCP/PLC_MT", "address")]);
         let mut c = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&edit.expected).unwrap());
         assert_eq!(after.download.ip_address.as_deref(), Some("192.168.100.200"));
         assert_eq!(after.download.default_gateway.as_deref(), Some("192.168.100.1"));
-        assert_eq!(after.download.path.as_deref(), Some("E:\\"), "lo que sigue no se mueve");
+        assert_eq!(after.download.path.as_deref(), Some("E:\\"), "subsequent fields remain unchanged");
         assert_eq!(after.download.baud_rate, Some(9600));
         assert_eq!(after.resolution, before.resolution);
         assert_eq!(after.other_values, before.other_values);
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!((eq.ip_address.as_deref(), eq.port, eq.unit_id), (Some("192.168.100.10"), Some(502), Some(1)));
         assert_eq!(after.drivers[0].equipment[1].address, before.drivers[0].equipment[1].address);
 
-        // Errores: no se escribe nada.
+        // Errors: nothing is written.
         for bad in [
             EquipmentChanges { name: "NoExiste".into(), ip_address: Some("10.0.0.1".into()), ..Default::default() },
             EquipmentChanges { name: "PM3".into(), ..Default::default() },
@@ -535,7 +535,7 @@ mod tests {
         assert!(edit_target(&mut c, &after, &twice, true).is_err());
         assert_eq!(serde_json::to_value(read_targets(&mut c, None)).unwrap(), serde_json::to_value([&after]).unwrap());
 
-        // La puerta se valida contra la otra red (192.168.1.125/16), no contra la de descarga.
+        // The gateway is validated against the other network (192.168.1.125/16), not the download network.
         let gw = |g: &str| TargetConfigChanges {
             download: Some(vijeo_core::DownloadChanges { default_gateway: Some(g.into()), ..Default::default() }),
             equipment: vec![],
@@ -543,12 +543,12 @@ mod tests {
         let err = edit_target(&mut c, &after, &gw("10.0.0.1"), true).err().unwrap().to_string();
         assert!(err.contains("1126") && err.contains("192.168.1.125/255.255.0.0"), "{err}");
         let e = edit_target(&mut c, &after, &gw("192.168.100.254"), true).unwrap();
-        assert!(e.changes.iter().all(|x| x.item == "download"), "la otra red no se toca");
+        assert!(e.changes.iter().all(|x| x.item == "download"), "the other network is untouched");
     }
 
     #[test]
     fn keeps_eth2_of_dual_ethernet_targets_with_the_download_ip() {
-        // Como PROYC (HMIG3U): la ETH2 tiene la misma IP que la descarga, con otra puerta y otra máscara.
+        // Like PROYC (HMIG3U): ETH2 has the same IP as download, with a different gateway and subnet mask.
         let tail = ["0.0.0.0", "10.0.0.125", "111.111.111.111", "255.255.0.0", "0.0.0.0", "pool.ntp.org"];
         let mut c = sample_swx(&tail);
         let before = read_targets(&mut c, None).remove(0);
@@ -561,10 +561,10 @@ mod tests {
         assert_eq!(got, [("download", "ip_address")]);
         let mut c = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
         let after = read_targets(&mut c, None).remove(0);
-        assert_eq!(after.other_values, tail, "la ETH2 queda igual");
+        assert_eq!(after.other_values, tail, "ETH2 stays unchanged");
         assert_eq!(after.download.ip_address.as_deref(), Some("10.0.0.126"));
 
-        // La puerta se sigue validando contra la ETH2 (10.0.0.125/16).
+        // The gateway is still validated against ETH2 (10.0.0.125/16).
         let gw = |g: &str| TargetConfigChanges {
             download: Some(vijeo_core::DownloadChanges { default_gateway: Some(g.into()), ..Default::default() }),
             equipment: vec![],
@@ -572,14 +572,14 @@ mod tests {
         assert!(edit_target(&mut c, &after, &gw("172.16.0.1"), true).is_err());
         assert!(edit_target(&mut c, &after, &gw("10.0.200.1"), true).is_ok());
 
-        // El mismo fichero en un modelo de una sola Ethernet sí se trata como copia.
+        // On a single-Ethernet model, the same file is treated as a network copy.
         let e = edit_target(&mut sample_swx(&tail), &before, &dl, false).unwrap();
         assert!(e.changes.iter().any(|x| x.item == "ethernet" && x.field == "ip_address"));
     }
 
     #[test]
     fn updates_the_network_copy_of_single_ethernet_targets() {
-        // Como el STO del ejemplo Modbus: la copia (IP, puerta, máscara) repite la de descarga.
+        // Like the STO in the Modbus example: the copy (IP, gateway, mask) mirrors the download settings.
         let mut c = sample_swx(&["0.0.0.0", "10.0.0.125", "0.0.0.0", "255.255.255.0", "0.0.0.0", "pool.ntp.org"]);
         let before = read_targets(&mut c, None).remove(0);
         let dl = |ip: &str, mask: Option<&str>| TargetConfigChanges {
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(after.other_values, ["0.0.0.0", "172.16.0.20", "172.16.0.1", "255.255.0.0", "0.0.0.0", "pool.ntp.org"]);
         assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&edit.expected).unwrap());
 
-        // Con la máscara sin cambiar, la copia toma la de descarga actual.
+        // When the subnet mask is unchanged, the copy keeps the current download mask.
         let edit = edit_target(&mut c, &after, &dl("172.16.0.21", None), false).unwrap();
         let got: Vec<(&str, &str)> = edit.changes.iter().map(|x| (x.item.as_str(), x.field.as_str())).collect();
         assert_eq!(got, [("download", "ip_address"), ("ethernet", "ip_address")]);
@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn parses_name_server() {
-        // Dos raíces (la primera con los targets y dos hijos), el siguiente id libre y basura de un guardado anterior.
+        // Two roots (the first with targets and two children), next free ID, and trailing garbage from a previous save.
         let mut ns = vec![1, 0, 2, 0];
         ns.extend(ns_node(1, &[(1, "HMIs"), (2, "Otro")], &[ns_node(0x10, &[(5, "MODBUS")], &[]), ns_node(0x11, &[(6, "PLC")], &[])]));
         ns.extend(ns_node(2, &[], &[]));
@@ -637,21 +637,21 @@ mod tests {
         let mut bad = ns.clone();
         bad[0] = 2;
         assert!(parse_name_server(&bad).is_none());
-        assert!(parse_name_server(&ns[..ns.len() - 10]).is_none(), "sin el siguiente id");
+        assert!(parse_name_server(&ns[..ns.len() - 10]).is_none(), "missing next free ID");
     }
 
     #[test]
     fn edits_eth2_driver_config_extended_protocol_props_and_rename() {
         use std::io::Write;
-        // Partimos de sample_swx con ETH2, DriverConfig, NameServer y un equipo serie adicional.
+        // Start from sample_swx with ETH2, DriverConfig, NameServer, and an additional serial device.
         let mut c = sample_swx(&["0.0.0.0", "192.168.1.125", "0.0.0.0", "255.255.0.0", "0.0.0.0"]);
         let io = "/Targets/Target 1/Component 2";
-        // DriverConfig para Driver4
+        // DriverConfig for Driver4
         let mut dcfg = 10u32.to_le_bytes().to_vec();
         dcfg.extend(lp("BaudRate=19200\r\nPLCPort=COM1:\r\nParity=2\r\n"));
         dcfg.extend([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         c.create_stream(format!("{io}/Driver4/DriverConfig")).unwrap().write_all(&dcfg).unwrap();
-        // Driver5 serie (Modbus RTU)
+        // Serial Driver5 (Modbus RTU)
         c.create_storage_all(format!("{io}/Driver5/Equipment1")).unwrap();
         let mut dl = vec![0; 8];
         for s in [
@@ -676,7 +676,7 @@ mod tests {
         pcfg5.extend(lp("[2]S:5:19200:8:1:0"));
         pcfg5.extend([3, 0, 0, 0]);
         c.create_stream(format!("{io}/Driver5/Equipment1/ProtocolConfig")).unwrap().write_all(&pcfg5).unwrap();
-        // NameServer con target "TargetOriginal"
+        // NameServer with target "TargetOriginal"
         c.create_storage_all("/Services").unwrap();
         let mut ns = vec![1, 0, 1, 0];
         ns.extend(ns_node(1, &[(1, "TargetOriginal")], &[]));
@@ -750,7 +750,7 @@ mod tests {
         let rtu = after.drivers.iter().find(|d| d.name == "MODBUS_RTU").unwrap().equipment[0].address.as_deref();
         assert_eq!(rtu, Some("[2]S:12:19200:8:1:0"));
 
-        // ETH2 en modelo de una sola Ethernet se rechaza sin tocar nada.
+        // ETH2 on a single-Ethernet model is rejected without modifying anything.
         let bad_eth2 = ExtendedTargetChanges { eth2: Some(Eth2Changes { ip_address: Some("1.2.3.4".into()), ..Default::default() }), ..Default::default() };
         assert!(edit_target_extended(&mut c, &after, &bad_eth2, false).is_err());
     }

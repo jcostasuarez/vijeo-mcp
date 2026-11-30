@@ -1,16 +1,17 @@
-//! CSV de variables en el formato de Export/Import Variables de Vijeo 6.3 (ayuda §6.6.3).
+//! Variable CSV in Vijeo 6.3 Export/Import Variables format (help §6.6.3).
 //!
-//! Línea 1: `'5.1.0, Vijeo-Designer 6.3.0 CSV output`; línea 2: las 46 columnas; después, primero las
-//! carpetas (`Folder,<ruta con puntos>,,,,"",`) y luego una fila por variable con 47 campos (la última
-//! columna acaba en coma). Qué columnas lleva cada tipo y cuáles van entre comillas sale de los CSV que
-//! exporta Vijeo 6.3 (12 000 filas de proyectos reales): BOOL, enteros, REAL y STRING, internas y externas,
-//! con y sin alarma. La columna 10 es `<idioma> ID` con el idioma de los mensajes de alarma (`1` = L1).
+//! Line 1: `'5.1.0, Vijeo-Designer 6.3.0 CSV output`; line 2: the 46 columns; then folders first
+//! (`Folder,<dot-separated path>,,,,"",`), followed by one row per variable with 47 fields (the last
+//! column ends with a comma). Which columns each type carries and which ones are quoted comes from
+//! CSVs exported by Vijeo 6.3 (12,000 rows from real projects): BOOL, integers, REAL, and STRING,
+//! internal and external, with and without alarms. Column 10 is `<language> ID` with the language
+//! of alarm messages (`1` = L1).
 
 use std::collections::BTreeSet;
 
 use vijeo_core::{VariableAlarmSpec, VariableSpec, VijeoError, VijeoResult};
 
-/// Versión del formato que escribe Vijeo 6.3 en la primera línea.
+/// Format version written by Vijeo 6.3 on the first line.
 const FORMAT_VERSION: &str = "5.1.0";
 
 const COLUMNS: [&str; 46] = [
@@ -62,10 +63,10 @@ const COLUMNS: [&str; 46] = [
     "LogUserOperationsOnVariable",
 ];
 
-/// Palabras reservadas de Vijeo (ayuda, apéndice 3 «Reserved Words»): no pueden ser el nombre de una
-/// variable ni de una carpeta, sin distinguir mayúsculas. Import Variables se para en la primera
-/// (`Import operation halted. Invalid Variable name was found … at line N`) y no importa nada (verificado
-/// con una carpeta `Int`).
+/// Vijeo reserved words (help, Appendix 3 "Reserved Words"): cannot be used as a variable or folder
+/// name, case-insensitively. Import Variables halts on the first one
+/// (`Import operation halted. Invalid Variable name was found … at line N`) and imports nothing
+/// (verified with a folder named `Int`).
 const RESERVED: &[&str] = &[
     "abstract", "APPLICATION_BUILD_DATE", "APPLICATION_BUILD_TIME", "array", "assert", "bitfield16", "bitfield32", "blockdint", "blockfloat", "blockint",
     "blockinteger", "blockudint", "blockuint", "bool", "boolean", "bottom", "break", "BUILD_NUM", "byte", "case", "catch", "char", "class", "const",
@@ -80,7 +81,7 @@ const RESERVED: &[&str] = &[
 
 const DATA_TYPES: [&str; 8] = ["BOOL", "INT", "UINT", "DINT", "UDINT", "Integer", "REAL", "STRING"];
 
-/// Columnas (índice en [`COLUMNS`]).
+/// Columns (index into [`COLUMNS`]).
 mod col {
     pub const TYPE: usize = 0;
     pub const NAME: usize = 1;
@@ -115,7 +116,7 @@ mod col {
     pub const LOG_USER_OPS: usize = 45;
 }
 
-/// Una fila del CSV ya validada.
+/// A validated CSV row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub name: String,
@@ -125,7 +126,7 @@ pub struct Row {
     fields: Vec<String>,
 }
 
-/// CSV completo (texto con CRLF) y lo que se escribió.
+/// Complete CSV (CRLF-delimited text) and what was written.
 pub struct Csv {
     pub text: String,
     pub folders: Vec<String>,
@@ -146,22 +147,22 @@ fn is_integer(t: &str) -> bool {
 
 fn check_name(field: &str, name: &str) -> VijeoResult<()> {
     if name.is_empty() || name.len() > 255 {
-        return Err(bad(field.into(), "el nombre no puede estar vacío"));
+        return Err(bad(field.into(), "name cannot be empty"));
     }
     for seg in name.split('.') {
         let mut chars = seg.chars();
         let ok_start = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
         if !ok_start || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(bad(field.into(), format!("«{name}»: cada parte del nombre empieza por letra o `_` y sólo lleva letras ASCII, dígitos y `_` (las carpetas se separan con puntos)")));
+            return Err(bad(field.into(), format!("'{name}': each segment must start with a letter or `_` and contain only ASCII letters, digits, and `_` (folders are separated by dots)")));
         }
         if let Some(r) = RESERVED.iter().find(|r| r.eq_ignore_ascii_case(seg)) {
-            return Err(bad(field.into(), format!("«{name}»: «{seg}» es una palabra reservada de Vijeo ({r}) y no puede ser nombre de variable ni de carpeta")));
+            return Err(bad(field.into(), format!("'{name}': '{seg}' is a Vijeo reserved word ({r}) and cannot be used as a variable or folder name")));
         }
     }
     Ok(())
 }
 
-/// Valor inicial tal como lo escribe Vijeo para el tipo (`Off`/`On`, número, texto).
+/// Initial value formatted as Vijeo expects for the type (`Off`/`On`, number, text).
 fn initial_value(field: &str, t: &str, v: Option<&str>) -> VijeoResult<String> {
     let Some(v) = v.map(str::trim) else {
         return Ok(match t {
@@ -174,23 +175,23 @@ fn initial_value(field: &str, t: &str, v: Option<&str>) -> VijeoResult<String> {
     let range = |lo: i64, hi: i64| -> VijeoResult<String> {
         match v.parse::<i64>() {
             Ok(n) if (lo..=hi).contains(&n) => Ok(n.to_string()),
-            _ => Err(bad(field.into(), format!("«{v}» no es un entero de {t} ({lo} a {hi})"))),
+            _ => Err(bad(field.into(), format!("'{v}' is not a valid {t} integer ({lo} to {hi})"))),
         }
     };
     match t {
         "BOOL" => match v.to_ascii_lowercase().as_str() {
             "on" | "1" | "true" => Ok("On".into()),
             "off" | "0" | "false" => Ok("Off".into()),
-            _ => Err(bad(field.into(), format!("«{v}»: un BOOL empieza en On u Off"))),
+            _ => Err(bad(field.into(), format!("'{v}': a BOOL initial value must be On or Off"))),
         },
         "INT" => range(i16::MIN as i64, i16::MAX as i64),
         "UINT" => range(0, u16::MAX as i64),
         "DINT" | "Integer" => range(i32::MIN as i64, i32::MAX as i64),
         "UDINT" => range(0, u32::MAX as i64),
         "REAL" => match v.parse::<f32>() {
-            // Vijeo sólo acepta el punto decimal.
+            // Vijeo only accepts a dot as the decimal separator.
             Ok(x) if x.is_finite() && !v.contains(',') => Ok(v.to_owned()),
-            _ => Err(bad(field.into(), format!("«{v}» no es un REAL (con punto decimal)"))),
+            _ => Err(bad(field.into(), format!("'{v}' is not a valid REAL (use a decimal point)"))),
         },
         _ => Ok(v.to_owned()),
     }
@@ -199,20 +200,20 @@ fn initial_value(field: &str, t: &str, v: Option<&str>) -> VijeoResult<String> {
 fn alarm_fields(i: usize, f: &mut [String], t: &str, a: &VariableAlarmSpec) -> VijeoResult<()> {
     let field = |s: &str| format!("variables[{i}].alarm.{s}");
     if t != "BOOL" {
-        return Err(bad(field("message"), "sólo se generan alarmas de BOOL (las de límite de los numéricos no están verificadas)"));
+        return Err(bad(field("message"), "only BOOL alarms are generated (numeric limit alarms are not verified)"));
     }
     if a.message.trim().is_empty() || a.message.chars().count() > 160 {
-        return Err(bad(field("message"), "el mensaje de alarma no puede estar vacío y tiene como mucho 160 caracteres"));
+        return Err(bad(field("message"), "alarm message cannot be empty and must be at most 160 characters"));
     }
     let trigger = match a.trigger.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         None => "when high",
         Some(s) if s == "when high" || s == "high" => "when high",
         Some(s) if s == "when low" || s == "low" => "when low",
-        Some(s) => return Err(bad(field("trigger"), format!("«{s}»: usa when high o when low"))),
+        Some(s) => return Err(bad(field("trigger"), format!("'{s}': use when high or when low"))),
     };
     let severity = a.severity.unwrap_or(1);
     if !(1..=999).contains(&severity) {
-        return Err(bad(field("severity"), "de 1 a 999"));
+        return Err(bad(field("severity"), "must be between 1 and 999"));
     }
     f[col::ALARM] = "Enable".into();
     f[col::ALARM_MESSAGE] = quote(a.message.trim());
@@ -227,7 +228,7 @@ fn alarm_fields(i: usize, f: &mut [String], t: &str, a: &VariableAlarmSpec) -> V
     Ok(())
 }
 
-/// Valida una variable y arma su fila.
+/// Validates a variable and builds its CSV row.
 pub fn row(i: usize, v: &VariableSpec) -> VijeoResult<Row> {
     let field = |s: &str| format!("variables[{i}].{s}");
     let name = v.name.trim();
@@ -236,12 +237,12 @@ pub fn row(i: usize, v: &VariableSpec) -> VijeoResult<Row> {
         .iter()
         .find(|t| t.eq_ignore_ascii_case(v.data_type.trim()))
         .copied()
-        .ok_or_else(|| bad(field("data_type"), format!("«{}»: tipos admitidos {}", v.data_type, DATA_TYPES.join(", "))))?;
+        .ok_or_else(|| bad(field("data_type"), format!("'{}': supported types are {}", v.data_type, DATA_TYPES.join(", "))))?;
     let external = match v.source.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         None => v.address.is_some(),
         Some(s) if s == "external" => true,
         Some(s) if s == "internal" => false,
-        Some(s) => return Err(bad(field("source"), format!("«{s}»: Internal o External"))),
+        Some(s) => return Err(bad(field("source"), format!("'{s}': must be Internal or External"))),
     };
     let mut f = vec![String::new(); COLUMNS.len() + 1];
     f[col::TYPE] = "Variable".into();
@@ -251,26 +252,26 @@ pub fn row(i: usize, v: &VariableSpec) -> VijeoResult<Row> {
     f[col::DIMENSION] = "0".into();
     let desc = v.description.as_deref().unwrap_or("").trim();
     if desc.chars().count() > 256 {
-        return Err(bad(field("description"), "como mucho 256 caracteres"));
+        return Err(bad(field("description"), "at most 256 characters"));
     }
     f[col::DESCRIPTION] = quote(desc);
     f[col::SHARING] = match v.sharing.as_deref().map(|s| s.trim().to_ascii_lowercase().replace(['_', '-'], " ")) {
         None => "None".into(),
         Some(s) if s == "none" => "None".into(),
         Some(s) if s == "read only" || s == "readonly" => "Read Only".into(),
-        Some(s) => return Err(bad(field("sharing"), format!("«{s}»: None o Read Only"))),
+        Some(s) => return Err(bad(field("sharing"), format!("'{s}': must be None or Read Only"))),
     };
-    // Los STRING no llevan la columna Alarm.
+    // STRING variables do not have the Alarm column populated.
     f[col::ALARM] = if t == "STRING" { String::new() } else { "Disable".into() };
     f[col::LANG] = "1".into();
     if t == "STRING" {
         let n = v.string_length.unwrap_or(20);
         if !(2..=100).contains(&n) || !n.is_multiple_of(2) {
-            return Err(bad(field("string_length"), "número par de 2 a 100"));
+            return Err(bad(field("string_length"), "must be an even number from 2 to 100"));
         }
         f[col::BYTES] = n.to_string();
     } else if v.string_length.is_some() {
-        return Err(bad(field("string_length"), "sólo en STRING"));
+        return Err(bad(field("string_length"), "only valid for STRING"));
     }
     if let Some(a) = &v.alarm {
         alarm_fields(i, &mut f, t, a)?;
@@ -281,15 +282,15 @@ pub fn row(i: usize, v: &VariableSpec) -> VijeoResult<Row> {
     }
     if external {
         if v.initial_value.is_some() || v.retentive {
-            return Err(bad(field("initial_value"), "initial_value y retentive son sólo de variables Internal"));
+            return Err(bad(field("initial_value"), "initial_value and retentive are only valid for Internal variables"));
         }
-        let sg = v.scan_group.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad(field("scan_group"), "una variable External necesita scan_group"))?;
-        let addr = v.address.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad(field("address"), "una variable External necesita address"))?;
+        let sg = v.scan_group.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad(field("scan_group"), "an External variable requires scan_group"))?;
+        let addr = v.address.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad(field("address"), "an External variable requires address"))?;
         f[col::SCAN_GROUP] = sg.to_owned();
         f[col::ADDRESS] = quote(addr);
         if let Some(b) = v.bit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if t != "BOOL" {
-                return Err(bad(field("bit"), "sólo en BOOL"));
+                return Err(bad(field("bit"), "only valid for BOOL"));
             }
             f[col::BIT] = b.to_owned();
         }
@@ -297,13 +298,13 @@ pub fn row(i: usize, v: &VariableSpec) -> VijeoResult<Row> {
             let signed = v.signed.unwrap_or(matches!(t, "INT" | "DINT"));
             let bits = v.data_length.unwrap_or(if matches!(t, "DINT" | "UDINT") { 32 } else { 16 });
             if bits != 16 && bits != 32 {
-                return Err(bad(field("data_length"), "16 o 32"));
+                return Err(bad(field("data_length"), "must be 16 or 32"));
             }
             f[col::FORMAT] = "BIN".into();
             f[col::SIGNED] = if signed { "2sComplement" } else { "Unsigned" }.into();
             f[col::LENGTH] = format!("{bits}Bits");
         } else if v.signed.is_some() || v.data_length.is_some() {
-            return Err(bad(field("signed"), "signed y data_length son sólo de los tipos enteros"));
+            return Err(bad(field("signed"), "signed and data_length are only valid for integer types"));
         }
         if numeric {
             f[col::SCALING] = "Disable".into();
@@ -311,10 +312,10 @@ pub fn row(i: usize, v: &VariableSpec) -> VijeoResult<Row> {
         f[col::INDIRECT] = "Disable".into();
     } else {
         if v.address.is_some() || v.scan_group.is_some() || v.bit.is_some() {
-            return Err(bad(field("address"), "address, scan_group y bit son sólo de variables External"));
+            return Err(bad(field("address"), "address, scan_group, and bit are only valid for External variables"));
         }
         if v.signed.is_some() || v.data_length.is_some() {
-            return Err(bad(field("signed"), "signed y data_length son sólo de variables External"));
+            return Err(bad(field("signed"), "signed and data_length are only valid for External variables"));
         }
         f[col::INITIAL] = quote(&initial_value(&field("initial_value"), t, v.initial_value.as_deref())?);
         f[col::RETENTIVE] = if v.retentive { "Enable" } else { "Disable" }.into();
@@ -323,20 +324,20 @@ pub fn row(i: usize, v: &VariableSpec) -> VijeoResult<Row> {
     Ok(Row { name: name.to_owned(), data_type: t, external, scan_group: external.then(|| f[col::SCAN_GROUP].clone()), fields: f })
 }
 
-/// Valida todas las variables y arma el CSV. `vijeo_version` es la de la primera línea (`6.3.0`).
+/// Validates all variables and builds the CSV. `vijeo_version` is used in the header line (`6.3.0`).
 pub fn build(vars: &[VariableSpec], language: &str, vijeo_version: &str) -> VijeoResult<Csv> {
     if vars.is_empty() {
-        return Err(VijeoError::invalid("variables", "no hay ninguna variable"));
+        return Err(VijeoError::invalid("variables", "no variables provided"));
     }
     if language.trim().is_empty() || language.contains([',', '"', '\r', '\n']) {
-        return Err(VijeoError::invalid("language", "nombre de idioma vacío o con comas, comillas o saltos de línea"));
+        return Err(VijeoError::invalid("language", "language name is empty or contains commas, quotes, or newlines"));
     }
     let rows: Vec<Row> = vars.iter().enumerate().map(|(i, v)| row(i, v)).collect::<VijeoResult<_>>()?;
     let mut seen = BTreeSet::new();
     let mut folders: Vec<String> = Vec::new();
     for r in &rows {
         if !seen.insert(r.name.to_ascii_lowercase()) {
-            return Err(VijeoError::invalid("variables", format!("«{}» está repetida (Vijeo no distingue mayúsculas en los nombres)", r.name)));
+            return Err(VijeoError::invalid("variables", format!("'{}' is duplicated (Vijeo variable names are case-insensitive)", r.name)));
         }
         let parts: Vec<&str> = r.name.split('.').collect();
         for k in 1..parts.len() {
@@ -347,7 +348,7 @@ pub fn build(vars: &[VariableSpec], language: &str, vijeo_version: &str) -> Vije
         }
     }
     if let Some(r) = rows.iter().find(|r| folders.iter().any(|f| f.eq_ignore_ascii_case(&r.name))) {
-        return Err(VijeoError::invalid("variables", format!("«{}» es a la vez variable y carpeta", r.name)));
+        return Err(VijeoError::invalid("variables", format!("'{}' is both a variable and a folder", r.name)));
     }
     let header: Vec<String> = COLUMNS.iter().map(|c| c.replace("{lang}", language.trim())).collect();
     let mut text = format!("'{FORMAT_VERSION}, Vijeo-Designer {vijeo_version} CSV output\r\n{}\r\n", header.join(","));
@@ -361,7 +362,7 @@ pub fn build(vars: &[VariableSpec], language: &str, vijeo_version: &str) -> Vije
     Ok(Csv { text, folders, rows })
 }
 
-/// Bytes del fichero: UTF-16 LE con BOM, o la página OEM (con aviso de los caracteres que no caben).
+/// File bytes: UTF-16 LE with BOM, or the system OEM code page (returning whether any characters were lossy).
 pub fn encode(text: &str, unicode: bool) -> (Vec<u8>, bool) {
     if unicode {
         let mut b = vec![0xFF, 0xFE];
@@ -372,8 +373,8 @@ pub fn encode(text: &str, unicode: bool) -> (Vec<u8>, bool) {
     }
 }
 
-/// Convierte `s` a la página de códigos OEM del sistema (en Windows vía `kernel32::WideCharToMultiByte`,
-/// sin depender del crate `windows`; en otras plataformas usa ASCII con `?` para caracteres no ASCII).
+/// Converts `s` to the system OEM code page (on Windows via `kernel32::WideCharToMultiByte`,
+/// without depending on the `windows` crate; on other platforms uses ASCII with `?` for non-ASCII characters).
 #[cfg(windows)]
 fn to_oem(s: &str) -> (Vec<u8>, bool) {
     const CP_OEMCP: u32 = 1;
@@ -454,7 +455,7 @@ mod tests {
         row(0, &v).unwrap().fields.join(",")
     }
 
-    /// Filas exportadas por Vijeo 6.3 (Tags-*.CSV del usuario), con el idioma «Idioma1».
+    /// Rows exported by Vijeo 6.3 (user's Tags-*.CSV), with language "Idioma1".
     #[test]
     fn rows_match_vijeo_export() {
         let mut v = spec("QE1", "BOOL");
@@ -556,7 +557,7 @@ mod tests {
         assert!(row(0, &spec("1abc", "BOOL")).is_err());
         assert!(row(0, &spec("año", "BOOL")).is_err());
         assert!(row(0, &spec("a..b", "BOOL")).is_err());
-        assert!(row(0, &spec("Planta.Int.Consigna", "INT")).is_err(), "carpeta con palabra reservada");
+        assert!(row(0, &spec("Planta.Int.Consigna", "INT")).is_err(), "folder with reserved word");
         assert!(row(0, &spec("Top", "BOOL")).is_err());
         assert!(row(0, &spec("E", "REAL")).is_err());
         assert!(row(0, &spec("Interno.Topes", "INT")).is_ok());
@@ -572,18 +573,18 @@ mod tests {
         assert!(row(0, &v).is_err());
         let mut v = ext("INT");
         v.alarm = Some(VariableAlarmSpec { message: "x".into(), trigger: None, group: None, severity: None });
-        assert!(row(0, &v).is_err(), "alarma en un INT");
+        assert!(row(0, &v).is_err(), "alarm on an INT");
         let mut v = ext("BOOL");
         v.scan_group = None;
-        assert!(row(0, &v).is_err(), "External sin scan_group");
+        assert!(row(0, &v).is_err(), "External without scan_group");
         let mut v = ext("BOOL");
         v.initial_value = Some("On".into());
-        assert!(row(0, &v).is_err(), "valor inicial en External");
+        assert!(row(0, &v).is_err(), "initial value on External");
         let mut v = spec("V", "INT");
         v.source = Some("External".into());
-        assert!(row(0, &v).is_err(), "External sin dirección");
-        assert!(build(&[spec("A", "INT"), spec("a", "BOOL")], "L", "6.3.0").is_err(), "repetida");
-        assert!(build(&[spec("A", "INT"), spec("A.B", "BOOL")], "L", "6.3.0").is_err(), "variable y carpeta");
+        assert!(row(0, &v).is_err(), "External without address");
+        assert!(build(&[spec("A", "INT"), spec("a", "BOOL")], "L", "6.3.0").is_err(), "duplicate");
+        assert!(build(&[spec("A", "INT"), spec("A.B", "BOOL")], "L", "6.3.0").is_err(), "variable and folder");
         assert!(build(&[], "L", "6.3.0").is_err());
     }
 

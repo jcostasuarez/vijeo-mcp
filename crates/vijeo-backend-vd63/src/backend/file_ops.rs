@@ -1,4 +1,4 @@
-//! Operaciones sobre ficheros: validación XSD, generación de CSV, DataConverter y gestión de `.vdz`.
+//! File operations: XSD validation, CSV generation, DataConverter, and `.vdz` management.
 
 use std::path::{Path, PathBuf};
 
@@ -8,23 +8,23 @@ use crate::{dataconv, langdb, swx, validate, varcsv, vdz, xsd};
 
 use super::cache::unique_tmp_path;
 use super::offline_ops::read_tagdb;
-use super::{check_vdz_input, same_path, select_target, Vd63Backend, PUBLIC_XSD};
+use super::{check_vdz_input, same_path, select_target, Vd63Backend};
 
-/// CSV de variables listo para escribir, con lo que se vio al compararlo con el proyecto.
+/// Variable CSV ready to write, along with findings from comparing against the project.
 pub(super) struct GeneratedCsv {
     pub(super) bytes: Vec<u8>,
     pub(super) variables: usize,
     pub(super) folders: usize,
     pub(super) language: String,
-    /// Variables que ya existen en el target.
+    /// Variables that already exist in the target.
     pub(super) repeated: Vec<String>,
     pub(super) warnings: Vec<String>,
     pub(super) notes: Vec<String>,
 }
 
 impl Vd63Backend {
-    /// Variables y grupos de escaneo del target `target` del proyecto `p` (o del único que tenga),
-    /// leídos directamente del `.SwxCF` sin Export Project.
+    /// Variables and scan groups for `target` in project `p` (or its only target),
+    /// read directly from `.SwxCF` without Export Project.
     fn csv_context(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<(Option<String>, Vec<VariableInfo>, Vec<String>)> {
         let inst = self.get(p)?;
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
@@ -43,8 +43,8 @@ impl Vd63Backend {
         Ok((lang, vars, groups))
     }
 
-    /// Genera el CSV de `variables`; con `project` toma de él el idioma y avisa de nombres repetidos y de
-    /// grupos de escaneo que no son de ningún equipo del target.
+    /// Generates the CSV for `variables`; with `project`, takes its language and warns about duplicate names and
+    /// scan groups that do not belong to any equipment in the target.
     pub(super) fn generate_csv(
         &self,
         variables: &[VariableSpec],
@@ -60,14 +60,14 @@ impl Vd63Backend {
         };
         let language = match (language, context.as_ref().and_then(|c| c.0.clone())) {
             (Some(l), Some(pl)) if !l.trim().eq_ignore_ascii_case(&pl) => {
-                warnings.push(format!("el primer idioma del proyecto es «{pl}» y se pidió «{}»", l.trim()));
+                warnings.push(format!("the project's first language is \"{pl}\" but \"{}\" was requested", l.trim()));
                 l.trim().to_owned()
             }
             (Some(l), _) => l.trim().to_owned(),
             (None, Some(pl)) => pl,
             (None, None) => {
-                notes.push("sin project, la columna del idioma se llama «Idioma1 ID»: si el proyecto tiene otro idioma (p.ej. Español), indícalo en language".into());
-                "Idioma1".into()
+                notes.push("without project, the language column is named \"Language1 ID\": if the project uses another language (e.g., \"Idioma1\" in Spanish installs), specify it in language".into());
+                "Language1".into()
             }
         };
         let v = self.inst.product_version;
@@ -80,48 +80,48 @@ impl Vd63Backend {
             unknown.sort();
             unknown.dedup();
             if !unknown.is_empty() {
-                warnings.push(format!("grupos de escaneo que no son de ningún equipo del target (Vijeo pedirá a cuál asignarlos): {}", unknown.join(", ")));
+                warnings.push(format!("scan groups that do not belong to any equipment in the target (Vijeo will ask which equipment to assign them to): {}", unknown.join(", ")));
             }
         }
         let (bytes, lossy) = varcsv::encode(&csv.text, encoding == CsvEncoding::Unicode);
         if lossy {
             warnings.push(format!(
-                "algunos caracteres no existen en la página de códigos OEM {} y se escribieron como «?»: usa encoding=unicode",
+                "some characters do not exist in OEM code page {} and were written as \"?\": use encoding=unicode",
                 vijeo_ui::text::oem_code_page()
             ));
         }
         Ok(GeneratedCsv { bytes, variables: csv.rows.len(), folders: csv.folders.len(), language, repeated, warnings, notes })
     }
 
-    /// Se niega si `p` está abierto como proyecto en el MCP (su ventana no vería el cambio y lo pisaría al guardar).
+    /// Refuses if `p` is open as a project in the MCP (its window would not see the change and would overwrite it on save).
     fn refuse_open(&self, field: &str, p: &Path) -> VijeoResult<()> {
         for i in self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.values() {
             if i.path().is_some_and(|q| same_path(&q, p)) {
-                return Err(VijeoError::Refused(format!("{field}: {} está abierto como proyecto {}: ciérralo antes con project_close", p.display(), i.id)));
+                return Err(VijeoError::Refused(format!("{field}: {} is open as project {}: close it first with project_close", p.display(), i.id)));
             }
         }
         Ok(())
     }
 
-    /// Destino `.vdz` válido: fuera de las carpetas protegidas, con carpeta, no abierto en el MCP y, si existe, sólo con
-    /// `overwrite` (salvo que sea `src`).
+    /// Valid `.vdz` destination: outside protected directories, with an existing parent directory, not open in the MCP,
+    /// and if it already exists, only allowed with `overwrite` (unless it is `src`).
     fn vdz_target(&self, field: &str, dest: &Path, overwrite: bool, src: Option<&Path>) -> VijeoResult<PathBuf> {
         let d = validate::vdz_path(field, dest, &self.protected)?;
         if !d.parent().is_some_and(Path::is_dir) {
-            return Err(VijeoError::invalid(field, format!("la carpeta de {} no existe", d.display())));
+            return Err(VijeoError::invalid(field, format!("parent directory of {} does not exist", d.display())));
         }
         let is_src = src.is_some_and(|s| same_path(s, &d));
         if d.exists() && !is_src && !overwrite {
-            return Err(VijeoError::invalid(field, format!("{} ya existe (usa overwrite=true para reemplazarlo)", d.display())));
+            return Err(VijeoError::invalid(field, format!("{} already exists (use overwrite=true to replace it)", d.display())));
         }
         self.refuse_open(field, &d)?;
         Ok(d)
     }
 
-    /// Aviso si Vijeo ya tiene en su lista un proyecto con ese nombre.
+    /// Note if Vijeo already has a project with this name in its workspace list.
     fn vijeo_list_note(&self, name: &str) -> Option<String> {
         self.workspace.join(name).exists().then(|| {
-            format!("Vijeo ya tiene un proyecto «{name}» en su lista: project_show_in_vijeo se negaría a abrir éste (cambia el nombre con name)")
+            format!("Vijeo already has a project \"{name}\" in its list: project_show_in_vijeo would refuse to open this one (change the name with name)")
         })
     }
 }
@@ -129,15 +129,15 @@ impl Vd63Backend {
 impl FileOps for Vd63Backend {
     fn validate_xml(&self, path: &Path, max_issues: usize) -> VijeoResult<XmlValidation> {
         self.require(Capability::XmlValidate)?;
-        // Sólo se lee: puede estar en cualquier carpeta.
+        // Read-only: any directory is allowed.
         if !path.is_absolute() || !path.is_file() {
-            return Err(VijeoError::invalid("path", format!("{} no es la ruta absoluta de un fichero que exista", path.display())));
+            return Err(VijeoError::invalid("path", format!("{} is not an absolute path to an existing file", path.display())));
         }
-        let mut r = xsd::validate(path, &self.inst.frame_dir.join(PUBLIC_XSD), max_issues.clamp(1, 1000))?;
+        let mut r = xsd::validate(path, &self.inst.frame_dir.join(self.profile.public_xsd), max_issues.clamp(1, 1000))?;
         if !r.valid && r.fatal.is_none() {
             r.notes.push(
-                "los .vxml que exporta Vijeo 6.3 tampoco validan del todo contra public.xsd (p.ej. Download sin DHCP/UseNAT/DNS, PopPanel sin Condition, \
-                 atributos RTN/UNACK/ACK de las alarmas): compara con el XML exportado del mismo proyecto antes de dar un error por bueno"
+                "the .vxml files exported by Vijeo 6.3 do not fully validate against public.xsd either (e.g., Download without DHCP/UseNAT/DNS, PopPanel without Condition, \
+                 alarm RTN/UNACK/ACK attributes): compare against the exported XML of the same project before treating an error as real"
                     .into(),
             );
         }
@@ -147,18 +147,18 @@ impl FileOps for Vd63Backend {
     fn variables_csv(&self, req: &VariableCsvRequest) -> VijeoResult<VariableCsvResult> {
         self.require(Capability::VariableCsv)?;
         if !req.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
-            return Err(VijeoError::invalid("path", "tiene que ser un .csv"));
+            return Err(VijeoError::invalid("path", "must be a .csv file"));
         }
         let dest = validate::output_dir("path", &req.path, &self.protected)?;
         if dest.exists() && !req.overwrite {
-            return Err(VijeoError::invalid("path", format!("{} ya existe (usa overwrite=true para reemplazarlo)", dest.display())));
+            return Err(VijeoError::invalid("path", format!("{} already exists (use overwrite=true to replace it)", dest.display())));
         }
         if !dest.parent().is_some_and(Path::is_dir) {
-            return Err(VijeoError::invalid("path", "la carpeta de destino no existe"));
+            return Err(VijeoError::invalid("path", "destination directory does not exist"));
         }
         let project = match req.project {
             Some(p) => Some((p, req.target.as_deref())),
-            None if req.target.is_some() => return Err(VijeoError::invalid("target", "sólo con project")),
+            None if req.target.is_some() => return Err(VijeoError::invalid("target", "only valid with project")),
             None => None,
         };
         let g = self.generate_csv(&req.variables, req.language.as_deref(), req.encoding, project)?;
@@ -166,7 +166,7 @@ impl FileOps for Vd63Backend {
         let mut notes = g.notes;
         if !g.repeated.is_empty() {
             warnings.push(format!(
-                "{} variable(s) ya existen en el target y sólo se reemplazan si al importar eliges «Overwrite existing variables»: {}",
+                "{} variable(s) already exist in the target and are only replaced if you choose \"Overwrite existing variables\" on import: {}",
                 g.repeated.len(),
                 g.repeated.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
             ));
@@ -176,9 +176,9 @@ impl FileOps for Vd63Backend {
             let _ = std::fs::remove_file(&tmp);
             VijeoError::io(&dest, e)
         })?;
-        notes.push("impórtalo con variables_import (csv) o en Vijeo con clic derecho en Variables › Import Variables (tipo CSV, delimitador coma)".into());
+        notes.push("import it with variables_import (csv) or in Vijeo via right-click on Variables › Import Variables (CSV type, comma delimiter)".into());
         if req.encoding == CsvEncoding::Unicode {
-            notes.push("el CSV Unicode (UTF-16 con BOM) no se ha probado a importar; el OEM es el formato que exporta Vijeo".into());
+            notes.push("Unicode CSV (UTF-16 with BOM) has not been tested for import; OEM is the format exported by Vijeo".into());
         }
         Ok(VariableCsvResult { path: dest, variables: g.variables, folders: g.folders, encoding: req.encoding, language: g.language, warnings, notes })
     }
@@ -186,15 +186,15 @@ impl FileOps for Vd63Backend {
     fn convert_data(&self, req: &DataConvertRequest) -> VijeoResult<DataConvertResult> {
         self.require(Capability::DataConvert)?;
         if !req.input.is_absolute() || !req.input.exists() {
-            return Err(VijeoError::invalid("input", format!("{} no es una ruta absoluta que exista", req.input.display())));
+            return Err(VijeoError::invalid("input", format!("{} is not an existing absolute path", req.input.display())));
         }
         let output = validate::output_dir("output", &req.output, &self.protected)?;
         if let Some(rp) = &req.recipe_dir {
             if !rp.is_absolute() || !rp.is_dir() {
-                return Err(VijeoError::invalid("recipe_dir", format!("{} no es una carpeta que exista", rp.display())));
+                return Err(VijeoError::invalid("recipe_dir", format!("{} is not an existing directory", rp.display())));
             }
             if same_path(rp, &output) {
-                return Err(VijeoError::invalid("recipe_dir", "tiene que ser distinta de output (DataConverter valida una contra otra)"));
+                return Err(VijeoError::invalid("recipe_dir", "must be different from output (DataConverter validates one against the other)"));
             }
         }
         std::fs::create_dir_all(&output).map_err(|e| VijeoError::io(&output, e))?;
@@ -204,11 +204,11 @@ impl FileOps for Vd63Backend {
 
     fn copy_vdz(&self, src: &Path, dest: &Path, name: Option<&str>, overwrite: bool) -> VijeoResult<VdzFileResult> {
         self.require(Capability::VdzFiles)?;
-        // El origen sólo se lee: vale cualquier .vdz (también los ejemplos de la instalación).
+        // Source is read-only: any .vdz is allowed (including installation examples).
         check_vdz_input("path", src)?;
         let dest = self.vdz_target("dest", dest, overwrite, Some(src))?;
         if same_path(src, &dest) {
-            return Err(VijeoError::invalid("dest", "es el mismo fichero que path"));
+            return Err(VijeoError::invalid("dest", "is the same file as path"));
         }
         let old = swx::project_name(src)?;
         let (name, mut notes) = project_name_for(name, &dest, &old)?;
@@ -223,7 +223,7 @@ impl FileOps for Vd63Backend {
         check_vdz_input("path", src)?;
         let src = validate::vdz_path("path", src, &self.protected)?;
         if dest.is_none() && name.is_none() {
-            return Err(VijeoError::invalid("dest", "indica dest (fichero nuevo), name (nombre de proyecto nuevo) o los dos"));
+            return Err(VijeoError::invalid("dest", "specify dest (new file), name (new project name), or both"));
         }
         self.refuse_open("path", &src)?;
         let dest = match dest {
@@ -238,22 +238,22 @@ impl FileOps for Vd63Backend {
         let moved = !same_path(&src, &dest);
         let case_only = moved && src.to_string_lossy().eq_ignore_ascii_case(&dest.to_string_lossy());
         if new_name == old && !moved && !case_only {
-            return Err(VijeoError::invalid("name", format!("el proyecto ya se llama «{old}» y el fichero no cambia")));
+            return Err(VijeoError::invalid("name", format!("the project is already named \"{old}\" and the file path is unchanged")));
         }
         if new_name != old {
             write_vdz_copy(&src, &dest, &new_name)?;
             if moved && !case_only {
-                std::fs::remove_file(&src).map_err(|e| VijeoError::io(&src, format!("el nuevo .vdz quedó en {}, pero no se pudo borrar el original: {e}", dest.display())))?;
+                std::fs::remove_file(&src).map_err(|e| VijeoError::io(&src, format!("the new .vdz was written to {}, but the original could not be deleted: {e}", dest.display())))?;
             }
         } else if std::fs::rename(&src, &dest).is_err() {
-            // Otra unidad: copia, comprobación y borrado del original.
+            // Different drive: copy, verify, and delete the original.
             write_vdz_copy(&src, &dest, &new_name)?;
-            std::fs::remove_file(&src).map_err(|e| VijeoError::io(&src, format!("el .vdz se copió a {}, pero no se pudo borrar el original: {e}", dest.display())))?;
+            std::fs::remove_file(&src).map_err(|e| VijeoError::io(&src, format!("the .vdz was copied to {}, but the original could not be deleted: {e}", dest.display())))?;
         }
         self.swx_cache.invalidate(&src);
         self.swx_cache.invalidate(&dest);
         if new_name != old {
-            notes.push(format!("nombre de proyecto: «{old}» → «{new_name}»"));
+            notes.push(format!("project name: \"{old}\" → \"{new_name}\""));
         }
         notes.extend(self.vijeo_list_note(&new_name));
         Ok(VdzFileResult { path: dest, name: new_name, from: Some(src), notes })
@@ -271,13 +271,13 @@ impl FileOps for Vd63Backend {
             path,
             name,
             from: None,
-            notes: vec!["está en la Papelera de reciclaje: se recupera desde ahí (no se borró definitivamente)".into()],
+            notes: vec!["moved to the Recycle Bin: can be recovered from there (not permanently deleted)".into()],
         })
     }
 }
 
-/// Nombre de proyecto para una copia o un renombrado: el pedido o, si no, el del fichero destino si es un nombre válido
-/// (si no, se deja el que tenía).
+/// Project name for a copy or rename: the requested one, or otherwise the destination filename stem if it is
+/// a valid name (if not, the previous name is kept).
 fn project_name_for(name: Option<&str>, dest: &Path, old: &str) -> VijeoResult<(String, Vec<String>)> {
     if let Some(n) = name.map(str::trim) {
         validate::name("name", n)?;
@@ -287,11 +287,11 @@ fn project_name_for(name: Option<&str>, dest: &Path, old: &str) -> VijeoResult<(
     if validate::name("name", &stem).is_ok() {
         Ok((stem, Vec::new()))
     } else {
-        Ok((old.to_owned(), vec![format!("«{stem}» no vale como nombre de proyecto: se deja «{old}» (indica name para cambiarlo)")]))
+        Ok((old.to_owned(), vec![format!("\"{stem}\" is not a valid project name: keeping \"{old}\" (pass name to change it)")]))
     }
 }
 
-/// Escribe `src` con el proyecto `name` en `dest`: al lado, como temporal, y sólo lo pone en su sitio si se relee bien.
+/// Writes `src` with project name `name` to `dest`: stages to a sibling temp file and only moves it into place if re-read succeeds.
 fn write_vdz_copy(src: &Path, dest: &Path, name: &str) -> VijeoResult<()> {
     let tmp = unique_tmp_path(dest);
     let r = (|| {
@@ -299,7 +299,7 @@ fn write_vdz_copy(src: &Path, dest: &Path, name: &str) -> VijeoResult<()> {
         swx::open_vdz(&tmp)?;
         let got = swx::project_name(&tmp)?;
         if got != name {
-            return Err(VijeoError::Internal(format!("la copia quedó con el nombre «{got}» en vez de «{name}»")));
+            return Err(VijeoError::Internal(format!("the copy ended up named \"{got}\" instead of \"{name}\"")));
         }
         std::fs::rename(&tmp, dest).map_err(|e| VijeoError::io(dest, e))
     })();

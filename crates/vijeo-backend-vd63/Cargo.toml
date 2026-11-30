@@ -1,6 +1,6 @@
 [package]
 name = "vijeo-backend-vd63"
-description = "Backend de Vijeo-Designer 6.3 (maneja Vijeo-Frame por su interfaz, sin COM)"
+description = "Vijeo-Designer 6.3 backend (drives Vijeo-Frame through its UI, without COM)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -19,5 +19,5 @@ cfb.workspace = true
 zip.workspace = true
 
 [features]
-# Pruebas que lanzan Vijeo-Designer de verdad.
+# Tests that launch real Vijeo-Designer.
 live-vijeo = []

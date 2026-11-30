@@ -7,6 +7,9 @@
 //! - Cleanly exits on stdin EOF.
 //!
 //! Environment variables:
+//! - `VIJEO_MCP_FRAME_DIR`: optional path to the selected `Vijeo-Frame` directory (loads `ScriptEngine.dll`
+//!   directly via `DllGetClassObject` so side-by-side Vijeo installations don't collide on global COM registration;
+//!   falls back to `CoCreateInstance` if unset or unavailable)
 //! - `VIJEO_MCP_MATH_XML`: optional path to `Vijeo-Frame\MathMethodDefine.xml`
 //! - `VIJEO_MCP_SCRIPT_LOG`: optional path to append validator callback traces
 
@@ -68,12 +71,16 @@ fn main() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    let math_xml = std::env::var_os("VIJEO_MCP_MATH_XML")
+    let frame_dir = std::env::var_os("VIJEO_MCP_FRAME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let math_xml = std::env::var_os("VIJEO_MCP_MATH_XML")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| frame_dir.as_ref().map(|d| d.join("MathMethodDefine.xml")));
     let tables = ApiTables::build(math_xml.as_deref());
 
-    let engine = match ScriptEngine::init() {
+    let engine = match ScriptEngine::init(frame_dir.as_deref()) {
         Ok(e) => e,
         Err(err) => {
             write_json_line(&mut out, &ReadyMsg { ready: false, error: Some(&err) });

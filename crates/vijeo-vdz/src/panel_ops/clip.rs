@@ -1,4 +1,4 @@
-//! Operaciones online / portapapeles sobre [Clip] (panel_objects, panel_edit, panel_insert).
+//! Online / clipboard operations on [Clip] (`panel_objects`, `panel_edit`, `panel_insert`).
 
 use std::collections::BTreeMap;
 
@@ -10,20 +10,20 @@ use crate::widgets::build::{self, PanelLookup};
 use crate::widgets::smartobj::{self, PropInput};
 use crate::widgets::switch::Switch;
 
-/// Cola leída, entradas de `set_props` y variables que usan.
+/// Parsed tail, `set_props` inputs, and variables they reference.
 type PropertyInputs = (smartobj::Tail, Vec<(String, PropInput)>, Vec<String>);
 
-/// Entradas de `set_props` para las propiedades pedidas, según el tipo de cada una en el smart object `n`, y
-/// las variables que usan (para comprobar que existen).
+/// Builds `set_props` inputs for the requested properties based on each property's type in smart object `n`,
+/// along with the variables they reference (to verify they exist).
 fn property_inputs(n: &Node, props: &BTreeMap<String, String>) -> Result<PropertyInputs, String> {
     let t = match smartobj::read(n) {
-        None => return Err(format!("«{}» no es un smart object: no tiene propiedades", n.name())),
-        Some(r) => r.map_err(|e| format!("no se entendieron las propiedades de «{}»: {e}", n.name()))?,
+        None => return Err(format!("'{}' is not a smart object: it has no properties", n.name())),
+        Some(r) => r.map_err(|e| format!("failed to parse properties of '{}': {e}", n.name()))?,
     };
     let (mut inputs, mut vars) = (Vec::new(), Vec::new());
     for (name, value) in props {
         let ids: Vec<&str> = t.props.iter().map(|p| p.id.as_str()).collect();
-        let p = t.props.iter().find(|p| p.id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("«{}» no tiene la propiedad «{name}» (tiene: {})", n.name(), ids.join(", ")))?;
+        let p = t.props.iter().find(|p| p.id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("'{}' does not have property '{name}' (available: {})", n.name(), ids.join(", ")))?;
         let input = match &p.value {
             smartobj::PropValue::Tag { .. } => {
                 let v = value.trim();
@@ -40,10 +40,10 @@ fn property_inputs(n: &Node, props: &BTreeMap<String, String>) -> Result<Propert
     Ok((t, inputs, vars))
 }
 
-/// Cambia las propiedades `props` del smart object `n`. Devuelve una línea por cambio.
+/// Updates `props` on smart object `n`. Returns one line per change.
 pub fn set_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     if props.is_empty() {
-        return Err("no hay ninguna propiedad".into());
+        return Err("no properties specified".into());
     }
     let (mut t, inputs, _) = property_inputs(n, props)?;
     let done = smartobj::set_props(&mut t, &inputs)?;
@@ -51,17 +51,17 @@ pub fn set_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Result<
     Ok(done)
 }
 
-/// El único smart object de nivel superior de una pieza (al que van las `properties` de panel_insert).
+/// The single top-level smart object in a part (target of `properties` in `panel_insert`).
 fn smart_target(nodes: &[Node]) -> Result<usize, String> {
     let idx: Vec<usize> = nodes.iter().enumerate().filter(|(_, n)| n.kind() == "SmartObject").map(|(i, _)| i).collect();
     match idx.len() {
         1 => Ok(idx[0]),
-        0 => Err("la pieza no es un smart object: `properties` no vale".into()),
-        n => Err(format!("la pieza tiene {n} smart objects: `properties` sólo vale con uno")),
+        0 => Err("part is not a smart object: `properties` cannot be used".into()),
+        n => Err(format!("part contains {n} smart objects: `properties` only applies to a single smart object")),
     }
 }
 
-/// Variables de las `properties` de un elemento de panel_insert sobre los objetos de su pieza.
+/// Variables referenced by `properties` on a `panel_insert` item over its part's objects.
 pub fn insert_property_variables(nodes: &[Node], props: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     if props.is_empty() {
         return Ok(Vec::new());
@@ -70,12 +70,12 @@ pub fn insert_property_variables(nodes: &[Node], props: &BTreeMap<String, String
     Ok(property_inputs(&nodes[i], props)?.2)
 }
 
-/// Variables de las operaciones `set_properties` de panel_edit, sobre el panel ya copiado.
+/// Variables referenced by `set_properties` operations in `panel_edit`, against the copied panel.
 pub fn edit_property_variables(clip: &Clip, ops: &[PanelEditOp]) -> VijeoResult<Vec<String>> {
     let mut v = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         if let PanelEditOp::SetProperties { object, properties } = op {
-            // Un objeto que aún no existe (lo crea o renombra una operación anterior) se comprueba en `apply`.
+            // An object that does not exist yet (created or renamed by an earlier operation) is checked in `apply`.
             let Ok(p) = clip.resolve(object) else { continue };
             v.extend(property_inputs(clip.node(&p), properties).map_err(|e| bad(&format!("operations[{i}]"), e))?.2);
         }
@@ -83,16 +83,16 @@ pub fn edit_property_variables(clip: &Clip, ops: &[PanelEditOp]) -> VijeoResult<
     Ok(v)
 }
 
-/// ¿Alguna operación cambia propiedades de smart objects?
+/// Returns whether any operation modifies smart object properties.
 pub fn has_property_edits(ops: &[PanelEditOp]) -> bool {
     ops.iter().any(|op| matches!(op, PanelEditOp::SetProperties { .. }))
 }
 
-/// Máximo de textos por objeto en panel_objects (las imágenes y los smart objects tienen muchos).
+/// Maximum number of strings per object in `panel_objects` (images and smart objects have many).
 const MAX_STRINGS: usize = 40;
 
-/// Textos y variables de las cadenas de un objeto. Las referencias a variables vienen en varias formas
-/// (`TagDB.X`, `X`, `${F,…}$.{T,…}`): de `TagDB.X` sale el nombre y las demás se omiten.
+/// Extracts display texts and variable names from an object's strings. Variable references appear in several
+/// forms (`TagDB.X`, `X`, `${F,...}$.{T,...}`): the name is taken from `TagDB.X` and the rest are omitted.
 fn classify(strings: Vec<String>) -> (Vec<String>, Vec<String>) {
     let mut vars: Vec<String> = Vec::new();
     for s in &strings {
@@ -113,7 +113,7 @@ fn classify(strings: Vec<String>) -> (Vec<String>, Vec<String>) {
     (texts, vars)
 }
 
-/// Propiedades de un smart object para panel_objects.
+/// Smart object properties for `panel_objects`.
 fn smart_properties(t: &smartobj::Tail) -> Vec<SmartProperty> {
     smartobj::describe(t)
         .into_iter()
@@ -124,14 +124,14 @@ fn smart_properties(t: &smartobj::Tail) -> Vec<SmartProperty> {
 fn to_object(n: &Node, prefix: &str) -> PanelObject {
     let path = if prefix.is_empty() { n.name() } else { format!("{prefix}/{}", n.name()) };
     let r = n.rect();
-    // En los smart objects, las cadenas de la cola son el código Java de la pieza: se muestran sus propiedades.
+    // In smart objects, the tail strings contain the part's Java code: expose its properties instead.
     let (strings, variables, smart_object, properties) = match smartobj::read(n) {
         Some(Ok(t)) => {
             let vars = t.props.iter().filter_map(|p| p.variable()).collect();
             (Vec::new(), vars, smartobj::item_id(n), smart_properties(&t))
         }
         Some(Err(e)) => {
-            tracing::warn!(object = %path, "propiedades del smart object no leídas: {e}");
+            tracing::warn!(object = %path, "failed to read smart object properties: {e}");
             (Vec::new(), Vec::new(), smartobj::item_id(n), Vec::new())
         }
         None => {
@@ -171,7 +171,7 @@ fn resolve(clip: &Clip, object: &str) -> VijeoResult<Vec<usize>> {
     clip.resolve(object).map_err(|e| bad("object", e))
 }
 
-/// Aplica `ops` en orden. Devuelve qué hizo cada una.
+/// Applies `ops` in order. Returns a description of what each operation did.
 pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> VijeoResult<Vec<String>> {
     let mut changes = Vec::new();
     for (i, op) in ops.iter().enumerate() {
@@ -182,46 +182,46 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
                 let p = resolve(clip, object)?;
                 let new_name = new_name.trim();
                 if clip.walk().iter().any(|(q, path)| *q != p && path.rsplit('/').next() == Some(new_name)) {
-                    return Err(err(format!("ya hay otro objeto «{new_name}» en el panel")));
+                    return Err(err(format!("another object named '{new_name}' already exists in the panel")));
                 }
                 let old = clip.node(&p).name();
                 clip.node_mut(&p).rename(new_name).map_err(err)?;
-                format!("«{old}» → «{new_name}»")
+                format!("'{old}' → '{new_name}'")
             }
             PanelEditOp::Move { object, dx, dy } => {
                 let p = resolve(clip, object)?;
                 clip.node_mut(&p).shift(*dx, *dy).map_err(err)?;
                 clip.refit_ancestors(&p).map_err(err)?;
-                format!("«{object}» desplazado ({dx}, {dy})")
+                format!("'{object}' shifted by ({dx}, {dy})")
             }
             PanelEditOp::MoveTo { object, x, y } => {
                 let p = resolve(clip, object)?;
                 let r = clip.node(&p).rect();
                 clip.node_mut(&p).shift(x - r[0], y - r[1]).map_err(err)?;
                 clip.refit_ancestors(&p).map_err(err)?;
-                format!("«{object}» llevado a ({x}, {y})")
+                format!("'{object}' moved to ({x}, {y})")
             }
             PanelEditOp::Resize { object, width, height } => {
                 let p = resolve(clip, object)?;
                 if clip.node(&p).is_group() {
-                    return Err(err(format!("«{object}» es un grupo: cambia el tamaño de sus objetos")));
+                    return Err(err(format!("'{object}' is a group: resize its child objects instead")));
                 }
                 if *width < 1 || *height < 1 {
-                    return Err(err("el ancho y el alto tienen que ser al menos 1".into()));
+                    return Err(err("width and height must be at least 1".into()));
                 }
                 let r = clip.node(&p).rect();
                 clip.node_mut(&p).resize([r[0], r[1], r[0] + width - 1, r[1] + height - 1]).map_err(err)?;
                 clip.refit_ancestors(&p).map_err(err)?;
-                format!("«{object}» ahora mide {width} × {height}")
+                format!("'{object}' resized to {width} × {height}")
             }
             PanelEditOp::SetText { object, old, new } => {
                 let p = resolve(clip, object)?;
                 let n = clip.node_mut(&p).set_text(old, new).map_err(err)?;
                 if n == 0 {
                     let (texts, _) = classify(clip.node(&p).strings());
-                    return Err(err(format!("«{object}» no tiene el texto «{old}» (tiene: {texts:?})")));
+                    return Err(err(format!("'{object}' does not contain text '{old}' (has: {texts:?})")));
                 }
-                format!("«{object}»: texto «{old}» → «{new}»")
+                format!("'{object}': text '{old}' → '{new}'")
             }
             PanelEditOp::Replace { object, old, new } => {
                 let n = match object {
@@ -238,53 +238,53 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
                     }
                 };
                 if n == 0 {
-                    return Err(err(format!("«{old}» no aparece en {}", object.as_deref().map(|o| format!("«{o}»")).unwrap_or("el panel".into()))));
+                    return Err(err(format!("'{old}' does not appear in {}", object.as_deref().map(|o| format!("'{o}'")).unwrap_or("the panel".into()))));
                 }
-                format!("«{old}» → «{new}» en {n} cadena(s) de {}", object.as_deref().unwrap_or("el panel"))
+                format!("'{old}' → '{new}' in {n} string(s) of {}", object.as_deref().unwrap_or("the panel"))
             }
             PanelEditOp::Delete { object } => {
                 let p = resolve(clip, object)?;
                 clip.remove(&p).map_err(err)?;
-                format!("«{object}» borrado")
+                format!("'{object}' deleted")
             }
             PanelEditOp::Animate { object, animations } => {
                 if animations.is_empty() {
-                    return Err(err("no hay ninguna animación".into()));
+                    return Err(err("no animations specified".into()));
                 }
                 let p = resolve(clip, object)?;
                 let done = build::animate(clip.node_mut(&p), animations).map_err(err)?;
-                format!("«{object}»: {}", done.join(", "))
+                format!("'{object}': {}", done.join(", "))
             }
             PanelEditOp::RemoveAnimations { object, kinds } => {
                 let p = resolve(clip, object)?;
                 let n = build::remove_animations(clip.node_mut(&p), kinds).map_err(err)?;
                 if n == 0 {
-                    return Err(err(format!("«{object}» no tiene esas animaciones")));
+                    return Err(err(format!("'{object}' does not have those animations")));
                 }
-                format!("«{object}»: {n} animación(es) quitada(s)")
+                format!("'{object}': {n} animation(s) removed")
             }
             PanelEditOp::SetActions { object, on_touch, on_release, while_pressed } => {
                 let p = resolve(clip, object)?;
                 if on_touch.is_none() && on_release.is_none() && while_pressed.is_none() {
-                    return Err(err("indica `on_touch`, `on_release` o `while_pressed`".into()));
+                    return Err(err("specify `on_touch`, `on_release`, or `while_pressed`".into()));
                 }
                 build::set_actions(clip.node_mut(&p), on_touch.as_deref(), on_release.as_deref(), while_pressed.as_deref(), panels).map_err(err)?;
-                format!("«{object}»: acciones cambiadas")
+                format!("'{object}': actions updated")
             }
             PanelEditOp::SetColors { object, fill, line, text, on, off } => {
                 let p = resolve(clip, object)?;
                 let c = build::ColorChange { fill: fill.as_deref(), line: line.as_deref(), text: text.as_deref(), on: on.as_deref(), off: off.as_deref() };
                 build::set_colors(clip.node_mut(&p), &c).map_err(err)?;
-                format!("«{object}»: colores cambiados")
+                format!("'{object}': colors updated")
             }
             PanelEditOp::SetProperties { object, properties } => {
                 let p = resolve(clip, object)?;
                 let done = set_properties(clip.node_mut(&p), properties).map_err(err)?;
-                format!("«{object}»: {}", done.join(", "))
+                format!("'{object}': {}", done.join(", "))
             }
             PanelEditOp::RemapPanelIds { mapping } => {
                 if mapping.is_empty() {
-                    return Err(err("mapping está vacío".into()));
+                    return Err(err("mapping is empty".into()));
                 }
                 let mut total_actions = 0;
                 let mut total_switches = 0;
@@ -293,10 +293,10 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
                     total_actions += a;
                     total_switches += s;
                 }
-                format!("remap_panel_ids: {total_actions} acción(es) en {total_switches} botón(es)")
+                format!("remap_panel_ids: {total_actions} action(s) in {total_switches} switch(es)")
             }
             PanelEditOp::SetMasterPanel { .. } => {
-                return Err(err("set_master_panel sólo está soportado en modo offline (.vdz)".into()));
+                return Err(err("set_master_panel is only supported in offline (.vdz) mode".into()));
             }
         };
         changes.push(done);
@@ -305,12 +305,12 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
     Ok(changes)
 }
 
-/// Prepara un objeto que se va a insertar: lo lleva a (`x`, `y`), le pone el nombre y aplica las
-/// sustituciones y las animaciones. `nodes` son los objetos de nivel superior de la fuente.
+/// Prepares an object for insertion: moves it to (`x`, `y`), renames it, and applies
+/// replacements and animations. `nodes` are the source's top-level objects.
 pub fn prepare_insert(mut nodes: Vec<Node>, tags: Vec<u8>, item: &PanelInsertItem, field: &str) -> VijeoResult<Clip> {
     let err = |e: String| bad(field, e);
     if nodes.is_empty() {
-        return Err(err("la fuente no tiene objetos".into()));
+        return Err(err("source has no objects".into()));
     }
     let left = nodes.iter().map(|n| n.rect()[0]).min().unwrap();
     let top = nodes.iter().map(|n| n.rect()[1]).min().unwrap();
@@ -319,7 +319,7 @@ pub fn prepare_insert(mut nodes: Vec<Node>, tags: Vec<u8>, item: &PanelInsertIte
     }
     if let Some(name) = item.name.as_deref() {
         if nodes.len() != 1 {
-            return Err(err(format!("la pieza tiene {} objetos: `name` sólo vale con uno", nodes.len())));
+            return Err(err(format!("part has {} objects: `name` only applies to a single object", nodes.len())));
         }
         nodes[0].rename(name.trim()).map_err(err)?;
     }
@@ -329,7 +329,7 @@ pub fn prepare_insert(mut nodes: Vec<Node>, tags: Vec<u8>, item: &PanelInsertIte
             n += node.replace_all(&r.old, &r.new).map_err(err)?;
         }
         if n == 0 {
-            return Err(err(format!("«{}» no aparece en el objeto", r.old)));
+            return Err(err(format!("'{}' does not appear in the object", r.old)));
         }
     }
     if !item.properties.is_empty() {
@@ -342,7 +342,7 @@ pub fn prepare_insert(mut nodes: Vec<Node>, tags: Vec<u8>, item: &PanelInsertIte
     Ok(clip)
 }
 
-/// Animaciones de un objeto insertado (`visibility` incluida, salvo en los botones nuevos, que la llevan dentro).
+/// Animations for an inserted object (`visibility` included, except on new switches which store it internally).
 pub(super) fn animate_insert(nodes: &mut [Node], item: &PanelInsertItem, visibility: Option<&str>, field: &str) -> VijeoResult<()> {
     let mut specs = item.animations.clone();
     if let Some(v) = visibility {
@@ -352,13 +352,13 @@ pub(super) fn animate_insert(nodes: &mut [Node], item: &PanelInsertItem, visibil
         return Ok(());
     }
     if nodes.len() != 1 || nodes[0].is_group() {
-        return Err(bad(field, "las animaciones (y `visibility`) sólo valen para un objeto suelto, no para grupos ni piezas de varios objetos"));
+        return Err(bad(field, "animations (and `visibility`) only apply to a single non-group object, not groups or multi-object parts"));
     }
     build::animate(&mut nodes[0], &specs).map_err(|e| bad(field, e))?;
     Ok(())
 }
 
-/// Nombre base de los objetos nuevos de cada tipo (Vijeo usa el tipo y un número: `Switch01`).
+/// Base name for new objects of each kind (Vijeo uses the type plus a number: `Switch01`).
 fn base_name(o: &NewObject) -> &'static str {
     match o {
         NewObject::Switch { .. } => "Switch",
@@ -379,18 +379,18 @@ fn base_name(o: &NewObject) -> &'static str {
     }
 }
 
-/// Primer `<base>NN` que no está en `taken` (y lo añade).
+/// First `<base>NN` not in `taken` (and appends it to `taken`).
 pub fn free_name(base: &str, taken: &mut Vec<String>) -> String {
     let name = (1..).map(|i| format!("{base}{i:02}")).find(|n| !taken.iter().any(|t| t.eq_ignore_ascii_case(n))).unwrap();
     taken.push(name.clone());
     name
 }
 
-/// Objeto nuevo de `item.create`. `taken`: nombres que ya hay en el panel (para elegir uno libre).
+/// Builds a new object from `item.create`. `taken` holds names already in the panel (used to pick a free one).
 pub fn create_insert(item: &PanelInsertItem, field: &str, panels: PanelLookup, taken: &mut Vec<String>) -> VijeoResult<Clip> {
-    let o = item.create.as_ref().ok_or_else(|| bad(field, "falta `create`"))?;
+    let o = item.create.as_ref().ok_or_else(|| bad(field, "missing `create`"))?;
     if !item.replace.is_empty() {
-        return Err(bad(field, "`replace` no vale con `create`: indica directamente los textos y variables"));
+        return Err(bad(field, "`replace` cannot be used with `create`: specify texts and variables directly"));
     }
     let name = match item.name.as_deref().map(str::trim) {
         Some(n) if !n.is_empty() => {
@@ -409,7 +409,7 @@ pub fn create_insert(item: &PanelInsertItem, field: &str, panels: PanelLookup, t
     Ok(clip)
 }
 
-/// Variables que usa un elemento de panel_insert (para comprobar que existen).
+/// Variables used by a `panel_insert` item (to verify they exist).
 pub fn insert_variables(item: &PanelInsertItem) -> Vec<String> {
     let mut v: Vec<String> = item.create.as_ref().map(build::object_variables).unwrap_or_default().into_iter().map(|s| s.trim().to_owned()).collect();
     v.extend(item.visibility.iter().map(|s| s.trim().to_owned()));
@@ -478,7 +478,7 @@ pub(super) fn remap_panel_ids_in_node(node: &mut Node, mapping: &BTreeMap<u32, u
     Ok((actions_hit, switches_hit))
 }
 
-/// Variables que usan las operaciones de panel_edit.
+/// Variables used by `panel_edit` operations.
 pub fn edit_variables(ops: &[PanelEditOp]) -> Vec<String> {
     let mut v = Vec::new();
     for op in ops {
@@ -495,7 +495,7 @@ pub fn edit_variables(ops: &[PanelEditOp]) -> Vec<String> {
     v
 }
 
-/// (ruta, rectángulo) de todos los objetos, para comparar lo pegado con lo que se quería.
+/// `(path, rect)` of all objects, used to compare what was pasted against what was expected.
 pub fn summary(nodes: &[Node]) -> Vec<(String, [i32; 4])> {
     fn go(n: &Node, prefix: &str, out: &mut Vec<(String, [i32; 4])>) {
         let path = if prefix.is_empty() { n.name() } else { format!("{prefix}/{}", n.name()) };
@@ -511,7 +511,7 @@ pub fn summary(nodes: &[Node]) -> Vec<(String, [i32; 4])> {
     out
 }
 
-/// Copia de `clip` desplazada (`dx`, `dy`), con el ancla recalculada.
+/// Copy of `clip` shifted by (`dx`, `dy`), with the anchor recalculated.
 pub fn shifted(clip: &Clip, dx: i32, dy: i32) -> VijeoResult<Clip> {
     let mut c = clip.clone();
     for n in &mut c.objects {
@@ -521,8 +521,8 @@ pub fn shifted(clip: &Clip, dx: i32, dy: i32) -> VijeoResult<Clip> {
     Ok(c)
 }
 
-/// Devuelve a su sitio los objetos pegados (los `want.len()` siguientes a los `before` primeros) que Vijeo
-/// dejó desplazados. `true` si movió alguno.
+/// Moves pasted objects (the `want.len()` objects after the first `before`) back into place when Vijeo
+/// leaves them offset. Returns `true` if any object was moved.
 pub fn realign(clip: &mut Clip, before: usize, want: &[Node]) -> VijeoResult<bool> {
     if clip.objects.len() != before + want.len() {
         return Ok(false);
@@ -539,14 +539,14 @@ pub fn realign(clip: &mut Clip, before: usize, want: &[Node]) -> VijeoResult<boo
     Ok(moved)
 }
 
-/// Diferencias entre lo que se quería pegar y lo que quedó en el panel.
+/// Differences between what was intended to be pasted and what ended up in the panel.
 pub fn differences(want: &[Node], got: &[Node]) -> Vec<String> {
     let (w, g) = (summary(want), summary(got));
     if w == g {
         return Vec::new();
     }
     if w.len() != g.len() {
-        return vec![format!("se pegaron {} objetos y en el panel hay {} donde se esperaban", w.len(), g.len())];
+        return vec![format!("pasted {} objects, but the panel has {} where expected", w.len(), g.len())];
     }
     w.iter()
         .zip(&g)
@@ -554,9 +554,9 @@ pub fn differences(want: &[Node], got: &[Node]) -> Vec<String> {
         .take(20)
         .map(|((pa, ra), (pb, rb))| {
             if pa != pb {
-                format!("«{pa}» quedó como «{pb}» (Vijeo no admite nombres repetidos)")
+                format!("'{pa}' was renamed to '{pb}' (Vijeo does not allow duplicate names)")
             } else {
-                format!("«{pa}» quedó en ({}, {}) en vez de ({}, {})", rb[0], rb[1], ra[0], ra[1])
+                format!("'{pa}' ended up at ({}, {}) instead of ({}, {})", rb[0], rb[1], ra[0], ra[1])
             }
         })
         .collect()

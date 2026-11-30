@@ -1,5 +1,5 @@
-// GUID de clase tal como aparece en el stream (ya traducido por CPFUtility::CLSIDReverseLookup), nombre de la
-// clase COM registrada y DLL que la implementa. Generado desde la tabla de GuidConvertInit (PFUtility.dll).
+// Class GUID as it appears in the stream (already translated by CPFUtility::CLSIDReverseLookup), registered COM
+// class name, and implementing DLL. Generated from the GuidConvertInit table (PFUtility.dll).
 pub static CLASSES: &[(&str, &str, &str)] = &[
     ("{86C17F2F-F0DF-4BC0-9DC0-68AB418587C3}", "AlarmObject", "Alarm.dll"),
     ("{6D4E83DB-A784-47B2-807D-BBDEF7E2295C}", "ClmnAttr", "Alarm.dll"),

@@ -5,12 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use super::ProjectId;
 
-/// Distingue campo omitido (`None`) de `null` explícito (`Some(None)`) y valor (`Some(Some(v))`).
+/// Distinguishes an omitted field (`None`) from an explicit `null` (`Some(None)`) and a value (`Some(Some(v))`).
 fn double_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
     Deserialize::deserialize(d).map(Some)
 }
 
-/// Texto que en el JSON puede venir como cadena o como número (`"initial_value": 5`).
+/// Text value that may arrive in JSON as a string or a number (`"initial_value": 5`).
 fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match Option::<serde_json::Value>::deserialize(d)? {
         None | Some(serde_json::Value::Null) => None,
@@ -20,7 +20,7 @@ fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Str
     })
 }
 
-/// Rango de entrada (`0x14` activo, `0x15` min f64, `0x16` max f64) de una variable numérica.
+/// Input range (`0x14` enabled, `0x15` min f64, `0x16` max f64) of a numeric variable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InputRangeSpec {
     pub enabled: bool,
@@ -28,7 +28,7 @@ pub struct InputRangeSpec {
     pub max: f64,
 }
 
-/// Escalado de datos (`0x36` activo, `0x37`..`0x3A` f64) de una variable numérica externa.
+/// Data scaling (`0x36` enabled, `0x37`..`0x3A` f64) of an external numeric variable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DataScalingSpec {
     pub enabled: bool,
@@ -38,113 +38,113 @@ pub struct DataScalingSpec {
     pub scaled_max: f64,
 }
 
-/// Miembro de un tipo de datos estructurado (UDT) en `vdz_variable_edit`.
+/// Member of a structured data type (UDT) in `vdz_variable_edit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DataTypeMemberSpec {
     pub name: String,
     pub data_type: String,
-    /// Bytes de un miembro `STRING` (por defecto 20).
+    /// Byte length of a `STRING` member (defaults to 20).
     #[serde(default)]
     pub string_bytes: Option<u32>,
 }
 
-/// Ajustes de una variable en `vdz_variable_edit`. Lo que falta no se toca; un texto vacío lo quita.
+/// Variable settings in `vdz_variable_edit`. Omitted fields are untouched; an empty string clears the setting.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct VariableSettings {
-    /// `Internal` o `External`.
+    /// `Internal` or `External`.
     #[serde(default)]
     pub source: Option<String>,
-    /// Grupo de escaneo (variables External; si el proyecto tiene uno solo, ése).
+    /// Scan group (External variables; if the project has only one, that one is used).
     #[serde(default)]
     pub scan_group: Option<String>,
-    /// Dirección del equipo (`%MW10`, `%M3`…; variables External y elementos de estructura).
+    /// Device address (`%MW10`, `%M3`…; External variables and structure elements).
     #[serde(default)]
     pub address: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    /// Valor inicial (variables Internal): número, `0`/`1` en BOOL, texto en STRING.
+    /// Initial value (Internal variables): number, `0`/`1` for BOOL, text for STRING.
     #[serde(default, deserialize_with = "string_or_number")]
     #[schemars(with = "Option<String>")]
     pub initial_value: Option<String>,
-    /// Grupo de registro (data logging).
+    /// Data logging group.
     #[serde(default)]
     pub logging_group: Option<String>,
-    /// Bytes de una STRING (por defecto 20 al crearla).
+    /// Byte length of a STRING (defaults to 20 on creation).
     #[serde(default)]
     pub string_bytes: Option<u32>,
-    /// Alarma de la variable (BOOL o numérica `INT`/`UINT`/`DINT`/`UDINT`/`Integer`/`REAL`): la crea o cambia lo que
-    /// se indique. Se quita con `delete_alarm`.
+    /// Variable alarm (BOOL or numeric `INT`/`UINT`/`DINT`/`UDINT`/`Integer`/`REAL`): creates it or updates
+    /// the specified fields. Removed with `delete_alarm`.
     #[serde(default)]
     pub alarm: Option<AlarmSettings>,
-    /// Compartir la variable: `"None"` o `"Read Only"`.
+    /// Variable sharing: `"None"` or `"Read Only"`.
     #[serde(default)]
     pub sharing: Option<String>,
-    /// Retentiva (sólo variables Internal).
+    /// Retentive (Internal variables only).
     #[serde(default)]
     pub retentive: Option<bool>,
-    /// Rango de entrada (sólo variables numéricas).
+    /// Input range (numeric variables only).
     #[serde(default)]
     pub input_range: Option<InputRangeSpec>,
-    /// Escalado de datos (sólo variables numéricas External).
+    /// Data scaling (External numeric variables only).
     #[serde(default)]
     pub data_scaling: Option<DataScalingSpec>,
 }
 
-/// Alarma de una variable (BOOL o numérica) en `vdz_variable_edit`. Lo que falta no se toca.
-/// En BOOL: al crearla, activa, `When High`, severidad 1 y sin grupo (`message` obligatorio).
-/// En numéricas (`INT`/`UINT`/`DINT`/`UDINT`/`Integer`/`REAL`): soporta límites (`lolo`/`lo`/`hi`/`hihi`) o desviación
-/// (`target`/`minor`/`major`) con `deadband`; pasar `null` en un límite lo desactiva.
+/// Variable alarm (BOOL or numeric) in `vdz_variable_edit`. Omitted fields are untouched.
+/// For BOOL: on creation, defaults to enabled, `When High`, severity 1, and no group (`message` required).
+/// For numerics (`INT`/`UINT`/`DINT`/`UDINT`/`Integer`/`REAL`): supports limits (`lolo`/`lo`/`hi`/`hihi`) or
+/// deviation (`target`/`minor`/`major`) with `deadband`; passing `null` for a limit disables it.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct AlarmSettings {
-    /// Activa o desactivada (desactivada conserva el mensaje y lo demás, como en Vijeo).
+    /// Enabled or disabled (when disabled, preserves the message and other fields, matching Vijeo).
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// Mensaje (una línea, como mucho 160 caracteres). Obligatorio al crearla en BOOL; opcional en numéricas.
+    /// Alarm message (single line, at most 160 characters). Required when creating on BOOL; optional on numerics.
     #[serde(default)]
     pub message: Option<String>,
-    /// Sólo BOOL: `when high` o `when low`.
+    /// BOOL only: `when high` or `when low`.
     #[serde(default)]
     pub trigger: Option<String>,
-    /// Severidad, de 1 (máxima) a 999.
+    /// Severity, from 1 (highest) to 999.
     #[serde(default)]
     pub severity: Option<u32>,
-    /// Grupo de alarmas del target (`None` o vacío = sin grupo).
+    /// Target alarm group (`None` or empty = no group).
     #[serde(default)]
     pub group: Option<String>,
-    /// Sólo numéricas: `"Limit Alarms"` (`"limit"`), `"Deviation (Percent)"` (`"deviation_percent"`) o `"Deviation (Fixed)"` (`"deviation_fixed"`).
+    /// Numerics only: `"Limit Alarms"` (`"limit"`), `"Deviation (Percent)"` (`"deviation_percent"`), or `"Deviation (Fixed)"` (`"deviation_fixed"`).
     #[serde(default)]
     pub alarm_type: Option<String>,
-    /// Sólo numéricas: banda muerta (>= 0).
+    /// Numerics only: deadband (>= 0).
     #[serde(default)]
     pub deadband: Option<f64>,
-    /// Sólo numéricas (Limit): umbral LoLo (`null` desactiva el límite).
+    /// Numerics only (Limit): LoLo threshold (`null` disables the limit).
     #[serde(default, deserialize_with = "double_option")]
     pub lolo: Option<Option<f64>>,
-    /// Sólo numéricas (Limit): umbral Lo (`null` desactiva el límite).
+    /// Numerics only (Limit): Lo threshold (`null` disables the limit).
     #[serde(default, deserialize_with = "double_option")]
     pub lo: Option<Option<f64>>,
-    /// Sólo numéricas (Limit): umbral Hi (`null` desactiva el límite).
+    /// Numerics only (Limit): Hi threshold (`null` disables the limit).
     #[serde(default, deserialize_with = "double_option")]
     pub hi: Option<Option<f64>>,
-    /// Sólo numéricas (Limit): umbral HiHi (`null` desactiva el límite).
+    /// Numerics only (Limit): HiHi threshold (`null` disables the limit).
     #[serde(default, deserialize_with = "double_option")]
     pub hihi: Option<Option<f64>>,
-    /// Sólo numéricas (Deviation): valor objetivo.
+    /// Numerics only (Deviation): target value.
     #[serde(default)]
     pub target: Option<f64>,
-    /// Sólo numéricas (Deviation): desviación menor (`null` desactiva).
+    /// Numerics only (Deviation): minor deviation (`null` disables).
     #[serde(default, deserialize_with = "double_option")]
     pub minor: Option<Option<f64>>,
-    /// Sólo numéricas (Deviation): desviación mayor (`null` desactiva).
+    /// Numerics only (Deviation): major deviation (`null` disables).
     #[serde(default, deserialize_with = "double_option")]
     pub major: Option<Option<f64>>,
 }
 
-/// Una operación de `vdz_variable_edit`.
+/// A single operation in `vdz_variable_edit`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum VariableEdit {
-    /// Crea una variable `Carpeta.Nombre` (las carpetas que falten se crean). Tipos: BOOL, INT, UINT, DINT, UDINT,
+    /// Creates a variable `Folder.Name` (missing folders are created automatically). Types: BOOL, INT, UINT, DINT, UDINT,
     /// Integer, REAL, STRING.
     Add {
         name: String,
@@ -152,42 +152,41 @@ pub enum VariableEdit {
         #[serde(flatten)]
         settings: VariableSettings,
     },
-    /// Cambia los ajustes de una variable o de un elemento de estructura (`Instancia.Miembro`: address, description,
-    /// initial_value).
+    /// Updates settings of a variable or structure element (`Instance.Member`: address, description, initial_value).
     Set {
         name: String,
         #[serde(flatten)]
         settings: VariableSettings,
     },
-    /// Borra una variable (una instancia de estructura, con sus elementos). Se niega si pantallas, scripts u otras
-    /// partes del proyecto la nombran, salvo con `force`.
+    /// Deletes a variable (for a structure instance, also its elements). Refuses if referenced by screens, scripts,
+    /// or other parts of the project unless `force` is true.
     Delete {
         name: String,
         #[serde(default)]
         force: bool,
     },
-    /// Cambia el nombre de una variable (`Carpeta.Viejo`) dentro de su carpeta (`new_name`: sólo el nombre) y lo cambia
-    /// también donde se usa: pantallas, acciones, alarmas, scripts. Se niega si no puede dejar todos los usos con el
-    /// nombre nuevo (p. ej. si es el parámetro de una referencia indirecta).
+    /// Renames a variable (`Folder.Old`) within its folder (`new_name`: bare name only) and updates all references
+    /// across screens, actions, alarms, and scripts. Refuses if any reference cannot be updated (e.g. if it is the
+    /// parameter of an indirect reference).
     Rename { name: String, new_name: String },
-    /// Cambia el nombre de una carpeta (`A.Vieja`) dentro de su carpeta padre (`new_name`: sólo el nombre) y el de todo lo
-    /// que contiene, también donde se usa, con las mismas comprobaciones que `rename`.
+    /// Renames a folder (`A.Old`) within its parent folder (`new_name`: bare name only) and everything inside it,
+    /// including references, with the same safety checks as `rename`.
     RenameFolder { path: String, new_name: String },
-    /// Mueve una variable (`A.Var`) a la carpeta `to` (`B.C`; vacío = la raíz; las que falten se crean), con el mismo
-    /// nombre, y la cambia también donde se usa, con las mismas comprobaciones que `rename`.
+    /// Moves a variable (`A.Var`) into folder `to` (`B.C`; empty = root; missing folders are created), keeping its
+    /// name, and updates all references with the same safety checks as `rename`.
     Move { name: String, to: String },
-    /// Mueve una carpeta (`A.Sub`), con todo lo que contiene, dentro de la carpeta `to` (vacío = la raíz; las que falten se
-    /// crean), con el mismo nombre, y lo cambia también donde se usa, con las mismas comprobaciones que `rename_folder`.
+    /// Moves a folder (`A.Sub`), with all its contents, into folder `to` (empty = root; missing folders are created),
+    /// keeping its name, and updates all references with the same safety checks as `rename_folder`.
     MoveFolder { path: String, to: String },
-    /// Quita la alarma de una variable BOOL o numérica (y su mensaje de la tabla de textos si no está compartido).
+    /// Removes the alarm from a BOOL or numeric variable (and its text-table message if not shared).
     DeleteAlarm { name: String },
-    /// Crea una carpeta (`A.B`, con las que falten).
+    /// Creates a folder (`A.B`, including any missing parent folders).
     AddFolder { path: String },
-    /// Borra una carpeta vacía.
+    /// Deletes an empty folder.
     DeleteFolder { path: String },
-    /// Crea un tipo de datos estructurado (UDT) con sus miembros.
+    /// Creates a structured data type (UDT) with its members.
     AddDataType { name: String, members: Vec<DataTypeMemberSpec> },
-    /// Crea una instancia de un tipo de datos estructurado existente.
+    /// Creates an instance of an existing structured data type.
     AddStructureVariable {
         name: String,
         data_type: String,
@@ -196,7 +195,7 @@ pub enum VariableEdit {
         #[serde(default)]
         member_settings: std::collections::BTreeMap<String, VariableSettings>,
     },
-    /// Crea una variable indirecta (plantilla con `%s` y variable parámetro).
+    /// Creates an indirect variable (`%s` template and parameter variable).
     AddIndirect {
         name: String,
         data_type: String,
@@ -205,16 +204,16 @@ pub enum VariableEdit {
         #[serde(default)]
         description: Option<String>,
     },
-    /// Cambia la plantilla (`%s`) de una variable indirecta existente.
+    /// Updates the `%s` template of an existing indirect variable.
     SetIndirectTemplate { name: String, template: String },
-    /// Renombra un grupo de alarmas existente.
+    /// Renames an existing alarm group.
     RenameAlarmGroup { old_name: String, new_name: String },
-    /// Crea un grupo de alarmas nuevo en `TagDatabase`, `NameServer`, `LangManagerData`,
-    /// `Alarms/AlarmUnitManager` y `Alarms/AlarmUnits`.
+    /// Creates a new alarm group in `TagDatabase`, `NameServer`, `LangManagerData`,
+    /// `Alarms/AlarmUnitManager`, and `Alarms/AlarmUnits`.
     AddAlarmGroup { name: String },
-    /// Clona una variable simple existente (`source`) con nombre `name` (creando carpetas si hacen falta),
-    /// preservando todas sus propiedades y sustituyendo opcionalmente `scan_group`, `alarm_group`, `description`
-    /// y/o `alarm_message`.
+    /// Clones an existing simple variable (`source`) under `name` (creating folders if needed),
+    /// preserving all properties and optionally overriding `scan_group`, `alarm_group`, `description`,
+    /// and/or `alarm_message`.
     Clone {
         source: String,
         name: String,
@@ -229,70 +228,70 @@ pub enum VariableEdit {
     },
 }
 
-/// Petición de `vdz_variable_edit`: variables y carpetas cambiadas directamente en un `.vdz`, sin Vijeo.
+/// Request for `vdz_variable_edit`: variables and folders edited directly in a `.vdz`, without Vijeo.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VariablesEditRequest {
-    /// `.vdz` de origen.
+    /// Source `.vdz`.
     pub path: PathBuf,
-    /// Target cuyas variables se cambian (cada target tiene las suyas); hace falta si el proyecto tiene varios.
+    /// Target whose variables are edited (each target has its own); required if the project has multiple targets.
     #[serde(default)]
     pub target: Option<String>,
-    /// Dónde escribir el resultado (por defecto, sobre `path`).
+    /// Where to write the result (defaults to overwriting `path`).
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo comprobar y decir qué cambiaría.
+    /// Validate and report what would change without writing.
     #[serde(default)]
     pub dry_run: bool,
-    /// Si es `true`, valida offline antes y después de escribir y devuelve `validation_diff`.
+    /// If `true`, validates offline before and after writing and returns `validation_diff`.
     #[serde(default)]
     pub validate: Option<bool>,
-    /// Se aplican en orden; si una falla no se escribe nada.
+    /// Applied in order; if any fails, nothing is written.
     pub edits: Vec<VariableEdit>,
 }
 
-/// Resultado de `vdz_variable_edit`.
+/// Result of `vdz_variable_edit`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct VariablesEditResult {
     pub path: PathBuf,
     pub written: bool,
-    /// Qué se hizo, una línea por operación.
+    /// Summary of actions taken, one line per operation.
     pub changes: Vec<String>,
-    /// Las variables creadas o cambiadas como quedan (releídas del fichero escrito).
+    /// Created or modified variables as they stand (re-read from the written file).
     pub variables: Vec<VariableInfo>,
-    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true`.
+    /// Offline diagnostic delta (`before` vs `after`) when `validate: true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_diff: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
-/// Dónde se usa una variable.
+/// Where a variable is used.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CrossReference {
     pub target: String,
     pub variable: String,
-    /// Sitios donde aparece: `Panel «Start» › Switch «Switch1»`, `Window «Pop» › Panel «Panel1» › DataDisplay «D1»`,
-    /// `Actions`, `Alarms`, `Variables › Variable «V» › Parameter` (referencia indirecta), `… › Alarm (n)`.
+    /// Usage locations: `Panel «Start» › Switch «Switch1»`, `Window «Pop» › Panel «Panel1» › DataDisplay «D1»`,
+    /// `Actions`, `Alarms`, `Variables › Variable «V» › Parameter` (indirect reference), `… › Alarm (n)`.
     pub references: Vec<String>,
 }
 
-/// Enlace a una variable (`{T,2:1.<id>,Nombre}`) cuyo id ya no está en la base de variables.
+/// Link to a variable (`{T,2:1.<id>,Name}`) whose ID is no longer in the variable database.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct BrokenLink {
     pub target: String,
     pub location: String,
-    /// Nombre que guarda el enlace (el que tenía la variable).
+    /// Name stored in the link (the variable's previous name).
     pub name: String,
     pub id: u32,
 }
 
-/// Uso de las variables de un proyecto, leído del `.vdz`.
+/// Variable usage across a project, read from the `.vdz`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct VariableUsage {
-    /// Todas las variables, también las que no se usan (con `references` vacío).
+    /// All variables, including unused ones (with empty `references`).
     pub references: Vec<CrossReference>,
     pub broken: Vec<BrokenLink>,
 }
@@ -306,7 +305,7 @@ pub struct VariableInfo {
     pub source: String,
     pub address: Option<String>,
     pub description: Option<String>,
-    /// Columnas adicionales del informe que no tienen campo propio.
+    /// Additional report columns without a dedicated field.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extra: std::collections::BTreeMap<String, String>,
 }
@@ -318,94 +317,94 @@ pub struct VariableLookup {
     pub data_type: Option<String>,
 }
 
-/// Codificación del CSV de variables.
+/// Encoding of the variable CSV file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CsvEncoding {
-    /// Página de códigos OEM del sistema, como el «ANSI CSV» que exporta Vijeo (437 o 850 en Windows en español).
+    /// System OEM code page, matching Vijeo's "ANSI CSV" export (437 or 850 on Western Windows).
     #[default]
     Oem,
-    /// UTF-16 LE con BOM («Unicode CSV»).
+    /// UTF-16 LE with BOM ("Unicode CSV").
     Unicode,
 }
 
-/// Una variable del CSV de `variables_generate_csv`.
+/// A variable entry for `variables_generate_csv`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VariableSpec {
-    /// Nombre completo; las carpetas van con puntos (`Carpeta.Sub.Variable`). Letras, dígitos y `_`.
+    /// Full name; folders are dot-separated (`Folder.Sub.Variable`). Letters, digits, and `_`.
     pub name: String,
-    /// BOOL, INT, UINT, DINT, UDINT, Integer, REAL o STRING.
+    /// BOOL, INT, UINT, DINT, UDINT, Integer, REAL, or STRING.
     pub data_type: String,
-    /// Internal o External. Por defecto External si hay `address`, si no Internal.
+    /// Internal or External. Defaults to External if `address` is set, otherwise Internal.
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    /// Valor inicial (sólo Internal): número, On/Off en BOOL o texto en STRING.
+    /// Initial value (Internal only): number, On/Off for BOOL, or text for STRING.
     #[serde(default)]
     pub initial_value: Option<String>,
-    /// Bytes de un STRING: par, de 2 a 100 (por defecto 20).
+    /// Byte length of a STRING: even, from 2 to 100 (defaults to 20).
     #[serde(default)]
     pub string_length: Option<u32>,
-    /// Grupo de escaneo del equipo (si el equipo no tiene grupos, el nombre del equipo). Sólo External.
+    /// Equipment scan group (or the equipment name if it has no scan groups). External only.
     #[serde(default)]
     pub scan_group: Option<String>,
-    /// Dirección en el equipo (`%MW610`). Sólo External.
+    /// Device address (`%MW610`). External only.
     #[serde(default)]
     pub address: Option<String>,
-    /// Bit dentro de la palabra (`X3`), para BOOL sobre una palabra.
+    /// Bit within a word (`X3`), for BOOL over a word address.
     #[serde(default)]
     pub bit: Option<String>,
-    /// Con signo (2sComplement) o sin signo (Unsigned). Por defecto INT y DINT con signo; UINT, UDINT e Integer sin signo.
+    /// Signed (2sComplement) or unsigned (Unsigned). Defaults to signed for INT/DINT, unsigned for UINT/UDINT/Integer.
     #[serde(default)]
     pub signed: Option<bool>,
-    /// 16 o 32 bits. Por defecto 16 en INT, UINT e Integer y 32 en DINT y UDINT.
+    /// 16 or 32 bits. Defaults to 16 for INT/UINT/Integer and 32 for DINT/UDINT.
     #[serde(default)]
     pub data_length: Option<u32>,
-    /// Compartir la variable: None (por defecto) o Read Only.
+    /// Variable sharing: None (default) or Read Only.
     #[serde(default)]
     pub sharing: Option<String>,
-    /// Conservar el valor al apagar (sólo Internal).
+    /// Retain value across power cycles (Internal only).
     #[serde(default)]
     pub retentive: bool,
-    /// Alarma de la variable (sólo BOOL).
+    /// Variable alarm (BOOL only).
     #[serde(default)]
     pub alarm: Option<VariableAlarmSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VariableAlarmSpec {
-    /// Mensaje (como mucho 160 caracteres).
+    /// Message (at most 160 characters).
     pub message: String,
-    /// `when high` (por defecto) o `when low`.
+    /// `when high` (default) or `when low`.
     #[serde(default)]
     pub trigger: Option<String>,
-    /// Grupo de alarmas (por defecto None).
+    /// Alarm group (defaults to None).
     #[serde(default)]
     pub group: Option<String>,
-    /// Prioridad de 1 (máxima) a 999. Por defecto 1.
+    /// Priority from 1 (highest) to 999. Defaults to 1.
     #[serde(default)]
     pub severity: Option<u32>,
 }
 
-/// Petición de `variables_generate_csv`.
+/// Request for `variables_generate_csv`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VariableCsvRequest {
-    /// Ruta absoluta del `.csv` que se escribe.
+    /// Absolute path of the `.csv` file to write.
     pub path: PathBuf,
-    /// Reemplazar el fichero si ya existe.
+    /// Replace the file if it already exists.
     #[serde(default)]
     pub overwrite: bool,
     #[serde(default)]
     pub encoding: CsvEncoding,
-    /// Idioma de los mensajes de alarma (columna `<idioma> ID`): el nombre del primer idioma del proyecto
-    /// (`Español`). Con `project` se toma del proyecto; si no, `Idioma1`.
+    /// Language for alarm messages (`<language> ID` column): name of the project's first language
+    /// (e.g. `English`). When `project` is provided, read from the project; otherwise defaults to `Language1`.
     #[serde(default)]
     pub language: Option<String>,
-    /// Proyecto abierto contra el que se comprueban los nombres, los grupos de escaneo y el idioma.
+    /// Open project to validate names, scan groups, and language against.
     #[serde(default)]
     pub project: Option<ProjectId>,
-    /// Target del proyecto (puede faltar si sólo tiene uno).
+    /// Project target (may be omitted if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
     pub variables: Vec<VariableSpec>,
@@ -418,31 +417,31 @@ pub struct VariableCsvResult {
     pub folders: usize,
     pub encoding: CsvEncoding,
     pub language: String,
-    /// Lo que conviene revisar antes de importar (variables que ya existen, grupos de escaneo desconocidos…).
+    /// Items to review before importing (already existing variables, unknown scan groups, etc.).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
-/// Petición de `variables_import`: un CSV ya escrito (`csv`) o las variables para generarlo (`variables`).
+/// Request for `variables_import`: either an existing CSV (`csv`) or variables to generate one from (`variables`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VariableImportRequest {
-    /// Proyecto abierto.
+    /// Open project.
     pub project: ProjectId,
-    /// Target (puede faltar si el proyecto sólo tiene uno).
+    /// Target (may be omitted if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Ruta absoluta de un CSV de variables (Export Variables de Vijeo o variables_generate_csv), delimitado por comas.
+    /// Absolute path of a comma-delimited variable CSV (from Vijeo's Export Variables or `variables_generate_csv`).
     #[serde(default)]
     pub csv: Option<PathBuf>,
-    /// Variables a importar (como en variables_generate_csv): se genera el CSV y se importa. Excluye `csv`.
+    /// Variables to import (as in `variables_generate_csv`): generates a CSV and imports it. Mutually exclusive with `csv`.
     #[serde(default)]
     pub variables: Option<Vec<VariableSpec>>,
-    /// Con `variables`: idioma de los mensajes de alarma (por defecto, el primero del proyecto).
+    /// With `variables`: language for alarm messages (defaults to the project's first language).
     #[serde(default)]
     pub language: Option<String>,
-    /// Reemplazar las variables que ya existen («Overwrite existing variables»). Si no, se conservan las del proyecto.
+    /// Replace existing variables ("Overwrite existing variables"). Otherwise, existing project variables are preserved.
     #[serde(default)]
     pub replace_existing: bool,
 }
@@ -450,11 +449,11 @@ pub struct VariableImportRequest {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct VariableImportResult {
     pub target: String,
-    /// CSV importado (con `variables`, el generado en la carpeta de trabajo, que se borra al cerrar el proyecto).
+    /// Imported CSV (with `variables`, the generated file in the working folder, deleted when the project closes).
     pub csv: PathBuf,
-    /// Variables que Vijeo dice haber importado (`N variables were imported.`).
+    /// Number of variables Vijeo reported importing (`N variables were imported.`).
     pub imported: Option<usize>,
-    /// Lo que escribió Vijeo en la ventana de salida.
+    /// Lines Vijeo wrote to the output window.
     pub feedback: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -462,23 +461,23 @@ pub struct VariableImportResult {
     pub notes: Vec<String>,
 }
 
-/// Conversión de `DataConverter.exe`.
+/// `DataConverter.exe` conversion mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DataConvertMode {
-    /// Recetas (`.rcp`) y registros de datos (`.dat`) a `.csv` (o `.txt` con otro delimitador).
+    /// Recipes (`.rcp`) and data logs (`.dat`) to `.csv` (or `.txt` with another delimiter).
     ToCsv,
-    /// `.rcp` a CSV simplificado (`-csr`).
+    /// `.rcp` to simplified CSV (`-csr`).
     RcpToSimpleCsv,
-    /// `.rcp` al CSV común del runtime (`-crf`).
+    /// `.rcp` to runtime common CSV (`-crf`).
     RcpToRuntimeCsv,
-    /// CSV/TXT simplificado a `.rcp`, validado contra las recetas de `recipe_dir` (`-ccr`).
+    /// Simplified CSV/TXT to `.rcp`, validated against recipes in `recipe_dir` (`-ccr`).
     CsvToRcp,
-    /// CSV común del runtime a `.rcp` (`-cfr`).
+    /// Runtime common CSV to `.rcp` (`-cfr`).
     RuntimeCsvToRcp,
 }
 
-/// Formato de fecha de las marcas de tiempo de los `.dat`.
+/// Date format for `.dat` timestamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DataDateFormat {
@@ -496,65 +495,65 @@ pub enum DataDateFormat {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct DataConvertRequest {
-    /// Fichero o carpeta de entrada (ruta absoluta).
+    /// Input file or directory (absolute path).
     pub input: PathBuf,
-    /// Carpeta de salida (ruta absoluta; se crea si no existe). El nombre de cada fichero es el de su origen.
+    /// Output directory (absolute path; created if missing). Output filenames match their sources.
     pub output: PathBuf,
     pub mode: DataConvertMode,
-    /// Carpeta con las recetas `.rcp` descargadas del HMI contra las que se valida el CSV (`-rp`); obligatoria
-    /// en `csv_to_rcp` y distinta de `output`.
+    /// Directory containing `.rcp` recipes downloaded from the HMI to validate the CSV against (`-rp`); required
+    /// for `csv_to_rcp` and must differ from `output`.
     #[serde(default)]
     pub recipe_dir: Option<PathBuf>,
-    /// Incluir subcarpetas de `input` (`-s`).
+    /// Include subfolders of `input` (`-s`).
     #[serde(default)]
     pub subfolders: bool,
-    /// Con `subfolders`, repetir la estructura de carpetas en la salida (`-b`).
+    /// With `subfolders`, mirror the folder structure in the output (`-b`).
     #[serde(default)]
     pub keep_structure: bool,
-    /// Sobrescribir los ficheros que ya existan en la salida (`-cw`).
+    /// Overwrite existing files in the output directory (`-cw`).
     #[serde(default)]
     pub overwrite: bool,
-    /// Añadir cabeceras (Time stamp, Data, Quality) a los `.dat` convertidos (`-ch`).
+    /// Add headers (Time stamp, Data, Quality) to converted `.dat` files (`-ch`).
     #[serde(default)]
     pub headers: bool,
-    /// Convertir las marcas de tiempo de los `.dat` a fecha.
+    /// Convert `.dat` timestamps to formatted dates.
     #[serde(default)]
     pub date_format: Option<DataDateFormat>,
-    /// Delimitador de campos: un carácter (no `|`) o `tab`. Con uno distinto de la coma la salida es `.txt`.
+    /// Field delimiter: a single character (not `|`) or `tab`. Anything other than comma outputs `.txt`.
     #[serde(default)]
     pub delimiter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DataConvertResult {
-    /// `DataConverter` terminó con 0 y no se quejó de ningún fichero (con un fichero no válido también
-    /// devuelve 0 y deja un CSV vacío).
+    /// `DataConverter` exited with 0 and reported no invalid files (note: an invalid file also returns
+    /// exit code 0 and leaves an empty CSV).
     pub ok: bool,
     pub exit_code: Option<i32>,
-    /// Líneas de la salida que dicen que un fichero no se pudo convertir (`<fichero>:  Not a valid DAT file`).
+    /// Output lines indicating a file could not be converted (`<file>:  Not a valid DAT file`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
-    /// Ficheros de la carpeta de salida nuevos o modificados.
+    /// Newly created or modified files in the output directory.
     pub output_files: Vec<PathBuf>,
-    /// Lo que escribió DataConverter (con `-v`, el progreso).
+    /// Output produced by DataConverter (with `-v`, includes progress).
     pub log: Vec<String>,
     pub duration_ms: u64,
 }
 
-// ---------------------------------------------------------------- importación CSV offline de variables (.vdz)
+// ---------------------------------------------------------------- offline CSV variable import (.vdz)
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzVariablesImportRequest {
     pub path: PathBuf,
     #[serde(default)]
     pub target: Option<String>,
-    /// Ruta absoluta de un CSV de variables de Vijeo.
+    /// Absolute path of a Vijeo variable CSV file.
     #[serde(default)]
     pub csv: Option<PathBuf>,
-    /// Contenido CSV en texto plano (alternativa a `csv` y `variables`).
+    /// Plain-text CSV content (alternative to `csv` and `variables`).
     #[serde(default)]
     pub csv_text: Option<String>,
-    /// Variables estructuradas (alternativa a `csv` y `csv_text`).
+    /// Structured variable specs (alternative to `csv` and `csv_text`).
     #[serde(default)]
     pub variables: Option<Vec<VariableSpec>>,
     #[serde(default)]

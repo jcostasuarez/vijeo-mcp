@@ -1,7 +1,7 @@
-//! Detección de diálogos de un proceso (ventanas de primer nivel de clase `#32770`).
+//! Detection of a process's dialogs (top-level windows of class `#32770`).
 //!
-//! Un `MessageBox` (también `AfxMessageBox`) se reconoce por su texto en un `Static` con id `0xFFFF`
-//! y botones con ids estándar (`IDOK`…`IDCONTINUE`). Así no se confunde con diálogos de progreso.
+//! A `MessageBox` (including `AfxMessageBox`) is identified by its text in a `Static` control with
+//! id `0xFFFF` and buttons with standard IDs (`IDOK`..`IDCONTINUE`), distinguishing it from progress dialogs.
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -48,7 +48,7 @@ unsafe extern "system" fn collect_for_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Ventanas de primer nivel del proceso `pid` (visibles o no).
+/// Top-level windows of process `pid` (visible or hidden).
 pub(crate) fn top_windows_of(pid: u32) -> Vec<HWND> {
     let mut state = PidCollector { pid, out: Vec::new() };
     unsafe {
@@ -57,7 +57,7 @@ pub(crate) fn top_windows_of(pid: u32) -> Vec<HWND> {
     state.out
 }
 
-/// Todas las ventanas descendientes de `hwnd`.
+/// All descendant windows of `hwnd`.
 pub(crate) fn descendants_of(hwnd: HWND) -> Vec<HWND> {
     let mut children: Vec<HWND> = Vec::new();
     unsafe {
@@ -66,7 +66,7 @@ pub(crate) fn descendants_of(hwnd: HWND) -> Vec<HWND> {
     children
 }
 
-/// Diálogos visibles (`#32770`) de primer nivel del proceso `pid`.
+/// Visible top-level dialogs (`#32770`) of process `pid`.
 pub fn dialogs_of(pid: u32) -> Vec<DialogInfo> {
     top_windows_of(pid)
         .into_iter()
@@ -75,13 +75,13 @@ pub fn dialogs_of(pid: u32) -> Vec<DialogInfo> {
         .collect()
 }
 
-/// El primer `MessageBox` visible del proceso, si lo hay.
+/// The first visible `MessageBox` of the process, if any.
 pub fn message_box_of(pid: u32) -> Option<DialogInfo> {
     dialogs_of(pid).into_iter().find(|d| d.message_box)
 }
 
-/// Describe un diálogo y recoge todos sus controles `(id, class, text_sin_amp)` en un único recorrido
-/// de `EnumChildWindows` (evita recorrer y leer todos los hijos dos veces en `UiInstance::dialogs`).
+/// Describes a dialog and collects all its controls `(id, class, text_without_amp)` in a single
+/// `EnumChildWindows` traversal (avoids walking and reading all children twice in `UiInstance::dialogs`).
 pub(crate) fn describe_with_controls(hwnd: HWND) -> (DialogInfo, Vec<(i32, String, String)>) {
     let children = descendants_of(hwnd);
     let mut texts = Vec::new();

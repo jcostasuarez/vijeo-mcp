@@ -1,6 +1,6 @@
-//! Pruebas sobre la instalación real.
-//! - `real_catalog_*`: sólo leen `TargetInfo` (no lanzan Vijeo); se saltan si no hay 6.3.
-//! - `live_*` (feature `live-vijeo`): lanzan Vijeo sobre copias en el directorio temporal.
+//! Tests against the real installation.
+//! - `real_catalog_*`: read `TargetInfo` only (do not launch Vijeo); skipped if 6.3 is not installed.
+//! - `live_*` (feature `live-vijeo`): launch Vijeo on copies in the temp directory.
 
 use vijeo_backend_vd63::catalog::Catalog;
 use vijeo_core::{BackendFactory, ModelFilter, Support};
@@ -12,18 +12,18 @@ fn installation() -> Option<vijeo_core::Installation> {
 #[test]
 fn real_catalog_matches_live_validation() {
     let Some(inst) = installation() else {
-        eprintln!("sin Vijeo 6.3: se omite");
+        eprintln!("Vijeo 6.3 not found: skipping");
         return;
     };
     let cat = Catalog::load(&inst.frame_dir).unwrap();
     let creatable = cat.filter(&ModelFilter { creatable: Some(true), ..Default::default() });
-    // docs/reference/vd-6.3/models.json: 29 creables por COM (validación en vivo), que son los que tienen
-    // bloque <SoMachine>. Con el asistente no hace falta ese bloque.
+    // docs/reference/vd-6.3/models.json: 29 creatable via COM (live validation), which are the ones with
+    // a <SoMachine> block. The wizard does not require that block.
     let somachine: Vec<_> = creatable.iter().filter(|m| m.somachine).map(|m| &m.internal_name).collect();
     assert_eq!(somachine.len(), 29, "{somachine:?}");
     assert!(cat.models.iter().any(|m| m.internal_name == "Model_HMIS5T" && m.creatable));
     assert!(cat.models.iter().any(|m| m.internal_name == "Model_HMIG5U" && m.creatable && !m.somachine));
-    // Sólo estos tienen ETH2; target_config_set no toca su red aunque tenga la IP de descarga.
+    // Only these have ETH2; target_config_set does not touch their network even when it shares the download IP.
     let mut dual: Vec<_> = cat.models.iter().filter(|m| m.dual_ethernet).map(|m| m.internal_name.as_str()).collect();
     dual.sort();
     assert_eq!(dual, ["Model_HMIG2U", "Model_HMIG3U", "Model_HMIG3X"]);
@@ -31,12 +31,12 @@ fn real_catalog_matches_live_validation() {
 
 const EXAMPLES: &str = r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples";
 
-/// Lee drivers y propiedades de los ejemplos de Machine Expert Basic sin lanzar Vijeo.
+/// Reads drivers and properties from the Machine Expert Basic examples without launching Vijeo.
 #[test]
 fn real_sample_config() {
     let modbus = std::path::Path::new(EXAMPLES).join("Compact_Modbus SL_M221_Book.vdz");
     if !modbus.is_file() {
-        eprintln!("sin ejemplos de Machine Expert Basic: se omite");
+        eprintln!("Machine Expert Basic examples not found: skipping");
         return;
     }
     let mut cfb = vijeo_backend_vd63::swx::open_vdz(&modbus).unwrap();
@@ -58,13 +58,13 @@ fn real_sample_config() {
     assert_eq!((e.ip_address.as_deref(), e.port, e.unit_id), (Some("172.20.10.167"), Some(502), Some(255)));
     assert_eq!(e.scan_groups, ["ScanGroup1"]);
 
-    // El target está en «Target 2» (se borró el 1) y la E/S en «Component 4». Trae de SoMachine una red
-    // SoMachine con dirección: es del proyecto, no la que añade la validación por COM.
+    // The target lives in "Target 2" (1 was deleted) and I/O in "Component 4". It brings a SoMachine
+    // network with an address from SoMachine: part of the project, not the one added by COM validation.
     let hw = std::path::Path::new(EXAMPLES).join("Compact_Hardwired_M221.vdz");
     let mut cfb = vijeo_backend_vd63::swx::open_vdz(&hw).unwrap();
     let ts = vijeo_backend_vd63::swx::read_targets(&mut cfb, None);
     assert_eq!((ts.len(), ts[0].storage.as_str()), (1, "Target 2"));
-    let som = ts[0].drivers.iter().find(|d| d.driver_id.as_deref() == Some("Schneider_PDL_OMS_Gateway3")).expect("red SoMachine");
+    let som = ts[0].drivers.iter().find(|d| d.driver_id.as_deref() == Some("Schneider_PDL_OMS_Gateway3")).expect("SoMachine network");
     assert_eq!(som.name, "SoMachineNetwork01");
     assert_eq!(som.equipment[0].ip_address.as_deref(), Some("127.0.0.1"));
     assert!(ts[0].model.as_deref().is_some_and(|m| m.starts_with("Model_")));
@@ -93,21 +93,21 @@ mod live {
         p.is_file().then_some(p)
     }
 
-    /// Rutas `BP:\…` de los paneles base de un target, leídas sin el XML (`vdz_panel_list` con `project`).
+    /// `BP:\…` paths of a target's base panels, read without XML (`vdz_panel_list` with `project`).
     fn base_refs(c: &dyn vijeo_core::ConfigOps, p: vijeo_core::ProjectId, target: &str) -> Vec<String> {
         c.project_screens(p, Some(target)).unwrap().into_iter().filter_map(|s| s.panel_ref).collect()
     }
 
     fn backend() -> std::sync::Arc<dyn vijeo_core::Backend> {
         let inst = installation().expect("Vijeo 6.3");
-        // Sin la caché de --probe-models del usuario: los tests ven la regla de creabilidad.
+        // Without the user's --probe-models cache: tests see the creatability rule.
         let cfg = BackendConfig { cache_dir: Some(std::env::temp_dir().join("vijeo-mcp-live").join("no-cache")), ..Default::default() };
         vijeo_backend_vd63::Vd63Factory.create(&inst, Support::Exact, &cfg).unwrap()
     }
 
     #[test]
     fn live_ipc_target_is_kept() {
-        // El Document de un iPC no da el modelo: el target se crea igual y no se deshace (--probe-models).
+        // An iPC's Document does not expose the model: the target is still created and not rolled back (--probe-models).
         let backend = backend();
         let vdz = work_dir("ipc").join("McpIpc.vdz");
         let projects = backend.projects().unwrap();
@@ -122,7 +122,7 @@ mod live {
         projects.close(p, false).unwrap();
         let cfg = backend.config().unwrap().file_config(&vdz, None).unwrap();
         let got: Vec<(&str, Option<&str>)> = cfg.targets.iter().map(|t| (t.name.as_str(), t.model.as_deref())).collect();
-        // El P6 se elige en el asistente como «Harmony P6 Box PN» (WIZARD_MODEL_NAMES).
+        // P6 is selected in the wizard as "Harmony P6 Box PN" (WIZARD_MODEL_NAMES).
         assert_eq!(got, [("Rack", Some("Model_IPC_RACK_RSO")), ("Box", Some("Model_IPC_XBT_MPC22")), ("P6", Some("TARGET_HMI_P6"))]);
         eprintln!("{}", serde_json::to_string_pretty(&cfg).unwrap());
     }
@@ -151,12 +151,12 @@ mod live {
         assert!(!info.dirty);
         let p = info.id;
 
-        // Orden y modelo de cada target, también tras borrar uno (nombres de NameServer ↔ carpetas `Target N`).
+        // Order and model of each target, even after deleting one (NameServer names ↔ `Target N` folders).
         let targets = backend.targets().unwrap();
-        assert_eq!(targets.add(p, "pantalla1", &sel("Model_HMIS5T", None)).unwrap_err().code(), "invalid_argument", "duplicado");
+        assert_eq!(targets.add(p, "pantalla1", &sel("Model_HMIS5T", None)).unwrap_err().code(), "invalid_argument", "duplicate");
         targets.add(p, "ZZ", &sel("Model_HMIS5T", None)).unwrap();
         let g5u = targets.add(p, "AA", &sel("HMIG5U", None)).unwrap();
-        assert!(g5u.hmi_type.starts_with("Model_HMIG5U"), "modelo sin <SoMachine>: {g5u:?}");
+        assert!(g5u.hmi_type.starts_with("Model_HMIG5U"), "model without <SoMachine>: {g5u:?}");
         targets.delete(p, "zz").unwrap();
         targets.add(p, "MM", &sel("Model_HMIS5T", None)).unwrap();
         let list: Vec<(String, String)> = targets.list(p).unwrap().into_iter().map(|t| (t.name, t.hmi_type)).collect();
@@ -171,12 +171,12 @@ mod live {
         eprintln!("build: {b:?}");
         assert_eq!(b.messages.len() as i32, b.errors + b.warnings);
 
-        assert_eq!(projects.close(p, false).unwrap_err().code(), "refused", "cambios sin guardar");
+        assert_eq!(projects.close(p, false).unwrap_err().code(), "refused", "unsaved changes");
         let saved = projects.save(p, None, false).unwrap();
         assert!(!saved.dirty);
         projects.close(p, false).unwrap();
 
-        // Reabrir: los targets persisten.
+        // Reopen: targets persist.
         let info = projects.open(&vdz).unwrap();
         assert_eq!(info.name, "McpNuevo");
         let names: Vec<&str> = info.targets.iter().map(|t| t.name.as_str()).collect();
@@ -184,7 +184,7 @@ mod live {
         assert_eq!(info.targets[0].model.as_ref().unwrap().internal_name, "Model_HMIG3U");
         projects.close(info.id, true).unwrap();
         backend.shutdown().unwrap();
-        assert_eq!(workspace_entries(), ws_before, "carpetas temporales en Vijeo-Manager");
+        assert_eq!(workspace_entries(), ws_before, "temporary folders in Vijeo-Manager");
     }
 
     #[test]
@@ -200,8 +200,8 @@ mod live {
         let reports = backend.reports().unwrap();
 
         let vars = backend.config().unwrap().project_variables(p, None, false, false).unwrap();
-        eprintln!("{} variables; externas: {:?}", vars.len(), vars.iter().filter(|v| v.source == "External").map(|v| &v.name).take(5).collect::<Vec<_>>());
-        let ext = vars.iter().find(|v| v.name == "MyController.Alarms.xAlarmEStop_1").expect("variable externa");
+        eprintln!("{} variables; external: {:?}", vars.len(), vars.iter().filter(|v| v.source == "External").map(|v| &v.name).take(5).collect::<Vec<_>>());
+        let ext = vars.iter().find(|v| v.name == "MyController.Alarms.xAlarmEStop_1").expect("external variable");
         assert!(ext.address.as_deref().unwrap_or_default().starts_with("%M"));
 
         let l = backend.variables().unwrap().lookup(p, &target, "mycontroller.alarms.xalarmestop_1").unwrap();
@@ -219,7 +219,7 @@ mod live {
         let actions = reports.actions(p, Some(&target)).unwrap();
         eprintln!("{actions:#?}");
         assert!(!actions.is_empty());
-        // Usos leídos de la copia de trabajo (sin el XML): las mismas variables usadas que en el XML que se exporta abajo.
+        // Usage read from the working copy (without XML): same used variables as in the exported XML below.
         let usage = backend.config().unwrap().project_usage(p, None, false).unwrap();
         assert!(usage.references.iter().any(|r| !r.references.is_empty()));
         assert!(usage.broken.is_empty(), "{:?}", usage.broken);
@@ -231,17 +231,17 @@ mod live {
         let xml_used: std::collections::BTreeSet<String> =
             vijeo_backend_vd63::vxml::targets(&doc).into_iter().flat_map(vijeo_backend_vd63::vxml::cross_references).filter(|r| !r.references.is_empty()).map(|r| r.variable).collect();
         let used: std::collections::BTreeSet<String> = usage.references.iter().filter(|r| !r.references.is_empty() && !r.variable.starts_with('_')).map(|r| r.variable.clone()).collect();
-        assert_eq!(used, xml_used, "variables usadas: offline / XML");
-        assert_eq!(vijeo_backend_vd63::vxml::project_name(&doc).as_deref(), Some(info.name.as_str()), "nombre del proyecto, no el temporal");
+        assert_eq!(used, xml_used, "used variables: offline vs XML");
+        assert_eq!(vijeo_backend_vd63::vxml::project_name(&doc).as_deref(), Some(info.name.as_str()), "project name, not temporary name");
         assert_eq!(out.panels, listed.len());
-        assert_eq!(reports.export_xml(p, &dir.join("export"), false).unwrap_err().code(), "invalid_argument", "ya existe");
+        assert_eq!(reports.export_xml(p, &dir.join("export"), false).unwrap_err().code(), "invalid_argument", "already exists");
         backend.projects().unwrap().close(p, true).unwrap();
         backend.shutdown().unwrap();
     }
 
     #[test]
     fn live_build_messages_and_config() {
-        // Compact_Modbus SL_M221_Book compila con 2 errores y 2 warnings en modo normal (sin el falso 1331).
+        // Compact_Modbus SL_M221_Book builds with 2 errors and 2 warnings in normal mode (no false 1331).
         let Some(src) = modbus() else { return };
         let backend = backend();
         let dir = work_dir("messages");
@@ -253,15 +253,15 @@ mod live {
         let b = backend.build().unwrap().build_project(p).unwrap();
         eprintln!("{b:#?}");
         assert_eq!((b.errors, b.warnings), (2, 2));
-        assert!(b.messages.iter().all(|m| m.code != Some(1331)), "sin el falso 1331");
+        assert!(b.messages.iter().all(|m| m.code != Some(1331)), "no false 1331");
         let count = |s| b.messages.iter().filter(|m| m.severity == s).count() as i32;
         assert_eq!((count(vijeo_core::MessageSeverity::Error), count(vijeo_core::MessageSeverity::Warning)), (b.errors, b.warnings));
-        // La salida se vacía en cada compilación: compilar dos veces no duplica mensajes.
+        // Output is cleared on every build: building twice does not duplicate messages.
         let again = backend.build().unwrap().build_target(p, &info.targets[0].name).unwrap();
         assert_eq!(again.messages.len() as i32, again.errors + again.warnings);
         assert_eq!(backend.build().unwrap().feedback(p).unwrap().messages.len(), b.messages.len());
         assert_eq!(backend.build().unwrap().build_target(p, "NoExiste").unwrap_err().code(), "target_not_found");
-        assert!(!backend.projects().unwrap().info(p).unwrap().dirty, "compilar no deja cambios");
+        assert!(!backend.projects().unwrap().info(p).unwrap().dirty, "building does not dirty project");
 
         let cfg = backend.config().unwrap().project_config(p, None).unwrap();
         assert_eq!(cfg.targets[0].name, info.targets[0].name);
@@ -284,15 +284,15 @@ mod live {
         let b = backend.build().unwrap().build_file(&vdz, None).unwrap();
         eprintln!("{b:#?}");
         assert_eq!((b.errors, b.warnings), (2, 2));
-        assert!(b.messages.iter().all(|m| m.code != Some(1331)), "sin el falso 1331");
+        assert!(b.messages.iter().all(|m| m.code != Some(1331)), "no false 1331");
         assert_eq!(b.messages.iter().filter(|m| m.code == Some(2841)).count(), 2);
-        assert!(b.notes.iter().any(|n| n.contains("convirtió")), "el modelo HMISTO531 no existe en 6.3: {:?}", b.notes);
+        assert!(b.notes.iter().any(|n| n.contains("converted")), "model HMISTO531 does not exist in 6.3: {:?}", b.notes);
 
         let t = backend.build().unwrap().build_file(&vdz, Some("hmisto531_532")).unwrap();
         assert_eq!(t.messages.len() as i32, t.errors + t.warnings);
         assert_eq!(backend.build().unwrap().build_file(&vdz, Some("NoExiste")).unwrap_err().code(), "target_not_found");
 
-        // El original no cambia y no quedan carpetas temporales en el workspace.
+        // Original is unchanged and no temporary folders remain in the workspace.
         assert_eq!(std::fs::read(&vdz).unwrap(), before);
         assert_eq!(workspace_entries(), ws_before);
         backend.shutdown().unwrap();
@@ -300,9 +300,9 @@ mod live {
 
     #[test]
     fn live_config_set_build_and_reopen() {
-        // Cambia IP de descarga y del equipo del ejemplo Modbus, lo compila (mismos 2/2) y comprueba que Vijeo
-        // lo abre, y que al guardarlo él mismo los valores siguen ahí. Con VIJEO_MCP_LIVE_EXTRA=<.vdz> repite la
-        // edición del primer equipo con una copia de ese proyecto.
+        // Changes download and equipment IP on the Modbus example, builds it (same 2/2), and verifies Vijeo
+        // opens it and preserves the values after saving. With VIJEO_MCP_LIVE_EXTRA=<.vdz> repeats the
+        // first equipment edit on a copy of that project.
         use vijeo_core::{DownloadChanges, EquipmentChanges, TargetConfigChanges};
         let Some(src) = modbus() else { return };
         let backend = backend();
@@ -318,25 +318,25 @@ mod live {
         };
         let dry = config.edit_file_config(&vdz, None, &changes, Some(&edited), false, true).unwrap();
         assert!(!dry.written && !edited.exists());
-        // Las tres de descarga, su copia de la red (el STO tiene una sola Ethernet) y el equipo.
+        // The three download fields, their network copy (STO has a single Ethernet port), and the equipment.
         assert_eq!(dry.changes.len(), 7, "{:#?}", dry.changes);
         assert_eq!(dry.changes.iter().filter(|c| c.item == "ethernet").count(), 3);
         let r = config.edit_file_config(&vdz, None, &changes, Some(&edited), false, false).unwrap();
         eprintln!("{r:#?}");
         assert!(r.written);
-        assert_eq!(std::fs::read(&vdz).unwrap(), original, "el origen no cambia con save_as");
+        assert_eq!(std::fs::read(&vdz).unwrap(), original, "source is unchanged with save_as");
         let again = config.edit_file_config(&edited, None, &changes, None, false, false).unwrap();
-        assert!(!again.written && again.changes.is_empty(), "idempotente");
+        assert!(!again.written && again.changes.is_empty(), "idempotent");
         assert!(!dir.join("modbus_ip.vdz.mcp-tmp").exists());
 
         let b = backend.build().unwrap().build_file(&edited, None).unwrap();
         eprintln!("{b:#?}");
-        assert_eq!((b.errors, b.warnings), (2, 2), "los mismos errores que el original");
+        assert_eq!((b.errors, b.warnings), (2, 2), "same errors as original");
 
-        // Vijeo lo abre y, al guardarlo él (Save Project), conserva los valores.
+        // Vijeo opens it and, on Save Project, preserves the values.
         let projects = backend.projects().unwrap();
         let info = projects.open(&edited).unwrap();
-        assert_eq!(config.edit_file_config(&edited, None, &changes, None, false, true).unwrap_err().code(), "refused", "abierto");
+        assert_eq!(config.edit_file_config(&edited, None, &changes, None, false, true).unwrap_err().code(), "refused", "open");
         let resaved = dir.join("modbus_resaved.vdz");
         projects.save(info.id, Some(&resaved), false).unwrap();
         projects.close(info.id, false).unwrap();
@@ -356,22 +356,22 @@ mod live {
                 download: Some(DownloadChanges { ip_address: Some("10.0.7.126".into()), subnet_mask: Some("255.255.0.0".into()), default_gateway: None }),
                 equipment: vec![EquipmentChanges { name: eq.name.clone(), ip_address: Some("10.0.7.99".into()), ..Default::default() }],
             };
-            // En un GTU con segunda Ethernet, Vijeo valida la puerta contra ella: se rechaza antes de escribir.
+            // On a GTU with a second Ethernet port, Vijeo validates the gateway against it: rejected before writing.
             if before.other_values.iter().filter(|v| v.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| !ip.is_unspecified())).count() > 0 {
                 let gw = TargetConfigChanges { download: Some(DownloadChanges { default_gateway: Some("10.0.0.1".into()), ..Default::default() }), equipment: vec![] };
                 let e = config.edit_file_config(&copy, Some(&before.name), &gw, None, false, true).unwrap_err();
-                eprintln!("extra puerta: {e}");
+                eprintln!("extra gateway: {e}");
             }
             let r = config.edit_file_config(&copy, Some(&before.name), &ch, None, false, false).unwrap();
             eprintln!("extra: {:#?}", r.changes);
             let cat = Catalog::load(&installation().unwrap().frame_dir).unwrap();
             if before.model.as_deref().and_then(|m| cat.dual_ethernet(m)) == Some(true) {
-                assert!(r.changes.iter().all(|c| c.item != "ethernet"), "la ETH2 no se toca");
+                assert!(r.changes.iter().all(|c| c.item != "ethernet"), "ETH2 must not be touched");
                 let after = config.file_config(&copy, Some(&before.name)).unwrap().targets.remove(0);
                 assert_eq!(after.other_values, before.other_values);
             }
             let b1 = backend.build().unwrap().build_file(&copy, None).unwrap();
-            eprintln!("extra build antes {}/{}, después {}/{}", b0.errors, b0.warnings, b1.errors, b1.warnings);
+            eprintln!("extra build before {}/{}, after {}/{}", b0.errors, b0.warnings, b1.errors, b1.warnings);
             assert_eq!((b1.errors, b1.warnings), (b0.errors, b0.warnings));
         }
         backend.shutdown().unwrap();
@@ -379,8 +379,8 @@ mod live {
 
     #[test]
     fn live_config_set_dual_ethernet() {
-        // Con VIJEO_MCP_LIVE_DUAL=<.vdz> de un modelo con ETH2 (HMIG3U…): cambiar la descarga no toca la ETH2,
-        // aunque tenga la misma IP (como PROYC). No lanza Vijeo.
+        // With VIJEO_MCP_LIVE_DUAL=<.vdz> of a dual-Ethernet model (HMIG3U…): changing download settings does not
+        // touch ETH2, even when it has the same IP (like PROYC). Does not launch Vijeo.
         use vijeo_core::{DownloadChanges, TargetConfigChanges};
         let Some(src) = std::env::var_os("VIJEO_MCP_LIVE_DUAL").map(PathBuf::from) else { return };
         let backend = backend();
@@ -389,14 +389,14 @@ mod live {
         std::fs::copy(&src, &copy).unwrap();
         let before = config.file_config(&copy, None).unwrap().targets.remove(0);
         let cat = Catalog::load(&installation().unwrap().frame_dir).unwrap();
-        assert_eq!(before.model.as_deref().and_then(|m| cat.dual_ethernet(m)), Some(true), "{:?} no tiene ETH2", before.model);
+        assert_eq!(before.model.as_deref().and_then(|m| cat.dual_ethernet(m)), Some(true), "{:?} does not have ETH2", before.model);
         let ip: std::net::Ipv4Addr = before.download.ip_address.as_deref().unwrap().parse().unwrap();
         let new_ip = std::net::Ipv4Addr::from(u32::from(ip) ^ 1).to_string();
         let ch = TargetConfigChanges { download: Some(DownloadChanges { ip_address: Some(new_ip.clone()), ..Default::default() }), equipment: vec![] };
         let r = config.edit_file_config(&copy, Some(&before.name), &ch, None, false, false).unwrap();
         eprintln!("{:#?}", r.changes);
         assert!(r.written);
-        assert!(r.changes.iter().all(|c| c.item == "download"), "la ETH2 no se toca");
+        assert!(r.changes.iter().all(|c| c.item == "download"), "ETH2 must not be touched");
         let after = config.file_config(&copy, Some(&before.name)).unwrap().targets.remove(0);
         assert_eq!(after.download.ip_address.as_deref(), Some(new_ip.as_str()));
         assert_eq!(after.other_values, before.other_values);
@@ -404,7 +404,7 @@ mod live {
 
     #[test]
     fn live_save_keeps_project() {
-        // Guardar no añade drivers (el SoMachineNetwork01 del modo COM) y conserva el nombre del proyecto.
+        // Saving does not add drivers (COM mode's SoMachineNetwork01) and preserves the project name.
         let Some(src) = modbus() else { return };
         let backend = backend();
         let dir = work_dir("save");
@@ -462,14 +462,14 @@ mod live {
         let p = projects.new_project("Renombrar", &vdz, false, "Uno", &sel("Model_HMIS5T", None)).unwrap().id;
         targets.add(p, "Dos", &sel("Model_HMIS5T", None)).unwrap();
 
-        assert_eq!(targets.rename(p, "uno", "dos").unwrap_err().code(), "invalid_argument", "duplicado");
-        assert_eq!(targets.rename(p, "uno", "Uno").unwrap().name, "Uno", "mismo nombre: no hace nada");
+        assert_eq!(targets.rename(p, "uno", "dos").unwrap_err().code(), "invalid_argument", "duplicate");
+        assert_eq!(targets.rename(p, "uno", "Uno").unwrap().name, "Uno", "same name: no-op");
         assert_eq!(targets.rename(p, "uno", "Principal").unwrap().name, "Principal");
         assert!(targets.rename(p, "Nada", "X").is_err());
         projects.save(p, None, false).unwrap();
         let info = projects.rename(p, "Renombrado_1").unwrap();
         assert_eq!(info.name, "Renombrado_1");
-        assert!(info.dirty, "cambio sin guardar tras renombrar");
+        assert!(info.dirty, "unsaved change after rename");
         assert_eq!(projects.close(p, false).unwrap_err().code(), "refused");
         assert!(!projects.save(p, None, false).unwrap().dirty);
         projects.close(p, false).unwrap();
@@ -482,10 +482,10 @@ mod live {
         backend.shutdown().unwrap();
     }
 
-    /// Smart objects (decimocuarta tanda): inserta `DateTime\Date_Display_01` y `Time_Display_01` de la Toolchest con
-    /// sus propiedades en el panel Alarms del ejemplo Hardwired, lee las del ejemplo (panel DateAndTime), cambia
-    /// propiedades con panel_edit (dry_run y de verdad), exporta el XML para ver cómo lo entiende Vijeo, guarda y
-    /// compila la copia aparte: sin el error 4336 (el 4230 ya lo trae el ejemplo).
+    /// Smart objects (batch 14): inserts `DateTime\Date_Display_01` and `Time_Display_01` from the Toolchest with
+    /// their properties into the Alarms panel of the Hardwired example, reads the example's own (DateAndTime panel),
+    /// edits properties with panel_edit (dry_run and real), exports XML to inspect how Vijeo sees it, saves, and
+    /// builds a separate copy: no error 4336 (4230 is already in the example).
     #[test]
     fn live_smart_object_properties() {
         use vijeo_core::{PanelEditRequest, PanelInsertRequest, PanelObject};
@@ -494,7 +494,7 @@ mod live {
             objs.iter().find_map(|o| if o.name == name { Some(o) } else { find(&o.children, name) })
         }
         fn prop<'a>(o: &'a PanelObject, name: &str) -> &'a str {
-            o.properties.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{} sin {name}: {:?}", o.name, o.properties)).value.as_str()
+            o.properties.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{} missing {name}: {:?}", o.name, o.properties)).value.as_str()
         }
         let b = backend();
         let clip_before = vijeo_ui::clipboard::get_text();
@@ -503,7 +503,7 @@ mod live {
         let panels = b.panels().unwrap();
         let d = "MyController.DateAndTime";
 
-        // Las del ejemplo, como las exporta Vijeo (corpus/xml: VariableType 1, DateFormat 2, variables iGetRTC*).
+        // Those from the example, as exported by Vijeo (corpus/xml: VariableType 1, DateFormat 2, iGetRTC* variables).
         let objs = panels.objects(p, &target, "DateAndTime").unwrap();
         let ex = find(&objs.objects, "Date_Display_3D_01").unwrap();
         eprintln!("{}", serde_json::to_string_pretty(ex).unwrap());
@@ -513,7 +513,7 @@ mod live {
         assert_eq!(prop(ex, "DateVariable"), "");
         assert!(ex.strings.is_empty());
 
-        // Variables que no existen: se rechaza antes de tocar Vijeo.
+        // Non-existent variables: rejected before touching Vijeo.
         let bad: PanelInsertRequest = serde_json::from_value(serde_json::json!({
             "project": p.0, "target": target, "panel": "Alarms",
             "items": [{"toolchest": r"DateTime\Date_Display_01", "x": 10, "y": 40, "properties": {"DayVariable": "NoExiste.iDia"}}]
@@ -542,7 +542,7 @@ mod live {
         let h = find(&r.objects, "McpHora").expect("McpHora");
         assert_eq!((prop(h, "SecondVariable"), prop(h, "BgColor")), (format!("{d}.iGetRTCSec").as_str(), "FFFF00"));
 
-        // panel_edit: dry_run no cambia nada; luego de verdad.
+        // panel_edit: dry_run changes nothing; then apply for real.
         let ed = |dry_run: bool| -> PanelEditRequest {
             serde_json::from_value(serde_json::json!({
                 "project": p.0, "target": target, "panel": "Alarms", "dry_run": dry_run,
@@ -567,12 +567,12 @@ mod live {
         .unwrap();
         assert!(panels.edit(&wrong).unwrap_err().to_string().contains("MyController.NoExiste"));
 
-        // Cómo lo entiende Vijeo: su propio XML.
+        // How Vijeo sees it: its own XML.
         let dir = work_dir("smart");
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
         for name in ["McpFecha", "McpHora"] {
-            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} no está en el XML"));
+            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} not found in XML"));
             let end = xml[at..].find("</SmartObject>").map(|e| at + e).unwrap();
             let so = &xml[at..end];
             eprintln!("---- {name}\n{so}");
@@ -590,18 +590,18 @@ mod live {
         let vdz = dir.join("McpSmart.vdz");
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
-        assert_eq!(vijeo_ui::clipboard::get_text(), clip_before, "el texto del portapapeles vuelve a estar");
+        assert_eq!(vijeo_ui::clipboard::get_text(), clip_before, "clipboard text is restored");
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
         eprintln!("{:?}", built.messages);
         for m in built.messages.iter().filter(|m| m.severity == vijeo_core::MessageSeverity::Error) {
-            assert!(m.code == Some(4230), "error inesperado: {m:?}");
+            assert!(m.code == Some(4230), "unexpected error: {m:?}");
         }
         b.shutdown().unwrap();
     }
 
-    /// Amplía el corpus de smart objects (no comprueba nada): con `VIJEO_MCP_DUMP=<carpeta>` copia el panel
-    /// DateAndTime de los ejemplos (smart objects configurados, versión 9) y un panel con piezas de la Toolchest
-    /// pegadas (versiones 4, 7 y 8 que Vijeo sube a la 9) y guarda los portapapeles como `.bin`.
+    /// Expands the smart object corpus (makes no assertions): with `VIJEO_MCP_DUMP=<dir>`, copies the DateAndTime
+    /// panel from the examples (configured smart objects, version 9) and a panel with pasted Toolchest parts
+    /// (versions 4, 7, and 8 upgraded by Vijeo to 9) and writes the clipboard payloads as `.bin`.
     #[test]
     fn live_dump_smart_object_clips() {
         use vijeo_core::{PanelInsertRequest, PanelOps, ProjectOps};
@@ -619,7 +619,7 @@ mod live {
             }
             let info = ProjectOps::open(&b, &src).unwrap();
             let (p, target) = (info.id, info.targets[0].name.clone());
-            let raw = b.copy_panel_raw(p, &target, "DateAndTime").unwrap().expect("DateAndTime con objetos");
+            let raw = b.copy_panel_raw(p, &target, "DateAndTime").unwrap().expect("DateAndTime with objects");
             std::fs::write(out.join(format!("{prefix}DateAndTime.bin")), &raw).unwrap();
             if prefix.is_empty() {
                 let parts = [
@@ -642,8 +642,8 @@ mod live {
         }
     }
 
-    /// Amplía el corpus de acciones (no comprueba nada): con `VIJEO_MCP_DUMP=<carpeta>` copia los paneles del
-    /// ejemplo Modbus cuyos botones abren el popup P10001 (`PopPanel Open AtPosition`) y los guarda como `.bin`.
+    /// Expands the action corpus (makes no assertions): with `VIJEO_MCP_DUMP=<dir>`, copies the panels from the
+    /// Modbus example whose buttons open popup P10001 (`PopPanel Open AtPosition`) and saves them as `.bin`.
     #[test]
     fn live_dump_popup_clips() {
         use vijeo_core::ProjectOps;
@@ -657,13 +657,13 @@ mod live {
         let info = ProjectOps::open(&b, &src).unwrap();
         let (p, target) = (info.id, info.targets[0].name.clone());
         for panel in ["ATV_Motor_67", "RFID_1"] {
-            let raw = b.copy_panel_raw(p, &target, panel).unwrap().expect("panel con objetos");
+            let raw = b.copy_panel_raw(p, &target, panel).unwrap().expect("panel with objects");
             std::fs::write(out.join(format!("MB_{panel}.bin")), &raw).unwrap();
         }
         ProjectOps::close(&b, p, true).unwrap();
     }
 
-    /// Diagnóstico: qué diálogo abre Import Variables (0xC419) con el nodo Variables seleccionado.
+    /// Diagnostic: what dialog Import Variables (0xC419) opens with the Variables node selected.
     #[test]
     fn live_probe_import_variables_dialog() {
         use vijeo_core::ProjectOps;
@@ -678,23 +678,23 @@ mod live {
             if let Ok(l) = &r {
                 l.iter().for_each(|x| eprintln!("  {x}"));
             }
-            let opened = r.as_ref().is_ok_and(|l| l.iter().any(|x| x.contains("«Import Variables»")));
-            eprintln!("{when}: diálogo abierto = {opened}");
+            let opened = r.as_ref().is_ok_and(|l| l.iter().any(|x| x.contains("\"Import Variables\"")));
+            eprintln!("{when}: dialog opened = {opened}");
             opened
         };
-        assert!(probe("recién abierto"));
-        // Tras un Build All Vijeo deja activa la Feedback Zone; hasta la tanda 25 el diálogo ya no se abría porque
-        // MFC descartaba el comando por deshabilitado. Con WM_MOUSEACTIVATE en RemoteTree::focus se abre.
+        assert!(probe("freshly opened"));
+        // After Build All Vijeo leaves the Feedback Zone focused; until batch 25 the dialog would not open because
+        // MFC dropped the command as disabled. With WM_MOUSEACTIVATE in RemoteTree::focus it opens.
         vijeo_core::BuildOps::build_project(&b, info.id).unwrap();
-        let after_build = probe("tras Build All");
+        let after_build = probe("after Build All");
         ProjectOps::close(&b, info.id, true).unwrap();
-        assert!(after_build, "tras Build All el diálogo también tiene que abrirse");
+        assert!(after_build, "dialog must also open after Build All");
     }
 
-    /// Pantallas sin el XML: en una copia del ejemplo Modbus se crea con Vijeo una carpeta en Base Panels (New Folder
-    /// 0xC07B) con un panel y una subcarpeta dentro. `vdz_panel_list` con `project` y luego del `.vdz` guardado da lo
-    /// mismo que el XML exportado (grupo, ruta, nombre, id) y project_goto abre el panel de la carpeta con su
-    /// `panel_ref`. El `.vdz` resultante es el `McpCarpetas.vdz` del corpus de `docs/`.
+    /// Screens without XML: on a copy of the Modbus example, creates a folder in Base Panels via Vijeo (New Folder
+    /// 0xC07B) with a panel and a subfolder inside. `vdz_panel_list` with `project` and then on the saved `.vdz`
+    /// matches the exported XML (group, path, name, id), and project_goto opens the panel inside the folder via its
+    /// `panel_ref`. The resulting `.vdz` is `McpCarpetas.vdz` in the `docs/` corpus.
     #[test]
     fn live_offline_panel_list() {
         use vijeo_core::{ConfigOps, ProjectOps, TargetOps};
@@ -738,9 +738,9 @@ mod live {
     }
 
 
-    /// Varios Import Variables seguidos en la misma instancia y, después de un Build All, las herramientas del Navigator.
-    /// Antes fallaban: Vijeo activa la Feedback Zone al importar o compilar y MFC descartaba los comandos del Navigator
-    /// por deshabilitados; ahora `RemoteTree::focus` manda `WM_MOUSEACTIVATE` como un clic real.
+    /// Multiple consecutive Import Variables calls in the same instance, followed by Navigator tools after a Build All.
+    /// Previously failed because Vijeo focuses the Feedback Zone after importing or building and MFC dropped Navigator
+    /// commands as disabled; now `RemoteTree::focus` sends `WM_MOUSEACTIVATE` like a real click.
     #[test]
     fn live_navigator_after_import_and_build() {
         use vijeo_core::{BuildOps, FileOps, PanelKind, PanelOps, ProjectOps, ReportOps, TargetOps, VariableCsvRequest, VariableImportRequest, VariableOps};
@@ -766,18 +766,18 @@ mod live {
         import(3);
 
         let built = BuildOps::build_project(&b, p).unwrap();
-        eprintln!("build: {} errores", built.errors);
+        eprintln!("build: {} errors", built.errors);
         import(4);
         let created = TargetOps::create_panel(&b, p, &target, PanelKind::Base, Some("TrasBuild")).unwrap();
         assert_eq!(created.name, "TrasBuild");
         let opened = TargetOps::open_panel(&b, p, &target, r"BP:\Start").unwrap();
-        eprintln!("abierto: {opened:?}");
+        eprintln!("opened: {opened:?}");
         let renamed = TargetOps::rename_panel(&b, p, &target, PanelKind::Base, "TrasBuild", "TrasBuild2").unwrap();
-        eprintln!("renombrado: {renamed:?}");
+        eprintln!("renamed: {renamed:?}");
         let objs = PanelOps::objects(&b, p, &target, "Start").unwrap();
         assert!(!objs.objects.is_empty());
         let deleted = TargetOps::delete_panel(&b, p, &target, PanelKind::Base, "TrasBuild2", false).unwrap();
-        eprintln!("borrado: {deleted:?}");
+        eprintln!("deleted: {deleted:?}");
         let req: vijeo_core::EquipmentAddRequest =
             serde_json::from_value(serde_json::json!({"project": p.0, "target": target, "driver": "modbustcp", "name": "PLC2", "ip_address": "172.20.10.170", "unit_id": 3})).unwrap();
         let eq = TargetOps::add_equipment(&b, &req).unwrap();
@@ -788,9 +788,9 @@ mod live {
     }
 
 
-    /// Un CSV de variables_generate_csv se importa en Vijeo (Import Variables) y las variables quedan como
-    /// se pidieron; el proyecto sigue compilando igual. Sobre el ejemplo Modbus (equipo M221_Controller,
-    /// grupo ScanGroup1).
+    /// A CSV from variables_generate_csv imports cleanly into Vijeo (Import Variables) with the requested
+    /// variable properties and the project still builds identically. Uses the Modbus example (M221_Controller,
+    /// ScanGroup1).
     #[test]
     fn live_generated_csv_imports() {
         use vijeo_core::{BuildOps, FileOps, ProjectOps, ConfigOps, VariableCsvRequest, VariableImportRequest, VariableOps};
@@ -802,8 +802,8 @@ mod live {
         let info = ProjectOps::open(&b, &src).unwrap();
         let p = info.id;
         let target = info.targets[0].name.clone();
-        // El ejemplo Modbus compila con 2 errores y 2 warnings (sin el 1331 del modo SoMachine). Se compila
-        // después de importar (live_navigator_after_import_and_build prueba importar después de compilar).
+        // The Modbus example builds with 2 errors and 2 warnings (no SoMachine-mode 1331). Built after
+        // importing (live_navigator_after_import_and_build tests importing after building).
         let before = (2, 2);
 
         let ext =|name: &str, t: &str, addr: &str| serde_json::json!({"name": name, "data_type": t, "address": addr, "scan_group": "ScanGroup1"});
@@ -835,12 +835,12 @@ mod live {
         eprintln!("Vijeo: {r:?}");
         assert_eq!(r.imported, Some(vars.len()), "{r:?}");
         assert_eq!(r.target, target);
-        // La lectura offline del proyecto abierto ya las ve, sin project_save (el .vdz no cambió).
+        // Offline read of the open project already sees them without project_save (the .vdz did not change).
         let fresh = ConfigOps::project_variables(&b, p, None, false, false).unwrap();
         assert_eq!(fresh.iter().filter(|v| v.name.starts_with("McpCsv.")).count(), vars.len());
         assert_eq!(ConfigOps::file_variables(&b, &src, None, false, false).unwrap().iter().filter(|v| v.name.starts_with("McpCsv.")).count(), 0);
 
-        // Con las variables en la petición: una nueva y una que ya existe (no se toca sin replace_existing).
+        // Passing variables inline in the request: one new and one existing (untouched without replace_existing).
         let more = serde_json::json!([
             {"name": "McpCsv.Interno.Extra", "data_type": "DINT", "initial_value": "7"},
             {"name": "McpCsv.Interno.Factor", "data_type": "DINT", "initial_value": "9"},
@@ -855,18 +855,18 @@ mod live {
         for v in &got {
             eprintln!("{} {} {} {:?} {:?} {:?}", v.name, v.data_type, v.source, v.address, v.description, v.extra);
         }
-        assert_eq!(got.len(), vars.len(), "se importaron {} de {}", got.len(), vars.len());
-        let get = |n: &str| got.iter().find(|v| v.name == n).unwrap_or_else(|| panic!("falta {n}"));
+        assert_eq!(got.len(), vars.len(), "imported {} of {}", got.len(), vars.len());
+        let get = |n: &str| got.iter().find(|v| v.name == n).unwrap_or_else(|| panic!("missing {n}"));
         assert_eq!((get("McpCsv.Nivel").data_type.as_str(), get("McpCsv.Nivel").address.as_deref()), ("INT", Some("%MW201")));
         assert_eq!(get("McpCsv.Temp").data_type, "REAL");
         assert_eq!(get("McpCsv.Interno.Consigna").source, "Internal");
-        assert_eq!(get("McpCsv.Interno.Consigna").description.as_deref(), Some("Consigna «año» ñ ó"), "acentos en OEM");
+        assert_eq!(get("McpCsv.Interno.Consigna").description.as_deref(), Some("Consigna «año» ñ ó"), "accented characters in OEM");
         assert_eq!(get("McpCsv.Marcha").extra.get("Alarms").map(String::as_str), Some("1"));
         assert_eq!(get("McpCsv.Interno.Extra").data_type, "DINT");
-        assert_eq!(get("McpCsv.Interno.Factor").data_type, "REAL", "sin replace_existing no se toca");
+        assert_eq!(get("McpCsv.Interno.Factor").data_type, "REAL", "untouched without replace_existing");
 
         let after = BuildOps::build_project(&b, p).unwrap();
-        eprintln!("build: el original da {}/{}, con las variables importadas {}/{}", before.0, before.1, after.errors, after.warnings);
+        eprintln!("build: original had {}/{}, with imported variables {}/{}", before.0, before.1, after.errors, after.warnings);
         for m in &after.messages {
             eprintln!("  {m:?}");
         }
@@ -875,10 +875,10 @@ mod live {
         std::fs::copy(&csv, std::env::temp_dir().join("vijeo-mcp-live").join("ultimo-import.csv")).ok();
     }
 
-    /// equipment_add sobre el ejemplo Modbus (driver ModbusTCP con M221_Controller): un PLC más en ModbusTCP con IP y
-    /// Unit ID, un driver Modbus (RTU) nuevo con nombres, errores (IP en un equipo serie: se deshace; nombre no válido;
-    /// driver que no existe; nombre repetido), la copia guardada tiene las direcciones y compila como el original. Y en
-    /// un proyecto nuevo, un driver Modbus TCP desde cero.
+    /// equipment_add on the Modbus example (ModbusTCP driver with M221_Controller): another PLC on ModbusTCP with IP and
+    /// Unit ID, a new Modbus (RTU) driver with custom names, error cases (IP on a serial device: rolled back; invalid name;
+    /// nonexistent driver; duplicate name), saved copy retains addresses and builds like the original. Also tests adding
+    /// a Modbus TCP driver from scratch in a new project.
     #[test]
     fn live_equipment_add() {
         use vijeo_core::{EquipmentAddRequest, EquipmentAddResult};
@@ -926,7 +926,7 @@ mod live {
             let e = add(v).unwrap_err();
             assert!(e.to_string().contains(field), "{field}: {e}");
         }
-        assert_eq!(count(), before, "un error dejó equipos de más");
+        assert_eq!(count(), before, "an error left extra equipment behind");
 
         let dir = work_dir("equipment_add");
         let vdz = dir.join("McpEquipos.vdz");
@@ -934,14 +934,14 @@ mod live {
         b.projects().unwrap().close(p, false).unwrap();
         let cfg = b.config().unwrap().file_config(&vdz, None).unwrap();
         eprintln!("{:#?}", cfg.targets[0].drivers);
-        let plc2 = cfg.targets[0].drivers.iter().flat_map(|d| &d.equipment).find(|e| e.name == "PLC2").expect("PLC2 en el .vdz");
+        let plc2 = cfg.targets[0].drivers.iter().flat_map(|d| &d.equipment).find(|e| e.name == "PLC2").expect("PLC2 in .vdz");
         assert_eq!((plc2.ip_address.as_deref(), plc2.unit_id), (Some("172.20.10.170"), Some(3)));
         assert!(cfg.targets[0].drivers.iter().any(|d| d.name == "SerieRTU" && d.equipment.iter().any(|e| e.name == "Variador1")));
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
 
-        // Proyecto nuevo: Modbus TCP desde cero (New Driver lo ofrece porque el target no lo tiene).
+        // New project: Modbus TCP from scratch (offered by New Driver because the target does not have it).
         let nuevo = dir.join("McpNuevoEquipos.vdz");
         let model: vijeo_core::ModelSelector = serde_json::from_value(serde_json::json!({"model": "HMIGTO5310"})).unwrap();
         let p2 = b.projects().unwrap().new_project("McpNuevoEquipos", &nuevo, true, "HMI1", &model).unwrap().id;
@@ -954,8 +954,8 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// vdz_copy, vdz_rename y vdz_delete sin Vijeo sobre el ejemplo Modbus; luego Vijeo abre la copia renombrada con su
-    /// nombre nuevo y la compila con los errores del original. El borrado manda un .vdz de prueba propio a la Papelera.
+    /// vdz_copy, vdz_rename, and vdz_delete without Vijeo on the Modbus example; then Vijeo opens the renamed copy
+    /// with its new name and builds it with the original's errors. Delete sends our test .vdz to the Recycle Bin.
     #[test]
     fn live_vdz_files() {
         let Some(src) = modbus() else { return };
@@ -977,12 +977,12 @@ mod live {
         eprintln!("{r:?}");
         assert!(r.name == "McpProyecto2" && !a.exists() && c.exists());
         let info = b.projects().unwrap().open(&c).unwrap();
-        eprintln!("abierto: {} {:?}", info.name, info.path);
+        eprintln!("opened: {} {:?}", info.name, info.path);
         assert_eq!(info.name, "McpProyecto2");
         b.projects().unwrap().close(info.id, false).unwrap();
         let built = b.build().unwrap().build_file(&c, None).unwrap();
         assert_eq!(errs(&built.messages), errs(&base.messages));
-        // Abierto en el MCP: ni renombrar ni borrar.
+        // Open in the MCP: neither rename nor delete is allowed.
         let info = b.projects().unwrap().open(&c).unwrap();
         assert_eq!(files.delete_vdz(&c).unwrap_err().code(), "refused");
         assert_eq!(files.rename_vdz(&c, None, Some("Otro"), false).unwrap_err().code(), "refused");
@@ -995,8 +995,7 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// Variables de cada target como las exporta Vijeo en el XML del proyecto abierto (la referencia de las lecturas sin
-    /// Vijeo).
+    /// Variables of each target as exported by Vijeo in the open project's XML (reference for offline reads).
     fn xml_variables(b: &std::sync::Arc<dyn vijeo_core::Backend>, p: vijeo_core::ProjectId, dir: &std::path::Path) -> Vec<vijeo_core::VariableInfo> {
         let out = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let text = vijeo_backend_vd63::reports::decode_text(&std::fs::read(&out.path).unwrap());
@@ -1004,10 +1003,9 @@ mod live {
         vijeo_backend_vd63::vxml::targets(&doc).into_iter().flat_map(vijeo_backend_vd63::vxml::variables).collect()
     }
 
-    /// vdz_variable_edit sobre una copia del ejemplo Modbus, sin Vijeo: carpetas y variables nuevas (internas y externas
-    /// de varios tipos), cambios (dirección, descripción, bytes) y un borrado. Luego Vijeo: la copia compila con los
-    /// errores del original; abierta, su XML tiene las variables como se escribieron; y lo que guarda Vijeo se relee
-    /// igual sin Vijeo.
+    /// vdz_variable_edit on a copy of the Modbus example, without Vijeo: new folders and variables (internal and external
+    /// of various types), edits (address, description, bytes), and a delete. Then Vijeo: the copy builds with the original's
+    /// errors; when opened, its XML matches what was written; and what Vijeo saves re-reads identically offline.
     #[test]
     fn live_offline_variables() {
         use vijeo_core::{VariableInfo, VariablesEditRequest};
@@ -1042,9 +1040,9 @@ mod live {
         .unwrap();
         let t = std::time::Instant::now();
         let r = cfg.edit_file_variables(&req).unwrap();
-        eprintln!("{:?} en {:?}\n{:#?}", r.changes, t.elapsed(), r.variables);
+        eprintln!("{:?} in {:?}\n{:#?}", r.changes, t.elapsed(), r.variables);
         assert!(r.written && r.variables.len() == 9, "{r:?}");
-        // Borrar algo que usan las pantallas se niega sin force.
+        // Deleting a variable used by screens is refused without force.
         let used: VariablesEditRequest =
             serde_json::from_value(serde_json::json!({"path": vdz, "dry_run": true, "edits": [{"op": "delete", "name": "MyController.Energy.reTotalEnergy"}]})).unwrap();
         let e = cfg.edit_file_variables(&used).unwrap_err();
@@ -1052,7 +1050,7 @@ mod live {
         assert!(e.code() == "invalid_argument" && e.to_string().contains("Panel"), "{e}");
 
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
 
         let offline = cfg.file_variables(&vdz, None, true, false).unwrap();
@@ -1062,7 +1060,7 @@ mod live {
         for n in ["Mcp.Contador", "Mcp.Sub.Marcha", "Mcp.Nivel", "Mcp.Texto", "McpRaiz", "Mcp.Largo", "MyController.Energy.iNueva", "MyController.Energy.iTimeSec", "sRefStringForComErrCodes"] {
             let (x, o) = (by(&xml, n), by(&offline, n));
             eprintln!("{n}\n  XML:     {x:?}\n  offline: {o:?}");
-            let (x, o) = (x.unwrap_or_else(|| panic!("{n} no está en el XML")), o.unwrap());
+            let (x, o) = (x.unwrap_or_else(|| panic!("{n} not found in XML")), o.unwrap());
             assert_eq!((&x.data_type, &x.source, &x.address), (&o.data_type, &o.source, &o.address), "{n}");
             assert_eq!(x.description.as_deref().map(str::trim), o.description.as_deref().map(str::trim), "{n}");
             for k in ["ScanGroup", "InitialValue", "NoOfBytes"] {
@@ -1072,7 +1070,7 @@ mod live {
         assert!(by(&xml, "Mcp.Borrable").is_none() && by(&xml, "xRTCSyncDone").is_some());
         assert_eq!(xml.len(), cfg.file_variables(&vdz, None, false, false).unwrap().len());
 
-        // Lo que guarda Vijeo se relee igual sin Vijeo.
+        // What Vijeo saves re-reads identically offline.
         let resaved = dir.join("McpVariablesVijeo.vdz");
         b.projects().unwrap().save(info.id, Some(&resaved), true).unwrap();
         b.projects().unwrap().close(info.id, false).unwrap();
@@ -1082,10 +1080,10 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// Alarmas sin Vijeo (`alarm` en add/set, `delete_alarm`) en una copia del ejemplo Modbus: alarmas nuevas (externa con
-    /// grupo, When Low y severidad; interna por defecto), cambios de mensaje y severidad, activar la desactivada del
-    /// ejemplo, desactivar, quitar y borrar una variable con alarma. La copia compila con los errores del original; en el
-    /// XML que exporta Vijeo cada alarma es como la lee el MCP, y lo que guarda Vijeo se relee igual.
+    /// Offline alarms (`alarm` in add/set, `delete_alarm`) on a copy of the Modbus example: new alarms (external with
+    /// group, When Low, and severity; internal default), message and severity changes, enabling the example's disabled
+    /// alarm, disabling, removing, and deleting a variable with an alarm. The copy builds with the original's errors;
+    /// in Vijeo's exported XML every alarm matches what the MCP reads, and what Vijeo saves re-reads identically.
     #[test]
     fn live_offline_alarms() {
         use vijeo_core::{VariableInfo, VariablesEditRequest};
@@ -1120,12 +1118,12 @@ mod live {
         let r = cfg.edit_file_variables(&req).unwrap();
         eprintln!("{:#?}\n{:#?}", r.changes, r.variables);
         assert!(r.written, "{r:?}");
-        // Sólo BOOL.
+        // BOOL only.
         let numeric: VariablesEditRequest = serde_json::from_value(serde_json::json!({"path": vdz, "dry_run": true, "edits": [{"op": "set", "name": "MyController.Energy.iTimeSec", "alarm": {"message": "x"}}]})).unwrap();
         assert!(cfg.edit_file_variables(&numeric).unwrap_err().to_string().contains("BOOL"));
 
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
 
         let offline = cfg.file_variables(&vdz, None, true, false).unwrap();
@@ -1135,7 +1133,7 @@ mod live {
         let alarm = |v: &VariableInfo| v.extra.iter().filter(|(k, _)| k.starts_with("Alarm")).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
         let mut alarms = 0;
         for o in &offline {
-            let x = by(&xml, &o.name).unwrap_or_else(|| panic!("{} no está en el XML", o.name));
+            let x = by(&xml, &o.name).unwrap_or_else(|| panic!("{} not found in XML", o.name));
             assert_eq!(alarm(&x), alarm(o), "{}", o.name);
             alarms += o.extra.contains_key("Alarm") as usize;
         }
@@ -1147,9 +1145,9 @@ mod live {
         assert_eq!(get(&format!("{a}.xAlarmMcbTripMotor_3"), "Alarm").as_deref(), Some("Enabled"));
         assert_eq!(get(&format!("{a}.xAlarmEStop_2"), "Alarm").as_deref(), Some("Disabled"));
         assert_eq!(get(&format!("{a}.xAlarmMcbMotor_1"), "Alarm"), None);
-        eprintln!("{alarms} alarmas iguales en el XML");
+        eprintln!("{alarms} matching alarms in XML");
 
-        // Lo que guarda Vijeo se relee igual sin Vijeo.
+        // What Vijeo saves re-reads identically offline.
         let resaved = dir.join("McpAlarmasVijeo.vdz");
         b.projects().unwrap().save(info.id, Some(&resaved), true).unwrap();
         b.projects().unwrap().close(info.id, false).unwrap();
@@ -1159,8 +1157,8 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// Usos sin Vijeo: en una copia del ejemplo Modbus se borra con force una variable que usa una pantalla; los
-    /// enlaces que quedan rotos son los que Vijeo marca al compilar.
+    /// Offline cross-references: on a copy of the Modbus example, force-deletes a variable used by a screen; the
+    /// resulting broken links match what Vijeo flags when building.
     #[test]
     fn live_offline_broken_links() {
         use vijeo_core::VariablesEditRequest;
@@ -1178,7 +1176,7 @@ mod live {
         let req: VariablesEditRequest = serde_json::from_value(serde_json::json!({"path": vdz, "edits": [{"op": "delete", "name": gone, "force": true}]})).unwrap();
         cfg.edit_file_variables(&req).unwrap();
         let after = cfg.file_usage(&vdz, None, false).unwrap();
-        eprintln!("rotos: {:#?}", after.broken);
+        eprintln!("broken: {:#?}", after.broken);
         let locations: Vec<&str> = after.broken.iter().map(|l| l.location.as_str()).collect();
         assert!(at.iter().all(|l| locations.contains(&l.as_str())), "{at:?} / {locations:?}");
         assert!(after.broken.iter().all(|l| l.name == "reTotalEnergy"));
@@ -1191,10 +1189,10 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// Renombrar variables sin Vijeo (`vdz_variable_edit` con `rename`) en una copia del ejemplo Modbus: una de pantalla,
-    /// una de una acción global y su script, y la del enclavamiento (en la raíz). La copia compila con los errores del
-    /// original y, en el XML que exporta Vijeo, cada nombre nuevo está en los mismos sitios que el viejo en el original;
-    /// el script usa los nombres nuevos. El parámetro de una referencia indirecta se niega.
+    /// Offline variable rename (`vdz_variable_edit` with `rename`) on a copy of the Modbus example: one on a screen,
+    /// one in a global action and its script, and the interlock variable (at root). The copy builds with the original's
+    /// errors and, in Vijeo's exported XML, every new name appears in the exact same places as the old name; the script
+    /// uses the new names. Renaming an indirect reference parameter is refused.
     #[test]
     fn live_offline_rename_variables() {
         use vijeo_core::VariablesEditRequest;
@@ -1219,10 +1217,10 @@ mod live {
         let indirect: VariablesEditRequest =
             serde_json::from_value(serde_json::json!({"path": vdz, "dry_run": true, "edits": [{"op": "rename", "name": "sRefStringForComErrCodes", "new_name": "sRef"}]})).unwrap();
         let e = cfg.edit_file_variables(&indirect).unwrap_err();
-        assert!(e.to_string().contains("referencias indirectas"), "{e}");
+        assert!(e.to_string().contains("indirect reference"), "{e}");
 
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\nrenombrado: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\nrenamed: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
 
         let info = b.projects().unwrap().open(&vdz).unwrap();
@@ -1251,10 +1249,10 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// Renombrar carpetas de variables sin Vijeo (`rename_folder`) en una copia del ejemplo Modbus: `MyController.Energy`
-    /// (pantalla Energy) y `MyController.DateAndTime` (acción global con script, smart objects). La copia compila con los
-    /// errores del original y, en el XML de Vijeo, cada variable de dentro está con su ruta nueva en los mismos sitios que
-    /// en el original. Con `MyController` (dry_run) también actualiza las plantillas indirectas de `wRefComErrorCode`.
+    /// Offline variable folder rename (`rename_folder`) on a copy of the Modbus example: `MyController.Energy`
+    /// (Energy screen) and `MyController.DateAndTime` (global action with script, smart objects). The copy builds with
+    /// the original's errors and, in Vijeo's XML, every variable inside appears under its new path in the same places
+    /// as in the original. With `MyController` (dry_run) it also updates the indirect templates of `wRefComErrorCode`.
     #[test]
     fn live_offline_rename_folders() {
         use vijeo_core::VariablesEditRequest;
@@ -1280,7 +1278,7 @@ mod live {
             serde_json::from_value(serde_json::json!({"path": vdz, "dry_run": true, "edits": [{"op": "rename_folder", "path": "MyController", "new_name": "Ctl"}]})).unwrap();
         let r_root = cfg.edit_file_variables(&root).unwrap();
         assert!(
-            !r_root.written && r_root.changes.iter().any(|c| c.contains("MyController → Ctl") && c.contains("plantilla(s) indirecta(s) actualizada(s)")),
+            !r_root.written && r_root.changes.iter().any(|c| c.contains("MyController → Ctl") && c.contains("indirect template(s) updated")),
             "{r_root:?}"
         );
 
@@ -1308,17 +1306,17 @@ mod live {
                 checked += usize::from(!w.is_empty());
             }
         }
-        eprintln!("{checked} variables con usos comprobadas");
+        eprintln!("{checked} referenced variables verified");
         assert!(checked >= 10);
         let scripts: Vec<String> = vijeo_backend_vd63::vxml::targets(&doc).into_iter().flat_map(vijeo_backend_vd63::vxml::scripts).map(|s| s.2).collect();
         assert!(scripts.iter().any(|s| s.contains("MyController.FechaHora.iGetRTCHour")) && !scripts.iter().any(|s| s.contains("DateAndTime")), "{scripts:?}");
         b.shutdown().unwrap();
     }
 
-    /// Mover variables de carpeta sin Vijeo (`move`) en una copia del ejemplo Modbus: entre dos carpetas
-    /// (`reTotalEnergy`, pantalla Energy), de la raíz a una carpeta nueva (`xRTCSyncDone`, enclavamiento y bit de la acción
-    /// global) y de una carpeta a la raíz (`iGetRTCSec`, disparador y script de la acción, smart object). La copia compila
-    /// con los errores del original y, en el XML de Vijeo, cada variable está con su nombre nuevo en los mismos sitios.
+    /// Offline variable move (`move`) on a copy of the Modbus example: between two folders (`reTotalEnergy`, Energy
+    /// screen), from root to a new folder (`xRTCSyncDone`, global action interlock and bit), and from a folder to root
+    /// (`iGetRTCSec`, action trigger and script, smart object). The copy builds with the original's errors and, in
+    /// Vijeo's XML, every variable appears under its new name in the same places.
     #[test]
     fn live_offline_move_variables() {
         use vijeo_core::VariablesEditRequest;
@@ -1338,7 +1336,7 @@ mod live {
             ("MyController.Energy.reTotalEnergy", "MyController.DateAndTime", "MyController.DateAndTime.reTotalEnergy"),
             ("xRTCSyncDone", "Mcp.Sub", "Mcp.Sub.xRTCSyncDone"),
             ("MyController.DateAndTime.iGetRTCSec", "", "iGetRTCSec"),
-            // En la pantalla Start va como placeholder `${F,…}.{F,…}$.{T,…}`.
+            // On the Start screen this appears as a placeholder `${F,…}.{F,…}$.{T,…}`.
             ("MyController.System.xStatManMode", "MyController.Energy", "MyController.Energy.xStatManMode"),
         ];
         let edits: Vec<serde_json::Value> = moves.iter().map(|(n, to, _)| serde_json::json!({"op": "move", "name": n, "to": to})).collect();
@@ -1365,17 +1363,17 @@ mod live {
             eprintln!("{old}: {was:?}\n{new}: {now:?}");
             assert!(!was.is_empty());
             assert_eq!(now.as_ref(), Some(&was), "{new}");
-            assert!(xref(&doc, old).is_none(), "{old} ya no existe");
+            assert!(xref(&doc, old).is_none(), "{old} no longer exists");
         }
         let scripts: Vec<String> = vijeo_backend_vd63::vxml::targets(&doc).into_iter().flat_map(vijeo_backend_vd63::vxml::scripts).map(|s| s.2).collect();
         assert!(scripts.iter().any(|s| s.contains("iGetRTCSec.getIntValue()")) && !scripts.iter().any(|s| s.contains("DateAndTime.iGetRTCSec")), "{scripts:?}");
         b.shutdown().unwrap();
     }
 
-    /// Mover carpetas de variables sin Vijeo (`move_folder`) en una copia del ejemplo Modbus: `MyController.Energy` dentro
-    /// de `MyController.DateAndTime`, ésta (con la anterior dentro) a la raíz y `MyController.System` a una carpeta nueva.
-    /// La copia compila con los errores del original y, en el XML de Vijeo, cada variable de dentro está con su ruta nueva
-    /// en los mismos sitios que en el original.
+    /// Offline variable folder move (`move_folder`) on a copy of the Modbus example: `MyController.Energy` into
+    /// `MyController.DateAndTime`, that folder (with the former inside) to root, and `MyController.System` into a new folder.
+    /// The copy builds with the original's errors and, in Vijeo's XML, every variable inside appears under its new path
+    /// in the same places as in the original.
     #[test]
     fn live_offline_move_folders() {
         use vijeo_core::VariablesEditRequest;
@@ -1412,7 +1410,7 @@ mod live {
             vijeo_backend_vd63::vxml::targets(doc).into_iter().flat_map(vijeo_backend_vd63::vxml::cross_references).map(|r| (r.variable, r.references)).collect()
         };
         let (was, now) = (refs(&orig), refs(&doc));
-        // Ruta final de cada variable de las carpetas movidas.
+        // Final path of each variable in the moved folders.
         let final_name = |n: &str| -> Option<String> {
             [("MyController.Energy.", "DateAndTime.Energy."), ("MyController.DateAndTime.", "DateAndTime."), ("MyController.System.", "Mcp.Sub.System.")]
                 .iter()
@@ -1425,17 +1423,16 @@ mod live {
             assert!(!now.contains_key(n), "{n}");
             checked += usize::from(!w.is_empty());
         }
-        eprintln!("{checked} variables con usos comprobadas");
+        eprintln!("{checked} referenced variables verified");
         assert!(checked >= 15);
         let scripts: Vec<String> = vijeo_backend_vd63::vxml::targets(&doc).into_iter().flat_map(vijeo_backend_vd63::vxml::scripts).map(|s| s.2).collect();
         assert!(scripts.iter().any(|s| s.contains("Sys.setTime(DateAndTime.iGetRTCHour")) && !scripts.iter().any(|s| s.contains("MyController.DateAndTime")), "{scripts:?}");
         b.shutdown().unwrap();
     }
 
-    /// Variables sin Vijeo en un proyecto de dos targets (`McpDosTargets.vdz` de `docs/`, hecho con Vijeo: `Comun` en
-    /// los dos con tipos distintos): se editan los dos targets de una copia, la copia compila sin errores, su XML tiene las
-    /// variables de cada target como se escribieron (también leídas con el proyecto abierto) y lo que guarda Vijeo se
-    /// relee igual.
+    /// Offline variables on a two-target project (`McpDosTargets.vdz` in `docs/`, created with Vijeo: `Comun` in
+    /// both targets with different types): edits both targets in a copy, the copy builds with no errors, its XML
+    /// matches what was written (also when read from the open project), and what Vijeo saves re-reads identically.
     #[test]
     fn live_offline_variables_two_targets() {
         use vijeo_core::{VariableInfo, VariablesEditRequest};
@@ -1448,7 +1445,7 @@ mod live {
         let dir = work_dir("offline_two_targets");
         let vdz = dir.join("McpDosTargetsEdit.vdz");
         std::fs::copy(&src, &vdz).unwrap();
-        // Sin target se niega (dice cuáles hay).
+        // Without target it refuses (listing available targets).
         let no_target: VariablesEditRequest = serde_json::from_value(serde_json::json!({"path": vdz, "dry_run": true, "edits": [{"op": "add", "name": "X", "data_type": "INT"}]})).unwrap();
         let e = cfg.edit_file_variables(&no_target).unwrap_err();
         assert!(e.to_string().contains("Primero") && e.to_string().contains("Segundo"), "{e}");
@@ -1469,7 +1466,7 @@ mod live {
             assert!(r.written && r.variables.iter().all(|v| v.target == target), "{r:?}");
         }
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("compilación: {:?}", built.messages);
+        eprintln!("build: {:?}", built.messages);
         assert_eq!(built.errors, 0, "{:?}", built.messages);
 
         let offline = cfg.file_variables(&vdz, None, true, false).unwrap();
@@ -1485,7 +1482,7 @@ mod live {
             v
         };
         assert_eq!(sorted(&xml), sorted(&offline));
-        // Con el proyecto abierto: lo mismo, y sólo un target si se pide.
+        // With the project open: same result, and only one target when specified.
         let open = cfg.project_variables(info.id, None, true, false).unwrap();
         assert_eq!(sorted(&open), sorted(&offline));
         let second = cfg.project_variables(info.id, Some("segundo"), true, false).unwrap();
@@ -1499,8 +1496,8 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// project_new/project_save dicen dónde quedó el .vdz, y project_show_in_vijeo se niega (sin lanzar Vijeo) con un
-    /// proyecto que se llama como uno de la lista de Vijeo («Samples», que trae la instalación en Vijeo-Manager).
+    /// project_new/project_save report where the .vdz was saved, and project_show_in_vijeo refuses (without launching
+    /// Vijeo) when the project name collides with one in Vijeo's list ("Samples", shipped in Vijeo-Manager).
     #[test]
     fn live_show_in_vijeo_refuses_existing_name() {
         let Some(src) = sample() else { return };
@@ -1514,16 +1511,16 @@ mod live {
         assert!(saved.notes.iter().any(|n| n.contains("McpSamples.vdz") && n.contains("project_show_in_vijeo")), "{:?}", saved.notes);
         let e = projects.show_in_vijeo(None, Some(info.id)).unwrap_err();
         eprintln!("{e}");
-        assert!(e.code() == "refused" && e.to_string().contains("«Samples»"), "{e}");
+        assert!(e.code() == "refused" && e.to_string().contains("\"Samples\""), "{e}");
         let e = projects.show_in_vijeo(Some(&vdz), None).unwrap_err();
         assert_eq!(e.code(), "refused", "{e}");
         projects.close(info.id, false).unwrap();
         b.shutdown().unwrap();
     }
 
-    /// panel_create sobre el ejemplo Hardwired (paneles base 1-4, 11, 12, 21, 51-54, 61): sin nombre (Panel5), con
-    /// nombre, nombre repetido (no se crea nada) y nombres raros (o se crean con ese nombre o no queda ningún panel de
-    /// más). Luego se le ponen objetos a «Motores» (un botón que vuelve a Start) y la copia compila como el original.
+    /// panel_create on the Hardwired example (base panels 1-4, 11, 12, 21, 51-54, 61): unnamed (Panel5), named,
+    /// duplicate name (nothing created), and edge-case names (either created with that name or no stray panel left).
+    /// Then populates "Motores" (with a button back to Start) and verifies the copy builds like the original.
     #[test]
     fn live_panel_create() {
         use vijeo_core::PanelInsertRequest;
@@ -1553,18 +1550,18 @@ mod live {
         let mut now = names();
         assert!(now.contains(&c1.path) && now.contains(&c2.path), "{now:?}");
         assert_eq!(now.len(), start.len() + 2, "{now:?}");
-        // Los tres primeros los rechazaba Vijeo (error 2003) y se deshacían; ahora no pasan la comprobación previa.
-        // «_Motor» también lo rechazaba Vijeo (2003, el panel creado se borraba): ahora tampoco pasa la comprobación previa.
+        // The first three used to be rejected by Vijeo (error 2003) and rolled back; now rejected by pre-validation.
+        // "_Motor" was also rejected by Vijeo (2003, panel deleted): now also rejected by pre-validation.
         for weird in ["Mot ores", "1Motor", "Motor-2", "Válvula", "_Motor"] {
             let r = tops.create_panel(p, &target, vijeo_core::PanelKind::Base, Some(weird));
-            eprintln!("«{weird}»: {r:?}");
+            eprintln!("\"{weird}\": {r:?}");
             let after = names();
             match r {
                 Ok(c) => {
                     assert_eq!(c.name, weird);
                     assert_eq!(after.len(), now.len() + 1, "{after:?}");
                 }
-                Err(e) => assert_eq!(after.len(), now.len(), "«{weird}» no se creó pero quedó un panel de más: {e} / {after:?}"),
+                Err(e) => assert_eq!(after.len(), now.len(), "\"{weird}\" was not created yet an extra panel remained: {e} / {after:?}"),
             }
             now = after;
         }
@@ -1583,23 +1580,24 @@ mod live {
         let dir = work_dir("panel_create");
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
-        assert!(xml.contains("Name=\"Motores\"") && xml.contains("ID=\"P6\""), "Motores (P6) no está en el XML");
+        assert!(xml.contains("Name=\"Motores\"") && xml.contains("ID=\"P6\""), "Motores (P6) not found in XML");
         let vdz = dir.join("McpPanelNuevo.vdz");
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
-        // Los paneles que quedaron vacíos (Panel5 y, si Vijeo lo aceptó, _Motor) dan «Panel is empty» cada uno.
+        // Empty panels (Panel5 and, if accepted by Vijeo, _Motor) each produce a "Panel is empty" warning.
         let empty = built.messages.iter().filter(|m| m.text.contains("Panel is empty")).count() as i32;
         assert!(empty >= 1, "{:?}", built.messages);
         assert_eq!(built.warnings, base.warnings + empty, "{:?}", built.messages);
         b.shutdown().unwrap();
     }
 
-    /// panel_create con kind popup sobre el ejemplo Modbus (que tiene la ventana `1: ComErrorCodes`): una con el nombre de
-    /// Vijeo (`Window1`, WindowID 2) y otra llamada «Avisos»; nombre repetido o inválido no crea nada. Un botón nuevo la
-    /// abre con open_popup; el XML tiene las ventanas con sus paneles y la copia compila con los errores del original.
+    /// panel_create with kind popup on the Modbus example (which has window `1: ComErrorCodes`): one with Vijeo's
+    /// default name (`Window1`, WindowID 2) and another named "Avisos"; duplicate or invalid names create nothing.
+    /// A new button opens it with open_popup; the XML contains the windows with their panels and the copy builds
+    /// with the original's errors.
     #[test]
     fn live_popup_create() {
         use vijeo_core::{PanelInsertRequest, PanelKind};
@@ -1635,7 +1633,7 @@ mod live {
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
         for want in [r#"<Window Name="Window1" WindowID="W2""#, r#"<Window Name="Avisos" WindowID="W3""#] {
-            assert!(xml.contains(want), "falta {want}");
+            assert!(xml.contains(want), "missing {want}");
         }
         let ids = b.reports().unwrap().panels(p, Some(&target)).unwrap();
         let pops: Vec<&str> = ids.iter().filter(|r| r.group == "Popup Windows").map(|r| r.path.as_str()).collect();
@@ -1645,14 +1643,14 @@ mod live {
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
         b.shutdown().unwrap();
     }
 
-    /// panel_rename y panel_delete sobre el ejemplo Modbus (paneles base `21: RFID_1`… y la ventana emergente
-    /// `1: ComErrorCodes` con su panel `10001: Panel1`): renombrar base y popup, errores sin tocar nada, borrar un
-    /// panel libre, negarse con uno usado por un botón y borrarlo con force; el XML y la compilación de la copia.
+    /// panel_rename and panel_delete on the Modbus example (base panels `21: RFID_1`… and popup window
+    /// `1: ComErrorCodes` with its panel `10001: Panel1`): rename base and popup, errors leave state untouched,
+    /// delete an unused panel, refuse deleting one referenced by a button, and force-delete it; verify XML and build.
     #[test]
     fn live_panel_rename_delete() {
         use vijeo_core::{PanelInsertRequest, PanelKind};
@@ -1713,7 +1711,7 @@ mod live {
         assert!(d.dangling_references.len() == 1 && d.dangling_references[0].contains("McpIrUsado"), "{d:?}");
         assert!(!has(r"BP:\Usado"));
         let popup = tops.delete_panel(p, &target, PanelKind::Popup, "ErroresCom", false);
-        eprintln!("popup sin force: {popup:?}");
+        eprintln!("popup without force: {popup:?}");
         let popup = match popup {
             Ok(d) => d,
             Err(_) => tops.delete_panel(p, &target, PanelKind::Popup, "ErroresCom", true).unwrap(),
@@ -1724,19 +1722,19 @@ mod live {
         let dir = work_dir("panel_rename_delete");
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
-        assert!(xml.contains(r#"Name="Rfid_Uno" ID="P21""#), "Rfid_Uno (P21) no está en el XML");
-        // `RFID_1` y `ComErrorCodes` también son nombres de otros objetos del ejemplo: se buscan como pantalla.
+        assert!(xml.contains(r#"Name="Rfid_Uno" ID="P21""#), "Rfid_Uno (P21) not found in XML");
+        // `RFID_1` and `ComErrorCodes` are also names of other objects in the example: match as screen elements.
         for gone in [r#"Name="RFID_1" ID="P21""#, r#"Name="Libre""#, r#"Name="Usado""#, r#"Name="ErroresCom""#, r#"Name="ComErrorCodes" WindowID"#] {
-            assert!(!xml.contains(gone), "{gone} sigue en el XML");
+            assert!(!xml.contains(gone), "{gone} still present in XML");
         }
         let vdz = dir.join("McpPantallas.vdz");
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         let (eb, ec) = (errs(&base.messages), errs(&built.messages));
-        eprintln!("errores original {eb:?} copia {ec:?}");
-        // Cada referencia sin destino es un error 2010 «[Switch] [McpIrUsado] [When Touch] invalid selection.».
+        eprintln!("errors original {eb:?} copy {ec:?}");
+        // Each dangling reference produces error 2010 "[Switch] [McpIrUsado] [When Touch] invalid selection.".
         let dangling = d.dangling_references.len() + popup.dangling_references.len();
         let mut want = eb.clone();
         want.extend(std::iter::repeat_n(Some(2010), dangling));
@@ -1746,8 +1744,8 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// project_goto (Navigator + Intro) y script_lint sobre el ejemplo Hardwired, que tiene paneles en carpetas
-    /// y scripts. `VIJEO_MCP_LIVE_LINT` = otro .vdz cuyos scripts se revisan también (sólo se lee).
+    /// project_goto (Navigator + Enter) and script_lint on the Hardwired example, which has panels in folders
+    /// and scripts. `VIJEO_MCP_LIVE_LINT` = optional extra .vdz whose scripts are also linted (read-only).
     #[test]
     fn live_goto_and_lint() {
         use vijeo_core::{ProjectOps, ReportOps, TargetOps};
@@ -1769,7 +1767,7 @@ mod live {
         eprintln!("{panels:?}");
         let first = TargetOps::open_panel(&b, p, &target, &panels[0]).unwrap();
         assert_eq!(first.path, panels[0]);
-        // Otro panel, por su nombre: el primero puede estar ya abierto al abrir el proyecto.
+        // Another panel by bare name: the first one may already be open when the project loads.
         let other = TargetOps::open_panel(&b, p, &target, "cabinet").unwrap();
         assert_eq!(other.path, "BP:\\Cabinet");
         let back = TargetOps::open_panel(&b, p, &target, "BP:\\Start").unwrap();
@@ -1777,7 +1775,7 @@ mod live {
         if let Some(nested) = panels.iter().find(|r| r.matches('\\').count() > 1) {
             let name = nested.rsplit('\\').next().unwrap().to_lowercase();
             let opened = TargetOps::open_panel(&b, p, &target, &name);
-            eprintln!("por nombre ({name}): {opened:?}");
+            eprintln!("by name ({name}): {opened:?}");
             if let Ok(o) = opened {
                 assert_eq!(&o.path, nested);
             }
@@ -1786,24 +1784,24 @@ mod live {
 
         let lints = ReportOps::lint_scripts(&b, p, None, None).unwrap();
         let issues: Vec<_> = lints.iter().filter(|l| !l.issues.is_empty()).collect();
-        eprintln!("{} scripts, {} con avisos", lints.len(), issues.len());
+        eprintln!("{} scripts, {} with issues", lints.len(), issues.len());
         for l in &issues {
             eprintln!("{} [{:?}]: {:?}", l.location, l.script_type, l.issues);
         }
-        // Con el compilador de Vijeo: los scripts del ejemplo compilan.
+        // With Vijeo's compiler: all scripts in the example compile.
         assert!(!lints.is_empty());
         for l in &lints {
             assert_eq!(l.compiles, Some(true), "{} {:?} {:?}", l.location, l.compiler_note, l.issues);
         }
         let one = ReportOps::lint_scripts(&b, p, None, Some("int a = 0;\nNoExiste_Var.write(a);")).unwrap();
         assert_eq!(one.len(), 1);
-        // La variable que no existe la da la revisión propia; el compilador tampoco lo compila, sin repetir el error.
+        // The undefined variable is caught by static lint; the compiler also fails without duplicating the error.
         assert_eq!(one[0].issues.len(), 1, "{:?}", one[0].issues);
         assert_eq!(one[0].compiles, Some(false));
-        // Un error de sintaxis que sólo ve el compilador (falta el punto y coma), con su línea.
+        // A syntax error only caught by the compiler (missing semicolon), with its line number.
         let syntax = ReportOps::lint_scripts(&b, p, None, Some("int a = 0\nint b = a + 1;")).unwrap();
         assert_eq!(syntax[0].compiles, Some(false));
-        assert!(syntax[0].issues.iter().any(|i| i.message.contains("compilador de Vijeo") && i.line == 2), "{:?}", syntax[0].issues);
+        assert!(syntax[0].issues.iter().any(|i| i.message.contains("Vijeo compiler") && i.line == 2), "{:?}", syntax[0].issues);
         ProjectOps::close(&b, p, true).unwrap();
 
         if let Some(extra) = std::env::var_os("VIJEO_MCP_LIVE_LINT").map(PathBuf::from) {
@@ -1818,8 +1816,8 @@ mod live {
         vijeo_core::Backend::shutdown(&b).unwrap();
     }
 
-    /// panel_objects, panel_edit (dry_run y de verdad) y panel_insert (Toolchest y otro panel) sobre una copia del
-    /// ejemplo; luego se guarda y se compila la copia aparte.
+    /// panel_objects, panel_edit (dry_run and real), and panel_insert (Toolchest and another panel) on a copy of the
+    /// example; then saves and builds a separate copy.
     #[test]
     fn live_panel_objects_edit_insert() {
         use vijeo_core::{PanelEditRequest, PanelInsertRequest, PanelObject};
@@ -1857,7 +1855,7 @@ mod live {
         let dry = panels.edit(&req(true)).unwrap();
         assert!(!dry.applied);
         assert!(find(&dry.objects, "Titulo").is_some());
-        assert!(find(&panels.objects(p, &target, "DateAndTime").unwrap().objects, "Text07").is_some(), "dry_run no cambia el panel");
+        assert!(find(&panels.objects(p, &target, "DateAndTime").unwrap().objects, "Text07").is_some(), "dry_run does not modify the panel");
 
         let done = panels.edit(&req(false)).unwrap();
         eprintln!("{:?} {:?}", done.changes, done.warnings);
@@ -1882,23 +1880,23 @@ mod live {
         assert_eq!((d.kind.as_str(), d.left, d.top, d.width, d.height), ("SmartObject", 120, 200, 100, 20));
         let h = find(&r.objects, "McpHome").unwrap();
         assert_eq!((h.kind.as_str(), h.left, h.top), ("Switch", 5, 200));
-        assert_eq!(vijeo_ui::clipboard::get_text(), clip_before, "el texto del portapapeles se devuelve");
+        assert_eq!(vijeo_ui::clipboard::get_text(), clip_before, "clipboard text is restored");
 
         let vdz = work_dir("panels").join("McpPanels.vdz");
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
         eprintln!("{:?}", built.messages);
-        // Sólo lo que ya tenía el ejemplo (4230) y las variables de la pieza sin configurar (4336 McpDate1).
+        // Only what the example already had (4230) and the unconfigured part's variables (4336 McpDate1).
         for m in built.messages.iter().filter(|m| m.severity == vijeo_core::MessageSeverity::Error) {
             let ok = m.code == Some(4230) || (m.code == Some(4336) && m.text.contains("McpDate1"));
-            assert!(ok, "error inesperado: {m:?}");
+            assert!(ok, "unexpected error: {m:?}");
         }
         b.shutdown().unwrap();
     }
 
-    /// panel_insert con `create` (un objeto de cada tipo, con animaciones) y panel_edit de animaciones, acciones y
-    /// colores; después se exporta el XML para ver cómo lo entiende Vijeo, se guarda y se compila la copia.
+    /// panel_insert with `create` (one object of each kind, with animations) and panel_edit of animations, actions, and
+    /// colors; then exports XML to inspect how Vijeo sees it, saves, and builds the copy.
     #[test]
     fn live_panel_create_objects() {
         use vijeo_core::{PanelEditRequest, PanelInsertRequest, PanelObject};
@@ -1952,11 +1950,11 @@ mod live {
             ("McpLinea", "Line", 230, 140),
         ];
         for (name, kind, x, y) in want {
-            let o = find(&r.objects, name).unwrap_or_else(|| panic!("falta {name}"));
+            let o = find(&r.objects, name).unwrap_or_else(|| panic!("missing {name}"));
             assert_eq!((o.kind.as_str(), o.left, o.top), (kind, x, y), "{name}");
         }
 
-        // panel_edit: animaciones, acciones y colores sobre lo creado.
+        // panel_edit: animations, actions, and colors on the newly created objects.
         let ed: PanelEditRequest = serde_json::from_value(serde_json::json!({
             "project": p.0, "target": target, "panel": "Alarms",
             "operations": [
@@ -1974,12 +1972,12 @@ mod live {
         assert!(e.applied && e.warnings.is_empty(), "{:?}", e.warnings);
         assert_eq!(find(&e.objects, "McpLinea").unwrap().left, 210);
 
-        // Cómo lo entiende Vijeo: su propio XML.
+        // How Vijeo sees it: its own XML.
         let dir = work_dir("create");
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
         let obj = |name: &str| -> String {
-            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} no está en el XML"));
+            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} not found in XML"));
             let start = xml[..at].rfind('<').unwrap();
             let tag: String = xml[start + 1..].chars().take_while(|c| c.is_alphanumeric()).collect();
             let end = xml[start..].find(&format!("</{tag}>")).map(|e| start + e + tag.len() + 3).unwrap_or(start + 2000);
@@ -2001,14 +1999,14 @@ mod live {
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
         eprintln!("{:?}", built.messages);
         for m in built.messages.iter().filter(|m| m.severity == vijeo_core::MessageSeverity::Error) {
-            assert!(m.code == Some(4230), "error inesperado: {m:?}");
+            assert!(m.code == Some(4230), "unexpected error: {m:?}");
         }
         b.shutdown().unwrap();
     }
 
-    /// Display de texto (`string_display`) sobre la variable STRING `sRefStringForComErrCodes` del ejemplo
-    /// Modbus: uno de sólo lectura y otro con entrada. Se mira cómo lo exporta Vijeo y la copia guardada tiene que
-    /// compilar con los mismos errores que el original (2 errores, 2 warnings).
+    /// String display (`string_display`) bound to the STRING variable `sRefStringForComErrCodes` in the Modbus
+    /// example: one read-only and one with input enabled. Checks Vijeo's XML export and verifies the saved copy
+    /// builds with the same errors as the original (2 errors, 2 warnings).
     #[test]
     fn live_string_display() {
         use vijeo_core::{PanelInsertRequest, PanelObject};
@@ -2038,7 +2036,7 @@ mod live {
         .unwrap();
         let r = panels_insert(&b, &ins);
         for (name, x, y, w, h) in [("McpTxtRO", 10, 40, 100, 20), ("McpTxtIn", 10, 70, 160, 24)] {
-            let o = find(&r.objects, name).unwrap_or_else(|| panic!("falta {name}"));
+            let o = find(&r.objects, name).unwrap_or_else(|| panic!("missing {name}"));
             assert_eq!((o.kind.as_str(), o.left, o.top, o.width, o.height), ("DataDisplay", x, y, w, h), "{name}: {o:?}");
             assert!(o.variables.iter().any(|x| x.contains(v)), "{name}: {o:?}");
         }
@@ -2047,7 +2045,7 @@ mod live {
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
         let obj = |name: &str| -> String {
-            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} no está en el XML"));
+            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} not found in XML"));
             let start = xml[..at].rfind('<').unwrap();
             let tag: String = xml[start + 1..].chars().take_while(|c| c.is_alphanumeric()).collect();
             let end = xml[start..].find(&format!("</{tag}>")).map(|e| start + e + tag.len() + 3).unwrap_or(start + 3000);
@@ -2058,25 +2056,25 @@ mod live {
         assert!(ro.starts_with("<StringDisplay") && ro.contains(&format!("Variable=\"{v}\"")), "{ro}");
         assert!(ro.contains("DisplayLength=\"10\"") && ro.contains("HAlign=\"Center\"") && !ro.contains("<InputMode"), "{ro}");
         assert!(inp.starts_with("<StringDisplay") && inp.contains(&format!("Variable=\"{v}\"")), "{inp}");
-        // El XML escribe el hex del COLORREF (0x00BBGGRR sin ceros a la izquierda): amarillo → FFFF, azul → FF0000.
+        // XML writes COLORREF hex (0x00BBGGRR without leading zeros): yellow → FFFF, blue → FF0000.
         for want in ["DisplayLength=\"20\"", "PlateColor=\"FFFF\"", "TextColor=\"FF0000\"", "HAlign=\"Left\"", "FontStyle=\"Bold\"",
             "FontFace=\"GPFontModern8x13\"", "KeypadFormat=\"StringKeypad\""] {
-            assert!(inp.contains(want), "falta {want}: {inp}");
+            assert!(inp.contains(want), "missing {want}: {inp}");
         }
 
         let vdz = dir.join("McpTexto.vdz");
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
         assert_eq!(built.warnings, base.warnings, "{:?}", built.messages);
         b.shutdown().unwrap();
     }
 
-    /// Acciones de popup en botones nuevos, sobre el ejemplo Modbus (ventana ComErrorCodes, panel Panel1 = P10001):
-    /// abrir en una posición, abrir centrado y cerrar. Se mira lo que guarda Vijeo tras pegar (portapapeles
-    /// recopiado), su XML y que la copia compila como el original.
+    /// Popup actions on new buttons, using the Modbus example (window ComErrorCodes, panel Panel1 = P10001):
+    /// open at position, open centered, and close. Checks what Vijeo saves after pasting (re-copied clipboard),
+    /// its XML, and that the copy builds like the original.
     #[test]
     fn live_popup_actions() {
         use vijeo_backend_vd63::objects::Clip;
@@ -2094,8 +2092,7 @@ mod live {
         let base = b.build().unwrap().build_file(&src, None).unwrap();
         let info = b.projects().unwrap().open(&src).unwrap();
         let (p, target) = (info.id, info.targets[0].name.clone());
-        // El popup del ejemplo es la ventana ComErrorCodes con un panel, Panel1 (P10001): vale cualquiera de los dos
-        // nombres o la ruta.
+        // The example's popup is window ComErrorCodes with one panel, Panel1 (P10001): either name or the full path works.
         let ins: PanelInsertRequest = serde_json::from_value(serde_json::json!({
             "project": p.0, "target": target, "panel": "Alarms",
             "items": [
@@ -2116,11 +2113,11 @@ mod live {
         let e = PanelOps::insert(&b, &bad).unwrap_err().to_string();
         assert!(e.contains("ComErrorCodes\\Panel1"), "{e}");
 
-        // Lo que Vijeo guarda tras pegar.
+        // What Vijeo saves after pasting.
         let raw = b.copy_panel_raw(p, &target, "Alarms").unwrap().unwrap();
         let clip = Clip::from_bytes(&raw).unwrap();
         let ops = |name: &str| -> Vec<Op> {
-            let path = clip.resolve(name).unwrap_or_else(|e| panic!("falta {name}: {e}"));
+            let path = clip.resolve(name).unwrap_or_else(|e| panic!("missing {name}: {e}"));
             let s = Switch::parse(clip.node(&path).class_data()).unwrap();
             s.on_touch.iter().chain(&s.on_release).map(|a| a.op.clone()).collect()
         };
@@ -2135,7 +2132,7 @@ mod live {
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
         let obj = |name: &str| -> String {
-            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} no está en el XML"));
+            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} not found in XML"));
             let start = xml[..at].rfind('<').unwrap();
             let end = xml[start..].find("</Switch>").map(|e| start + e + 9).unwrap_or(start + 3000);
             xml[start..end.min(xml.len())].to_owned()
@@ -2147,7 +2144,7 @@ mod live {
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert!(obj("McpPopXY").contains(r#"PopupPanelAction="Open" PopupPanelID="P10001" PopupPanelPosition="AtPosition" PopupPanelPosX="30" PopupPanelPosY="25""#));
         assert!(obj("McpPopCen").contains(r#"PopupPanelAction="Open" PopupPanelID="P10001" PopupPanelPosition="Centered""#));
         assert!(obj("McpPopClose").contains(r#"<WhenRelease>"#) && obj("McpPopClose").contains(r#"PopupPanelAction="Close" PopupPanelID="P10001""#));
@@ -2156,9 +2153,10 @@ mod live {
         b.shutdown().unwrap();
     }
 
-    /// Acción de script en botones nuevos (ejemplo Hardwired): el script de DateAndTime de los ejemplos, que tiene que
-    /// quedar con el mismo Java que guardó Vijeo, y otro con variable local, `if`, `write` y `Math`. Un script que no
-    /// compila se rechaza con su posición sin tocar el panel. Se mira lo que guarda Vijeo, su XML y que compila.
+    /// Script action on new buttons (Hardwired example): the DateAndTime script from the examples, which must
+    /// produce the exact same compiled Java that Vijeo saved, plus another with a local variable, `if`, `write`,
+    /// and `Math`. A script that fails to compile is rejected with its position without touching the panel.
+    /// Verifies what Vijeo saves, its XML, and that it builds.
     #[test]
     fn live_script_actions() {
         use vijeo_backend_vd63::objects::Clip;
@@ -2180,14 +2178,14 @@ mod live {
         let java = "end:{//-------------------------------------\r\n//Script Created: Oct 16, 2013\r\n//\r\n// Description:\r\n//\r\n//-------------------------------------\r\nCgpSystem.setTime(TagDB.MyController.DateAndTime.iGetRTCHour.getIntValue(0),\r\nTagDB.MyController.DateAndTime.iGetRTCMin.getIntValue(0),\r\nTagDB.MyController.DateAndTime.iGetRTCSec.getIntValue(0));\r\nCgpSystem.setDate(TagDB.MyController.DateAndTime.iGetRTCYear.getIntValue(0),\r\nTagDB.MyController.DateAndTime.iGetRTCMonth.getIntValue(0),\r\nTagDB.MyController.DateAndTime.iGetRTCDay.getIntValue(0));\r\n\r\n}";
         let own = "int h = MyController.DateAndTime.iGetRTCHour.getIntValue();\nif (h > 12) { h = h - 12; }\nMyController.DateAndTime.iSetRTCHour.write(h);\nMyController.Energy.reTotalEnergy.write((float)Math.sqrt(2.0));";
 
-        // Uno que no compila: error con su posición y el panel sin tocar.
+        // One that fails to compile: error with its position, panel untouched.
         let bad: PanelInsertRequest = serde_json::from_value(serde_json::json!({
             "project": p.0, "target": target, "panel": "Alarms",
             "items": [{"create": {"type": "switch", "label": "Mal", "on_touch": [{"op": "script", "script": "MyController.NoExiste.write(1);"}]}, "x": 0, "y": 0, "name": "McpMal"}]
         }))
         .unwrap();
         let e = PanelOps::insert(&b, &bad).unwrap_err().to_string();
-        assert!(e.contains("línea 1") && e.contains("NoExiste"), "{e}");
+        assert!(e.contains("line 1") && e.contains("NoExiste"), "{e}");
 
         let ins: PanelInsertRequest = serde_json::from_value(serde_json::json!({
             "project": p.0, "target": target, "panel": "Alarms",
@@ -2201,7 +2199,7 @@ mod live {
         eprintln!("{:#?}\n{:?}", r.changes, r.warnings);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert!(!r.objects.iter().any(|o| o.name == "McpMal"));
-        // panel_edit: un script nuevo en «al tocar» de McpScript2 (el de «al soltar» se queda).
+        // panel_edit: a new on_touch script on McpScript2 (keeping the on_release one).
         let ed: vijeo_core::PanelEditRequest = serde_json::from_value(serde_json::json!({
             "project": p.0, "target": target, "panel": "Alarms",
             "operations": [{"op": "set_actions", "object": "McpScript2", "on_touch": [{"op": "script", "script": "Sys.beep();"}]}]
@@ -2210,17 +2208,17 @@ mod live {
         let e = PanelOps::edit(&b, &ed).unwrap();
         assert!(e.applied && e.warnings.is_empty(), "{:?}", e.warnings);
 
-        // Lo que Vijeo guarda tras pegar: la fuente vuelve enlazada ({F,2:…}) y el Java tal cual.
+        // What Vijeo saves after pasting: source returns with bound tokens ({F,2:…}) and Java intact.
         let raw = b.copy_panel_raw(p, &target, "Alarms").unwrap().unwrap();
         let clip = Clip::from_bytes(&raw).unwrap();
         let ops = |name: &str| -> Vec<Op> {
-            let path = clip.resolve(name).unwrap_or_else(|e| panic!("falta {name}: {e}"));
+            let path = clip.resolve(name).unwrap_or_else(|e| panic!("missing {name}: {e}"));
             let s = Switch::parse(clip.node(&path).class_data()).unwrap();
             s.on_touch.iter().chain(&s.on_release).map(|a| a.op.clone()).collect()
         };
         match &ops("McpScript1")[..] {
             [Op::Script { source, compiled }] => {
-                eprintln!("fuente guardada: {source:?}");
+                eprintln!("saved source: {source:?}");
                 assert_eq!(compiled, java);
                 assert!(source.contains("Sys.setTime(") && source.contains("iGetRTCHour}.getIntValue()"), "{source}");
             }
@@ -2241,7 +2239,7 @@ mod live {
         let x = b.reports().unwrap().export_xml(p, &dir.join("xml"), true).unwrap();
         let xml = std::fs::read_to_string(&x.path).unwrap();
         let obj = |name: &str| -> String {
-            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} no está en el XML"));
+            let at = xml.find(&format!("Name=\"{name}\"")).unwrap_or_else(|| panic!("{name} not found in XML"));
             let start = xml[..at].rfind('<').unwrap();
             let end = xml[start..].find("</Switch>").map(|e| start + e + 9).unwrap_or(start + 4000);
             xml[start..end.min(xml.len())].to_owned()
@@ -2255,16 +2253,16 @@ mod live {
         b.projects().unwrap().save(p, Some(&vdz), true).unwrap();
         b.projects().unwrap().close(p, false).unwrap();
         let built = b.build().unwrap().build_file(&vdz, None).unwrap();
-        eprintln!("original: {:?}\ncopia: {:?}", base.messages, built.messages);
+        eprintln!("original: {:?}\ncopy: {:?}", base.messages, built.messages);
         assert_eq!(errs(&built.messages), errs(&base.messages));
         assert_eq!(built.warnings, base.warnings, "{:?}", built.messages);
         b.shutdown().unwrap();
     }
 
-    /// E2E real (Wave 5/6): aplica todas las escrituras offline (alarma numérica REAL con LoLo/Lo/Hi/HiHi+deadband,
-    /// creación/inserción/edición/renderizado de panel con Text/Arc/Polyline/Polygon/BarGraph/Meter, acciones global
-    /// periódica con script Java compilado + OnOpen de panel, I/O Modbus TCP equipo+scangroup, y usuario de seguridad),
-    /// valida con `validate_vdz` y compila con el `Build All` real de Vijeo-Designer 6.3 (`errors == 0`).
+    /// Real E2E (Wave 5/6): applies all offline writes (REAL numeric alarm with LoLo/Lo/Hi/HiHi+deadband,
+    /// offline panel create/insert/edit/render with Text/Arc/Polyline/Polygon/BarGraph/Meter, periodic global action
+    /// with compiled Java script + panel OnOpen, Modbus TCP I/O equipment+scangroup, and security user),
+    /// validates with `validate_vdz`, and builds with real Vijeo-Designer 6.3 `Build All` (`errors == 0`).
     #[test]
     fn live_offline_writes_build_cleanly() {
         use std::io::Write;
@@ -2280,22 +2278,22 @@ mod live {
                 .join(rel)
         };
         let alarmas_src = corpus("McpAlarmas.vdz");
-        assert!(alarmas_src.is_file(), "falta corpus {}", alarmas_src.display());
+        assert!(alarmas_src.is_file(), "missing corpus {}", alarmas_src.display());
         let carpetas_src = corpus("McpCarpetas.vdz");
-        assert!(carpetas_src.is_file(), "falta corpus {}", carpetas_src.display());
+        assert!(carpetas_src.is_file(), "missing corpus {}", carpetas_src.display());
         let cosas_swx = corpus(r"cosas\cosas.SwxCF");
-        assert!(cosas_swx.is_file(), "falta corpus {}", cosas_swx.display());
+        assert!(cosas_swx.is_file(), "missing corpus {}", cosas_swx.display());
 
         let b = backend();
         let cfg = b.config().unwrap();
         let build = b.build().unwrap();
         let dir = work_dir("offline_writes_e2e");
 
-        // ── 1. Copia de McpAlarmas.vdz: alarma numérica, panel + widgets + edición + render, acciones ──
+        // ── 1. Copy of McpAlarmas.vdz: numeric alarm, panel + widgets + edit + render, actions ──
         let vdz = dir.join("McpOfflineE2e.vdz");
         std::fs::copy(&alarmas_src, &vdz).unwrap();
 
-        // 1a. Alarma numérica REAL (LoLo/Lo/Hi/HiHi + deadband) + flag BOOL para OnOpen.
+        // 1a. REAL numeric alarm (LoLo/Lo/Hi/HiHi + deadband) + BOOL flag for OnOpen.
         let var_req: VariablesEditRequest = serde_json::from_value(serde_json::json!({
             "path": vdz,
             "edits": [
@@ -2328,10 +2326,10 @@ mod live {
         }))
         .unwrap();
         let var_res = cfg.edit_file_variables(&var_req).unwrap();
-        assert!(var_res.written, "edit_file_variables no escribió: {var_res:#?}");
+        assert!(var_res.written, "edit_file_variables did not write: {var_res:#?}");
         eprintln!("numeric alarm changes: {:?}", var_res.changes);
 
-        // 1b. Crear panel offline.
+        // 1b. Create panel offline.
         let create_req: VdzPanelCreateRequest = serde_json::from_value(serde_json::json!({
             "path": vdz,
             "name": "McpOfflinePanel"
@@ -2341,7 +2339,7 @@ mod live {
         assert!(created.written);
         eprintln!("panel created: {} (id={})", created.panel_path, created.id);
 
-        // 1c. Insertar widgets: Text, Arc, Polyline, Polygon, BarGraph, Meter.
+        // 1c. Insert widgets: Text, Arc, Polyline, Polygon, BarGraph, Meter.
         let ins_req: VdzPanelInsertRequest = serde_json::from_value(serde_json::json!({
             "path": vdz,
             "panel": "McpOfflinePanel",
@@ -2375,11 +2373,11 @@ mod live {
         .unwrap();
         let ins_res = cfg.vdz_panel_insert(&ins_req).unwrap();
         assert!(ins_res.written && ins_res.applied, "vdz_panel_insert: {ins_res:#?}");
-        assert!(ins_res.warnings.is_empty(), "warnings al insertar: {:?}", ins_res.warnings);
+        assert!(ins_res.warnings.is_empty(), "warnings on insert: {:?}", ins_res.warnings);
         assert_eq!(ins_res.objects.len(), 6);
         eprintln!("panel insert changes: {:?}", ins_res.changes);
 
-        // 1d. Editar un widget del panel offline.
+        // 1d. Edit a widget on the offline panel.
         let edit_req: VdzPanelEditRequest = serde_json::from_value(serde_json::json!({
             "path": vdz,
             "panel": "McpOfflinePanel",
@@ -2391,10 +2389,10 @@ mod live {
         .unwrap();
         let edit_res = cfg.vdz_panel_edit(&edit_req).unwrap();
         assert!(edit_res.written && edit_res.applied, "vdz_panel_edit: {edit_res:#?}");
-        assert!(edit_res.warnings.is_empty(), "warnings al editar: {:?}", edit_res.warnings);
+        assert!(edit_res.warnings.is_empty(), "warnings on edit: {:?}", edit_res.warnings);
         eprintln!("panel edit changes: {:?}", edit_res.changes);
 
-        // 1e. Renderizar el panel offline a SVG.
+        // 1e. Render the offline panel to SVG.
         let svg_path = dir.join("McpOfflinePanel.svg");
         let render_opts = PanelRenderOptions {
             target: None,
@@ -2419,7 +2417,7 @@ mod live {
         assert!(rendered.svg.as_deref().unwrap_or_default().contains("<svg"));
         eprintln!("rendered SVG: {} bytes, {} objects, issues={}", rendered.svg_bytes, rendered.object_count, rendered.layout_issues.len());
 
-        // 1f. Acciones offline: global periódica con script Java compilado + OnOpen de panel.
+        // 1f. Offline actions: periodic global with compiled Java script + panel OnOpen.
         let act_req: VdzActionEditRequest = serde_json::from_value(serde_json::json!({
             "path": vdz,
             "operations": [
@@ -2451,7 +2449,7 @@ mod live {
         assert!(act_res.warnings.is_empty(), "action warnings: {:?}", act_res.warnings);
         eprintln!("action changes: {:?}", act_res.changes);
 
-        // 1g. Si McpAlarmas.vdz tiene driver Modbus TCP, probar I/O en el mismo .vdz; además probar en McpCarpetas.vdz.
+        // 1g. If McpAlarmas.vdz has a Modbus TCP driver, test I/O on the same .vdz; also test on McpCarpetas.vdz.
         let alarmas_cfg = cfg.file_config(&vdz, None).unwrap();
         if let Some(drv) = alarmas_cfg.targets[0]
             .drivers
@@ -2485,19 +2483,19 @@ mod live {
             eprintln!("I/O on McpAlarmas: eq={}, sg rate=250ms", eq_res.equipment.name);
         }
 
-        // 1h. Validación estática offline (`validate_vdz`) + Build All real de Vijeo 6.3.
+        // 1h. Offline static validation (`validate_vdz`) + real Vijeo 6.3 Build All.
         let val = cfg.validate_vdz(&vdz, &ValidateOptions::default()).unwrap();
         eprintln!("validate_vdz (McpOfflineE2e): valid={}, errors={}, warnings={}, diagnostics={:#?}", val.valid, val.errors, val.warnings, val.diagnostics);
-        assert!(val.valid && val.errors == 0, "validate_vdz falló: {val:#?}");
+        assert!(val.valid && val.errors == 0, "validate_vdz failed: {val:#?}");
 
         let built = build.build_file(&vdz, None).unwrap();
         eprintln!(
             "Build All (McpOfflineE2e): errors={}, warnings={}, duration_ms={}, messages={:#?}",
             built.errors, built.warnings, built.duration_ms, built.messages
         );
-        assert_eq!(built.errors, 0, "Vijeo Build All dio errores en McpOfflineE2e: {:#?}", built.messages);
+        assert_eq!(built.errors, 0, "Vijeo Build All reported errors on McpOfflineE2e: {:#?}", built.messages);
 
-        // ── 2. I/O offline en McpCarpetas.vdz (driver ModbusTCP) ──
+        // ── 2. Offline I/O on McpCarpetas.vdz (ModbusTCP driver) ──
         let io_vdz = dir.join("McpCarpetasIo.vdz");
         std::fs::copy(&carpetas_src, &io_vdz).unwrap();
         let io_val_base = cfg.validate_vdz(&io_vdz, &ValidateOptions::default()).unwrap();
@@ -2539,7 +2537,7 @@ mod live {
         eprintln!("validate_vdz (McpCarpetasIo): valid={}, errors={}, warnings={}", io_val.valid, io_val.errors, io_val.warnings);
         assert_eq!(
             io_val.errors, io_val_base.errors,
-            "I/O offline introdujo errores en validate_vdz (base={}, after={}): {io_val:#?}",
+            "offline I/O introduced validate_vdz errors (base={}, after={}): {io_val:#?}",
             io_val_base.errors, io_val.errors
         );
 
@@ -2550,11 +2548,11 @@ mod live {
         );
         assert_eq!(
             io_built.errors, io_base.errors,
-            "I/O offline introdujo errores en Build All (base={}, after={}): {:#?}",
+            "offline I/O introduced Build All errors (base={}, after={}): {:#?}",
             io_base.errors, io_built.errors, io_built.messages
         );
 
-        // ── 3. Usuario de seguridad offline sobre cosas.SwxCF empaquetado como .vdz ──
+        // ── 3. Offline security user on cosas.SwxCF packaged as .vdz ──
         let sec_vdz = dir.join("McpCosasSec.vdz");
         {
             let swx_bytes = std::fs::read(&cosas_swx).unwrap();
@@ -2571,7 +2569,7 @@ mod live {
         let sec_base = build.build_file(&sec_vdz, None).unwrap();
         assert!(
             sec_base.messages.iter().any(|m| m.code == Some(2120) && m.text.contains("user2")),
-            "baseline cosas debería tener Error 2120 en user2: {:#?}",
+            "baseline cosas should have Error 2120 on user2: {:#?}",
             sec_base.messages
         );
         eprintln!(
@@ -2604,23 +2602,23 @@ mod live {
 
         let sec_val = cfg.validate_vdz(&sec_vdz, &ValidateOptions::default()).unwrap();
         eprintln!("validate_vdz (McpCosasSec): valid={}, errors={}, warnings={}", sec_val.valid, sec_val.errors, sec_val.warnings);
-        assert!(sec_val.valid && sec_val.errors == 0, "validate_vdz falló en McpCosasSec: {sec_val:#?}");
+        assert!(sec_val.valid && sec_val.errors == 0, "validate_vdz failed on McpCosasSec: {sec_val:#?}");
 
         let sec_built = build.build_file(&sec_vdz, None).unwrap();
         eprintln!(
             "Build All (McpCosasSec): errors={}, warnings={}, duration_ms={}, messages={:#?}",
             sec_built.errors, sec_built.warnings, sec_built.duration_ms, sec_built.messages
         );
-        // Añadir contraseña a user2 elimina Error 2120 y McpOperator no introduce ningún error de seguridad.
+        // Setting a password on user2 clears Error 2120 and McpOperator introduces no security errors.
         assert!(
             !sec_built.messages.iter().any(|m| m.code == Some(2120) || m.text.contains("McpOperator") || m.text.contains("user2")),
-            "errores de seguridad inesperados en McpCosasSec: {:#?}",
+            "unexpected security errors on McpCosasSec: {:#?}",
             sec_built.messages
         );
         assert_eq!(
             sec_built.errors,
             sec_base.errors - 1,
-            "Build All en McpCosasSec debería reducir en 1 los errores (Error 2120 resuelto): base={}, after={}",
+            "Build All on McpCosasSec should reduce errors by 1 (Error 2120 resolved): base={}, after={}",
             sec_base.errors,
             sec_built.errors
         );
@@ -2636,19 +2634,19 @@ mod live {
     }
 }
 
-/// Lee todas las piezas de la Toolchest de la instalación (sin lanzar Vijeo): las que no tienen la
-/// cabecera antigua (versión 2) tienen que leerse y reconstruirse byte a byte.
+/// Reads all Toolchest parts from the installation (without launching Vijeo): every part without the
+/// legacy header (version 2) must parse and round-trip byte-for-byte.
 #[test]
 fn real_toolchest_parts() {
     let Some(inst) = installation() else {
-        eprintln!("sin Vijeo 6.3: se omite");
+        eprintln!("Vijeo 6.3 not found: skipping");
         return;
     };
     use vijeo_backend_vd63::objects::{Clip, LEGACY, PANEL};
     use vijeo_backend_vd63::toolchest;
     let t = std::time::Instant::now();
     let libs = toolchest::libraries(&inst.frame_dir);
-    assert!(libs.len() > 100, "{} bibliotecas", libs.len());
+    assert!(libs.len() > 100, "{} libraries", libs.len());
     let (mut ok, mut legacy, mut panels, mut failed, mut clips) = (0, 0, 0, Vec::new(), Vec::new());
     for lib in &libs {
         for (p, r) in toolchest::read_all(lib) {
@@ -2664,14 +2662,14 @@ fn real_toolchest_parts() {
             }
         }
     }
-    eprintln!("piezas: {ok} leídas, {legacy} con la cabecera antigua, {panels} paneles enteros, {} ms", t.elapsed().as_millis());
+    eprintln!("parts: {ok} read, {legacy} with legacy header, {panels} whole panels, {} ms", t.elapsed().as_millis());
     for (id, c) in &clips {
         let back = Clip::from_bytes(&c.to_cfb().unwrap()).unwrap();
         assert_eq!(back.stream(), c.stream(), "{id}");
     }
     assert!(failed.is_empty(), "{failed:?}");
     assert!(ok >= 800, "{ok}");
-    // Smart objects (grupos v4, v7 y v8): la cola y la animación SmartObject se leen y se reescriben igual.
+    // Smart objects (v4, v7, and v8 groups): tail and SmartObject animation round-trip identically.
     use vijeo_backend_vd63::objects::Node;
     use vijeo_backend_vd63::widgets::smartobj;
     fn smart<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
@@ -2689,12 +2687,12 @@ fn real_toolchest_parts() {
             let Node::Group { tail, .. } = n else { unreachable!() };
             match smartobj::read(n).unwrap() {
                 Ok(t) if t.write() == *tail && smartobj::item_id(n).is_some() => {}
-                Ok(_) => so_bad.push(format!("{id} {}: distinta o sin animación tipada", n.name())),
+                Ok(_) => so_bad.push(format!("{id} {}: differs or missing typed animation", n.name())),
                 Err(e) => so_bad.push(format!("{id} {}: {e}", n.name())),
             }
         }
     }
-    eprintln!("smart objects: {so}, con problemas: {}", so_bad.len());
+    eprintln!("smart objects: {so}, with issues: {}", so_bad.len());
     assert!(so_bad.is_empty(), "{so_bad:#?}");
     assert!(so >= 400, "{so}");
     let (d, c) = toolchest::find(&libs, r"DateTime\Date_Display_01").unwrap();

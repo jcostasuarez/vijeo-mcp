@@ -1,6 +1,6 @@
-//! Texto de los ficheros que escribe Vijeo (XML exportado, log del import).
+//! Text decoding for files written by Vijeo (exported XML, import logs).
 
-/// Decodifica un fichero de Vijeo según su BOM (sin BOM, UTF-8: el `.vxml` de Export Project).
+/// Decodes a Vijeo file according to its BOM (without BOM, UTF-8: the `.vxml` from Export Project).
 pub fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |b: &[u8], le: bool| {
         let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();

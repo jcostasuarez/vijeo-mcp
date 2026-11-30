@@ -1,34 +1,34 @@
-//! DataDisplay (DataDisplay.dll), datos de clase versión 8: displays numéricos (`NumericDisplay`), de
-//! texto (`StringDisplay`), de fecha (`DateDisplay`) y de hora (`TimeDisplay`), con entrada opcional.
-//! Gramática completa en NOTAS.md.
+//! DataDisplay (`DataDisplay.dll`), version 8 class data: numeric (`NumericDisplay`),
+//! string (`StringDisplay`), date (`DateDisplay`), and time (`TimeDisplay`) displays, with optional input.
+//! Full grammar in NOTAS.md.
 //!
 //! ```text
-//! u32 8                      versión de la clase
-//! u32 save_flags             9 en el portapapeles
-//! save_flags&1: CNativePart  estilo nativo («DD00001», «BlankArea»...); si no: BSTR nombre del estilo
-//! u32 kind                   0 numérico, 1 texto, 2 fecha, 3 hora (+0xDC)
+//! u32 8                      class version
+//! u32 save_flags             9 in clipboard
+//! save_flags&1: CNativePart  native style ("DD00001", "BlankArea", ...); otherwise: BSTR style name
+//! u32 kind                   0 numeric, 1 string, 2 date, 3 time (+0xDC)
 //! kind 0/1: CExpression      Variable
 //! kind 0: u16 NumericDisplayVariableType (0 Integer, 1 Float), u32 ZeroSuppress, u32 DisplayZero,
-//!         u32 DigitGrouping, u16 WholeDigits, u16 DecimalDigits, u32 (+0x3A8, siempre 1),
-//!         u32 id de cadena de DisplayUnitLabel (-1: sin unidad) [+ CLanguageDataList si != -1 y save_flags&1]
+//!         u32 DigitGrouping, u16 WholeDigits, u16 DecimalDigits, u32 (+0x3A8, always 1),
+//!         u32 DisplayUnitLabel string ID (-1: no unit) [+ CLanguageDataList if != -1 and save_flags&1]
 //! kind 1: u16 DisplayLength
-//! u16 formato                Format (Dec/Hex/Oct/Bin o Fixed/Auto/Scientific), DateFormat o TimeFormat
+//! u16 format                 Format (Dec/Hex/Oct/Bin or Fixed/Auto/Scientific), DateFormat, or TimeFormat
 //! u32 InputModeEnabled
-//! si hay entrada: u16 1 + u32 (+0x194/+0x198), u32 DisplayPopupKeypad, [kind 1: u16 KeypadFormat],
-//!   u32 BuzzerOnTouch, u32 PasswordMode, [kind 0: u32 OverwriteInputRange + (CExpression máximo,
-//!   CExpression mínimo)], u32 BarcodeEnabled + [CExpression], u32 ErrorStatusEnabled + [CExpression],
-//!   [save_flags 0 o con bit 1: u16 +0x1D4, u16 +0x1DC], u32 UserInputTriggerEnabled + [CExpression],
+//! if input enabled: u16 1 + u32 (+0x194/+0x198), u32 DisplayPopupKeypad, [kind 1: u16 KeypadFormat],
+//!   u32 BuzzerOnTouch, u32 PasswordMode, [kind 0: u32 OverwriteInputRange + (CExpression max,
+//!   CExpression min)], u32 BarcodeEnabled + [CExpression], u32 ErrorStatusEnabled + [CExpression],
+//!   [save_flags 0 or bit 1 set: u16 +0x1D4, u16 +0x1DC], u32 UserInputTriggerEnabled + [CExpression],
 //!   u32 InputStatusVarEnabled + [CExpression + u16 InputStatusMode]
 //! 4 × (u32 + [CExpression])  HiHi, Hi, Lo, LoLo (Colors HiHiExpr...)
 //! u32 + [CExpression]        VisibilityControl
 //! u32 + [CExpression + u16]  BlinkControl + BlinkSpeed
 //! u32 + [CExpression]        InterlockControl
-//! CLabelStorage              fuente y alineación (Labels)
-//! bloque de color            Colors (filas Normal, HiHi, Hi, Lo, LoLo)
+//! CLabelStorage              font and alignment (Labels)
+//! color block                Colors (Normal, HiHi, Hi, Lo, LoLo rows)
 //! BSTR                       SecurityGroup
-//! u16, u16                   +0x450, +0x464 (0 en todo el corpus)
+//! u16, u16                   +0x450, +0x464 (0 across the corpus)
 //! ```
-//! Cuerpo: DataDisplay.dll FUN_60b45ad0; envoltorio (versión, save_flags, estilo): FUN_60b51d10.
+//! Body: DataDisplay.dll FUN_60b45ad0; wrapper (version, save_flags, style): FUN_60b51d10.
 
 use super::bin::{Reader, Writer, R};
 use super::expr::Expr;
@@ -40,11 +40,11 @@ use super::lamp::{label, rm};
 
 pub const DD_VERSION: u32 = 8;
 
-/// GUID de clase de DataDisplay (primeros 16 bytes del objeto).
+/// Class GUID for DataDisplay (first 16 bytes of the object).
 pub const DD_CLSID: [u8; 16] =
     [0xe2, 0xa5, 0xd5, 0x5f, 0x28, 0x24, 0x24, 0x40, 0x90, 0x29, 0xee, 0xf4, 0xa8, 0xff, 0x82, 0xa4];
 
-/// Tipo de display (+0xDC).
+/// Display kind (+0xDC).
 pub mod kind {
     pub const NUMERIC: u32 = 0;
     pub const STRING: u32 = 1;
@@ -52,17 +52,17 @@ pub mod kind {
     pub const TIME: u32 = 3;
 }
 
-/// Valores de los enumerados (tablas `g_numericFormat`, `g_dateFormat`... de DataDisplay.dll).
+/// Enum values (`g_numericFormat`, `g_dateFormat`, ... tables from DataDisplay.dll).
 pub mod fmt {
     /// NumericDisplayVariableType.
     pub const INTEGER: u16 = 0;
     pub const FLOAT: u16 = 1;
-    /// Format de enteros.
+    /// Integer Format.
     pub const DEC: u16 = 0;
     pub const HEX: u16 = 1;
     pub const OCT: u16 = 2;
     pub const BIN: u16 = 3;
-    /// Format de reales.
+    /// Float Format.
     pub const FIXED: u16 = 0;
     pub const AUTO: u16 = 1;
     pub const SCIENTIFIC: u16 = 2;
@@ -100,39 +100,39 @@ pub enum Style {
     Name(String),
 }
 
-/// Parte propia del display numérico (kind 0).
+/// Numeric display specific data (kind 0).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Numeric {
-    /// NumericDisplayVariableType (+0x124): `fmt::INTEGER` o `fmt::FLOAT`.
+    /// NumericDisplayVariableType (+0x124): `fmt::INTEGER` or `fmt::FLOAT`.
     pub data_type: u16,
     pub zero_suppress: u32,
     pub display_zero: u32,
     pub digit_grouping: u32,
     pub whole_digits: u16,
     pub decimal_digits: u16,
-    /// +0x3A8 (1 en todo el corpus).
+    /// +0x3A8 (1 across the corpus).
     pub v3a8: u32,
-    /// DisplayUnitLabel: id de cadena (-1 sin unidad) y, en el portapapeles, sus textos.
+    /// DisplayUnitLabel: string ID (-1 for no unit) and, on clipboard, its texts.
     pub unit_id: u32,
     pub unit_texts: Option<LanguageDataList>,
 }
 
-/// Opciones de entrada (InputMode), presentes si la entrada está habilitada.
+/// Input options (`InputMode`), present when input is enabled.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Input {
-    /// Objeto +0x194: u16 versión (1) + u32 (+0x198, 0 en el corpus).
+    /// Object +0x194: u16 version (1) + u32 (+0x198, 0 in the corpus).
     pub field_ver: u16,
     pub field: u32,
     pub popup_keypad: u32,
-    /// Sólo en displays de texto: KeypadFormat.
+    /// String displays only: KeypadFormat.
     pub keypad_format: Option<u16>,
     pub buzzer: u32,
     pub password: u32,
-    /// Sólo en numéricos: OverwriteInputRange; si != 0, (MaxValueVariable, MinValueVariable), en ese orden.
+    /// Numeric displays only: OverwriteInputRange; if != 0, (MaxValueVariable, MinValueVariable) in that order.
     pub range: Option<(u32, Option<(Expr, Expr)>)>,
     pub barcode: Opt,
     pub error_status: Opt,
-    /// Sólo con save_flags 0 o con el bit 1 (nunca en el portapapeles): u16 +0x1D4, u16 +0x1DC.
+    /// Only when save_flags is 0 or has bit 1 set (never on clipboard): u16 +0x1D4, u16 +0x1DC.
     pub extra: Option<(u16, u16)>,
     /// UserInputTriggerExpr.
     pub trigger: Opt,
@@ -140,14 +140,14 @@ pub struct Input {
     pub status: OptMode,
 }
 
-/// u32 habilitado + CExpression si != 0.
+/// u32 enabled + CExpression if != 0.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Opt {
     pub enabled: u32,
     pub expr: Option<Expr>,
 }
 
-/// u32 habilitado + (CExpression + u16) si != 0.
+/// u32 enabled + (CExpression + u16) if != 0.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct OptMode {
     pub enabled: u32,
@@ -192,7 +192,7 @@ pub struct DataDisplay {
     pub save_flags: u32,
     pub style: Style,
     pub kind: u32,
-    /// Variable mostrada (kind 0 y 1).
+    /// Displayed variable (kind 0 and 1).
     pub variable: Option<Expr>,
     pub numeric: Option<Numeric>,
     /// DisplayLength (kind 1).
@@ -224,19 +224,19 @@ impl DataDisplay {
         let mut r = Reader::new(b);
         let d = DataDisplay::read(&mut r)?;
         if r.left() != 0 {
-            return Err(format!("sobran {} B tras el display en {:#x}", r.left(), r.p));
+            return Err(format!("{} trailing bytes after DataDisplay at {:#x}", r.left(), r.p));
         }
         Ok(d)
     }
 
     pub fn read(r: &mut Reader) -> R<DataDisplay> {
-        r.expect_u32(DD_VERSION, "versión de DataDisplay")?;
+        r.expect_u32(DD_VERSION, "DataDisplay version")?;
         let save_flags = r.u32()?;
         let style = if save_flags & 1 != 0 { Style::Native(NativePart::parse(r)?) } else { Style::Name(r.bstr()?) };
         let at = r.p;
         let kind = r.u32()?;
         if kind > kind::TIME {
-            return Err(format!("tipo de display {kind} en {at:#x}"));
+            return Err(format!("invalid DataDisplay kind {kind} at {at:#x}"));
         }
         let variable = if kind != kind::DATE && kind != kind::TIME { Some(Expr::parse(r)?) } else { None };
         let numeric = if kind == kind::NUMERIC {
@@ -416,10 +416,10 @@ impl DataDisplay {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Creación de displays nuevos
+// Creating new displays
 // ---------------------------------------------------------------------------------------------
 
-/// Colores de un estado del display (atributos de `<State>`: PlateColor, FrameColor, Color3D, TextColor, Blink).
+/// Colors for a display state (`<State>` attributes: PlateColor, FrameColor, Color3D, TextColor, Blink).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayColors {
     pub plate: u32,
@@ -430,15 +430,15 @@ pub struct DisplayColors {
 }
 
 impl DisplayColors {
-    /// Normal del corpus (PK_Parameters): placa B0B0B0, marco 707070, texto negro.
+    /// Corpus Normal state (PK_Parameters): B0B0B0 plate, 707070 frame, black text.
     pub fn normal() -> DisplayColors {
         DisplayColors { plate: 0xB0B0B0, frame: 0x707070, color_3d: 0, text: 0, blink: 0 }
     }
-    /// HiHi/Hi/Lo/LoLo por defecto: igual que Normal con texto blanco.
+    /// Default HiHi/Hi/Lo/LoLo state: same as Normal with white text.
     pub fn alarm() -> DisplayColors {
         DisplayColors { text: 0xFFFFFF, ..DisplayColors::normal() }
     }
-    /// Fila de la biblioteca con las celdas en el orden del corpus (PK_Parameters SetTemp02).
+    /// Library row with cells in corpus order (PK_Parameters SetTemp02).
     pub fn row(&self, row: u32) -> Row {
         Row {
             row,
@@ -453,7 +453,7 @@ impl DisplayColors {
     }
 }
 
-/// Bloque de color de un display: filas Normal, HiHi, Hi, Lo, LoLo (las cinco siempre presentes).
+/// Color block for a display: Normal, HiHi, Hi, Lo, LoLo rows (all five always present).
 pub fn display_colors(normal: DisplayColors) -> ColorBlock {
     let a = DisplayColors::alarm();
     ColorBlock {
@@ -469,30 +469,30 @@ pub fn display_colors(normal: DisplayColors) -> ColorBlock {
     }
 }
 
-/// Límite de entrada (OverwriteInputRange): constante o variable.
+/// Input range bound (`OverwriteInputRange`): constant or variable.
 #[derive(Debug, Clone)]
 pub enum Bound<'a> {
     Const(&'a str),
     Var(&'a str),
 }
 
-/// Parámetros comunes de un display nuevo.
+/// Common parameters for a new display.
 #[derive(Debug, Clone)]
 pub struct DisplaySpec<'a> {
-    /// Variable (`Carpeta.Var`); no se usa en fecha y hora.
+    /// Variable (`Folder.Var`); unused for date and time displays.
     pub variable: &'a str,
-    /// Entrada habilitada (InputMode, teclado emergente).
+    /// Input enabled (`InputMode`, popup keypad).
     pub input: bool,
-    /// Sólo numéricos con entrada: (mínimo, máximo).
+    /// Numeric displays with input only: (min, max).
     pub range: Option<(Bound<'a>, Bound<'a>)>,
     /// HAlign 0 Left, 1 Center, 2 Right; VAlign 0 Top, 1 Middle, 2 Bottom.
     pub halign: u32,
     pub valign: u32,
     pub font: LanguageFont,
     pub colors: DisplayColors,
-    /// Nombre del estilo nativo (DataDisplay.dll: «DD00001» en la mayoría del corpus).
+    /// Native style name (DataDisplay.dll: "DD00001" across most of the corpus).
     pub style: &'a str,
-    /// Id de cadena de la etiqueta (Vijeo lo reasigna al pegar; ver NOTAS.md).
+    /// Label string ID (Vijeo reassigns it on paste; see NOTAS.md).
     pub string_id: u32,
 }
 
@@ -512,7 +512,7 @@ impl<'a> DisplaySpec<'a> {
     }
 }
 
-/// Variable de texto: `(TagDB.X.getStringValue(0))`, atributos (0x100, 0x1005, 2, 0x100).
+/// String variable: `(TagDB.X.getStringValue(0))`, attributes (0x100, 0x1005, 2, 0x100).
 pub fn string_value(path: &str) -> Expr {
     let mut e = Expr::int_value(path);
     let c = format!("(TagDB.{path}.getStringValue(0))");
@@ -525,17 +525,17 @@ pub fn string_value(path: &str) -> Expr {
 
 fn bound(b: &Bound, float: bool, context: &str) -> Expr {
     match b {
-        // En el corpus sólo hay constantes enteras sobre variables enteras: (0x40, 5, 1, 0x40).
+        // The corpus only contains integer constants on integer variables: (0x40, 5, 1, 0x40).
         Bound::Const(v) => {
             let mut e = Expr::constant(v, context);
             if float && v.contains(['.', 'e', 'E']) {
-                // Sin verificar: real literal como valor real.
+                // Unverified: float literal as real value.
                 e.l24 = 0x80;
                 e.l30 = 0x80;
             }
             e
         }
-        // Sin verificar en el corpus: variable como valor (como la propia variable del display).
+        // Unverified in the corpus: variable as bound value (same as the display's own variable).
         Bound::Var(p) => {
             if float {
                 Expr::float_value(p)
@@ -607,9 +607,9 @@ fn input(kind: u32, range: Option<(u32, Option<(Expr, Expr)>)>) -> Input {
 }
 
 impl DataDisplay {
-    /// Display numérico: variable entera (`float` = false, formato Dec) o real (Fixed), `whole` dígitos
-    /// enteros y `decimal` decimales, con ZeroSuppress y DisplayZero activados (como todo el corpus).
-    /// Con `s.input`, entrada por teclado emergente y, si hay `s.range`, límites (mínimo, máximo).
+    /// Numeric display: integer (`float` = false, Dec format) or float (Fixed), `whole` integer
+    /// digits and `decimal` fractional digits, with ZeroSuppress and DisplayZero enabled (matching the corpus).
+    /// When `s.input` is set, enables popup keypad input and optional `s.range` limits `(min, max)`.
     pub fn numeric(s: &DisplaySpec, float: bool, whole: u16, decimal: u16) -> DataDisplay {
         let var = if float { Expr::float_value(s.variable) } else { Expr::int_value(s.variable) };
         let ctx = var.compiled.clone();
@@ -628,7 +628,7 @@ impl DataDisplay {
         if s.input {
             let range = match &s.range {
                 None => (0, None),
-                // Orden en el flujo: máximo y después mínimo.
+                // Stream order: max first, then min.
                 Some((min, max)) => (1, Some((bound(max, float, &ctx), bound(min, float, &ctx)))),
             };
             d.input_enabled = 1;
@@ -637,7 +637,7 @@ impl DataDisplay {
         d
     }
 
-    /// Display de texto de `length` caracteres (DisplayLength 1..300), entrada opcional (StringKeypad).
+    /// String display of `length` characters (DisplayLength 1..300), optional input (StringKeypad).
     pub fn string(s: &DisplaySpec, length: u16) -> DataDisplay {
         let mut d = base(s, kind::STRING, Some(string_value(s.variable)), 0);
         d.display_length = Some(length);
@@ -648,7 +648,7 @@ impl DataDisplay {
         d
     }
 
-    /// Display de fecha (`fmt::DATE_*`) o de hora (`fmt::TIME_*`) del HMI: sin variable ni entrada.
+    /// HMI date (`fmt::DATE_*`) or time (`fmt::TIME_*`) display: no variable or input.
     pub fn date_time(s: &DisplaySpec, time: bool, format: u16) -> DataDisplay {
         base(s, if time { kind::TIME } else { kind::DATE }, None, format)
     }

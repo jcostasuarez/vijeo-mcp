@@ -1,4 +1,4 @@
-//! Lectura/edición de propiedades de target (PrimaryTarget\\Document), redes ETH1/ETH2 y configuración de drivers/equipos.
+//! Reading/editing target properties (`PrimaryTarget\Document`), ETH1/ETH2 networks, and driver/equipment configuration.
 
 use std::collections::BTreeMap;
 
@@ -9,19 +9,19 @@ use vijeo_core::{
 
 use super::{io_path, lp_at, parse_name_server, settings, stream, target_names, u16_at, u32_at, utf16, write_stream, Cfb};
 
-/// `u32 versión + u32 bytes + UTF-16`.
+/// `u32 version + u32 bytes + UTF-16`.
 pub(super) fn versioned_text(b: &[u8]) -> Option<String> {
     let len = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize;
     let s = utf16(b.get(8..8 + len)?)?;
     Some(s.trim_end_matches('\0').to_owned())
 }
 
-/// Cadenas `CString` de MFC (`FF FE FF` + longitud en caracteres + UTF-16) con la posición donde terminan.
+/// MFC `CString` values (`FF FE FF` + character count + UTF-16) with their end offsets.
 pub(super) fn mfc_strings(b: &[u8]) -> Vec<(String, usize)> {
     mfc_spans(b).into_iter().map(|(s, _, end)| (s, end)).collect()
 }
 
-/// Como [`mfc_strings`], con la posición donde empieza cada una (el `FF FE FF`).
+/// Like [`mfc_strings`], also returning the start offset of each string (the `FF FE FF` prefix).
 pub(super) fn mfc_spans(b: &[u8]) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -52,7 +52,7 @@ pub(super) fn mfc_spans(b: &[u8]) -> Vec<(String, usize, usize)> {
     out
 }
 
-/// `CString` de MFC: `FF FE FF`, la longitud en caracteres (`u8`, o `FF` + `u16`, o `FF FF FF` + `u32`) y UTF-16.
+/// Encodes an MFC `CString`: `FF FE FF`, character count (`u8`, or `FF` + `u16`, or `FF FF FF` + `u32`), and UTF-16.
 pub(super) fn mfc_encode(s: &str) -> Vec<u8> {
     let units: Vec<u16> = s.encode_utf16().collect();
     let mut out = vec![0xFF, 0xFE, 0xFF];
@@ -80,10 +80,10 @@ fn is_image(s: &str) -> bool {
     [".jpg", ".jpeg", ".bmp", ".png", ".gif"].iter().any(|e| l.ends_with(e))
 }
 
-/// Propiedades del target. Orden verificado en GTO/STO/GTU: familia, descripción, modelo, IP, máscara,
-/// puerta de enlace, ruta de descarga, puerto serie (seguido del baud rate en un `u32`). La resolución
-/// son dos `u16` (ancho, alto) 6 bytes después de la puerta de enlace (verificado en 20 proyectos:
-/// 320x240, 800x600, 1024x768, 1280x800).
+/// Target properties. Order verified on GTO/STO/GTU: family, description, model, IP, subnet mask,
+/// default gateway, download path, serial port (followed by the baud rate as a `u32`). The resolution
+/// is stored as two `u16` values (width, height) 6 bytes after the default gateway (verified across
+/// 20 projects: 320x240, 800x600, 1024x768, 1280x800).
 pub(super) struct TargetProps {
     pub(super) family: Option<String>,
     pub(super) description: Option<String>,
@@ -94,9 +94,10 @@ pub(super) struct TargetProps {
     pub(super) other_values: Vec<String>,
 }
 
-/// Las 8 primeras cadenas del `Document` son las propiedades de posición conocida ([`TargetProps`]). Los
-/// iPC guardan la familia con su nombre comercial (`iPC Series`) en vez de `Target_*`: ahí se reconocen por
-/// el código del modelo (`Model_IPC_RACK_RSO`, o `TARGET_HMI_P6` en el Harmony P6; verificado con --probe-models).
+/// The first 8 strings of `Document` are the known-position properties ([`TargetProps`]). iPC
+/// models store the family under its commercial name (`iPC Series`) instead of `Target_*`, so they
+/// are recognized by the model code (`Model_IPC_RACK_RSO`, or `TARGET_HMI_P6` on Harmony P6;
+/// verified with `--probe-models`).
 pub(super) fn is_labelled<'a>(texts: impl IntoIterator<Item = &'a String>) -> bool {
     let t: Vec<&String> = texts.into_iter().take(8).collect();
     let model_code = |s: &str| ["model_", "target_"].iter().any(|p| s.to_ascii_lowercase().starts_with(p));
@@ -139,7 +140,7 @@ pub(super) fn target_props(doc: &[u8]) -> TargetProps {
     props
 }
 
-/// `[4]T:0:172.20.10.167:502:255:0:...` → (IP, puerto, unit id si es Modbus TCP).
+/// `[4]T:0:172.20.10.167:502:255:0:...` -> `(IP, port, unit ID if Modbus TCP)`.
 pub(super) fn equipment_address(address: &str, protocol: Option<&str>) -> (Option<String>, Option<u16>, Option<u8>) {
     let body = address.split_once(']').map(|(_, r)| r).unwrap_or(address);
     let fields: Vec<&str> = body.split(':').map(str::trim).collect();
@@ -156,30 +157,30 @@ fn is_modbus_tcp(protocol: Option<&str>) -> bool {
     })
 }
 
-/// `address` con otra IP y, sólo en Modbus TCP, otro puerto o unit ID (los dos campos que siguen a la IP).
-/// Los demás campos se dejan como están.
+/// Rewrites `address` with a new IP and, for Modbus TCP only, a new port or unit ID (the two fields
+/// immediately following the IP). All other fields are left untouched.
 pub(super) fn edit_equipment_address(address: &str, modbus_tcp: bool, ip: Option<&str>, port: Option<u16>, unit: Option<u8>) -> Result<String, String> {
     let (prefix, body) = match address.split_once(']') {
         Some((p, rest)) => (&address[..p.len() + 1], rest),
         None => ("", address),
     };
     let mut fields: Vec<String> = body.split(':').map(str::to_owned).collect();
-    let ip_at = fields.iter().position(|f| is_ipv4(f.trim())).ok_or("la configuración del equipo no tiene ninguna IPv4")?;
+    let ip_at = fields.iter().position(|f| is_ipv4(f.trim())).ok_or("equipment configuration has no IPv4 address")?;
     if (port.is_some() || unit.is_some()) && !modbus_tcp {
-        return Err("port y unit_id sólo se pueden cambiar en equipos Modbus TCP".into());
+        return Err("port and unit_id can only be changed on Modbus TCP equipment".into());
     }
     let mut set = |at: usize, what: &str, value: String, ok: fn(&str) -> bool| match fields.get_mut(at) {
         Some(f) if ok(f.trim()) => {
             *f = value;
             Ok(())
         }
-        _ => Err(format!("la configuración del equipo no tiene {what} detrás de la IP: {address}")),
+        _ => Err(format!("equipment configuration has no {what} after the IP: {address}")),
     };
     if let Some(ip) = ip {
         set(ip_at, "IP", ip.to_owned(), |_| true)?;
     }
     if let Some(p) = port {
-        set(ip_at + 1, "puerto", p.to_string(), |f| f.parse::<u16>().is_ok())?;
+        set(ip_at + 1, "port", p.to_string(), |f| f.parse::<u16>().is_ok())?;
     }
     if let Some(u) = unit {
         set(ip_at + 2, "unit ID", u.to_string(), |f| f.parse::<u8>().is_ok())?;
@@ -187,8 +188,8 @@ pub(super) fn edit_equipment_address(address: &str, modbus_tcp: bool, ip: Option
     Ok(format!("{prefix}{}", fields.join(":")))
 }
 
-/// `ProtocolConfig` con otra cadena: se conservan la versión y lo que sigue a la cadena (modo IEC, segunda
-/// cadena y contador, inventario §12.8), y la cadena sigue terminada en 0 si lo estaba.
+/// Rewrites `ProtocolConfig` with a new string, preserving the version and trailing data (IEC mode,
+/// second string, and counter; inventory §12.8), and keeping null termination if it was present.
 pub(super) fn with_protocol_text(b: &[u8], text: &str) -> Option<Vec<u8>> {
     let len = u32_at(b, 4)? as usize;
     let old = b.get(8..8 + len)?;
@@ -201,22 +202,23 @@ pub(super) fn with_protocol_text(b: &[u8], text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// IPv4 en su forma canónica; con `mask`, además una máscara de bits contiguos.
+/// Canonical IPv4 address; when `mask` is true, also validates that the bits form a contiguous subnet mask.
 pub(super) fn parse_ipv4(field: &str, value: &str, mask: bool) -> VijeoResult<String> {
-    let ip: std::net::Ipv4Addr = value.trim().parse().map_err(|_| VijeoError::invalid(field, format!("«{value}» no es una dirección IPv4")))?;
+    let ip: std::net::Ipv4Addr = value.trim().parse().map_err(|_| VijeoError::invalid(field, format!("'{value}' is not a valid IPv4 address")))?;
     let bits = u32::from(ip);
     if mask && bits.leading_ones() + bits.trailing_zeros() != 32 {
-        return Err(VijeoError::invalid(field, format!("«{value}» no es una máscara de subred")));
+        return Err(VijeoError::invalid(field, format!("'{value}' is not a valid subnet mask")));
     }
     Ok(ip.to_string())
 }
 
-/// Posición de la red del target en el `Document`: las primeras tres IPv4 seguidas (IP, puerta de enlace,
-/// máscara) detrás de las propiedades conocidas, sin etiquetar y fuera del XML (cadenas 21-23 en el ejemplo
-/// Modbus y en SET03). Vijeo valida contra ella la puerta de enlace de descarga: fuera de su red da
-/// `1126 [Subnet Mask] is invalid` y `[Default Gateway] is invalid` (verificado: en SET03, un GTU con
-/// 192.168.1.125/255.255.0.0, la puerta 10.0.0.1 falla y 192.168.1.1 no). En el STO del ejemplo, de una sola
-/// Ethernet, repite la IP de descarga.
+/// Position of the target network in `Document`: the first three consecutive IPv4 strings (IP,
+/// default gateway, subnet mask) after the known properties, unlabelled and outside the XML
+/// (strings 21-23 in the Modbus example and SET03). Vijeo validates the download default gateway
+/// against this network: outside its subnet it raises `1126 [Subnet Mask] is invalid` and
+/// `[Default Gateway] is invalid` (verified: in SET03, a GTU with `192.168.1.125/255.255.0.0`
+/// rejects gateway `10.0.0.1` and accepts `192.168.1.1`). On the single-Ethernet STO example, it
+/// mirrors the download IP.
 pub(super) fn second_network_at(spans: &[(String, usize, usize)]) -> Option<usize> {
     (8..spans.len().saturating_sub(2)).find(|&k| spans[k].0 != "0.0.0.0" && (k..k + 3).all(|j| is_ipv4(&spans[j].0)))
 }
@@ -226,7 +228,7 @@ pub(super) fn same_subnet(a: &str, b: &str, mask: &str) -> bool {
     matches!((n(a), n(b), n(mask)), (Some(a), Some(b), Some(m)) if a & m == b & m)
 }
 
-/// Configuración actual de ETH2 (segunda red del `Document`, en modelos con `dual_ethernet`).
+/// Current ETH2 configuration (second network in `Document`, on `dual_ethernet` models).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Eth2Config {
     pub ip_address: String,
@@ -234,7 +236,7 @@ pub struct Eth2Config {
     pub subnet_mask: String,
 }
 
-/// Cambios en la segunda Ethernet (ETH2) de modelos dual-Ethernet (HMIG2U, HMIG3U, HMIG3X).
+/// Changes to the second Ethernet interface (ETH2) on dual-Ethernet models (HMIG2U, HMIG3U, HMIG3X).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Eth2Changes {
     #[serde(default)]
@@ -245,34 +247,34 @@ pub struct Eth2Changes {
     pub default_gateway: Option<String>,
 }
 
-/// Cambios en propiedades del target (`PrimaryTarget\Document` y renombrado en `NameServer`).
+/// Changes to target properties (`PrimaryTarget\Document` and renaming in `NameServer`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetPropsChanges {
-    /// Descripción del target (cadena índice 1 de `PrimaryTarget\Document`).
+    /// Target description (string index 1 of `PrimaryTarget\Document`).
     #[serde(default)]
     pub description: Option<String>,
-    /// Ruta de descarga (cadena índice 6, p. ej. `E:\` o `G:\`).
+    /// Download path (string index 6, e.g. `E:\` or `G:\`).
     #[serde(default)]
     pub download_path: Option<String>,
-    /// Puerto serie de descarga (cadena índice 7, p. ej. `COM1`).
+    /// Serial download port (string index 7, e.g. `COM1`).
     #[serde(default)]
     pub serial_port: Option<String>,
-    /// Velocidad de descarga serie (`u32` tras la cadena 7; 300..=1_000_000).
+    /// Serial download baud rate (`u32` following string 7; `300..=1_000_000`).
     #[serde(default)]
     pub baud_rate: Option<u32>,
-    /// Nuevo nombre del target (reescribe su entrada en el nodo 0 de `/Services/NameServer`).
+    /// New target name (rewrites its entry in node 0 of `/Services/NameServer`).
     #[serde(default)]
     pub new_name: Option<String>,
 }
 
-/// Cambios en `DriverConfig` (`Clave=Valor\r\n` UTF-16) de un driver: `Some(v)` fija/añade, `None` quita la clave.
+/// Changes to a driver's `DriverConfig` (`Key=Value\r\n` UTF-16): `Some(v)` sets/adds, `None` removes the key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverConfigChanges {
     pub driver: String,
     pub settings: BTreeMap<String, Option<String>>,
 }
 
-/// Cambios extendidos en `ProtocolConfig` de un equipo (Modbus TCP extendido, modo IEC y equipos serie).
+/// Extended changes to an equipment's `ProtocolConfig` (extended Modbus TCP, IEC mode, and serial devices).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtendedEquipmentChanges {
     pub name: String,
@@ -284,33 +286,33 @@ pub struct ExtendedEquipmentChanges {
     pub port: Option<u16>,
     #[serde(default)]
     pub unit_id: Option<u8>,
-    /// Transporte Modbus TCP: `"T"` / `"TCP"` o `"U"` / `"UDP"` (campo 0 de `[4]T:0:...`).
+    /// Modbus TCP transport: `"T"` / `"TCP"` or `"U"` / `"UDP"` (field 0 of `[4]T:0:...`).
     #[serde(default)]
     pub transport: Option<String>,
-    /// IP secundaria Modbus TCP (campos 5 y 6 de `[4]T:0:<ip>:<port>:<unit>:<en>:<sec_ip>:...`); `"0.0.0.0"` la desactiva.
+    /// Modbus TCP secondary IP (fields 5 and 6 of `[4]T:0:<ip>:<port>:<unit>:<en>:<sec_ip>:...`); `"0.0.0.0"` disables it.
     #[serde(default)]
     pub secondary_ip: Option<String>,
-    /// Longitud máxima de trama Modbus TCP (campo 7, p. ej. 120).
+    /// Maximum Modbus TCP frame length (field 7, e.g. 120).
     #[serde(default)]
     pub frame_length: Option<u16>,
-    /// Sintaxis IEC en la cadena de Modbus TCP (campo 8: `1`/`0`).
+    /// IEC syntax flag in the Modbus TCP address string (field 8: `1`/`0`).
     #[serde(default)]
     pub uses_iec_syntax: Option<bool>,
-    /// Orden de palabras Modbus TCP (campo 9: p. ej. 4 ó 6).
+    /// Modbus TCP word order (field 9, e.g. 4 or 6).
     #[serde(default)]
     pub word_order: Option<u8>,
-    /// Orden de bytes Modbus TCP (campo 10: p. ej. 3).
+    /// Modbus TCP byte order (field 10, e.g. 3).
     #[serde(default)]
     pub byte_order: Option<u8>,
-    /// Modo de direccionamiento IEC en la cola binaria de `ProtocolConfig` (`u32` = `modo + 3`, inventario §12.8).
+    /// IEC addressing mode in the binary tail of `ProtocolConfig` (`u32` = `mode + 3`, inventory §12.8).
     #[serde(default)]
     pub iec_address_mode: Option<i32>,
-    /// Dirección de esclavo para equipos serie (`[N]S:<slave>:...`, p. ej. Modbus RTU).
+    /// Slave address for serial equipment (`[N]S:<slave>:...`, e.g. Modbus RTU).
     #[serde(default)]
     pub slave_address: Option<u8>,
 }
 
-/// Petición extendida de edición de configuración de un target (para Wave 2).
+/// Extended target configuration edit request (for Wave 2).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExtendedTargetChanges {
     #[serde(default)]
@@ -331,8 +333,8 @@ fn is_valid_nonzero_mask(s: &str) -> bool {
     bits != 0 && bits.leading_ones() + bits.trailing_zeros() == 32
 }
 
-/// Posición de la terna de red secundaria (ETH2) en `PrimaryTarget\Document`, también cuando su IP aún es `0.0.0.0`
-/// (en targets recién creados: `0.0.0.0 / 0.0.0.0 / 255.255.0.0`, inventario §12.12).
+/// Position of the secondary network triple (ETH2) in `PrimaryTarget\Document`, including when its
+/// IP is still `0.0.0.0` (on newly created targets: `0.0.0.0 / 0.0.0.0 / 255.255.0.0`, inventory §12.12).
 fn eth2_network_at(spans: &[(String, usize, usize)]) -> Option<usize> {
     second_network_at(spans).or_else(|| {
         (8..spans.len().saturating_sub(2))
@@ -340,7 +342,7 @@ fn eth2_network_at(spans: &[(String, usize, usize)]) -> Option<usize> {
     })
 }
 
-/// Lee la configuración ETH2 (IP, puerta de enlace, máscara) del `Document` de un target.
+/// Reads the ETH2 configuration (IP, default gateway, subnet mask) from a target's `Document`.
 pub fn read_eth2(c: &mut Cfb, storage: &str) -> Option<Eth2Config> {
     let doc = stream(c, &format!("/Targets/{storage}/PrimaryTarget/Document"))?;
     let spans = mfc_spans(&doc);
@@ -351,21 +353,21 @@ pub fn read_eth2(c: &mut Cfb, storage: &str) -> Option<Eth2Config> {
     Some(Eth2Config { ip_address: spans[k].0.clone(), default_gateway: spans[k + 1].0.clone(), subnet_mask: spans[k + 2].0.clone() })
 }
 
-/// Edita las claves `Clave=Valor\r\n` de un stream `DriverConfig` conservando la versión, el orden de las claves
-/// existentes y la cola binaria (`with_protocol_text`). `Some(v)` fija o añade; `None` elimina la clave.
+/// Edits `Key=Value\r\n` entries in a `DriverConfig` stream while preserving the version, existing
+/// key order, and binary tail (`with_protocol_text`). `Some(v)` sets or adds; `None` removes the key.
 pub fn edit_driver_config(raw: &[u8], updates: &BTreeMap<String, Option<String>>) -> Result<(Vec<u8>, Vec<ConfigChange>), String> {
     if updates.is_empty() {
-        return Err("no se indicó ninguna clave para DriverConfig".into());
+        return Err("no keys specified for DriverConfig".into());
     }
-    let text = versioned_text(raw).ok_or_else(|| "no se reconoce el formato de DriverConfig".to_owned())?;
+    let text = versioned_text(raw).ok_or_else(|| "unrecognized DriverConfig format".to_owned())?;
     for (k, v) in updates {
         let kt = k.trim();
         if kt.is_empty() || kt.contains(['=', '\r', '\n']) {
-            return Err(format!("clave de DriverConfig no válida: «{k}»"));
+            return Err(format!("invalid DriverConfig key: '{k}'"));
         }
         if let Some(val) = v {
             if val.contains(['\r', '\n']) {
-                return Err(format!("valor de DriverConfig «{kt}» no puede contener saltos de línea"));
+                return Err(format!("DriverConfig value for '{kt}' cannot contain line breaks"));
             }
         }
     }
@@ -414,7 +416,7 @@ pub fn edit_driver_config(raw: &[u8], updates: &BTreeMap<String, Option<String>>
         rebuilt.push_str(v);
         rebuilt.push_str("\r\n");
     }
-    let bytes = with_protocol_text(raw, &rebuilt).ok_or_else(|| "no se pudo reescribir DriverConfig".to_owned())?;
+    let bytes = with_protocol_text(raw, &rebuilt).ok_or_else(|| "failed to rewrite DriverConfig".to_owned())?;
     Ok((bytes, changes))
 }
 
@@ -429,7 +431,7 @@ fn is_serial_protocol(address: &str, protocol: Option<&str>) -> bool {
     })
 }
 
-/// Edita campos extendidos en la cadena de `ProtocolConfig` (Modbus TCP completo y dirección de esclavo en serie).
+/// Edits extended fields in the `ProtocolConfig` string (full Modbus TCP and serial slave address).
 fn edit_equipment_address_extended(address: &str, protocol: Option<&str>, e: &ExtendedEquipmentChanges) -> Result<String, String> {
     let (prefix, body) = match address.split_once(']') {
         Some((p, rest)) => (&address[..p.len() + 1], rest),
@@ -441,12 +443,12 @@ fn edit_equipment_address_extended(address: &str, protocol: Option<&str>, e: &Ex
 
     if let Some(slave) = e.slave_address {
         if !serial {
-            return Err("slave_address sólo aplica a equipos serie (S:<slave>:...)".into());
+            return Err("slave_address only applies to serial equipment (S:<slave>:...)".into());
         }
         let at = if fields.first().is_some_and(|f| f.trim().eq_ignore_ascii_case("S")) { 1 } else { 0 };
         match fields.get_mut(at) {
             Some(f) if f.trim().parse::<u16>().is_ok() => *f = slave.to_string(),
-            _ => return Err(format!("la configuración serie no tiene dirección numérica de esclavo: {address}")),
+            _ => return Err(format!("serial configuration has no numeric slave address: {address}")),
         }
     }
 
@@ -460,17 +462,17 @@ fn edit_equipment_address_extended(address: &str, protocol: Option<&str>, e: &Ex
         || e.byte_order.is_some();
 
     if has_tcp_ext && !modbus_tcp {
-        return Err("port, unit_id, transport, secondary_ip, frame_length, uses_iec_syntax, word_order y byte_order sólo aplican a equipos Modbus TCP".into());
+        return Err("port, unit_id, transport, secondary_ip, frame_length, uses_iec_syntax, word_order, and byte_order only apply to Modbus TCP equipment".into());
     }
 
     if e.ip_address.is_some() || has_tcp_ext {
-        let ip_at = fields.iter().position(|f| is_ipv4(f.trim())).ok_or("la configuración del equipo no tiene ninguna IPv4")?;
+        let ip_at = fields.iter().position(|f| is_ipv4(f.trim())).ok_or("equipment configuration has no IPv4 address")?;
         let mut set = |at: usize, what: &str, value: String, ok: fn(&str) -> bool| match fields.get_mut(at) {
             Some(f) if ok(f.trim()) => {
                 *f = value;
                 Ok(())
             }
-            _ => Err(format!("la configuración del equipo no tiene {what} en la posición esperada: {address}")),
+            _ => Err(format!("equipment configuration has no {what} at the expected position: {address}")),
         };
         if let Some(ip) = &e.ip_address {
             let ip = parse_ipv4("ip_address", ip, false).map_err(|err| err.to_string())?;
@@ -478,9 +480,9 @@ fn edit_equipment_address_extended(address: &str, protocol: Option<&str>, e: &Ex
         }
         if let Some(p) = e.port {
             if p == 0 {
-                return Err("el puerto no puede ser 0".into());
+                return Err("port cannot be 0".into());
             }
-            set(ip_at + 1, "puerto", p.to_string(), |f| f.parse::<u16>().is_ok())?;
+            set(ip_at + 1, "port", p.to_string(), |f| f.parse::<u16>().is_ok())?;
         }
         if let Some(u) = e.unit_id {
             set(ip_at + 2, "unit ID", u.to_string(), |f| f.parse::<u8>().is_ok())?;
@@ -489,12 +491,12 @@ fn edit_equipment_address_extended(address: &str, protocol: Option<&str>, e: &Ex
             let code = match tr.trim().to_ascii_uppercase().as_str() {
                 "T" | "TCP" => "T",
                 "U" | "UDP" => "U",
-                other => return Err(format!("transport «{other}»: usa TCP (T) o UDP (U)")),
+                other => return Err(format!("transport '{other}': use TCP (T) or UDP (U)")),
             };
             if ip_at < 2 {
-                return Err(format!("la configuración Modbus TCP no tiene prefijo de transporte: {address}"));
+                return Err(format!("Modbus TCP configuration has no transport prefix: {address}"));
             }
-            set(ip_at - 2, "transporte", code.to_owned(), |f| matches!(f, "T" | "U"))?;
+            set(ip_at - 2, "transport", code.to_owned(), |f| matches!(f, "T" | "U"))?;
         }
         if let Some(sec_ip) = &e.secondary_ip {
             let sec_ip = parse_ipv4("secondary_ip", sec_ip, false).map_err(|err| err.to_string())?;
@@ -504,7 +506,7 @@ fn edit_equipment_address_extended(address: &str, protocol: Option<&str>, e: &Ex
         }
         if let Some(fl) = e.frame_length {
             if fl == 0 {
-                return Err("frame_length no puede ser 0".into());
+                return Err("frame_length cannot be 0".into());
             }
             set(ip_at + 5, "FrameLength", fl.to_string(), |f| f.parse::<u16>().is_ok())?;
         }
@@ -522,14 +524,14 @@ fn edit_equipment_address_extended(address: &str, protocol: Option<&str>, e: &Ex
     Ok(format!("{prefix}{}", fields.join(":")))
 }
 
-/// Lee el modo IEC de la cola de `ProtocolConfig` (`u32` justo detrás de la cadena = `modo + 3`, inventario §12.8).
+/// Reads the IEC mode from the tail of `ProtocolConfig` (`u32` immediately after the string = `mode + 3`, inventory §12.8).
 pub fn read_protocol_iec_mode(raw: &[u8]) -> Option<i32> {
     let len = u32_at(raw, 4)? as usize;
     let stored = u32_at(raw, 8 + len)? as i32;
     Some(stored - 3)
 }
 
-/// Reescribe el modo IEC en la cola de `ProtocolConfig` (`u32` = `modo + 3`).
+/// Rewrites the IEC mode in the tail of `ProtocolConfig` (`u32` = `mode + 3`).
 fn with_protocol_iec_mode(raw: &[u8], mode: i32) -> Option<Vec<u8>> {
     let len = u32_at(raw, 4)? as usize;
     let at = 8 + len;
@@ -542,20 +544,20 @@ fn with_protocol_iec_mode(raw: &[u8], mode: i32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Renombra un target en el nodo 0 de `/Services/NameServer` (conservando su id y el resto del árbol).
+/// Renames a target in node 0 of `/Services/NameServer` (preserving its ID and the rest of the tree).
 pub fn rename_target_in_nameserver(c: &mut Cfb, old_name: &str, new_name: &str) -> VijeoResult<ConfigChange> {
     let new_name = new_name.trim();
     crate::validate::name("new_name", new_name)?;
-    let mut ns = stream(c, "/Services/NameServer").ok_or_else(|| VijeoError::Internal("el .SwxCF no tiene /Services/NameServer".into()))?;
+    let mut ns = stream(c, "/Services/NameServer").ok_or_else(|| VijeoError::Internal(".SwxCF has no /Services/NameServer".into()))?;
     if u16_at(&ns, 0) != Some(1) || u16_at(&ns, 2).is_none_or(|r| r == 0) || u16_at(&ns, 4) != Some(1) {
-        return Err(VijeoError::Refused("no se reconoce la cabecera de /Services/NameServer".into()));
+        return Err(VijeoError::Refused("unrecognized /Services/NameServer header".into()));
     }
-    let count = u16_at(&ns, 12).ok_or_else(|| VijeoError::Refused("NameServer truncado".into()))? as usize;
+    let count = u16_at(&ns, 12).ok_or_else(|| VijeoError::Refused("truncated NameServer".into()))? as usize;
     let mut i = 14;
     let mut entries: Vec<(u32, String, usize, usize)> = Vec::with_capacity(count);
     for _ in 0..count {
-        let id = u32_at(&ns, i).ok_or_else(|| VijeoError::Refused("NameServer truncado".into()))?;
-        let (name, end) = lp_at(&ns, i + 4).ok_or_else(|| VijeoError::Refused("entrada de NameServer no reconocida".into()))?;
+        let id = u32_at(&ns, i).ok_or_else(|| VijeoError::Refused("truncated NameServer".into()))?;
+        let (name, end) = lp_at(&ns, i + 4).ok_or_else(|| VijeoError::Refused("unrecognized NameServer entry".into()))?;
         entries.push((id, name, i, end - i));
         i = end;
     }
@@ -567,7 +569,7 @@ pub fn rename_target_in_nameserver(c: &mut Cfb, old_name: &str, new_name: &str) 
         return Ok(ConfigChange { item: "target".into(), field: "name".into(), before: Some(found.clone()), after: new_name.to_owned() });
     }
     if entries.iter().any(|(oid, n, _, _)| *oid != id && n.eq_ignore_ascii_case(new_name)) {
-        return Err(VijeoError::invalid("new_name", format!("ya existe un target «{new_name}»")));
+        return Err(VijeoError::invalid("new_name", format!("target '{new_name}' already exists")));
     }
     let mut text: Vec<u8> = new_name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
     let mut enc = id.to_le_bytes().to_vec();
@@ -575,17 +577,18 @@ pub fn rename_target_in_nameserver(c: &mut Cfb, old_name: &str, new_name: &str) 
     enc.append(&mut text);
     let before = found.clone();
     ns.splice(pos..pos + size, enc);
-    // Validar que el NameServer sigue íntegro antes de escribir.
+    // Validate that NameServer remains intact before writing.
     if parse_name_server(&ns).is_none() {
-        return Err(VijeoError::Internal("NameServer quedó ilegible tras renombrar el target".into()));
+        return Err(VijeoError::Internal("NameServer became unreadable after renaming target".into()));
     }
     write_stream(c, "/Services/NameServer", &ns)?;
     Ok(ConfigChange { item: "target".into(), field: "name".into(), before: Some(before), after: new_name.to_owned() })
 }
 
-/// Versión extendida de [`edit_target`]: además de descarga y equipos Modbus TCP, soporta ETH2 en modelos
-/// dual-Ethernet, `DriverConfig` (`Clave=Valor`), campos extendidos/serie de `ProtocolConfig` y propiedades/renombrado
-/// del target (`PrimaryTarget\Document` y `/Services/NameServer`). Todo se valida antes de escribir.
+/// Extended version of [`edit_target`]: in addition to download settings and Modbus TCP equipment,
+/// supports ETH2 on dual-Ethernet models, `DriverConfig` (`Key=Value`), extended/serial `ProtocolConfig`
+/// fields, and target properties/renaming (`PrimaryTarget\Document` and `/Services/NameServer`).
+/// Everything is validated before writing.
 pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTargetChanges, dual_ethernet: bool) -> VijeoResult<TargetEdit> {
     let base = format!("/Targets/{}", t.storage);
     let mut out = Vec::new();
@@ -598,12 +601,12 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
 
     if need_doc {
         let path = format!("{base}/PrimaryTarget/Document");
-        let doc = stream(c, &path).ok_or_else(|| VijeoError::Internal(format!("el target «{}» no tiene {path}", t.name)))?;
+        let doc = stream(c, &path).ok_or_else(|| VijeoError::Internal(format!("target '{}' has no {path}", t.name)))?;
         let spans = mfc_spans(&doc);
         if !is_labelled(spans.iter().map(|(s, ..)| s)) {
-            return Err(VijeoError::Refused(format!("no se reconoce el formato de las propiedades del target «{}»", t.name)));
+            return Err(VijeoError::Refused(format!("unrecognized property format for target '{}'", t.name)));
         }
-        // (índice de cadena, item, campo, nuevo valor)
+        // (string index, item, field, new value)
         let mut repl: Vec<(usize, &str, &str, String)> = Vec::new();
         let mut fin_dl = [spans[3].0.clone(), spans[4].0.clone(), spans[5].0.clone()];
 
@@ -614,7 +617,7 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
                     if field == "ip_address" && canon == "0.0.0.0" {
                         return Err(VijeoError::invalid(
                             "download.ip_address",
-                            "0.0.0.0 no es una IP de descarga Ethernet válida (provoca Warning/Error 1125 en Vijeo-Designer)",
+                            "0.0.0.0 is not a valid Ethernet download IP (causes Warning/Error 1125 in Vijeo-Designer)",
                         ));
                     }
                     fin_dl[i - 3] = canon.clone();
@@ -623,13 +626,13 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
             }
         }
 
-        // ETH2 (modelos con dual_ethernet) o copia de red de modelos de una sola Ethernet.
+        // ETH2 (dual_ethernet models) or network copy on single-Ethernet models.
         let mut fin_eth2: Option<(usize, [String; 3])> = None;
         if let Some(e2) = &changes.eth2 {
             if !dual_ethernet {
-                return Err(VijeoError::invalid("eth2", format!("el target «{}» no es un modelo dual-Ethernet (HMIG2U/HMIG3U/HMIG3X)", t.name)));
+                return Err(VijeoError::invalid("eth2", format!("target '{}' is not a dual-Ethernet model (HMIG2U/HMIG3U/HMIG3X)", t.name)));
             }
-            let k = eth2_network_at(&spans).ok_or_else(|| VijeoError::Refused(format!("no se encontró la terna ETH2 en el Document de «{}»", t.name)))?;
+            let k = eth2_network_at(&spans).ok_or_else(|| VijeoError::Refused(format!("ETH2 triple not found in Document of '{}'", t.name)))?;
             let mut cur = [spans[k].0.clone(), spans[k + 1].0.clone(), spans[k + 2].0.clone()];
             if let Some(ip) = &e2.ip_address {
                 let canon = parse_ipv4("eth2.ip_address", ip, false)?;
@@ -647,7 +650,7 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
                 repl.push((k + 2, "eth2", "subnet_mask", canon));
             }
             if cur[1] != "0.0.0.0" && cur[0] != "0.0.0.0" && !same_subnet(&cur[1], &cur[0], &cur[2]) {
-                return Err(VijeoError::invalid("eth2.default_gateway", format!("{} no está en la red ETH2 {}/{}", cur[1], cur[0], cur[2])));
+                return Err(VijeoError::invalid("eth2.default_gateway", format!("{} is not in the ETH2 subnet {}/{}", cur[1], cur[0], cur[2])));
             }
             fin_eth2 = Some((k, cur));
         }
@@ -667,9 +670,9 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
             };
             if fin_dl[2] != "0.0.0.0" && !same_subnet(&fin_dl[2], net_ip, net_mask) {
                 let why = if copy.is_none() && (fin_eth2.is_some() || net.is_some()) {
-                    format!("Vijeo valida la puerta de enlace de descarga contra la ETH2 ({net_ip}/{net_mask}) y fuera de ella da 1126")
+                    format!("Vijeo validates the download default gateway against ETH2 ({net_ip}/{net_mask}) and fails with error 1126 outside it")
                 } else {
-                    format!("no está en la red {net_ip}/{net_mask}")
+                    format!("not in subnet {net_ip}/{net_mask}")
                 };
                 return Err(VijeoError::invalid("download.default_gateway", format!("{}: {why}", fin_dl[2])));
             }
@@ -688,9 +691,9 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
             }
             if let Some(baud) = p.baud_rate {
                 if !(300..=1_000_000).contains(&baud) {
-                    return Err(VijeoError::invalid("props.baud_rate", "baud_rate fuera de rango (300..=1000000)"));
+                    return Err(VijeoError::invalid("props.baud_rate", "baud_rate out of range (300..=1000000)"));
                 }
-                let old_baud = u32_at(&doc, spans[7].2).ok_or_else(|| VijeoError::Refused("no se encontró el baud_rate tras el puerto serie".into()))?;
+                let old_baud = u32_at(&doc, spans[7].2).ok_or_else(|| VijeoError::Refused("baud_rate not found after serial port".into()))?;
                 if old_baud != baud {
                     baud_change = Some((old_baud, baud));
                 }
@@ -699,14 +702,13 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
 
         repl.retain(|(i, _, _, v)| spans[*i].0 != *v);
         repl.sort_by_key(|r| r.0);
-        // Evitar índices duplicados (p.ej. download y eth2 nunca chocan porque download es 3..=5 y eth2 >= 8).
+        // Avoid duplicate indices (e.g. download and eth2 never collide since download is 3..=5 and eth2 >= 8).
         let mut doc_new = doc.clone();
-        // Aplicar baud_rate ANTES de modificar cadenas anteriores a 7 (si cambia longitud de 7 o anteriores, el offset
-        // del u32 tras spans[7].2 se desplaza; como aplicamos de atrás adelante, aplicamos baud justo al llegar a 7 o
-        // primero sobre su posición original si sólo se tocan cadenas <= 7!).
+        // Apply baud_rate BEFORE modifying strings at or before index 7 (if string 7 or an earlier one changes
+        // length, the u32 offset at spans[7].2 shifts; since we splice back-to-front, writing at first is safe).
         if let Some((old_b, new_b)) = baud_change {
             let at = spans[7].2;
-            // Si hay reemplazos posteriores a 7, su offset > at, así que podemos escribir at primero y luego splice de atrás adelante.
+            // Any replacement after index 7 has offset > at, so writing at first and splicing back-to-front preserves offsets.
             doc_new[at..at + 4].copy_from_slice(&new_b.to_le_bytes());
             out.push(ConfigChange { item: "download".into(), field: "baud_rate".into(), before: Some(old_b.to_string()), after: new_b.to_string() });
         }
@@ -726,7 +728,7 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
     }
 
     let io = io_path(c, &base);
-    // Cambios en DriverConfig.
+    // DriverConfig changes.
     let mut seen_drivers = Vec::new();
     for (k, dc) in changes.drivers.iter().enumerate() {
         let name = dc.driver.trim();
@@ -734,14 +736,14 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
             .drivers
             .iter()
             .position(|d| d.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| VijeoError::invalid(format!("drivers[{k}].driver"), format!("no hay ningún driver «{name}» en «{}»", t.name)))?;
+            .ok_or_else(|| VijeoError::invalid(format!("drivers[{k}].driver"), format!("no driver '{name}' in '{}'", t.name)))?;
         if seen_drivers.contains(&di) {
-            return Err(VijeoError::invalid(format!("drivers[{k}].driver"), format!("el driver «{name}» ya aparece antes")));
+            return Err(VijeoError::invalid(format!("drivers[{k}].driver"), format!("driver '{name}' is listed more than once")));
         }
         seen_drivers.push(di);
         let drv = &t.drivers[di];
         let path = format!("{io}/{}/DriverConfig", drv.storage);
-        let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("el driver «{}» no tiene DriverConfig", drv.name)))?;
+        let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("driver '{}' has no DriverConfig", drv.name)))?;
         let (bytes, mut dchanges) = edit_driver_config(&raw, &dc.settings).map_err(|e| VijeoError::invalid(format!("drivers[{k}]"), e))?;
         if !dchanges.is_empty() {
             for ch in &mut dchanges {
@@ -753,7 +755,7 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
         }
     }
 
-    // Cambios extendidos en ProtocolConfig de equipos.
+    // Extended equipment ProtocolConfig changes.
     let mut seen_eq = Vec::new();
     for (k, e) in changes.equipment.iter().enumerate() {
         let field = |f: &str| format!("equipment[{k}].{f}");
@@ -768,25 +770,25 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
             || e.byte_order.is_some()
             || e.slave_address.is_some();
         if !any_str && e.iec_address_mode.is_none() {
-            return Err(VijeoError::invalid(field("name"), "no indica ningún cambio"));
+            return Err(VijeoError::invalid(field("name"), "no changes specified"));
         }
         let eq_key = EquipmentChanges { name: e.name.clone(), driver: e.driver.clone(), ip_address: None, port: None, unit_id: None };
         let (di, ei) = find_equipment(t, &eq_key).map_err(|r| VijeoError::invalid(field("name"), r))?;
         if seen_eq.contains(&(di, ei)) {
-            return Err(VijeoError::invalid(field("name"), format!("el equipo «{}» ya aparece antes en equipment", e.name)));
+            return Err(VijeoError::invalid(field("name"), format!("equipment '{}' is listed more than once", e.name)));
         }
         seen_eq.push((di, ei));
         let (drv, eq) = (&t.drivers[di], &t.drivers[di].equipment[ei]);
         let path = format!("{io}/{}/{}/ProtocolConfig", drv.storage, eq.storage);
-        let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("el equipo «{}» no tiene ProtocolConfig", eq.name)))?;
+        let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no ProtocolConfig", eq.name)))?;
         let mut bytes = raw.clone();
         let mut changed = false;
 
         if any_str {
-            let address = versioned_text(&bytes).filter(|s| !s.is_empty()).ok_or_else(|| VijeoError::Refused(format!("el equipo «{}» no tiene dirección guardada", eq.name)))?;
+            let address = versioned_text(&bytes).filter(|s| !s.is_empty()).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no stored address", eq.name)))?;
             let new = edit_equipment_address_extended(&address, eq.protocol_id.as_deref(), e).map_err(|r| VijeoError::invalid(format!("equipment[{k}]"), r))?;
             if new != address {
-                bytes = with_protocol_text(&bytes, &new).ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato del ProtocolConfig de «{}»", eq.name)))?;
+                bytes = with_protocol_text(&bytes, &new).ok_or_else(|| VijeoError::Refused(format!("unrecognized ProtocolConfig format for '{}'", eq.name)))?;
                 let x = &mut expected.drivers[di].equipment[ei];
                 (x.ip_address, x.port, x.unit_id) = equipment_address(&new, x.protocol_id.as_deref());
                 x.address = Some(new.clone());
@@ -795,9 +797,9 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
             }
         }
         if let Some(mode) = e.iec_address_mode {
-            let old_mode = read_protocol_iec_mode(&bytes).ok_or_else(|| VijeoError::Refused(format!("el ProtocolConfig de «{}» no tiene modo IEC", eq.name)))?;
+            let old_mode = read_protocol_iec_mode(&bytes).ok_or_else(|| VijeoError::Refused(format!("ProtocolConfig for '{}' has no IEC mode", eq.name)))?;
             if old_mode != mode {
-                bytes = with_protocol_iec_mode(&bytes, mode).ok_or_else(|| VijeoError::Refused(format!("no se pudo escribir el modo IEC de «{}»", eq.name)))?;
+                bytes = with_protocol_iec_mode(&bytes, mode).ok_or_else(|| VijeoError::Refused(format!("failed to write IEC mode for '{}'", eq.name)))?;
                 out.push(ConfigChange { item: format!("{}/{}", drv.name, eq.name), field: "iec_address_mode".into(), before: Some(old_mode.to_string()), after: mode.to_string() });
                 changed = true;
             }
@@ -807,14 +809,14 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
         }
     }
 
-    // Renombrar target en NameServer (validar antes de escribir nada).
+    // Rename target in NameServer (validate before writing anything).
     let rename = changes.props.as_ref().and_then(|p| p.new_name.as_deref()).map(str::trim).filter(|n| !n.is_empty());
     if let Some(new_name) = rename {
         crate::validate::name("props.new_name", new_name)?;
         if !t.name.eq_ignore_ascii_case(new_name) {
             if let Some(names) = target_names(c) {
                 if names.iter().any(|n| n.eq_ignore_ascii_case(new_name)) {
-                    return Err(VijeoError::invalid("props.new_name", format!("ya existe un target «{new_name}»")));
+                    return Err(VijeoError::invalid("props.new_name", format!("target '{new_name}' already exists")));
                 }
             }
         }
@@ -834,20 +836,21 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
     Ok(TargetEdit { changes: out, expected })
 }
 
-/// Resultado de [`edit_target`].
+/// Result of [`edit_target`].
 pub struct TargetEdit {
     pub changes: Vec<ConfigChange>,
-    /// El target como debería leerse del fichero una vez escrito.
+    /// The target as it should be read back from the file once written.
     pub expected: TargetConfig,
 }
 
-/// Aplica `changes` al target `t` de `c` (en memoria): las IP de descarga en las cadenas 4.ª a 6.ª del
-/// `PrimaryTarget\Document` (y en la red del target si la copia: [`second_network_at`]) y la dirección de cada equipo en
-/// su `ProtocolConfig`. Valida todo antes de
-/// escribir: si algo falla, `c` queda igual. Los valores que ya coinciden no cuentan como cambio.
+/// Applies `changes` to target `t` in `c` (in memory): download IP settings in strings 4 through 6
+/// of `PrimaryTarget\Document` (and in the target network copy when applicable: [`second_network_at`])
+/// and each equipment's address in its `ProtocolConfig`. Validates everything before writing: if
+/// anything fails, `c` is left unchanged. Values that already match do not count as changes.
 ///
-/// `dual_ethernet`: el modelo tiene ETH2 (catálogo, `DualEthernetSupported`). Entonces la red del target es la ETH2
-/// y nunca se toma por una copia de la descarga, aunque tenga la misma IP (el proyecto PROYC, un HMIG3U).
+/// `dual_ethernet`: the model has ETH2 (catalog `DualEthernetSupported`). In that case the target
+/// network is ETH2 and is never treated as a copy of the download settings, even if it has the same
+/// IP (e.g. the PROYC project, an HMIG3U).
 pub fn edit_target(c: &mut Cfb, t: &TargetConfig, changes: &TargetConfigChanges, dual_ethernet: bool) -> VijeoResult<TargetEdit> {
     let base = format!("/Targets/{}", t.storage);
     let mut out = Vec::new();
@@ -864,20 +867,20 @@ pub fn edit_target(c: &mut Cfb, t: &TargetConfig, changes: &TargetConfigChanges,
         }
         if !values.is_empty() {
             let path = format!("{base}/PrimaryTarget/Document");
-            let doc = stream(c, &path).ok_or_else(|| VijeoError::Internal(format!("el target «{}» no tiene {path}", t.name)))?;
+            let doc = stream(c, &path).ok_or_else(|| VijeoError::Internal(format!("target '{}' has no {path}", t.name)))?;
             let spans = mfc_spans(&doc);
             if !is_labelled(spans.iter().map(|(s, ..)| s)) {
-                return Err(VijeoError::Refused(format!("no se reconoce el formato de las propiedades del target «{}»: no se cambia la IP de descarga", t.name)));
+                return Err(VijeoError::Refused(format!("unrecognized property format for target '{}': download IP not changed", t.name)));
             }
-            // (cadena, item, campo, valor)
+            // (string index, item, field, value)
             let mut repl: Vec<(usize, &str, &str, String)> = Vec::new();
             let mut fin = [spans[3].0.clone(), spans[4].0.clone(), spans[5].0.clone()];
             for (i, field, v) in values {
                 fin[i - 3] = v.clone();
                 repl.push((i, "download", field, v));
             }
-            // La red del target (IP, puerta, máscara): si copia la de descarga se cambia con ella; si no (la ETH2
-            // de un modelo con dos Ethernet), se deja, y la puerta tiene que ser de esa red.
+            // Target network (IP, gateway, mask): if it mirrors the download settings, update it alongside;
+            // otherwise (ETH2 on dual-Ethernet models), leave it alone and validate the gateway against it.
             let net = second_network_at(&spans);
             let copy = net.filter(|&k| !dual_ethernet && spans[k].0 == spans[3].0 && spans[3].0 != "0.0.0.0");
             if let Some(k) = copy {
@@ -892,17 +895,17 @@ pub fn edit_target(c: &mut Cfb, t: &TargetConfig, changes: &TargetConfigChanges,
             if fin[2] != "0.0.0.0" && !same_subnet(&fin[2], net_ip, net_mask) {
                 let why = if copy.is_none() && net.is_some() {
                     format!(
-                        "Vijeo valida la puerta de enlace de descarga contra la otra red del target ({net_ip}/{net_mask}, la ETH2 en los modelos con dos Ethernet, que esta herramienta no cambia) y fuera de ella la compilación da 1126 «Subnet Mask/Default Gateway is invalid»"
+                        "Vijeo validates the download default gateway against the target's other network ({net_ip}/{net_mask}, ETH2 on dual-Ethernet models, which this tool does not modify), and outside it compilation fails with error 1126 'Subnet Mask/Default Gateway is invalid'"
                     )
                 } else {
-                    format!("no está en la red {net_ip}/{net_mask}")
+                    format!("not in subnet {net_ip}/{net_mask}")
                 };
-                return Err(VijeoError::invalid("download.default_gateway", format!("{}: {why}; usa 0.0.0.0 (sin puerta) o una de esa red", fin[2])));
+                return Err(VijeoError::invalid("download.default_gateway", format!("{}: {why}; use 0.0.0.0 (no gateway) or an address in that subnet", fin[2])));
             }
             repl.retain(|(i, _, _, v)| spans[*i].0 != *v);
             repl.sort_by_key(|r| r.0);
             let mut doc_new = doc.clone();
-            // De atrás adelante, para que las posiciones de las cadenas anteriores sigan valiendo.
+            // Splice back-to-front so earlier string offsets remain valid.
             for (i, _, _, v) in repl.iter().rev() {
                 doc_new.splice(spans[*i].1..spans[*i].2, mfc_encode(v));
             }
@@ -922,27 +925,27 @@ pub fn edit_target(c: &mut Cfb, t: &TargetConfig, changes: &TargetConfigChanges,
     for (k, e) in changes.equipment.iter().enumerate() {
         let field = |f: &str| format!("equipment[{k}].{f}");
         if e.ip_address.is_none() && e.port.is_none() && e.unit_id.is_none() {
-            return Err(VijeoError::invalid(field("name"), "no indica ningún cambio (ip_address, port o unit_id)"));
+            return Err(VijeoError::invalid(field("name"), "no changes specified (ip_address, port, or unit_id)"));
         }
         if e.port == Some(0) {
-            return Err(VijeoError::invalid(field("port"), "el puerto no puede ser 0"));
+            return Err(VijeoError::invalid(field("port"), "port cannot be 0"));
         }
         let (di, ei) = find_equipment(t, e).map_err(|r| VijeoError::invalid(field("name"), r))?;
         if seen.contains(&(di, ei)) {
-            return Err(VijeoError::invalid(field("name"), format!("el equipo «{}» ya aparece antes en equipment", e.name)));
+            return Err(VijeoError::invalid(field("name"), format!("equipment '{}' is listed more than once", e.name)));
         }
         seen.push((di, ei));
         let ip = e.ip_address.as_deref().map(|v| parse_ipv4(&field("ip_address"), v, false)).transpose()?;
         let (drv, eq) = (&t.drivers[di], &t.drivers[di].equipment[ei]);
         let path = format!("{io}/{}/{}/ProtocolConfig", drv.storage, eq.storage);
-        let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("el equipo «{}» no tiene ProtocolConfig", eq.name)))?;
-        let address = versioned_text(&raw).filter(|s| !s.is_empty()).ok_or_else(|| VijeoError::Refused(format!("el equipo «{}» no tiene dirección guardada", eq.name)))?;
+        let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no ProtocolConfig", eq.name)))?;
+        let address = versioned_text(&raw).filter(|s| !s.is_empty()).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no stored address", eq.name)))?;
         let new = edit_equipment_address(&address, is_modbus_tcp(eq.protocol_id.as_deref()), ip.as_deref(), e.port, e.unit_id)
             .map_err(|r| VijeoError::invalid(format!("equipment[{k}]"), r))?;
         if new == address {
             continue;
         }
-        let bytes = with_protocol_text(&raw, &new).ok_or_else(|| VijeoError::Refused(format!("no se reconoce el formato del ProtocolConfig de «{}»", eq.name)))?;
+        let bytes = with_protocol_text(&raw, &new).ok_or_else(|| VijeoError::Refused(format!("unrecognized ProtocolConfig format for '{}'", eq.name)))?;
         writes.push((path, bytes));
         let x = &mut expected.drivers[di].equipment[ei];
         (x.ip_address, x.port, x.unit_id) = equipment_address(&new, x.protocol_id.as_deref());
@@ -952,13 +955,13 @@ pub fn edit_target(c: &mut Cfb, t: &TargetConfig, changes: &TargetConfigChanges,
 
     for (path, bytes) in writes {
         use std::io::Write;
-        let mut s = c.create_stream(&path).map_err(|e| VijeoError::Internal(format!("no se pudo escribir {path}: {e}")))?;
-        s.write_all(&bytes).map_err(|e| VijeoError::Internal(format!("no se pudo escribir {path}: {e}")))?;
+        let mut s = c.create_stream(&path).map_err(|e| VijeoError::Internal(format!("failed to write {path}: {e}")))?;
+        s.write_all(&bytes).map_err(|e| VijeoError::Internal(format!("failed to write {path}: {e}")))?;
     }
     Ok(TargetEdit { changes: out, expected })
 }
 
-/// (driver, equipo) del target que corresponde a `e`, por nombre (y driver, si se indica).
+/// Finds `(driver_index, equipment_index)` in the target matching `e` by name (and driver, if specified).
 fn find_equipment(t: &TargetConfig, e: &EquipmentChanges) -> Result<(usize, usize), String> {
     let name = e.name.trim();
     let found: Vec<(usize, usize)> = t
@@ -973,11 +976,11 @@ fn find_equipment(t: &TargetConfig, e: &EquipmentChanges) -> Result<(usize, usiz
         [] => {
             let all: Vec<String> = t.drivers.iter().flat_map(|d| d.equipment.iter().map(move |q| format!("{}/{}", d.name, q.name))).collect();
             let hint = format_suggestions(name, t.drivers.iter().flat_map(|d| d.equipment.iter().map(|q| q.name.as_str())));
-            Err(format!("no hay ningún equipo «{name}» en el target «{}» (equipos: {}){hint}", t.name, if all.is_empty() { "ninguno".into() } else { all.join(", ") }))
+            Err(format!("no equipment '{name}' in target '{}' (available: {}){hint}", t.name, if all.is_empty() { "none".into() } else { all.join(", ") }))
         }
         many => {
             let drivers: Vec<&str> = many.iter().map(|(di, _)| t.drivers[*di].name.as_str()).collect();
-            Err(format!("hay {} equipos «{name}» (drivers {}): indica driver", many.len(), drivers.join(", ")))
+            Err(format!("{} equipment items named '{name}' found (drivers: {}): specify driver", many.len(), drivers.join(", ")))
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Resolución de OIDs de variables en TagDb ({F,2:1.<fid>,…}.{T,2:1.<vid>,…}) para nodos, animaciones y acciones.
+//! Variable OID resolution in TagDb (`{F,2:1.<fid>,...}.{T,2:1.<vid>,...}`) for nodes, animations, and actions.
 
 use crate::objects::Node;
 use crate::tagdb::{prop, Prop, TagDb};
@@ -14,15 +14,15 @@ use crate::widgets::switch::Switch;
 use crate::widgets::trend::TrendGraph;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Resolución de OIDs en TagDb ({F,2:1.<fid>,…}.{T,2:1.<vid>,…} y {T,3:1.<vid>.<idx>,…})
+// OID resolution in TagDb ({F,2:1.<fid>,...}.{T,2:1.<vid>,...} and {T,3:1.<vid>.<idx>,...})
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Resuelve una variable de primer nivel, de sistema o miembro de estructura (`Inst.Miembro`) a
-/// `(var_id, nombre_canónico, enlace_oid)`.
+/// Resolves a top-level, system, or struct-member variable (`Inst.Member`) to
+/// `(var_id, canonical_name, oid_link)`.
 pub(super) fn resolve_var_link(db: &TagDb, name: &str) -> Result<(u32, String, String), String> {
     let want = name.trim();
     if want.is_empty() {
-        return Err("nombre de variable vacío".into());
+        return Err("empty variable name".into());
     }
     let find_any = |q: &str| db.find_var(q).or_else(|| db.vars.iter().find(|v| v.name.eq_ignore_ascii_case(q)));
     if let Some(v) = find_any(want) {
@@ -47,21 +47,21 @@ pub(super) fn resolve_var_link(db: &TagDb, name: &str) -> Result<(u32, String, S
             }
         }
     }
-    Err(format!("la variable «{want}» no existe en TagDatabase del target"))
+    Err(format!("variable '{want}' does not exist in target TagDatabase"))
 }
 
-/// Reescribe cadenas `{F,2:2.0,…}.{T,2:2.0,…}` (o `{F/T,2:1.…}` tras un `replace`) en `raw` usando OIDs reales de `db`.
+/// Rewrites `{F,2:2.0,...}.{T,2:2.0,...}` chains (or `{F/T,2:1....}` after a `replace`) in `raw` using real OIDs from `db`.
 fn rewrite_raw_links(raw: &str, db: &TagDb) -> Result<String, String> {
     if raw.is_empty() || (!raw.contains("{F,") && !raw.contains("{T,")) {
         return Ok(raw.to_owned());
     }
-    // Buscamos cada cadena consecutiva de tokens `{F|T,...}` separados por `.` y resolvemos su ruta de nombres contra TagDb.
+    // Find each consecutive chain of `{F|T,...}` tokens separated by `.` and resolve its name path against TagDb.
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len() + 16);
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'{' && i + 5 < bytes.len() && (bytes[i + 1] == b'F' || bytes[i + 1] == b'T') && bytes[i + 2] == b',' {
-            // Leer cadena completa de enlaces separados por `.` (sin cruzar placeholders `$`).
+            // Read the full chain of `.`-separated links (without crossing `$` placeholders).
             let chain_start = i;
             let mut names = Vec::new();
             let mut has_placeholder_or_disk = false;
@@ -99,7 +99,7 @@ fn rewrite_raw_links(raw: &str, db: &TagDb) -> Result<String, String> {
                 i = pos;
                 continue;
             }
-            // Si no es una cadena reconocible, copiar literal hasta el primer `}`.
+            // If not a recognizable chain, copy literally up to the first `}`.
             out.push('{');
             i = chain_start + 1;
             continue;
@@ -127,15 +127,15 @@ fn resolve_anim_expr_oid(e: &mut anim::Expr, db: &TagDb) -> Result<(), String> {
     Ok(())
 }
 
-/// Reescribe identificadores de variables en el código fuente de un script (`Op::Script.source`) al formato
-/// enlazado `{F,2:1.<fid>,…}.{T,2:1.<vid>,…}` que guarda Vijeo en disco.
+/// Rewrites variable identifiers in a script's source code (`Op::Script.source`) to the
+/// linked `{F,2:1.<fid>,...}.{T,2:1.<vid>,...}` format that Vijeo stores on disk.
 fn resolve_script_source_oids(source: &str, db: &TagDb) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len() + 32);
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        // Saltar literales de cadena `"..."` y `'...'`
+        // Skip string literals `"..."` and `'...'`
         if b == b'"' || b == b'\'' {
             let q = b;
             let start = i;
@@ -154,7 +154,7 @@ fn resolve_script_source_oids(source: &str, db: &TagDb) -> String {
             out.push_str(&source[start..i]);
             continue;
         }
-        // Saltar comentarios `//...` y `/*...*/`
+        // Skip comments `//...` and `/*...*/`
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             let start = i;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -175,7 +175,7 @@ fn resolve_script_source_oids(source: &str, db: &TagDb) -> String {
             out.push_str(&source[start..i]);
             continue;
         }
-        // Si ya hay un enlace `{F,…}` / `{T,…}`, reescribirlo si fuera placeholder y avanzar.
+        // If a `{F,...}` / `{T,...}` link is already present, rewrite it if it is a placeholder and advance.
         if b == b'{' && i + 5 < bytes.len() && (bytes[i + 1] == b'F' || bytes[i + 1] == b'T') && bytes[i + 2] == b',' {
             if let Some(end) = source[i..].find('}') {
                 let mut j = i + end + 1;
@@ -192,14 +192,14 @@ fn resolve_script_source_oids(source: &str, db: &TagDb) -> String {
                 continue;
             }
         }
-        // Identificador con puntos (p. ej. `MyController.DateAndTime.iGetRTCSec.write`)
+        // Dotted identifier (e.g. `MyController.DateAndTime.iGetRTCSec.write`)
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
                 i += 1;
             }
             let ident = &source[start..i];
-            // Probar el prefijo más largo que exista en TagDb (p. ej. antes de `.write` / `.getIntValue`).
+            // Try the longest prefix that exists in TagDb (e.g. before `.write` / `.getIntValue`).
             let mut cut = ident.len();
             let mut replaced = false;
             loop {
@@ -318,7 +318,7 @@ fn resolve_animation_oids(a: &mut Animation, db: &TagDb) -> Result<(), String> {
     Ok(())
 }
 
-/// Resuelve todos los enlaces de variables de `node` (animaciones + datos de clase + hijos) contra `TagDb`.
+/// Resolves all variable links in `node` (animations + class data + children) against `TagDb`.
 pub(super) fn resolve_node_links(node: &mut Node, db: &TagDb) -> Result<(), String> {
     if let Some(ext) = node.extension() {
         if let Ok(mut anims) = anim::parse_ext(ext) {

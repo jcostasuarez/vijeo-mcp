@@ -102,14 +102,14 @@ impl ParsedAlarmUnitManager {
     fn parse(raw: Vec<u8>) -> VijeoResult<Self> {
         if raw.len() < 0x14 {
             return Err(VijeoError::Internal(format!(
-                "AlarmUnitManager demasiado corto ({} bytes)",
+                "AlarmUnitManager too short ({} bytes)",
                 raw.len()
             )));
         }
         let ver = u32_at(&raw, 0x00).unwrap_or(0);
         if ver != 14 {
             return Err(VijeoError::Internal(format!(
-                "AlarmUnitManager versión {ver} no soportada (se esperaba 14)"
+                "unsupported AlarmUnitManager version {ver} (expected 14)"
             )));
         }
         let ns_group_id = u32_at(&raw, 0x04).unwrap_or(0);
@@ -139,11 +139,11 @@ fn parse_alarm_group_record(r: &mut Reader) -> Result<ParsedAlarmUnitSpan, Strin
     let start = r.p;
     let guid = r.bytes(16)?;
     if guid != GUID_ALARM_GROUP {
-        return Err(format!("GUID inesperado en AlarmUnits en {start:#x}"));
+        return Err(format!("unexpected GUID in AlarmUnits at {start:#x}"));
     }
     let ver = r.u32()?;
     if ver != 5 {
-        return Err(format!("AlarmGroup versión {ver} no soportada en {start:#x} (se esperaba 5)"));
+        return Err(format!("unsupported AlarmGroup version {ver} at {start:#x} (expected 5)"));
     }
     let _unk0 = r.u32()?;
     for _ in 0..2 {
@@ -198,7 +198,7 @@ fn parse_alarm_units(data: &[u8], expected_count: u32) -> VijeoResult<(Vec<Parse
     for idx in 0..expected_count as usize {
         if r.left() < 16 {
             return Err(VijeoError::Internal(format!(
-                "AlarmUnits truncado en unidad {idx}/{expected_count} (offset {:#x})",
+                "AlarmUnits truncated at unit {idx}/{expected_count} (offset {:#x})",
                 r.p
             )));
         }
@@ -219,7 +219,7 @@ fn parse_alarm_units(data: &[u8], expected_count: u32) -> VijeoResult<(Vec<Parse
                     (Some(a), None) | (None, Some(a)) => start + 16 + a,
                     (None, None) => {
                         return Err(VijeoError::Internal(format!(
-                            "AlarmUnits[{idx}]: no se encontró el inicio de la unidad siguiente tras AlarmCategory en {start:#x}"
+                            "AlarmUnits[{idx}]: start of next unit not found after AlarmCategory at {start:#x}"
                         )));
                     }
                 }
@@ -237,7 +237,7 @@ fn parse_alarm_units(data: &[u8], expected_count: u32) -> VijeoResult<(Vec<Parse
             });
         } else {
             return Err(VijeoError::Internal(format!(
-                "AlarmUnits[{idx}]: GUID desconocido en offset {:#x}",
+                "AlarmUnits[{idx}]: unknown GUID at offset {:#x}",
                 r.p
             )));
         }
@@ -301,7 +301,7 @@ fn find_target_stream(cfb: &Cfb, target_index: usize, suffix: &str) -> VijeoResu
         .filter(|e| e.is_stream())
         .map(|e| e.path().to_string_lossy().replace('\\', "/"))
         .find(|p| p.ends_with(suffix))
-        .ok_or_else(|| VijeoError::Internal(format!("stream {suffix} no encontrado en {base}")))
+        .ok_or_else(|| VijeoError::Internal(format!("stream {suffix} not found in {base}")))
 }
 
 /// Adds a new alarm group offline to `target_index`, mutating an already-open `TagDb` and
@@ -326,9 +326,9 @@ pub fn add_alarm_group_on_db(
     let units_path = find_target_stream(cfb, target_index, "/Alarms/AlarmUnits")?;
 
     let mgr_bytes = swx::stream(cfb, &mgr_path)
-        .ok_or_else(|| VijeoError::Internal(format!("no se pudo leer {mgr_path}")))?;
+        .ok_or_else(|| VijeoError::Internal(format!("could not read {mgr_path}")))?;
     let units_bytes = swx::stream(cfb, &units_path)
-        .ok_or_else(|| VijeoError::Internal(format!("no se pudo leer {units_path}")))?;
+        .ok_or_else(|| VijeoError::Internal(format!("could not read {units_path}")))?;
 
     let mgr = ParsedAlarmUnitManager::parse(mgr_bytes)?;
     let (spans, active_end) = parse_alarm_units(&units_bytes, mgr.unit_count)?;
@@ -375,12 +375,12 @@ pub fn add_alarm_group_on_db(
 /// `Alarms/AlarmUnitManager`, and `Alarms/AlarmUnits`.
 pub fn add_alarm_group(cfb: &mut Cfb, target_index: usize, name: &str) -> VijeoResult<AlarmGroupAdded> {
     let tagdb_bytes = swx::stream(cfb, "/Services/TagDatabase")
-        .ok_or_else(|| VijeoError::Internal("falta /Services/TagDatabase".into()))?;
+        .ok_or_else(|| VijeoError::Internal("missing /Services/TagDatabase".into()))?;
     let ns_bytes = swx::stream(cfb, "/Services/NameServer")
-        .ok_or_else(|| VijeoError::Internal("falta /Services/NameServer".into()))?;
+        .ok_or_else(|| VijeoError::Internal("missing /Services/NameServer".into()))?;
     let lang_path = find_target_stream(cfb, target_index, "/LangManager/LangManagerData")?;
     let lang_bytes = swx::stream(cfb, &lang_path)
-        .ok_or_else(|| VijeoError::Internal(format!("no se pudo leer {lang_path}")))?;
+        .ok_or_else(|| VijeoError::Internal(format!("could not read {lang_path}")))?;
 
     let mut db = TagDb::parse(tagdb_bytes, ns_bytes)?;
     let mut lang = LangTable::parse(lang_bytes).map_err(VijeoError::Internal)?;

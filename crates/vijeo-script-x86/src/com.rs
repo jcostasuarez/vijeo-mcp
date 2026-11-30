@@ -4,17 +4,20 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use serde::Serialize;
-use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface};
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_FALSE, S_OK, SysStringLen};
+use windows::core::{s, BSTR, GUID, HRESULT, HSTRING, IUnknown, Interface};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, FreeLibrary, HMODULE, S_FALSE, S_OK, SysStringLen};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoUninitialize,
-    IConnectionPoint, IConnectionPointContainer,
+    IClassFactory, IConnectionPoint, IConnectionPointContainer,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW, SetDllDirectoryW,
 };
 
 use crate::tables::{ApiTables, BatchSymbols, TAG_TYPES};
@@ -620,33 +623,99 @@ impl Drop for ComGuard {
     }
 }
 
+type DllGetClassObjectFn =
+    unsafe extern "system" fn(rclsid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT;
+
+struct DllGuard(HMODULE);
+
+impl Drop for DllGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
 pub struct ScriptEngine {
     validate: *mut IScriptValidateRaw,
     cp: IConnectionPoint,
     _unk: IUnknown,
+    // Released AFTER COM interfaces and BEFORE CoUninitialize.
+    _dll: Option<DllGuard>,
     // Dropped last so all COM interface pointers are released before CoUninitialize.
     _com: ComGuard,
 }
 
 impl ScriptEngine {
-    pub fn init() -> Result<Self, String> {
+    /// Initializes COM and instantiates `PDSLValidate`.
+    ///
+    /// When `frame_dir` is provided and contains `ScriptEngine.dll`, loads that exact DLL
+    /// in-process via `DllGetClassObject` (allowing side-by-side Vijeo versions such as 6.2/6.3/6.4
+    /// without colliding on the machine's global COM registry entry), falling back to `CoCreateInstance`
+    /// if direct loading fails.
+    pub fn init(frame_dir: Option<&Path>) -> Result<Self, String> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_err() {
             return Err(format!("CoInitializeEx failed: 0x{:08x}", hr.0 as u32));
         }
         let com = ComGuard;
-        let (unk, validate, cp) = Self::create_inner()?;
+        let (dll, unk, validate, cp) = Self::create_inner(frame_dir)?;
         Ok(Self {
             validate,
             cp,
             _unk: unk,
+            _dll: dll,
             _com: com,
         })
     }
 
-    fn create_inner() -> Result<(IUnknown, *mut IScriptValidateRaw, IConnectionPoint), String> {
-        let unk: IUnknown = unsafe { CoCreateInstance(&CLSID_PDSL_VALIDATE, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| format!("CoCreateInstance(PDSLValidate) failed: {e}"))?;
+    fn create_from_frame_dir(frame_dir: &Path) -> Result<(DllGuard, IUnknown), String> {
+        let dll_path = frame_dir.join("ScriptEngine.dll");
+        if !dll_path.is_file() {
+            return Err(format!("{} not found", dll_path.display()));
+        }
+        let dir_h = HSTRING::from(frame_dir.as_os_str());
+        let _ = unsafe { SetDllDirectoryW(&dir_h) };
+        let dll_h = HSTRING::from(dll_path.as_os_str());
+        let hmod = unsafe { LoadLibraryExW(&dll_h, None, LOAD_WITH_ALTERED_SEARCH_PATH) }
+            .map_err(|e| format!("LoadLibraryExW({}) failed: {e}", dll_path.display()))?;
+        let guard = DllGuard(hmod);
+
+        let proc = unsafe { GetProcAddress(hmod, s!("DllGetClassObject")) }
+            .ok_or_else(|| format!("DllGetClassObject export not found in {}", dll_path.display()))?;
+        let get_class_object: DllGetClassObjectFn = unsafe { std::mem::transmute(proc) };
+
+        let mut raw_factory: *mut c_void = null_mut();
+        let hr = unsafe { get_class_object(&CLSID_PDSL_VALIDATE, &IClassFactory::IID, &mut raw_factory) };
+        if hr.is_err() || raw_factory.is_null() {
+            return Err(format!("DllGetClassObject(PDSLValidate) failed: 0x{:08x}", hr.0 as u32));
+        }
+        let factory = unsafe { IClassFactory::from_raw(raw_factory) };
+        let unk: IUnknown = unsafe { factory.CreateInstance(None) }
+            .map_err(|e| format!("IClassFactory::CreateInstance(PDSLValidate) failed: {e}"))?;
+        let _ = trace_log(S_OK, &format!("loaded directly from {}", dll_path.display()));
+        Ok((guard, unk))
+    }
+
+    fn create_inner(frame_dir: Option<&Path>) -> Result<(Option<DllGuard>, IUnknown, *mut IScriptValidateRaw, IConnectionPoint), String> {
+        let (dll, unk) = match frame_dir {
+            Some(dir) => match Self::create_from_frame_dir(dir) {
+                Ok((g, u)) => (Some(g), u),
+                Err(direct_err) => {
+                    let _ = trace_log(S_FALSE, &format!("direct ScriptEngine.dll load failed ({direct_err}); falling back to CoCreateInstance"));
+                    let u: IUnknown = unsafe { CoCreateInstance(&CLSID_PDSL_VALIDATE, None, CLSCTX_INPROC_SERVER) }
+                        .map_err(|e| format!("direct load failed ({direct_err}); CoCreateInstance(PDSLValidate) failed: {e}"))?;
+                    (None, u)
+                }
+            },
+            None => {
+                let u: IUnknown = unsafe { CoCreateInstance(&CLSID_PDSL_VALIDATE, None, CLSCTX_INPROC_SERVER) }
+                    .map_err(|e| format!("CoCreateInstance(PDSLValidate) failed: {e}"))?;
+                (None, u)
+            }
+        };
 
         let mut raw_validate: *mut c_void = null_mut();
         let hr = unsafe { unk.query(&IID_ISCRIPT_VALIDATE, &mut raw_validate) };
@@ -670,7 +739,7 @@ impl ScriptEngine {
             format!("FindConnectionPoint(IScriptValidateEvent) failed: {e}")
         })?;
 
-        Ok((unk, raw_validate as *mut IScriptValidateRaw, cp))
+        Ok((dll, unk, raw_validate as *mut IScriptValidateRaw, cp))
     }
 
     pub fn compile_batch(

@@ -1,23 +1,23 @@
-//! Lamp (Lamp.dll), datos de clase versión 2: lámparas de 2 estados (`LampType="Lamp"`) y de N estados
-//! (`LampType="NStateLamp"`), con colores, etiquetas e imágenes por estado. Gramática completa en NOTAS.md.
+//! Lamp (`Lamp.dll`), version 2 class data: 2-state lamps (`LampType="Lamp"`) and N-state lamps
+//! (`LampType="NStateLamp"`), with per-state colors, labels, and images. Full grammar in NOTAS.md.
 //!
 //! ```text
-//! u32 2                    versión de la clase
-//! u32 save_flags           9 en el portapapeles (bit 0: incrusta bibliotecas, imágenes y estilo nativo)
+//! u32 2                    class version
+//! u32 save_flags           9 in clipboard (bit 0: embeds libraries, images, and native style)
 //! u8  flags                bit 0 NStateLamp (+0x1BE), bit 1 VisibilityEnabled, bit 2 BlinkEnabled,
 //!                          bit 3 InvisibleWhenInvalid (+0x124)
-//! u16 states               NumOfStates (+0x268; 2 en LampType="Lamp")
+//! u16 states               NumOfStates (+0x268; 2 for LampType="Lamp")
 //! u16 control              +0xE8: 0 bits (Variable / Bit), 1 WordByBitVariable, 2 WordByValueVariable
-//! control 0: CExpression bit0 [+ bit1 si states > 2, bit2 si > 4, bit3 si > 8, bit4 si > 16]
-//! control≠0: CExpression valor de la palabra
+//! control 0: CExpression bit0 [+ bit1 if states > 2, bit2 if > 4, bit3 if > 8, bit4 if > 16]
+//! control≠0: CExpression word value
 //! flags&2: CExpression     VisibilityControl (+0x16C)
 //! flags&4: CExpression + u16   BlinkControl (+0x168) + BlinkSpeed (+0x140)
-//! bloque de color          hmi::ColorBlock (FUN_610b1a20; colores por estado)
-//! CLabelStorage            hmi::LabelStorage (etiquetas por estado)
-//! CImageStorage            hmi::ImageStorage (imágenes por estado)
-//! save_flags&1: CNativePart (estilo nativo, `hmi::NativePart`); si no: BSTR nombre del estilo
+//! color block              hmi::ColorBlock (FUN_610b1a20; per-state colors)
+//! CLabelStorage            hmi::LabelStorage (per-state labels)
+//! CImageStorage            hmi::ImageStorage (per-state images)
+//! save_flags&1: CNativePart (native style, `hmi::NativePart`); otherwise: BSTR style name
 //! ```
-//! Cuerpo: Lamp.dll FUN_610b5c80; envoltorio (versión, save_flags, estilo): FUN_610c06f0.
+//! Body: Lamp.dll FUN_610b5c80; wrapper (version, save_flags, style): FUN_610c06f0.
 
 use super::bin::{Reader, Writer, R};
 use super::expr::Expr;
@@ -28,12 +28,12 @@ use super::hmi::{
 
 pub const LAMP_VERSION: u32 = 2;
 
-/// GUID de clase de Lamp (primeros 16 bytes del objeto).
+/// Class GUID for Lamp (first 16 bytes of the object).
 pub const LAMP_CLSID: [u8; 16] =
     [0xf0, 0xd9, 0x34, 0x63, 0x2c, 0x69, 0x22, 0x40, 0xb6, 0xac, 0xd8, 0x9f, 0x10, 0xaa, 0x26, 0xbb];
 
-/// Filas (eRM_ROW) y columnas (eRM_COLUMN) de las bibliotecas de colores, según las tablas de
-/// HMIManagers.dll (`CResourceManager::SaveXMLRow` y la tabla nombre↔valor de `StateType`).
+/// Rows (`eRM_ROW`) and columns (`eRM_COLUMN`) of color libraries, per the tables in
+/// `HMIManagers.dll` (`CResourceManager::SaveXMLRow` and the `StateType` name↔value table).
 pub mod rm {
     pub const ROW_INVALID: u32 = 0;
     pub const ROW_NORMAL: u32 = 1;
@@ -43,7 +43,7 @@ pub mod rm {
     pub const ROW_LO: u32 = 5;
     pub const ROW_LOLO: u32 = 6;
     pub const ROW_MIN: u32 = 7;
-    /// Filas «de estado» (segunda lista de la biblioteca, una por estado de NStateLamp).
+    /// State rows (second list in the library, one per NStateLamp state).
     pub const ROW_STATE: u32 = 8;
     pub const ROW_ON_UP: u32 = 9;
     pub const ROW_OFF_UP: u32 = 10;
@@ -51,7 +51,7 @@ pub mod rm {
     pub const ROW_OFF_DOWN: u32 = 12;
 
     pub const COL_TEXT: u32 = 0x100;
-    /// Ojo: 0x101 es Color3D y 0x109 BackColor (verificado con SwitchCMD_08 de MB_Start: Color3D=C0C0C0).
+    /// Note: 0x101 is Color3D and 0x109 is BackColor (verified with SwitchCMD_08 from MB_Start: Color3D=C0C0C0).
     pub const COL_COLOR_3D: u32 = 0x101;
     pub const COL_INDICATOR: u32 = 0x102;
     pub const COL_IND_BACK: u32 = 0x103;
@@ -64,39 +64,39 @@ pub mod rm {
     pub const COL_BLINK: u32 = 0x200;
     pub const COL_PATTERN: u32 = 0x700;
 
-    /// Tipo de objeto de la biblioteca (campo `v28` de CColorLibrary y `v14` de CImageStorage).
+    /// Library object type (`v28` field of CColorLibrary and `v14` of CImageStorage).
     pub const OBJ_SWITCH: u32 = 16;
     pub const OBJ_LAMP: u32 = 32;
     pub const OBJ_DATA_DISPLAY: u32 = 64;
 
-    /// Parpadeo (Blink / BlinkSpeed): None 0, Slow 1, Fast 2.
+    /// Blink (Blink / BlinkSpeed): None 0, Slow 1, Fast 2.
     pub const BLINK_NONE: u8 = 0;
     pub const BLINK_SLOW: u8 = 1;
     pub const BLINK_FAST: u8 = 2;
 }
 
-/// Origen del estado (u16 `control`, +0xE8).
+/// State source (u16 `control`, +0xE8).
 pub mod control {
-    /// Una expresión por bit del número de estado: LampTag (2 estados) o elementos `<Bit Variable=…>`.
+    /// One expression per bit of the state index: LampTag (2 states) or `<Bit Variable=...>` elements.
     pub const BITS: u16 = 0;
-    /// `WordByBitVariable`: el estado es el número del bit activo de una palabra.
+    /// `WordByBitVariable`: state is the index of the active bit in a word.
     pub const WORD_BY_BIT: u16 = 1;
-    /// `WordByValueVariable`: el estado es el valor de una palabra.
+    /// `WordByValueVariable`: state is the value of a word.
     pub const WORD_BY_VALUE: u16 = 2;
 }
 
-/// Origen del estado de la lámpara.
+/// Lamp state source.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum LampSource {
-    /// `control` 0: una expresión por bit del número de estado (bit 0 primero). Con 2 estados, una sola
-    /// condición booleana (XML `Variable`).
+    /// `control` 0: one expression per bit of the state number (bit 0 first). With 2 states, a single
+    /// boolean condition (XML `Variable`).
     Bits(Vec<Expr>),
-    /// `control` 1 (WordByBit) o 2 (WordByValue): valor entero de una palabra.
+    /// `control` 1 (WordByBit) or 2 (WordByValue): integer value of a word.
     Word { control: u16, expr: Expr },
 }
 
-/// Estilo de la lámpara: copia de la parte nativa (portapapeles) o sólo el nombre.
+/// Lamp style: full native part copy (clipboard) or just the style name.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Style {
     Native(NativePart),
@@ -106,9 +106,9 @@ pub enum Style {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lamp {
     pub save_flags: u32,
-    /// LampType: false «Lamp» (2 estados), true «NStateLamp».
+    /// LampType: false "Lamp" (2 states), true "NStateLamp".
     pub n_state: bool,
-    /// InvisibleWhenInvalid (sólo NStateLamp).
+    /// InvisibleWhenInvalid (NStateLamp only).
     pub invisible_when_invalid: bool,
     /// NumOfStates.
     pub states: u16,
@@ -123,7 +123,7 @@ pub struct Lamp {
     pub style: Style,
 }
 
-/// Número de expresiones de bit para `states` estados (umbrales 2, 4, 8, 16 de Lamp.dll).
+/// Number of bit expressions for `states` states (thresholds 2, 4, 8, 16 from Lamp.dll).
 pub fn bit_count(states: u16) -> usize {
     1 + [2u16, 4, 8, 16].iter().filter(|&&t| states > t).count()
 }
@@ -133,18 +133,18 @@ impl Lamp {
         let mut r = Reader::new(b);
         let l = Lamp::read(&mut r)?;
         if r.left() != 0 {
-            return Err(format!("sobran {} B tras la lámpara en {:#x}", r.left(), r.p));
+            return Err(format!("{} trailing bytes after Lamp at {:#x}", r.left(), r.p));
         }
         Ok(l)
     }
 
     pub fn read(r: &mut Reader) -> R<Lamp> {
-        r.expect_u32(LAMP_VERSION, "versión de Lamp")?;
+        r.expect_u32(LAMP_VERSION, "Lamp version")?;
         let save_flags = r.u32()?;
         let at = r.p;
         let flags = r.u8()?;
         if flags & 0xF0 != 0 {
-            return Err(format!("flags de Lamp {flags:#x} desconocidos en {at:#x}"));
+            return Err(format!("unknown Lamp flags {flags:#x} at {at:#x}"));
         }
         let states = r.u16()?;
         let control = r.u16()?;
@@ -226,10 +226,10 @@ impl Lamp {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Creación de lámparas nuevas
+// Creating new lamps
 // ---------------------------------------------------------------------------------------------
 
-/// Colores de un estado de lámpara (atributos de `<State>` del XML; COLORREF 0x00BBGGRR).
+/// Colors for one lamp state (XML `<State>` attributes; COLORREF 0x00BBGGRR).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LampColors {
     pub fore: u32,
@@ -237,22 +237,22 @@ pub struct LampColors {
     pub frame: u32,
     pub text: u32,
     pub color_3d: u32,
-    /// Pattern (1 = sólido).
+    /// Pattern (1 = solid).
     pub pattern: u8,
     /// Blink (0 None, 1 Slow, 2 Fast).
     pub blink: u8,
 }
 
 impl LampColors {
-    /// Color de relleno `fore` con marco 707070 y texto negro (como las lámparas del corpus).
+    /// Fill color `fore` with 707070 frame and black text (matching corpus lamps).
     pub fn fill(fore: u32) -> LampColors {
         LampColors { fore, back: 0, frame: 0x707070, text: 0, color_3d: 0, pattern: 1, blink: 0 }
     }
-    /// Estado inválido por defecto: gris C0C0C0, texto blanco.
+    /// Default invalid state: C0C0C0 gray, white text.
     pub fn invalid() -> LampColors {
         LampColors { fore: 0xC0C0C0, back: 0, frame: 0x707070, text: 0xFFFFFF, color_3d: 0, pattern: 1, blink: 0 }
     }
-    /// Fila de la biblioteca, con las celdas en el orden del corpus (PK_Parameters Lamp01).
+    /// Library row with cells in corpus order (PK_Parameters Lamp01).
     pub fn row(&self, row: u32) -> Row {
         Row {
             row,
@@ -269,7 +269,7 @@ impl LampColors {
     }
 }
 
-/// Fuente del corpus para etiquetas: GP «GPFontModern8x13» (cara 10) con Arial -19 de respaldo,
+/// Corpus label font: GP "GPFontModern8x13" (face 10) with Arial -19 fallback,
 /// `bold` = FontStyle Bold.
 pub fn font_8x13(bold: bool) -> LanguageFont {
     LanguageFont {
@@ -287,12 +287,12 @@ pub fn font_8x13(bold: bool) -> LanguageFont {
     }
 }
 
-/// Fuente base de los textos (la primera de cada `LanguageData`): Arial -19, GP 8x13, en todo el corpus.
+/// Base text font (first font of every `LanguageData`): Arial -19, GP 8x13 across the corpus.
 pub fn base_font() -> LanguageFont {
     font_8x13(false)
 }
 
-/// Un texto en el idioma 1; `None` = BSTR nulo (etiqueta vacía, como el estado inválido).
+/// Text in language 1; `None` = null BSTR (empty label, e.g. the Invalid state).
 pub fn label(text: Option<&str>, font: &LanguageFont, string_id: u32) -> LabelInfo {
     LabelInfo {
         string_id,
@@ -310,38 +310,38 @@ pub fn label(text: Option<&str>, font: &LanguageFont, string_id: u32) -> LabelIn
     }
 }
 
-/// Etiquetas de una lámpara nueva.
+/// Labels for a new lamp.
 #[derive(Debug, Clone)]
 pub enum LampLabels<'a> {
-    /// Sin etiqueta.
+    /// No label.
     None,
-    /// Una etiqueta para todos los estados (label_kind STATIC, XML `<Labels><Label>`).
+    /// One label for all states (label_kind STATIC, XML `<Labels><Label>`).
     Static(&'a str),
-    /// Texto por estado (2 estados: ON_OFF, XML `State StateName="Off"/"On"`; N estados: USER_DEFINED,
-    /// XML `StateName="0".."N-1"`, más una etiqueta vacía para «Invalid»).
+    /// Per-state text (2 states: ON_OFF, XML `State StateName="Off"/"On"`; N states: USER_DEFINED,
+    /// XML `StateName="0".."N-1"`, plus an empty label for "Invalid").
     PerState(Vec<&'a str>),
 }
 
-/// Estilo nativo de una lámpara nueva: nombre del .NPS y el u32 `v34` que lo acompaña en el corpus.
+/// Native style for a new lamp: `.NPS` name and the accompanying u32 `v34` from the corpus.
 #[derive(Debug, Clone, Copy)]
 pub struct LampStyle {
     pub name: &'static str,
     pub v34: u32,
 }
 
-/// Rectángulo con etiqueta (XML ObjectStyle 000000): MB_RFID_Overview, NStateLamp*.
+/// Rectangle with label (XML ObjectStyle 000000): MB_RFID_Overview, NStateLamp*.
 pub const STYLE_BLANK_AREA: LampStyle = LampStyle { name: "BlankArea", v34: 2 };
-/// Cuadrado (XML ObjectStyle 20057): PK_Parameters Lamp01..04.
+/// Square (XML ObjectStyle 20057): PK_Parameters Lamp01..04.
 pub const STYLE_SQUARE70: LampStyle = LampStyle { name: "Square70", v34: 1 };
-/// Piloto redondo sin etiqueta: MB_Wireless.
+/// Round indicator without label: MB_Wireless.
 pub const STYLE_ROUND04: LampStyle = LampStyle { name: "Round04", v34: 0 };
 
-/// Parámetros de una lámpara nueva.
+/// Parameters for a new lamp.
 #[derive(Debug, Clone)]
 pub struct LampSpec<'a> {
-    /// Variable (`Carpeta.Var`).
+    /// Variable (`Folder.Var`).
     pub variable: &'a str,
-    /// Colores por estado: 2 estados = [Off, On]; N estados = uno por valor 0..N-1.
+    /// Per-state colors: 2 states = [Off, On]; N states = one per value 0..N-1.
     pub states: Vec<LampColors>,
     pub invalid: LampColors,
     pub labels: LampLabels<'a>,
@@ -350,12 +350,12 @@ pub struct LampSpec<'a> {
     pub halign: u32,
     pub valign: u32,
     pub style: LampStyle,
-    /// Primer id de cadena para las etiquetas (Vijeo los reasigna al pegar; ver NOTAS.md).
+    /// First string ID for labels (Vijeo reassigns them on paste; see NOTAS.md).
     pub string_id: u32,
 }
 
 impl<'a> LampSpec<'a> {
-    /// Lámpara de bit: apagada gris, encendida verde, sin etiqueta, estilo BlankArea.
+    /// Bit lamp: gray when off, green when on, no label, BlankArea style.
     pub fn bool(variable: &'a str) -> LampSpec<'a> {
         LampSpec {
             variable,
@@ -371,7 +371,7 @@ impl<'a> LampSpec<'a> {
     }
 }
 
-/// Valor entero de una palabra para las lámparas WordByValue/WordByBit: atributos (0x40, 0x804, 2, 0x40).
+/// Integer word value for WordByValue/WordByBit lamps: attributes (0x40, 0x804, 2, 0x40).
 pub fn word_value(path: &str) -> Expr {
     let mut e = Expr::int_value(path);
     e.l28 = 0x804;
@@ -417,15 +417,15 @@ fn images(flags: u8, n: usize) -> ImageStorage {
 }
 
 impl Lamp {
-    /// Lámpara de 2 estados (LampType «Lamp») sobre una variable booleana: encendida si `!= 0`.
-    /// `s.states` = [apagada, encendida]. Etiquetas: None, Static o PerState([off, on]).
+    /// 2-state lamp (LampType "Lamp") bound to a boolean variable: on when `!= 0`.
+    /// `s.states` = [off, on]. Labels: None, Static, or PerState([off, on]).
     pub fn new_bool(s: &LampSpec) -> Lamp {
-        assert_eq!(s.states.len(), 2, "una lámpara de bit tiene 2 estados");
+        assert_eq!(s.states.len(), 2, "a bit lamp must have 2 states");
         let (kind, labels) = match &s.labels {
             LampLabels::None => (label_kind::NONE, vec![]),
             LampLabels::Static(t) => (label_kind::STATIC, vec![label(Some(t), &s.font, s.string_id)]),
             LampLabels::PerState(v) => {
-                assert_eq!(v.len(), 2, "On/Off: dos textos");
+                assert_eq!(v.len(), 2, "On/Off requires two labels");
                 (
                     label_kind::ON_OFF,
                     v.iter().enumerate().map(|(i, t)| label(Some(t), &s.font, s.string_id + i as u32)).collect(),
@@ -450,17 +450,17 @@ impl Lamp {
         }
     }
 
-    /// Lámpara de N estados (NStateLamp) sobre el valor de una palabra entera (WordByValueVariable):
-    /// el estado k se muestra cuando la variable vale k. `s.states` = colores de los estados 0..N-1;
-    /// etiquetas: None, Static o PerState (un texto por estado; se añade la etiqueta vacía de «Invalid»).
+    /// N-state lamp (`NStateLamp`) driven by an integer word value (`WordByValueVariable`):
+    /// state k is shown when the variable equals k. `s.states` = colors for states 0..N-1;
+    /// labels: None, Static, or PerState (one text per state; an empty "Invalid" label is appended).
     pub fn new_word_by_value(s: &LampSpec) -> Lamp {
         let n = s.states.len();
-        assert!((2..=255).contains(&n), "NumOfStates entre 2 y 255");
+        assert!((2..=255).contains(&n), "NumOfStates must be between 2 and 255");
         let (kind, labels) = match &s.labels {
             LampLabels::None => (label_kind::NONE, vec![]),
             LampLabels::Static(t) => (label_kind::STATIC, vec![label(Some(t), &s.font, s.string_id)]),
             LampLabels::PerState(v) => {
-                assert_eq!(v.len(), n, "un texto por estado");
+                assert_eq!(v.len(), n, "one label per state required");
                 let mut l: Vec<LabelInfo> =
                     v.iter().enumerate().map(|(i, t)| label(Some(t), &s.font, s.string_id + i as u32)).collect();
                 l.push(label(None, &font_8x13(false), s.string_id + n as u32));

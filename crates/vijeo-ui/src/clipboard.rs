@@ -1,11 +1,12 @@
-//! Portapapeles de Windows para pasar objetos a Vijeo y leerlos (inventario §13.1).
+//! Windows clipboard helpers for passing objects to and reading objects from Vijeo (inventory §13.1).
 //!
-//! Vijeo pone sus formatos con el portapapeles OLE y renderizado diferido: `GetClipboardData` devuelve 0
-//! y hay que pedirlos con `OleGetClipboard` + `IDataObject::GetData`, que necesita un hilo STA con OLE
-//! iniciado. Para dárselos basta `SetClipboardData` con el formato registrado (un HGLOBAL).
+//! Vijeo exposes its formats via the OLE clipboard with delayed rendering: `GetClipboardData` returns 0,
+//! so they must be requested via `OleGetClipboard` + `IDataObject::GetData`, which requires an STA thread
+//! with OLE initialized. To supply data to Vijeo, `SetClipboardData` with the registered format (an HGLOBAL)
+//! is sufficient.
 //!
-//! El portapapeles es del usuario: [`TextBackup`] guarda su texto y lo devuelve al terminar (el resto de
-//! formatos de otras aplicaciones no se puede conservar).
+//! The clipboard belongs to the user: [`TextBackup`] saves its text and restores it on completion (other
+//! applications' non-text formats cannot be preserved).
 
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,13 +20,13 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium, CF_UNICODETEXT};
 
-/// Id del formato registrado `name` (el mismo en todos los procesos de la sesión).
+/// ID of the registered format `name` (identical across all processes in the session).
 pub fn format(name: &str) -> u32 {
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
     unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
 }
 
-/// Cambia cada vez que alguien escribe en el portapapeles.
+/// Increments whenever any process writes to the clipboard.
 pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
@@ -34,7 +35,7 @@ pub fn has_format(fmt: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(fmt) }.is_ok()
 }
 
-/// Abre el portapapeles; otro proceso puede tenerlo abierto un momento, así que se reintenta.
+/// Opens the clipboard; another process may hold it briefly, so we retry.
 struct Open;
 
 impl Open {
@@ -45,7 +46,7 @@ impl Open {
                 return Ok(Open);
             }
             if start.elapsed() > Duration::from_secs(3) {
-                return Err("no se pudo abrir el portapapeles (lo tiene abierto otro programa)".into());
+                return Err("could not open clipboard (held by another program)".into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -62,7 +63,7 @@ fn global_from(bytes: &[u8]) -> Result<HGLOBAL, String> {
     let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) }.map_err(|e| format!("GlobalAlloc: {e}"))?;
     let p = unsafe { GlobalLock(h) };
     if p.is_null() {
-        return Err("GlobalLock devolvió nulo".into());
+        return Err("GlobalLock returned null".into());
     }
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
@@ -84,7 +85,7 @@ fn global_bytes(h: HGLOBAL) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Vacía el portapapeles y deja `bytes` con el formato `fmt`.
+/// Empties the clipboard and stores `bytes` under format `fmt`.
 pub fn set(fmt: u32, bytes: &[u8]) -> Result<(), String> {
     let h = global_from(bytes)?;
     let _open = Open::new()?;
@@ -93,7 +94,7 @@ pub fn set(fmt: u32, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Vacía el portapapeles.
+/// Empties the clipboard.
 pub fn clear() -> Result<(), String> {
     let _open = Open::new()?;
     unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard: {e}"))
@@ -102,8 +103,8 @@ pub fn clear() -> Result<(), String> {
 type OleReply = Result<Option<Vec<u8>>, String>;
 type OleRequest = (u32, mpsc::SyncSender<OleReply>);
 
-/// Hilo STA persistente con OLE inicializado una sola vez para leer el portapapeles OLE sin recrear
-/// hilos ni llamar a `OleInitialize`/`OleUninitialize` en cada lectura.
+/// Persistent STA thread with OLE initialized once so the OLE clipboard can be read without
+/// spawning threads or calling `OleInitialize`/`OleUninitialize` on every read.
 fn ole_worker() -> Result<&'static mpsc::Sender<OleRequest>, String> {
     static WORKER: OnceLock<Result<mpsc::Sender<OleRequest>, String>> = OnceLock::new();
     WORKER
@@ -137,23 +138,23 @@ fn ole_worker() -> Result<&'static mpsc::Sender<OleRequest>, String> {
                     }
                     unsafe { OleUninitialize() };
                 })
-                .map_err(|e| format!("no se pudo crear el hilo STA del portapapeles OLE: {e}"))?;
-            ready_rx.recv().map_err(|_| "el hilo del portapapeles OLE terminó al iniciarse".to_string())??;
+                .map_err(|e| format!("failed to spawn OLE clipboard STA thread: {e}"))?;
+            ready_rx.recv().map_err(|_| "OLE clipboard thread exited during startup".to_string())??;
             Ok(tx)
         })
         .as_ref()
         .map_err(Clone::clone)
 }
 
-/// Lee el formato `fmt` con el portapapeles OLE (en un hilo STA persistente). `None` si no está.
+/// Reads format `fmt` via the OLE clipboard (on a persistent STA thread). Returns `None` if absent.
 pub fn get_ole(fmt: u32) -> Result<Option<Vec<u8>>, String> {
     let tx = ole_worker()?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    tx.send((fmt, reply_tx)).map_err(|_| "el hilo del portapapeles OLE ya no responde".to_string())?;
-    reply_rx.recv().map_err(|_| "el hilo del portapapeles OLE terminó inesperadamente".to_string())?
+    tx.send((fmt, reply_tx)).map_err(|_| "OLE clipboard thread is no longer responding".to_string())?;
+    reply_rx.recv().map_err(|_| "OLE clipboard thread exited unexpectedly".to_string())?
 }
 
-/// Texto Unicode del portapapeles.
+/// Unicode text currently on the clipboard.
 pub fn get_text() -> Option<String> {
     let _open = Open::new().ok()?;
     let h = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }.ok()?;
@@ -167,7 +168,7 @@ pub fn set_text(text: &str) -> Result<(), String> {
     set(CF_UNICODETEXT.0 as u32, &bytes)
 }
 
-/// Texto que tenía el portapapeles; [`TextBackup::restore`] (o al soltarlo) lo vuelve a poner.
+/// Saved clipboard text; [`TextBackup::restore`] (or dropping it) puts it back.
 pub struct TextBackup {
     text: Option<String>,
     done: bool,
@@ -188,7 +189,7 @@ impl TextBackup {
             None => clear(),
         };
         if let Err(e) = r {
-            tracing::warn!("no se pudo devolver el portapapeles del usuario: {e}");
+            tracing::warn!("could not restore user clipboard: {e}");
         }
     }
 }

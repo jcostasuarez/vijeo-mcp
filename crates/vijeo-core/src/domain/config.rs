@@ -5,13 +5,13 @@ use serde::{Deserialize, Serialize};
 
 use super::ProjectId;
 
-/// Configuración de un proyecto leída de su `.vdz` (drivers, equipos y propiedades de cada target).
+/// Project configuration read from its `.vdz` (drivers, equipment, and properties of each target).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ProjectConfig {
-    /// Fichero del que se ha leído: el `.vdz`, o el `.SwxCF` de la copia de trabajo de un proyecto abierto
-    /// (con los cambios que aún no están en su `.vdz`).
+    /// File it was read from: the `.vdz`, or the `.SwxCF` working copy of an open project
+    /// (including changes not yet saved to its `.vdz`).
     pub source: PathBuf,
-    /// El proyecto abierto tiene cambios sin guardar que este resultado no refleja.
+    /// Whether the open project has unsaved changes not reflected in this result.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unsaved_changes: bool,
     pub targets: Vec<TargetConfig>,
@@ -20,111 +20,111 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TargetConfig {
     pub name: String,
-    /// Carpeta interna del target en el `.SwxCF` (`Target 1`).
+    /// Internal target storage folder inside the `.SwxCF` (`Target 1`).
     pub storage: String,
-    /// Familia (`Target_HMIGTO`).
+    /// Family (`Target_HMIGTO`).
     pub family: Option<String>,
     pub description: Option<String>,
-    /// Modelo guardado en el fichero (`Model_HMIGTO4310`).
+    /// Model stored in the file (`Model_HMIGTO4310`).
     pub model: Option<String>,
-    /// `model` con la pantalla, como en `target_list` (sólo con el proyecto abierto).
+    /// `model` with display unit, as in `target_list` (only when the project is open).
     pub hmi_type: Option<String>,
-    /// Resolución de pantalla guardada en el fichero (`1024x768`): distingue el display dentro del
-    /// modelo (HMIDT642 / HMIDT651).
+    /// Screen resolution stored in the file (`1024x768`): distinguishes display units within a
+    /// model (HMIDT642 / HMIDT651).
     pub resolution: Option<String>,
     pub download: TargetDownload,
-    /// Imagen de arranque (`StartupOptions/SplashFile`).
+    /// Startup splash image (`StartupOptions/SplashFile`).
     pub splash_file: Option<String>,
-    /// Resto de valores de texto de las propiedades del target, sin etiquetar, en el orden en que se guardan.
+    /// Remaining unlabeled text values from the target properties, in the order stored.
     pub other_values: Vec<String>,
     pub drivers: Vec<IoDriverConfig>,
 }
 
-/// Propiedades de descarga del target (dirección IP del HMI, puerto serie…).
+/// Target download properties (HMI IP address, serial port, etc.).
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct TargetDownload {
     pub ip_address: Option<String>,
     pub subnet_mask: Option<String>,
     pub default_gateway: Option<String>,
-    /// Ruta de descarga a memoria USB/CF (`E:\`).
+    /// Download path for USB/CF memory (`E:\`).
     pub path: Option<String>,
     pub serial_port: Option<String>,
     pub baud_rate: Option<u32>,
 }
 
-/// Driver de comunicación configurado en el I/O Manager de un target.
+/// Communication driver configured in a target's I/O Manager.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct IoDriverConfig {
-    /// Nombre del driver en el proyecto (`ModbusTCPIP01`).
+    /// Driver name in the project (`ModbusTCPIP01`).
     pub name: String,
     pub manufacturer: Option<String>,
-    /// Identificador del driver (`Schneider_Modbus_PDL_TCP`).
+    /// Driver identifier (`Schneider_Modbus_PDL_TCP`).
     pub driver_id: Option<String>,
     pub storage: String,
-    /// Parámetros del driver (`BaudRate`, `TimeoutPeriod`…) tal como los guarda Vijeo.
+    /// Driver parameters (`BaudRate`, `TimeoutPeriod`…) as stored by Vijeo.
     pub settings: std::collections::BTreeMap<String, String>,
     pub equipment: Vec<IoEquipmentConfig>,
 }
 
-/// Grupo de escaneo de un equipo de comunicación (`DeviceList` + `<ScanGroup>/DeviceProperties`).
+/// Scan group of a communication equipment item (`DeviceList` + `<ScanGroup>/DeviceProperties`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ScanGroupInfo {
-    /// Nombre del grupo de escaneo (p. ej. `ModbusEquipment01SG01`).
+    /// Scan group name (e.g. `ModbusEquipment01SG01`).
     pub name: String,
-    /// Carpeta OLE del grupo de escaneo (p. ej. `ScanGroup1` o `Grupo de escaneo1`).
+    /// OLE storage folder of the scan group (e.g. `ScanGroup1` or `Grupo de escaneo1`).
     pub storage: String,
-    /// Frecuencia de escaneo en milisegundos (`DeviceProperties`; 250 = Medium).
+    /// Scan rate in milliseconds (`DeviceProperties`; 250 = Medium).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan_rate_ms: Option<u32>,
-    /// Campo `DataSharing` (`DeviceProperties`; 0 = Disabled).
+    /// `DataSharing` field (`DeviceProperties`; 0 = Disabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_sharing: Option<u32>,
 }
 
-/// Equipo (PLC, variador…) de un driver.
+/// Equipment (PLC, drive, etc.) under a driver.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct IoEquipmentConfig {
     pub name: String,
-    /// Protocolo (`Schneider_Modbus_PCL_TCP`).
+    /// Protocol (`Schneider_Modbus_PCL_TCP`).
     pub protocol_id: Option<String>,
     pub storage: String,
-    /// Configuración del equipo tal como la guarda el driver (`[4]T:0:192.168.1.10:502:255:...`).
+    /// Equipment configuration as stored by the driver (`[4]T:0:192.168.1.10:502:255:...`).
     pub address: Option<String>,
-    /// Primera dirección IPv4 de `address`.
+    /// First IPv4 address in `address`.
     pub ip_address: Option<String>,
-    /// Número que sigue a la IP en `address`.
+    /// Port number following the IP in `address`.
     pub port: Option<u16>,
-    /// Unit ID (sólo Modbus TCP: el campo que sigue al puerto).
+    /// Unit ID (Modbus TCP only: the field following the port).
     pub unit_id: Option<u8>,
     pub scan_groups: Vec<String>,
-    /// Detalle de los grupos de escaneo (`DeviceList` + `DeviceProperties`: nombre, storage, `scan_rate_ms`, `data_sharing`).
+    /// Scan group details (`DeviceList` + `DeviceProperties`: name, storage, `scan_rate_ms`, `data_sharing`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scan_group_details: Vec<ScanGroupInfo>,
 }
 
-/// Equipo nuevo (PLC, variador…) de `equipment_add`, en un target de un proyecto abierto.
+/// New equipment (PLC, drive, etc.) for `equipment_add`, in a target of an open project.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct EquipmentAddRequest {
     pub project: ProjectId,
     pub target: String,
-    /// Driver: el nombre de uno que ya tiene el target (`ModbusTCP`: el equipo se añade a él) o, para crear uno nuevo,
-    /// el driver como lo muestra New Driver de Vijeo (`Modbus TCP`, `Modbus (RTU)`, `XWAY TCP/IP`, `SIMATIC S7 Ethernet`…;
-    /// vale una parte única del texto). Un driver que ya está en el target no sale en New Driver. Si no se encuentra, el
-    /// error lista los que ofrece Vijeo para ese fabricante.
+    /// Driver: either the name of a driver already present on the target (`ModbusTCP`: equipment is added to it) or,
+    /// to create a new one, the driver as displayed in Vijeo's New Driver dialog (`Modbus TCP`, `Modbus (RTU)`,
+    /// `XWAY TCP/IP`, `SIMATIC S7 Ethernet`…; any unique substring works). A driver already on the target does not
+    /// appear in New Driver. If not found, the error lists the drivers Vijeo offers for that manufacturer.
     pub driver: String,
-    /// Fabricante como en New Driver (por defecto `Schneider Electric Industries SAS`). Sólo para un driver nuevo.
+    /// Manufacturer as shown in New Driver (defaults to `Schneider Electric Industries SAS`). Only for a new driver.
     #[serde(default)]
     pub manufacturer: Option<String>,
-    /// Tipo de equipo de la lista de Vijeo (`Modbus Equipment`); por defecto, el primero.
+    /// Equipment type from Vijeo's list (`Modbus Equipment`); defaults to the first entry.
     #[serde(default)]
     pub equipment_type: Option<String>,
-    /// Nombre del equipo (por defecto el de Vijeo, `ModbusEquipment01`…).
+    /// Equipment name (defaults to Vijeo's auto-generated name, `ModbusEquipment01`…).
     #[serde(default)]
     pub name: Option<String>,
-    /// Nombre del driver nuevo (por defecto el de Vijeo, `ModbusTCPIP01`…). Sólo al crear un driver.
+    /// New driver name (defaults to Vijeo's auto-generated name, `ModbusTCPIP01`…). Only when creating a driver.
     #[serde(default)]
     pub driver_name: Option<String>,
-    /// IPv4 del equipo (equipos de red como Modbus TCP).
+    /// Equipment IPv4 address (network equipment such as Modbus TCP).
     #[serde(default)]
     pub ip_address: Option<String>,
     /// Unit ID (Modbus TCP).
@@ -132,91 +132,91 @@ pub struct EquipmentAddRequest {
     pub unit_id: Option<u8>,
 }
 
-/// Resultado de `equipment_add`.
+/// Result of `equipment_add`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct EquipmentAddResult {
     pub target: String,
-    /// Si se creó el driver (o el equipo se añadió a uno que ya estaba).
+    /// Whether the driver was newly created (or the equipment was added to an existing one).
     pub created_driver: bool,
     pub equipment: String,
-    /// El driver con todos sus equipos, como queda en la copia de trabajo (como en target_config).
+    /// The driver with all its equipment, as it stands in the working copy (matching `target_config`).
     pub driver: IoDriverConfig,
     pub notes: Vec<String>,
 }
 
-/// Cambios de `target_config_set`. Lo que no se indica se deja como está.
+/// Changes for `target_config_set`. Omitted fields are left unchanged.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct TargetConfigChanges {
-    /// Dirección del HMI (propiedades de descarga del target).
+    /// HMI address (target download properties).
     #[serde(default)]
     pub download: Option<DownloadChanges>,
-    /// Equipos (PLC, medidores…) a cambiar.
+    /// Equipment (PLCs, meters, etc.) to modify.
     #[serde(default)]
     pub equipment: Vec<EquipmentChanges>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct DownloadChanges {
-    /// IPv4 del HMI (`192.168.1.10`).
+    /// HMI IPv4 address (`192.168.1.10`).
     #[serde(default)]
     pub ip_address: Option<String>,
-    /// Máscara de subred (`255.255.255.0`).
+    /// Subnet mask (`255.255.255.0`).
     #[serde(default)]
     pub subnet_mask: Option<String>,
-    /// Puerta de enlace (`0.0.0.0` si no hay).
+    /// Default gateway (`0.0.0.0` if none).
     #[serde(default)]
     pub default_gateway: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct EquipmentChanges {
-    /// Nombre del equipo, como en target_config (sin distinguir mayúsculas).
+    /// Equipment name, as in `target_config` (case-insensitive).
     pub name: String,
-    /// Driver del equipo, sólo si hay dos equipos con el mismo nombre.
+    /// Equipment's driver, only needed if two equipment items share the same name.
     #[serde(default)]
     pub driver: Option<String>,
-    /// IPv4 del equipo.
+    /// Equipment IPv4 address.
     #[serde(default)]
     pub ip_address: Option<String>,
-    /// Puerto TCP (sólo Modbus TCP).
+    /// TCP port (Modbus TCP only).
     #[serde(default)]
     pub port: Option<u16>,
-    /// Unit ID (sólo Modbus TCP, 0-255).
+    /// Unit ID (Modbus TCP only, 0–255).
     #[serde(default)]
     pub unit_id: Option<u8>,
 }
 
-/// Un valor cambiado por `target_config_set`.
+/// A single value changed by `target_config_set`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ConfigChange {
-    /// `download` o `<driver>/<equipo>`.
+    /// `download` or `<driver>/<equipment>`.
     pub item: String,
-    /// `ip_address`, `subnet_mask`, `default_gateway` o `address` (la cadena completa del equipo).
+    /// `ip_address`, `subnet_mask`, `default_gateway`, or `address` (the full equipment address string).
     pub field: String,
     pub before: Option<String>,
     pub after: String,
 }
 
-/// Resultado de `target_config_set`.
+/// Result of `target_config_set`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ConfigEditResult {
-    /// `.vdz` escrito (o que se escribiría con `dry_run`).
+    /// Written `.vdz` (or the path that would be written with `dry_run`).
     pub path: PathBuf,
-    /// Se escribió el fichero: `false` con `dry_run` o si no había nada que cambiar.
+    /// Whether the file was written: `false` on `dry_run` or if nothing changed.
     pub written: bool,
     pub changes: Vec<ConfigChange>,
-    /// Configuración del target tal como queda (releída del fichero escrito).
+    /// Resulting target configuration (re-read from the written file).
     pub target: TargetConfig,
-    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true`.
+    /// Offline diagnostic delta (`before` vs `after`) when `validate: true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_diff: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
-// ---------------------------------------------------------------- configuración extendida de target
+// ---------------------------------------------------------------- extended target configuration
 
-/// Cambios en la segunda Ethernet (ETH2) de modelos dual-Ethernet (HMIG2U, HMIG3U, HMIG3X).
+/// Changes to the second Ethernet port (ETH2) on dual-Ethernet models (HMIG2U, HMIG3U, HMIG3X).
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct Eth2ConfigChanges {
     #[serde(default)]
@@ -227,7 +227,7 @@ pub struct Eth2ConfigChanges {
     pub default_gateway: Option<String>,
 }
 
-/// Cambios en propiedades del target (`PrimaryTarget\Document` y renombrado en `NameServer`).
+/// Changes to target properties (`PrimaryTarget\Document` and renaming in `NameServer`).
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct TargetPropsConfigChanges {
     #[serde(default)]
@@ -240,19 +240,19 @@ pub struct TargetPropsConfigChanges {
     pub baud_rate: Option<u32>,
     #[serde(default)]
     pub new_name: Option<String>,
-    /// Panel inicial del target (`InitialPanelID` en `PrimaryTarget\Document`).
+    /// Target initial panel (`InitialPanelID` in `PrimaryTarget\Document`).
     #[serde(default)]
     pub initial_panel_id: Option<u32>,
 }
 
-/// Cambios en `DriverConfig` (`Clave=Valor`) de un driver: `Some(v)` fija/añade, `None` quita la clave.
+/// Changes to a driver's `DriverConfig` (`Key=Value`): `Some(v)` sets/adds, `None` removes the key.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct DriverConfigChange {
     pub driver: String,
     pub settings: std::collections::BTreeMap<String, Option<String>>,
 }
 
-/// Cambios extendidos en `ProtocolConfig` de un equipo (Modbus TCP extendido, modo IEC y equipos serie).
+/// Extended changes to an equipment item's `ProtocolConfig` (extended Modbus TCP, IEC mode, and serial equipment).
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ExtendedEquipmentConfigChanges {
     pub name: String,
@@ -282,7 +282,7 @@ pub struct ExtendedEquipmentConfigChanges {
     pub slave_address: Option<u8>,
 }
 
-/// Cambios extendidos de `target_config_set`: ETH1, ETH2, propiedades/renombre de target, `DriverConfig` y equipos.
+/// Extended changes for `target_config_set`: ETH1, ETH2, target properties/rename, `DriverConfig`, and equipment.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ExtendedTargetConfigChanges {
     #[serde(default)]
@@ -297,55 +297,55 @@ pub struct ExtendedTargetConfigChanges {
     pub equipment: Vec<ExtendedEquipmentConfigChanges>,
 }
 
-// ---------------------------------------------------------------- I/O offline (equipos y grupos de escaneo)
+// ---------------------------------------------------------------- offline I/O (equipment and scan groups)
 
-/// Petición de `vdz_equipment_add`: añade/clona un equipo Modbus TCP offline bajo un driver existente en un `.vdz`.
+/// Request for `vdz_equipment_add`: adds/clones a Modbus TCP equipment item offline under an existing driver in a `.vdz`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzEquipmentAddRequest {
-    /// Ruta absoluta del `.vdz` (offline; no puede estar abierto con `project_open`).
+    /// Absolute path of the `.vdz` (offline; must not be open via `project_open`).
     pub path: PathBuf,
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Nombre del driver existente en el target (sin distinguir mayúsculas; sólo `Schneider_Modbus_PDL_TCP`).
+    /// Existing driver name in the target (case-insensitive; `Schneider_Modbus_PDL_TCP` only).
     pub driver: String,
-    /// Nombre del nuevo equipo (válido y único en `ProtocolList` y `NameServer`).
+    /// Name of the new equipment (valid and unique in `ProtocolList` and `NameServer`).
     pub name: String,
-    /// Equipo existente del mismo driver del que clonar `ProtocolConfig` y `DeviceProperties` (por defecto, el primero).
+    /// Existing equipment under the same driver to clone `ProtocolConfig` and `DeviceProperties` from (defaults to the first).
     #[serde(default)]
     pub clone_from: Option<String>,
-    /// IPv4 del nuevo equipo (Modbus TCP).
+    /// IPv4 address of the new equipment (Modbus TCP).
     #[serde(default)]
     pub ip_address: Option<String>,
-    /// Puerto TCP del nuevo equipo (Modbus TCP).
+    /// TCP port of the new equipment (Modbus TCP).
     #[serde(default)]
     pub port: Option<u16>,
-    /// Unit ID del nuevo equipo (Modbus TCP, 0–255).
+    /// Unit ID of the new equipment (Modbus TCP, 0–255).
     #[serde(default)]
     pub unit_id: Option<u8>,
-    /// Nombre del grupo de escaneo inicial (por defecto `<name>SG01`).
+    /// Initial scan group name (defaults to `<name>SG01`).
     #[serde(default)]
     pub scan_group_name: Option<String>,
-    /// Frecuencia de escaneo inicial en ms (`1..=86_400_000`; por defecto la de la plantilla o 250 ms).
+    /// Initial scan rate in ms (`1..=86_400_000`; defaults to the template's rate or 250 ms).
     #[serde(default)]
     pub scan_rate_ms: Option<u32>,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo validar y calcular el resultado, sin escribir nada.
+    /// Validate and compute the result only, without writing anything.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Resultado de `vdz_equipment_add`.
+/// Result of `vdz_equipment_add`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct VdzEquipmentAddResult {
-    /// `.vdz` escrito (o que se escribiría con `dry_run`).
+    /// Written `.vdz` (or the path that would be written with `dry_run`).
     pub path: PathBuf,
-    /// `false` con `dry_run`.
+    /// `false` on `dry_run`.
     pub written: bool,
     pub target: String,
     pub driver: String,
@@ -358,35 +358,35 @@ pub struct VdzEquipmentAddResult {
     pub notes: Vec<String>,
 }
 
-/// Petición de `vdz_equipment_remove`: elimina un equipo offline de un driver en un `.vdz`.
+/// Request for `vdz_equipment_remove`: removes an equipment item offline from a driver in a `.vdz`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzEquipmentRemoveRequest {
-    /// Ruta absoluta del `.vdz` (offline; no puede estar abierto con `project_open`).
+    /// Absolute path of the `.vdz` (offline; must not be open via `project_open`).
     pub path: PathBuf,
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Nombre del driver existente en el target (sin distinguir mayúsculas).
+    /// Existing driver name in the target (case-insensitive).
     pub driver: String,
-    /// Nombre del equipo a eliminar (sin distinguir mayúsculas).
+    /// Name of the equipment to remove (case-insensitive).
     pub equipment: String,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo validar y calcular el resultado, sin escribir nada.
+    /// Validate and compute the result only, without writing anything.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Resultado de `vdz_equipment_remove`.
+/// Result of `vdz_equipment_remove`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct VdzEquipmentRemoveResult {
-    /// `.vdz` escrito (o que se escribiría con `dry_run`).
+    /// Written `.vdz` (or the path that would be written with `dry_run`).
     pub path: PathBuf,
-    /// `false` con `dry_run`.
+    /// `false` on `dry_run`.
     pub written: bool,
     pub target: String,
     pub driver: String,
@@ -397,45 +397,45 @@ pub struct VdzEquipmentRemoveResult {
     pub notes: Vec<String>,
 }
 
-/// Petición de `vdz_scangroup_edit`: edita `scan_rate_ms` y/o renombra un grupo de escaneo en un `.vdz`.
+/// Request for `vdz_scangroup_edit`: edits `scan_rate_ms` and/or renames a scan group in a `.vdz`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzScanGroupEditRequest {
-    /// Ruta absoluta del `.vdz` (offline; no puede estar abierto con `project_open`).
+    /// Absolute path of the `.vdz` (offline; must not be open via `project_open`).
     pub path: PathBuf,
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Nombre del driver (opcional si el grupo de escaneo o el equipo son únicos en el target).
+    /// Driver name (optional if the scan group or equipment is unique in the target).
     #[serde(default)]
     pub driver: Option<String>,
-    /// Nombre del equipo (opcional si el grupo de escaneo es único en el target/driver).
+    /// Equipment name (optional if the scan group is unique in the target/driver).
     #[serde(default)]
     pub equipment: Option<String>,
-    /// Nombre actual del grupo de escaneo (sin distinguir mayúsculas).
+    /// Current scan group name (case-insensitive).
     pub scan_group: String,
-    /// Nuevo nombre del grupo de escaneo (actualiza `DeviceList` y `/Services/NameServer`).
+    /// New scan group name (updates `DeviceList` and `/Services/NameServer`).
     #[serde(default)]
     pub new_name: Option<String>,
-    /// Nueva frecuencia de escaneo en milisegundos (`1..=86_400_000`; actualiza `DeviceProperties`).
+    /// New scan rate in milliseconds (`1..=86_400_000`; updates `DeviceProperties`).
     #[serde(default)]
     pub scan_rate_ms: Option<u32>,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo validar y calcular los cambios, sin escribir nada.
+    /// Validate and compute changes only, without writing anything.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Resultado de `vdz_scangroup_edit`.
+/// Result of `vdz_scangroup_edit`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct VdzScanGroupEditResult {
-    /// `.vdz` escrito (o que se escribiría con `dry_run`).
+    /// Written `.vdz` (or the path that would be written with `dry_run`).
     pub path: PathBuf,
-    /// `false` con `dry_run` o si no había nada que cambiar.
+    /// `false` on `dry_run` or if nothing changed.
     pub written: bool,
     pub target: String,
     pub driver: String,

@@ -1,20 +1,20 @@
-//! Variables y carpetas de un proyecto leídas (y escritas) directamente en su `.vdz`, sin Vijeo.
+//! Project variables and folders read (and written) directly in `.vdz`, without Vijeo.
 //!
-//! Formato de `Services/TagDatabase` y `Services/NameServer` tomado del MCP de 8OND007
-//! (github.com/8OND007/vijeo-mcp, MIT, Vijeo 6.2) y comprobado aquí contra 6.3:
+//! `Services/TagDatabase` and `Services/NameServer` format adapted from 8OND007's MCP
+//! (github.com/8OND007/vijeo-mcp, MIT, Vijeo 6.2) and verified here against 6.3:
 //!
 //! ```text
-//! TagDatabase  u32 8 | u32 longitud-9 | … tipos de datos (4003) … plantilla de variable (4004)
-//!              u32 n | n variables por id ascendente | MARK | u32 siguiente id | MARK MARK | 4009 …
-//!              4010 tablas de grupos (alarma, registro, escaneo) | 4011 carpetas: u32 último id, u32 n, n × 4012 …
-//! variable     u32 id | u32 4005 | EF×4 | u32 n | n × (u32 prop, u32 tipo, valor) |
-//!              u32 nº dinámicas | [dinámicas] | u32 nº hijos | hijos | MARK
-//!              (instancia de estructura: un hijo por miembro, con el índice del miembro como id)
-//! valor        tipo 2 = byte, 5 = double, 4/0x17 = u32 caracteres + UTF-16, 0x13 = 12 bytes, 0 = nada, resto u32
-//! carpeta      u32 id | 4012 | EF×4 | u32 id | u32 padre (0 = raíz) | u32 nodo contenedor | u32 id de nombre | 0 | 1 | MARK
-//! NameServer   árbol de nodos (`u16 1 | u32 grupo | u16 tipo | u16 n | n × (u32 id, u32 bytes, UTF-16+0) | u16 hijos`)
-//!              y un u32 con el último id usado. Los nombres de variables y carpetas están en el nodo contenedor
-//!              de su carpeta (el de la raíz, el que lista las carpetas de primer nivel).
+//! TagDatabase  u32 8 | u32 length-9 | … data types (4003) … variable template (4004)
+//!              u32 n | n variables by ascending id | MARK | u32 next id | MARK MARK | 4009 …
+//!              4010 group tables (alarm, logging, scan) | 4011 folders: u32 last id, u32 n, n × 4012 …
+//! variable     u32 id | u32 4005 | EF×4 | u32 n | n × (u32 prop, u32 type, value) |
+//!              u32 ndyn | [dynamics] | u32 nchildren | children | MARK
+//!              (structure instance: one child per member, using the member index as id)
+//! value        type 2 = byte, 5 = double, 4/0x17 = u32 chars + UTF-16, 0x13 = 12 bytes, 0 = none, rest u32
+//! folder       u32 id | 4012 | EF×4 | u32 id | u32 parent (0 = root) | u32 container node | u32 name id | 0 | 1 | MARK
+//! NameServer   node tree (`u16 1 | u32 group | u16 kind | u16 n | n × (u32 id, u32 bytes, UTF-16+0) | u16 children`)
+//!              followed by a u32 with the last used id. Variable and folder names live in their folder's
+//!              container node (the root container lists top-level folders).
 //! ```
 
 mod alarm_groups;
@@ -40,7 +40,7 @@ use nameserver::shift_off;
 use props::{get, parse_props};
 
 const EF4: [u8; 4] = [0xEF; 4];
-/// Fin de registro.
+/// End-of-record marker.
 const MARK: [u8; 4] = [0xDA, 0x50, 0xED, 0x1C];
 const CLS_TYPE_TABLE: u32 = 4002;
 const CLS_TYPE: u32 = 4003;
@@ -51,55 +51,55 @@ const CLS_GROUPS: u32 = 4010;
 const CLS_FOLDERS: u32 = 4011;
 const CLS_FOLDER: u32 = 4012;
 
-/// Ids de propiedad (contrastados con el CSV de Vijeo por 8OND007 y con el XML de 6.3 aquí).
+/// Property IDs (cross-checked against Vijeo CSV by 8OND007 and against 6.3 XML here).
 pub mod prop {
     pub const TYPE: u32 = 1;
     pub const NAME: u32 = 4;
     pub const DESCRIPTION: u32 = 5;
     pub const SHARING: u32 = 6;
     pub const INITIAL: u32 = 8;
-    /// Retentiva (tipo 2, byte 1; verificado contra EZEIZA_SET3.vdz / EZEIZA_SET3_2.vxml).
+    /// Retentive (type 2, byte 1; verified against EZEIZA_SET3.vdz / EZEIZA_SET3_2.vxml).
     pub const RETENTIVE: u32 = 0x09;
     pub const ALARM: u32 = 0x0A;
     pub const ALARM_MESSAGE: u32 = 0x0B;
-    /// Condición de una alarma de BOOL (tipo 12): 2 = When Low; sin ella, When High.
+    /// BOOL alarm trigger condition (type 12): 2 = When Low; omitted = When High.
     pub const ALARM_TRIGGER: u32 = 0x0C;
-    /// Severidad de la alarma (tipo 3); sin ella, 1.
+    /// Alarm severity (type 3); omitted = 1.
     pub const ALARM_SEVERITY: u32 = 0x10;
     pub const INPUT_RANGE: u32 = 0x14;
     pub const MIN: u32 = 0x15;
     pub const MAX: u32 = 0x16;
-    /// Tipo de alarma numérica (`ty = 0x0A`, u32): 0 = Limit Alarms (por defecto), 1 = Deviation (Percent), 2 = Deviation (Fixed).
+    /// Numeric alarm type (`ty = 0x0A`, u32): 0 = Limit Alarms (default), 1 = Deviation (Percent), 2 = Deviation (Fixed).
     pub const ALARM_TYPE: u32 = 0x17;
-    /// Banda muerta de alarma numérica (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// Numeric alarm deadband (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_DEADBAND: u32 = 0x18;
-    /// Límite LoLo activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// LoLo limit enabled (`ty = 2`, byte 1) and value (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_LOLO_ENABLED: u32 = 0x19;
     pub const ALARM_LOLO: u32 = 0x1A;
-    /// Límite Lo activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// Lo limit enabled (`ty = 2`, byte 1) and value (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_LO_ENABLED: u32 = 0x1B;
     pub const ALARM_LO: u32 = 0x1C;
-    /// Límite Hi activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// Hi limit enabled (`ty = 2`, byte 1) and value (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_HI_ENABLED: u32 = 0x1D;
     pub const ALARM_HI: u32 = 0x1E;
-    /// Límite HiHi activo (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// HiHi limit enabled (`ty = 2`, byte 1) and value (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_HIHI_ENABLED: u32 = 0x1F;
     pub const ALARM_HIHI: u32 = 0x20;
-    /// Valor objetivo (Target) para alarmas por desviación (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// Target value for deviation alarms (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_TARGET: u32 = 0x21;
-    /// Desviación menor activa (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// Minor deviation enabled (`ty = 2`, byte 1) and value (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_MINOR_ENABLED: u32 = 0x22;
     pub const ALARM_MINOR: u32 = 0x23;
-    /// Desviación mayor activa (`ty = 2`, byte 1) y valor (`ty = 5` f64 en REAL, `ty = 3` en enteros).
+    /// Major deviation enabled (`ty = 2`, byte 1) and value (`ty = 5` f64 on REAL, `ty = 3` on integers).
     pub const ALARM_MAJOR_ENABLED: u32 = 0x24;
     pub const ALARM_MAJOR: u32 = 0x25;
-    /// Byte a 1 en toda variable con alarma de un proyecto 6.3 (Import Variables y SET03); no sale en el XML.
+    /// Byte set to 1 on every variable with an alarm in a 6.3 project (Import Variables and SET03); not emitted in XML.
     pub const ALARM_FLAG: u32 = 0x26;
     pub const BYTES: u32 = 0x29;
     pub const ADDRESS: u32 = 0x2B;
-    /// Escalado de datos activo (tipo 2, byte 1; verificado contra Packaging_TempCtrl_HW_M221.vdz/.vxml).
+    /// Data scaling enabled (type 2, byte 1; verified against Packaging_TempCtrl_HW_M221.vdz/.vxml).
     pub const DATA_SCALING: u32 = 0x36;
-    /// RawMin / RawMax / ScaledMin / ScaledMax (tipo 5, f64; verificado contra Packaging_TempCtrl_HW_M221.vdz/.vxml).
+    /// RawMin / RawMax / ScaledMin / ScaledMax (type 5, f64; verified against Packaging_TempCtrl_HW_M221.vdz/.vxml).
     pub const RAW_MIN: u32 = 0x37;
     pub const RAW_MAX: u32 = 0x38;
     pub const SCALED_MIN: u32 = 0x39;
@@ -140,7 +140,7 @@ fn utf16_bytes(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-/// Cabecera de objeto: `u32 clase | EF×4`.
+/// Object header: `u32 class | EF×4`.
 fn class_header(cls: u32) -> [u8; 8] {
     let mut h = [0u8; 8];
     h[..4].copy_from_slice(&cls.to_le_bytes());
@@ -158,22 +158,22 @@ fn find_from(b: &[u8], pat: &[u8], from: usize) -> Option<usize> {
 
 // ---------- TagDatabase ----------
 
-/// Carpeta de variables.
+/// Variable folder.
 #[derive(Debug, Clone)]
 pub struct Folder {
     pub id: u32,
     pub at: usize,
     pub parent: u32,
-    /// Grupo del nodo de `NameServer` que lista lo que contiene.
+    /// `NameServer` node group listing this folder's contents.
     pub container: u32,
-    /// Id de su nombre en `NameServer` (en el contenedor de la carpeta padre).
+    /// Name ID in `NameServer` (inside the parent folder's container).
     pub name_id: u32,
     pub name: String,
-    /// `Carpeta.Sub`.
+    /// `Folder.Sub`.
     pub path: String,
 }
 
-/// Tipo de alarma numérica (`prop::ALARM_TYPE` 0x17).
+/// Numeric alarm type (`prop::ALARM_TYPE` 0x17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NumericAlarmType {
     /// `0` — Limit Alarms (`LoLo` / `Lo` / `Hi` / `HiHi`).
@@ -220,7 +220,7 @@ impl NumericAlarmType {
     }
 }
 
-/// Detalles de una alarma numérica (límites o desviación) decodificados de `TagDatabase`.
+/// Numeric alarm details (limit or deviation) decoded from `TagDatabase`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NumericAlarmInfo {
     pub alarm_type: NumericAlarmType,
@@ -234,7 +234,7 @@ pub struct NumericAlarmInfo {
     pub major: Option<f64>,
 }
 
-/// Alarma completa (BOOL o numérica) decodificada de una variable de `TagDb`.
+/// Full alarm configuration (BOOL or numeric) decoded from a `TagDb` variable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlarmInfo {
     pub enabled: bool,
@@ -243,9 +243,9 @@ pub struct AlarmInfo {
     pub group_id: Option<u32>,
     pub group: String,
     pub severity: u32,
-    /// Sólo en variables BOOL (`"When High"` / `"When Low"`).
+    /// Only on BOOL variables (`"When High"` / `"When Low"`).
     pub trigger: Option<String>,
-    /// Sólo en variables numéricas (`INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`).
+    /// Only on numeric variables (`INT`, `UINT`, `DINT`, `UDINT`, `Integer`, `REAL`).
     pub numeric: Option<NumericAlarmInfo>,
 }
 
@@ -293,7 +293,7 @@ fn format_alarm_num(v: f64) -> String {
     }
 }
 
-/// Variable de primer nivel (también una instancia de estructura).
+/// Top-level variable (including structure instances).
 #[derive(Debug, Clone)]
 pub struct Var {
     pub id: u32,
@@ -301,13 +301,13 @@ pub struct Var {
     pub end: usize,
     pub props: Vec<Prop>,
     pub props_end: usize,
-    /// `Carpeta.Variable`.
+    /// `Folder.Variable`.
     pub name: String,
-    /// Variable del sistema (`_CurPanelID`…): no sale en el XML ni se edita.
+    /// System variable (`_CurPanelID`…): omitted from XML and not editable.
     pub system: bool,
 }
 
-/// Elemento (miembro) de una instancia de estructura.
+/// Element (member) of a structure instance.
 #[derive(Debug, Clone)]
 pub struct Element {
     pub index: u32,
@@ -317,16 +317,16 @@ pub struct Element {
     pub props_end: usize,
 }
 
-/// Tipo de datos estructurado.
+/// Structured data type.
 #[derive(Debug, Clone)]
 pub struct DataType {
     pub key: u32,
     pub name: String,
-    /// (índice, nombre, código de tipo) en el orden en que están.
+    /// `(index, name, type_code)` in stored order.
     pub members: Vec<(u32, String, u32)>,
-    /// Propiedades de cada miembro en la definición `4003` (p. ej. `prop::BYTES` en miembros `STRING`), indexadas por índice del miembro.
+    /// Properties of each member in the `4003` definition (e.g. `prop::BYTES` on `STRING` members), keyed by member index.
     pub member_props: BTreeMap<u32, Vec<Prop>>,
-    /// Bytes tras el nombre: los tipos del sistema (`Authorization`) llevan ahí la clave que usan sus instancias.
+    /// Bytes following the name: system types (`Authorization`) carry the key used by their instances here.
     pub window: Vec<u8>,
 }
 
@@ -342,29 +342,29 @@ pub struct TagDb {
     pub list_end: usize,
     pub next_id_at: usize,
     pub types: Vec<DataType>,
-    /// Posición del contador de registros `4003` (`4002 | EF×4 | u32 count`), fin del último `4003` y siguiente clave libre.
+    /// Offset of the `4003` record count (`4002 | EF×4 | u32 count`), end of the last `4003`, and next free key.
     types_count_at: usize,
     types_end: usize,
     next_type_key_at: usize,
-    /// Grupos de alarma, registro y escaneo: id → nombre.
+    /// Alarm, logging, and scan groups: id → name.
     pub groups: BTreeMap<&'static str, BTreeMap<u32, String>>,
-    /// Bloques de target que tiene la base (uno por target, en el orden de creación de los targets).
+    /// Number of target blocks in the database (one per target, in target creation order).
     pub targets: usize,
-    /// Target cuyo bloque se lee y se edita (`select`): sus variables, carpetas y grupos están en los campos de arriba.
+    /// Active target block being read and edited (`select`): its variables, folders, and groups populate the fields above.
     pub active: usize,
-    /// Textos del target activo (`LangManagerData`: id → texto) para los mensajes de alarma; vacío si no se cargaron.
+    /// Active target texts (`LangManagerData`: id → text) for alarm messages; empty if not loaded.
     pub messages: BTreeMap<u32, String>,
-    /// Índices O(1) por nombre en minúsculas.
+    /// O(1) lowercase name lookup indices.
     var_by_name: HashMap<String, usize>,
     folder_by_path: HashMap<String, usize>,
-    /// Control de lotes (`batch` / `begin_batch` / `commit_batch`): difiere el reindexado completo al cierre del lote.
+    /// Batch control (`batch` / `begin_batch` / `commit_batch`): defers full reindexing until batch close.
     batch_depth: usize,
     batch_dirty: bool,
     batch_snapshot: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 fn bad(what: &str) -> VijeoError {
-    VijeoError::Internal(format!("TagDatabase: {what} no reconocido; no se lee ni se edita sin Vijeo"))
+    VijeoError::Internal(format!("TagDatabase: unrecognized {what}; cannot read or edit without Vijeo"))
 }
 
 impl TagDb {
@@ -399,8 +399,8 @@ impl TagDb {
         Ok(db)
     }
 
-    /// Inicia una edición por lotes: las mutaciones actualizan offsets e índices en memoria sin reescanear todo
-    /// `TagDatabase` ni `NameServer` en cada paso; [`commit_batch`] valida y reindexa una sola vez al cerrar.
+    /// Starts a batch edit: mutations update in-memory offsets and indices without rescanning all of
+    /// `TagDatabase` or `NameServer` on every step; [`commit_batch`] validates and reindexes once on close.
     pub fn begin_batch(&mut self) {
         if self.batch_depth == 0 {
             self.batch_dirty = false;
@@ -409,7 +409,7 @@ impl TagDb {
         self.batch_depth += 1;
     }
 
-    /// Cancela el lote activo restaurando `TagDatabase` y `NameServer` al estado previo.
+    /// Aborts the active batch, restoring `TagDatabase` and `NameServer` to their previous state.
     pub fn abort_batch(&mut self) {
         self.batch_depth = 0;
         self.batch_dirty = false;
@@ -420,7 +420,7 @@ impl TagDb {
         }
     }
 
-    /// Cierra un nivel de lote y, al cerrar el más externo, valida/reindexa una sola vez si hubo cambios.
+    /// Closes one batch nesting level; when the outermost batch closes, validates and reindexes once if dirty.
     pub fn commit_batch(&mut self) -> Result<(), String> {
         if self.batch_depth == 0 {
             return Ok(());
@@ -432,13 +432,13 @@ impl TagDb {
         self.batch_snapshot = None;
         if self.batch_dirty {
             self.batch_dirty = false;
-            self.index().map_err(|e| format!("tras el lote, {e}"))?;
+            self.index().map_err(|e| format!("after batch, {e}"))?;
         }
         Ok(())
     }
 
-    /// Ejecuta `f` dentro de un lote transaccional O(N): si `f` devuelve `Err`, revierte todo; si tiene éxito,
-    /// reindexa y valida una sola vez al terminar.
+    /// Runs `f` inside an O(N) transactional batch: if `f` returns `Err`, rolls back all changes; on success,
+    /// validates and reindexes once at the end.
     pub fn batch<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, String>) -> Result<R, String> {
         self.begin_batch();
         match f(self) {
@@ -466,7 +466,7 @@ impl TagDb {
         }
     }
 
-    /// Desplaza todos los offsets cacheados sobre `self.b` >= `at` tras un `splice` de cambio neto `delta`.
+    /// Shifts all cached offsets in `self.b` >= `at` after a `splice` with net byte delta `delta`.
     fn shift_b(&mut self, at: usize, delta: isize) {
         if delta == 0 {
             return;
@@ -501,44 +501,44 @@ impl TagDb {
         }
     }
 
-    /// Pasa a leer y editar el bloque del target `index` (0 = el primero creado).
+    /// Switches to reading and editing target block `index` (0 = first created target).
     pub fn select(&mut self, index: usize) -> VijeoResult<()> {
         if index >= self.targets {
-            return Err(bad(&format!("el target {index} (la base tiene {})", self.targets)));
+            return Err(bad(&format!("target {index} (database has {})", self.targets)));
         }
         self.active = index;
         self.messages.clear();
         self.index()
     }
 
-    /// Con varios targets (verificado con dos): un contenedor `4001 | u32 nº de bloques` y, por target,
-    /// `u32 k | 4004 (plantilla) … | u32 n | variables | MARK | u32 siguiente id | MARK`; detrás `MARK | 4009`. Los ids de
-    /// variables y de carpetas empiezan en cada bloque; después de 4009 van, en el mismo orden, un par 4010 (grupos) /
-    /// 4011 (carpetas) por target. Los tipos de datos (4003) son de todo el proyecto; NameServer también es uno, pero
-    /// cada target tiene ahí su nodo de nombres de primer nivel y los de sus carpetas (los que usan las ediciones, que
-    /// los buscan a partir de las variables y carpetas del bloque).
+    /// With multiple targets (verified with two): a `4001 | u32 block_count` container and, per target,
+    /// `u32 k | 4004 (template) … | u32 n | variables | MARK | u32 next_id | MARK`; followed by `MARK | 4009`.
+    /// Variable and folder IDs start fresh in each block; after 4009 comes one 4010 (groups) / 4011 (folders) pair
+    /// per target in the same order. Data types (4003) are project-wide; `NameServer` is also shared, though each
+    /// target has its own top-level name node and folder nodes (located by edit operations from the block's variables
+    /// and folders).
     fn index(&mut self) -> VijeoResult<()> {
         let b = &self.b;
         if u32_at(b, 0) != Some(8) || u32_at(b, 4).map(|n| n as usize + 9) != Some(b.len()) {
-            return Err(bad("el campo de longitud"));
+            return Err(bad("length field"));
         }
         self.names = NameServer::parse(&self.ns).ok_or_else(|| bad("NameServer"))?;
         let blocks: Vec<usize> = find_all(b, &class_header(CLS_TEMPLATE));
         self.targets = blocks.len();
         let k = self.active;
         if blocks.is_empty() || k >= blocks.len() {
-            return Err(bad("el bloque de variables del target"));
+            return Err(bad("target variable block"));
         }
-        // Carpetas: 4011 | u32 último id | u32 n | n × (u32 id | 4012 | EF×4 | 6 × u32 | MARK).
-        let fh = *find_all(b, &class_header(CLS_FOLDERS)).get(k).ok_or_else(|| bad("la lista de carpetas"))?;
+        // Folders: 4011 | u32 last_id | u32 n | n × (u32 id | 4012 | EF×4 | 6 × u32 | MARK).
+        let fh = *find_all(b, &class_header(CLS_FOLDERS)).get(k).ok_or_else(|| bad("folder list"))?;
         self.folder_header = fh + 8;
-        let n = u32_at(b, fh + 12).ok_or_else(|| bad("la lista de carpetas"))?;
+        let n = u32_at(b, fh + 12).ok_or_else(|| bad("folder list"))?;
         let mut p = fh + 16;
         let mut folders = Vec::new();
         for _ in 0..n {
-            let id = u32_at(b, p).ok_or_else(|| bad("una carpeta"))?;
+            let id = u32_at(b, p).ok_or_else(|| bad("folder entry"))?;
             if b.get(p + 4..p + 12) != Some(&class_header(CLS_FOLDER)[..]) || b.get(p + 36..p + 40) != Some(&MARK[..]) {
-                return Err(bad("una carpeta"));
+                return Err(bad("folder entry"));
             }
             let f = |k: usize| u32_at(b, p + 12 + 4 * k).unwrap_or_default();
             let name_id = f(3);
@@ -558,15 +558,15 @@ impl TagDb {
         for (f, path) in folders.iter_mut().zip(paths) {
             f.path = path;
         }
-        // Variables del bloque: u32 n | registros por id ascendente | MARK | u32 siguiente id | MARK, y luego el bloque
-        // siguiente (`u32 k+1 | 4004`) o, en el último, `MARK | 4009`.
-        let after = find_from(b, &class_header(CLS_AFTER_VARS), blocks[k]).ok_or_else(|| bad("el fin de la lista de variables"))?;
+        // Block variables: u32 n | records by ascending id | MARK | u32 next_id | MARK, followed by the next
+        // block (`u32 k+1 | 4004`) or, for the last block, `MARK | 4009`.
+        let after = find_from(b, &class_header(CLS_AFTER_VARS), blocks[k]).ok_or_else(|| bad("end of variable list"))?;
         let block_end = match blocks.get(k + 1) {
             Some(&next) if next >= 4 => next - 4,
-            Some(_) => return Err(bad("el bloque de variables del target")),
+            Some(_) => return Err(bad("target variable block")),
             None => {
                 if after < 4 || b[after - 4..after] != MARK {
-                    return Err(bad("el fin de la lista de variables"));
+                    return Err(bad("end of variable list"));
                 }
                 after - 4
             }
@@ -578,24 +578,24 @@ impl TagDb {
             .filter(|&i| parse_props(b, i + 12).is_some_and(|(pr, _)| get(&pr, prop::NAME).is_some()))
             .collect();
         tops.sort_unstable();
-        let first = *tops.first().ok_or_else(|| bad("la lista de variables"))?;
+        let first = *tops.first().ok_or_else(|| bad("variable list"))?;
         self.count_at = first - 4;
         if u32_at(b, self.count_at) != Some(tops.len() as u32) {
-            return Err(bad("el número de variables"));
+            return Err(bad("variable count"));
         }
         if block_end < 12 || b[block_end - 4..block_end] != MARK {
-            return Err(bad("el fin de la lista de variables"));
+            return Err(bad("end of variable list"));
         }
         self.next_id_at = block_end - 8;
         self.list_end = self.next_id_at - 4;
         if b[self.list_end..self.next_id_at] != MARK {
-            return Err(bad("el fin de la lista de variables"));
+            return Err(bad("end of variable list"));
         }
         let mut vars = Vec::with_capacity(tops.len());
         let ends: Vec<usize> = tops.iter().skip(1).copied().chain([self.list_end]).collect();
         for (&at, &end) in tops.iter().zip(&ends) {
             let id = u32_at(b, at).unwrap_or_default();
-            let (props, props_end) = parse_props(b, at + 12).ok_or_else(|| bad("una variable"))?;
+            let (props, props_end) = parse_props(b, at + 12).ok_or_else(|| bad("variable record"))?;
             let name_id = get(&props, prop::NAME).and_then(Prop::int);
             let short = name_id.and_then(|n| self.names.name(n)).map(str::to_owned).unwrap_or_else(|| format!("#{id}"));
             let parent = get(&props, prop::PARENT).and_then(Prop::int).unwrap_or(0);
@@ -603,14 +603,14 @@ impl TagDb {
                 Some(f) => format!("{}.{short}", f.path),
                 None => short,
             };
-            // Las del sistema (`_CurPanelID`…) están en la raíz y empiezan por `_`, que Vijeo no admite en las del usuario.
-            // (Comparten el nodo de NameServer con las variables de primer nivel del usuario.)
+            // System variables (`_CurPanelID`…) live at the root and start with `_`, which Vijeo disallows for user
+            // variables. (They share the NameServer node with top-level user variables.)
             let system = parent == 0 && name.starts_with('_');
             vars.push(Var { id, at, end, props, props_end, name, system });
         }
         let max_id = vars.iter().map(|v| v.id).max().unwrap_or(0);
         if u32_at(b, self.next_id_at).is_none_or(|n| n <= max_id) {
-            return Err(bad("el contador de ids de variable"));
+            return Err(bad("variable id counter"));
         }
         self.folders = folders;
         self.vars = vars;
@@ -624,7 +624,7 @@ impl TagDb {
         Ok(())
     }
 
-    /// Elementos de una instancia de estructura (vacío en las variables simples).
+    /// Elements of a structure instance (empty for simple variables).
     pub fn elements(&self, v: &Var) -> Vec<Element> {
         let b = &self.b;
         let mut out = Vec::new();
@@ -644,7 +644,7 @@ impl TagDb {
         out
     }
 
-    /// Fin de un registro de variable o elemento que empieza en `i`.
+    /// End offset of a variable or element record starting at `i`.
     fn record_end(&self, i: usize) -> Option<usize> {
         let b = &self.b;
         let (_, mut q) = parse_props(b, i + 12)?;
@@ -661,7 +661,7 @@ impl TagDb {
         }
     }
 
-    /// Tipo por su código: simple, estructurado (por su clave) o del sistema (por la clave que lleva tras el nombre).
+    /// Looks up a data type by code: simple, structured (by key), or system (by the key stored after its name).
     pub fn data_type(&self, code: u32) -> Option<&DataType> {
         self.types.iter().find(|t| t.key == code).or_else(|| {
             let key = code.to_le_bytes();
@@ -681,7 +681,7 @@ impl TagDb {
         Some(self.groups.get(kind).and_then(|g| g.get(&id)).cloned().unwrap_or_else(|| format!("#{id}")))
     }
 
-    /// Decodifica la configuración de alarma (BOOL o numérica) de un conjunto de propiedades.
+    /// Decodes the alarm configuration (BOOL or numeric) from a property slice.
     pub fn alarm_info_of(&self, props: &[Prop], data_type: &str) -> Option<AlarmInfo> {
         if !has_alarm_props(props) {
             return None;
@@ -718,21 +718,21 @@ impl TagDb {
         Some(AlarmInfo { enabled, message_id, message, group_id, group, severity, trigger, numeric })
     }
 
-    /// Información completa de la alarma de una variable `Var` (BOOL o numérica).
+    /// Full alarm configuration of a `Var` (BOOL or numeric).
     pub fn alarm_info(&self, v: &Var) -> Option<AlarmInfo> {
         let ty = self.data_type_name(get(&v.props, prop::TYPE).and_then(Prop::int));
         self.alarm_info_of(&v.props, &ty)
     }
 
-    /// Información completa de la alarma de una variable por nombre.
+    /// Full alarm configuration of a variable looked up by name.
     pub fn alarm_info_by_name(&self, name: &str) -> Option<AlarmInfo> {
         let v = self.find_var(name.trim())?;
         self.alarm_info(v)
     }
 
-    /// Descripción de una variable o elemento como en `vdz_variable_list` (lo que exporta Vijeo en el XML: las referencias
-    /// indirectas son `Internal` con `Reference`, y el valor inicial sólo sale en las internas; en un BOOL sin valor,
-    /// `Disabled`).
+    /// Describes a variable or element matching `vdz_variable_list` (what Vijeo exports in XML: indirect
+    /// references are `Internal` with `Reference`, and initial value is only emitted for internal variables; for a
+    /// BOOL without a value, `Disabled`).
     fn describe(&self, target: &str, name: String, props: &[Prop], type_hint: Option<String>) -> VariableInfo {
         let int = |id| get(props, id).and_then(Prop::int);
         let data_type = type_hint.unwrap_or_else(|| self.data_type_name(int(prop::TYPE)));
@@ -753,12 +753,12 @@ impl TagDb {
             put("InitialValue", if data_type == "BOOL" { Some(if initial.as_deref().is_some_and(|v| v != "0") { "Enabled".into() } else { "Disabled".into() }) } else { initial });
         }
         put("ScanGroup", self.group("scan", int(prop::SCAN_GROUP)));
-        // Como en el XML: alarmas definidas (BOOL o numéricas), también las deshabilitadas (sin 0x0A).
+        // Matching XML: defined alarms (BOOL or numeric), including disabled ones (without 0x0A).
         if let Some(info) = self.alarm_info_of(props, &data_type) {
             put("Alarms", Some("1".into()));
             put("Alarm", Some(if info.enabled { "Enabled" } else { "Disabled" }.into()));
             put("AlarmMessage", info.message);
-            // El XML sólo da condición, grupo, severidad y límites de las alarmas activas.
+            // XML only emits trigger condition, group, severity, and limits for enabled alarms.
             if info.enabled {
                 put("AlarmGroup", Some(info.group));
                 put("AlarmSeverity", Some(info.severity.to_string()));
@@ -801,8 +801,8 @@ impl TagDb {
         }
     }
 
-    /// Variables, instancias de estructura y (con `elements`) sus miembros, ordenadas por nombre; las del sistema (`_…`)
-    /// sólo con `system`.
+    /// Variables, structure instances, and (when `elements` is true) their members, sorted by name; system
+    /// variables (`_…`) are included only when `system` is true.
     pub fn variables(&self, target: &str, elements: bool, system: bool) -> Vec<VariableInfo> {
         let mut vars: Vec<&Var> = self.vars.iter().filter(|v| system || !v.system).collect();
         vars.sort_by(|a, b| a.name.cmp(&b.name));
@@ -838,7 +838,7 @@ impl TagDb {
         v
     }
 
-    /// Streams `TagDatabase` y `NameServer` como quedan.
+    /// Returns the resulting `TagDatabase` and `NameServer` streams.
     pub fn into_streams(self) -> (Vec<u8>, Vec<u8>) {
         (self.b, self.ns)
     }
@@ -848,7 +848,7 @@ impl TagDb {
             self.batch_dirty = true;
             return Ok(());
         }
-        self.index().map_err(|e| format!("tras el cambio, {e}"))
+        self.index().map_err(|e| format!("after edit, {e}"))
     }
 
     pub fn find_var(&self, name: &str) -> Option<&Var> {
@@ -877,7 +877,7 @@ fn folder_path(folders: &[Folder], id: u32) -> String {
     parts.join(".")
 }
 
-/// Códigos de los tipos simples. Los de 6.2 (8OND007); los de 6.3 se comprueban contra el XML.
+/// Simple data type codes. From 6.2 (8OND007); 6.3 codes are verified against XML.
 pub fn simple_type(code: u32) -> Option<&'static str> {
     Some(match code {
         1 => "BOOL",
@@ -892,10 +892,10 @@ pub fn simple_type(code: u32) -> Option<&'static str> {
     })
 }
 
-/// Tipos estructurados (`4003`, clase 5) dentro de `4002 | EF×4 | u32 n | n × 4003 … | u32 siguiente clave | MARK`.
-/// Cada miembro: `u32 índice | u32 caracteres | nombre | u32 tipo | u32 0 | props (u32 n_props + props)`
-/// (p.ej. `prop::BYTES` en miembros `STRING`, verificado en `TEWdgtVal` de `Compact_Hardwired_M221.vdz`).
-/// Devuelve `(tipos, offset del contador 4002, offset fin del último 4003, offset de la siguiente clave libre)`.
+/// Structured data types (`4003`, kind 5) inside `4002 | EF×4 | u32 n | n × 4003 … | u32 next_key | MARK`.
+/// Each member: `u32 index | u32 chars | name | u32 type | u32 0 | props (u32 n_props + props)`
+/// (e.g. `prop::BYTES` on `STRING` members, verified on `TEWdgtVal` in `Compact_Hardwired_M221.vdz`).
+/// Returns `(types, offset of 4002 count, end offset of last 4003, offset of next free key)`.
 fn data_types(b: &[u8], limit: usize) -> (Vec<DataType>, usize, usize, usize) {
     let mut out = Vec::new();
     let bound = limit.min(b.len());
@@ -917,7 +917,7 @@ fn data_types(b: &[u8], limit: usize) -> (Vec<DataType>, usize, usize, usize) {
         }
         let Some(name) = b.get(p + 8..p + 8 + 2 * n as usize).and_then(utf16) else { continue };
         let mut q = p + 8 + 2 * n as usize;
-        // Tras el nombre van 1 byte de bandera (0 en UDT con nombre, 1 en Structure anónimo) + 8 bytes 0.
+        // After the name come 1 flag byte (0 on named UDT, 1 on anonymous Structure) + 8 zero bytes.
         if b.get(q) == Some(&1) && b.get(q + 1..q + 9) == Some(&[0u8; 8][..]) {
             q += 9;
         } else {
@@ -944,7 +944,7 @@ fn data_types(b: &[u8], limit: usize) -> (Vec<DataType>, usize, usize, usize) {
                 ok = false;
                 break;
             };
-            // u32 tipo | u32 0 | props (u32 n_props + props)
+            // u32 type | u32 0 | props (u32 n_props + props)
             let Some((mprops, mend)) = parse_props(b, after_name + 8) else {
                 ok = false;
                 break;
@@ -963,7 +963,7 @@ fn data_types(b: &[u8], limit: usize) -> (Vec<DataType>, usize, usize, usize) {
             if let Some(mk) = find_from(&b[..next], &MARK, q) {
                 last_end = last_end.max(mk + 4);
             }
-            // Tipos de sistema: sólo el nombre con su clave.
+            // System types: name and key only.
             out.push(DataType { key, name, members: Vec::new(), member_props: BTreeMap::new(), window: b[q..(q + 400).min(next).max(q)].to_vec() });
         }
     }
@@ -975,9 +975,8 @@ fn data_types(b: &[u8], limit: usize) -> (Vec<DataType>, usize, usize, usize) {
     (out, types_count_at, types_end, next_key_at)
 }
 
-/// Grupos de alarma (0x4D), registro (0x4E) y escaneo (0x4F) del bloque 4010: secciones `u32 id | 12 bytes 0`
-/// seguidas de entradas `u32 id | u32 id de nombre | u32 caracteres | nombre`. Con varios targets, el `k`-ésimo par
-/// 4010/4011.
+/// Alarm (0x4D), logging (0x4E), and scan (0x4F) groups in block 4010: `u32 id | 12 zero bytes` sections
+/// followed by `u32 id | u32 name_id | u32 chars | name` entries. With multiple targets, the `k`-th 4010/4011 pair.
 fn groups(b: &[u8], k: usize) -> BTreeMap<&'static str, BTreeMap<u32, String>> {
     let mut out: BTreeMap<&'static str, BTreeMap<u32, String>> = [("alarm", BTreeMap::new()), ("logging", BTreeMap::new()), ("scan", BTreeMap::new())].into();
     let (Some(&g0), Some(&g1)) = (find_all(b, &class_header(CLS_GROUPS)).get(k), find_all(b, &class_header(CLS_FOLDERS)).get(k)) else { return out };
@@ -1017,7 +1016,7 @@ fn groups(b: &[u8], k: usize) -> BTreeMap<&'static str, BTreeMap<u32, String>> {
     out
 }
 
-/// Para las escrituras: reemplaza `b[start..end]` y actualiza el campo de longitud.
+/// Helper for mutations: replaces `b[start..end]` and updates the stream length field.
 fn splice(b: &mut Vec<u8>, start: usize, end: usize, new: &[u8]) {
     b.splice(start..end, new.iter().copied());
     let len = (b.len() - 9) as u32;
@@ -1042,11 +1041,11 @@ mod tests {
     }
 
     fn find<'a>(all: &'a [VariableInfo], name: &str) -> &'a VariableInfo {
-        all.iter().find(|v| v.name == name).unwrap_or_else(|| panic!("falta {name}"))
+        all.iter().find(|v| v.name == name).unwrap_or_else(|| panic!("missing {name}"))
     }
 
-    /// Las plantillas de las referencias indirectas (`MyController.%s.wComErrorCode` de `wRefComErrorCode`) frenan
-    /// renombrar lo que pueden nombrar.
+    /// Indirect reference templates (`MyController.%s.wComErrorCode` on `wRefComErrorCode`) block
+    /// renaming anything they can resolve to.
     #[test]
     fn finds_what_indirect_references_can_reach() {
         let Some(db) = modbus() else { return };
@@ -1054,13 +1053,13 @@ mod tests {
         let folder = target.rsplit_once('.').unwrap().0.to_owned();
         assert_eq!(db.indirect_hit(&target, false).map(|h| h.0).as_deref(), Some("wRefComErrorCode"));
         assert!(db.indirect_hit(&folder, true).is_some(), "{folder}");
-        assert!(db.indirect_hit("MyController", true).is_some(), "la parte fija la nombra");
+        assert!(db.indirect_hit("MyController", true).is_some(), "named by the fixed prefix");
         assert!(db.indirect_hit("MyController.Energy", true).is_none());
         assert!(db.indirect_hit("MyController.Energy.reTotalEnergy", false).is_none());
     }
 
-    /// Lectura del ejemplo Modbus de la instalación (sin Vijeo): coincide con lo que exporta Vijeo en el XML
-    /// (comprobado variable por variable con `compare_with_exported_xml`).
+    /// Reads the installed Modbus example (without Vijeo): matches what Vijeo exports to XML
+    /// (verified variable-by-variable with `compare_with_exported_xml`).
     #[test]
     fn reads_the_modbus_example() {
         let Some(db) = modbus() else { return };
@@ -1073,11 +1072,11 @@ mod tests {
         assert_eq!((s.data_type.as_str(), s.extra.get("InitialValue").map(String::as_str), s.extra.get("NoOfBytes").map(String::as_str)), ("STRING", Some("ATV_Motor_67"), Some("12")));
         assert_eq!(find(&all, "diNumberofActAlarms").data_type, "Integer");
         assert_eq!(find(&all, "wRefComErrorCode").extra.get("Reference").map(String::as_str), Some("MyController.%s.wComErrorCode"));
-        assert!(!all.iter().any(|v| v.name.starts_with('_')), "sin las del sistema");
+        assert!(!all.iter().any(|v| v.name.starts_with('_')), "without system variables");
         assert_eq!(db.folders.len(), 15);
     }
 
-    /// Carpetas y variables nuevas, cambios y borrados en memoria: se releen como se pidieron y el resto no cambia.
+    /// Creating, editing, and deleting folders and variables in memory: re-reads as requested and leaves the rest intact.
     #[test]
     fn edits_round_trip() {
         let Some(mut db) = modbus() else { return };
@@ -1104,10 +1103,10 @@ mod tests {
             assert!(db.add_variable(name, ty, &s).is_err(), "{name}");
         }
         db.delete_variable("xRTCSyncDone").unwrap();
-        assert!(db.delete_folder("Mcp").is_err(), "no está vacía");
+        assert!(db.delete_folder("Mcp").is_err(), "folder is not empty");
         db.add_folder("Vacia").unwrap();
         db.delete_folder("Vacia").unwrap();
-        // Releer desde los bytes, como al abrir el .vdz guardado.
+        // Re-read from bytes, as when opening a saved .vdz.
         let (b, ns) = db.into_streams();
         let db = TagDb::parse(b, ns).unwrap();
         let after = db.variables("HMI", true, false);
@@ -1124,7 +1123,7 @@ mod tests {
         assert_eq!(find(&after, "sRefStringForComErrCodes").extra.get("NoOfBytes").map(String::as_str), Some("30"));
         assert!(!after.iter().any(|v| v.name == "xRTCSyncDone"));
         assert!(db.find_folder("Mcp.Sub").is_some() && db.find_folder("Vacia").is_none());
-        // El resto, igual.
+        // Everything else remains unchanged.
         let touched = ["MyController.Energy.iTimeSec", "sRefStringForComErrCodes", "xRTCSyncDone"];
         for v in before.iter().filter(|v| !touched.contains(&v.name.as_str())) {
             let a = find(&after, &v.name);
@@ -1133,7 +1132,7 @@ mod tests {
         assert_eq!(after.len(), before.len() + 6 - 1);
     }
 
-    /// Lee el `.vdz` de `TAGDB_VDZ` y compara sus variables con las del XML exportado por Vijeo (`TAGDB_XML`).
+    /// Reads the `.vdz` at `TAGDB_VDZ` and compares its variables against the Vijeo-exported XML (`TAGDB_XML`).
     #[test]
     #[ignore]
     fn compare_with_exported_xml() {
@@ -1141,9 +1140,9 @@ mod tests {
         let xml = std::fs::read_to_string(std::env::var("TAGDB_XML").unwrap()).unwrap();
         let mut c = crate::swx::open_vdz(&vdz).unwrap();
         let db = TagDb::parse(crate::swx::stream(&mut c, "/Services/TagDatabase").unwrap(), crate::swx::stream(&mut c, "/Services/NameServer").unwrap()).unwrap();
-        eprintln!("carpetas {:?}", db.folder_paths());
-        eprintln!("tipos {:?}", db.types.iter().map(|t| format!("{}={} ({} miembros)", t.key, t.name, t.members.len())).collect::<Vec<_>>());
-        eprintln!("grupos {:?}", db.groups);
+        eprintln!("folders {:?}", db.folder_paths());
+        eprintln!("types {:?}", db.types.iter().map(|t| format!("{}={} ({} members)", t.key, t.name, t.members.len())).collect::<Vec<_>>());
+        eprintln!("groups {:?}", db.groups);
         let doc = crate::vxml::parse(&xml).unwrap();
         let t = crate::vxml::targets(&doc)[0];
         let want = crate::vxml::variables(t);
@@ -1153,12 +1152,12 @@ mod tests {
         let mut diffs = 0;
         for w in &want {
             let Some(g) = got.iter().find(|g| g.name == w.name) else {
-                eprintln!("FALTA {}", w.name);
+                eprintln!("MISSING {}", w.name);
                 diffs += 1;
                 continue;
             };
             let code = db.vars.iter().find(|v| v.name == w.name).and_then(|v| get(&v.props, prop::TYPE)).map(|p| p.display()).unwrap_or("-".into());
-            *types.entry(w.data_type.clone()).or_default().entry(format!("{} (código {code})", g.data_type)).or_default() += 1;
+            *types.entry(w.data_type.clone()).or_default().entry(format!("{} (code {code})", g.data_type)).or_default() += 1;
             let mut d = Vec::new();
             if g.source != w.source {
                 d.push(format!("source {} ≠ {}", g.source, w.source));
@@ -1183,17 +1182,17 @@ mod tests {
         }
         for g in &got {
             if !want.iter().any(|w| w.name == g.name) {
-                eprintln!("SOBRA {}", g.name);
+                eprintln!("EXTRA {}", g.name);
             }
         }
-        eprintln!("tipos XML → TagDatabase: {types:#?}");
-        eprintln!("diferencias: {diffs}");
+        eprintln!("XML → TagDatabase types: {types:#?}");
+        eprintln!("differences: {diffs}");
     }
 
 
-    /// Los cuatro ejemplos de Machine Expert Basic contra su XML (corpus de `docs/`): mismas variables y el mismo `extra`
-    /// campo por campo, salvo `AlarmGroup` (sólo lo da la lectura offline) y el formato que Vijeo exporta por defecto en
-    /// las externas de tipo `Integer` (no está en la base). Sin la instalación o el corpus, no hace nada.
+    /// All four Machine Expert Basic examples compared against their XML (corpus in `docs/`): same variables and same
+    /// `extra` field-by-field, except `AlarmGroup` (only available offline) and default format fields that Vijeo
+    /// exports for external `Integer` variables (not stored in the database). No-op if examples or corpus are absent.
     #[test]
     fn extra_matches_the_exported_xml() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/xml");
@@ -1222,7 +1221,7 @@ mod tests {
             let got = db.variables("", false, false);
             assert_eq!(want.len(), got.len(), "{v}");
             for w in &want {
-                let g = got.iter().find(|g| g.name == w.name).unwrap_or_else(|| panic!("{v}: falta {}", w.name));
+                let g = got.iter().find(|g| g.name == w.name).unwrap_or_else(|| panic!("{v}: missing {}", w.name));
                 for k in w.extra.keys().chain(g.extra.keys()) {
                     let skip = w.data_type == "Integer" && w.source == "External" && integer_format.contains(&k.as_str());
                     assert!(skip || w.extra.get(k) == g.extra.get(k), "{v} {} {k}: XML {:?} offline {:?}", w.name, w.extra.get(k), g.extra.get(k));
@@ -1231,12 +1230,12 @@ mod tests {
             }
         }
         if examples.is_dir() {
-            assert!(checked_alarms > 50, "{checked_alarms} alarmas comparadas");
+            assert!(checked_alarms > 50, "{checked_alarms} alarms compared");
         }
     }
 
-    /// Proyecto hecho con Import Variables (`docs/`): AlHigh, AlLow (When Low), AlSev5 (severidad 5), AlLow999 y
-    /// SinAlarma, todas internas y sin grupo.
+    /// Project created with Import Variables (`docs/`): AlHigh, AlLow (When Low), AlSev5 (severity 5), AlLow999,
+    /// and SinAlarma — all internal with no alarm group.
     fn alarm_project() -> Option<(TagDb, crate::langdb::LangTable)> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpAlarmas.vdz");
         if !p.is_file() {
@@ -1256,7 +1255,7 @@ mod tests {
         again
     }
 
-    /// Crear una alarma como la deja Import Variables: mismas propiedades que AlLow999 y el mensaje en la tabla.
+    /// Creates an alarm matching Import Variables: same properties as AlLow999 and the message stored in LangTable.
     #[test]
     fn creates_alarms_like_import_variables() {
         let Some((mut db, mut lang)) = alarm_project() else { return };
@@ -1266,7 +1265,7 @@ mod tests {
         let got = db.find_var("SinAlarma").unwrap().props.clone();
         assert_eq!(got.iter().filter(|p| p.id != prop::NAME && p.id != prop::ALARM_MESSAGE).cloned().collect::<Vec<_>>(), want);
         let id = get(&got, prop::ALARM_MESSAGE).and_then(Prop::int).unwrap();
-        assert_eq!(id, 20, "el siguiente id de texto del proyecto");
+        assert_eq!(id, 20, "next text id in the project");
         let db = reread(db, &lang);
         let all = db.variables("", false, false);
         let v = find(&all, "SinAlarma");
@@ -1277,7 +1276,7 @@ mod tests {
         assert_eq!(v.extra.get("Alarm").map(String::as_str), Some("Enabled"));
     }
 
-    /// Cambiar, desactivar y quitar; con un grupo que no existe, error sin tocar nada.
+    /// Edit, disable, and delete alarms; a nonexistent group returns an error without mutating anything.
     #[test]
     fn changes_disables_and_deletes_alarms() {
         let Some((mut db, mut lang)) = alarm_project() else { return };
@@ -1300,13 +1299,13 @@ mod tests {
         assert_eq!((low["Alarm"].as_str(), low["AlarmMessage"].as_str()), ("Disabled", "Alarma por bajo"));
         assert!(!low.contains_key("AlarmTriggerCondition"));
         assert!(!find(&all, "AlHigh").extra.keys().any(|k| k.starts_with("Alarm")));
-        // Volver a activarla deja la condición que tenía.
+        // Re-enabling preserves the previous trigger condition.
         let mut db = db;
         db.set_alarm("AlLow", &AlarmSettings { enabled: Some(true), ..Default::default() }, &mut lang).unwrap();
         assert_eq!(find(&db.variables("", false, false), "AlLow").extra["AlarmTriggerCondition"], "When Low");
     }
 
-    /// Sin Vijeo sólo alarmas de BOOL.
+    /// Without Vijeo, `set_alarm` only supports BOOL variables.
     #[test]
     fn refuses_alarms_of_numeric_variables() {
         let Some((mut db, mut lang)) = alarm_project() else { return };
@@ -1314,8 +1313,8 @@ mod tests {
         assert!(db.set_alarm("Numero", &AlarmSettings { message: Some("x".into()), ..Default::default() }, &mut lang).unwrap_err().contains("BOOL"));
     }
 
-    /// Proyecto de prueba con dos targets (Primero y Segundo, hecho con Vijeo): `Comun` en los dos (INT y DINT) y una
-    /// carpeta propia en cada uno. Está en `docs/` (local); sin él, las pruebas no hacen nada.
+    /// Test project with two targets (Primero and Segundo, created in Vijeo): `Comun` in both (INT and DINT) and a
+    /// dedicated folder in each. Stored in `docs/` (local); tests are a no-op if absent.
     fn two_targets() -> Option<TagDb> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpDosTargets.vdz");
         if !p.is_file() {
@@ -1343,7 +1342,7 @@ mod tests {
         assert!(db.select(2).is_err());
     }
 
-    /// Cambios en un target: se releen en él y el otro queda igual.
+    /// Edits in one target: re-read cleanly on that target while leaving the other untouched.
     #[test]
     fn edits_one_target_and_leaves_the_other() {
         for k in 0..2 {
@@ -1378,23 +1377,23 @@ mod tests {
         }
     }
 
-    /// Lote transaccional O(N): crea 100 variables + carpetas + cambios + borrados sin reindexado O(N²), más rollback.
+    /// O(N) transactional batch: creates 80 variables + folders + edits + deletes without O(N²) reindexing, plus rollback.
     #[test]
     fn batch_edits_and_rollback() {
         let Some(mut db) = modbus() else { return };
         let snap_b = db.b.clone();
         let snap_ns = db.ns.clone();
-        // Rollback si falla dentro del lote.
+        // Roll back if an error occurs inside the batch.
         let err = db.batch(|d| {
             d.add_folder("BatchTmp")?;
             d.add_variable("BatchTmp.V1", "INT", &Settings::default())?;
-            Err::<(), String>("error forzado".into())
+            Err::<(), String>("forced error".into())
         });
         assert!(err.is_err());
         assert_eq!((&db.b, &db.ns), (&snap_b, &snap_ns));
         assert!(db.find_var("BatchTmp.V1").is_none());
 
-        // Lote con muchas operaciones seguidas.
+        // Batch with many consecutive operations.
         db.batch(|d| {
             d.add_folder("Lote.Sub")?;
             for i in 0..80 {
@@ -1417,7 +1416,7 @@ mod tests {
         assert!(again.find_var("Lote.Sub.Var79").is_some());
     }
 
-    /// Propiedades escalares adicionales: Sharing (Read Only), Retentive, InputRange y DataScaling.
+    /// Additional scalar properties: Sharing (Read Only), Retentive, InputRange, and DataScaling.
     #[test]
     fn extra_scalar_properties_round_trip() {
         let Some(mut db) = modbus() else { return };
@@ -1435,7 +1434,7 @@ mod tests {
             data_scaling: Some(DataScalingSpec { enabled: true, raw_min: 0.0, raw_max: 1000.0, scaled_min: 0.0, scaled_max: 100.0 }),
         };
         db.add_variable_ext("McpExtScale", "INT", &Settings { source: Some("External".into()), address: Some("%MW555".into()), ..Default::default() }, &extra_scale).unwrap();
-        // Retentive en External se rechaza.
+        // Retentive on External is rejected.
         assert!(db.set_extra_settings("McpExtScale", &ExtraSettings { retentive: Some(true), ..Default::default() }).is_err());
 
         let (b, ns) = db.into_streams();
@@ -1451,16 +1450,16 @@ mod tests {
         assert_eq!(get(&vs.props, prop::SCALED_MAX).and_then(Prop::double), Some(100.0));
     }
 
-    /// Parseo de UDTs con miembros STRING (propiedades en 4003), creación de UDT nuevo e instancia de estructura.
+    /// Parsing UDTs with STRING members (properties in 4003), creating a new UDT, and creating a structure instance.
     #[test]
     fn udt_and_structure_instance_round_trip() {
         let Some(mut db) = modbus() else { return };
-        // Verificar también que Hardwired parsea TEWdgtVal con sus 3 miembros (incluyendo STRING con prop::BYTES).
+        // Also verify that Hardwired parses TEWdgtVal with its 3 members (including STRING with prop::BYTES).
         let hw = std::path::Path::new(MODBUS).with_file_name("Compact_Hardwired_M221.vdz");
         if hw.is_file() {
             let mut c = crate::swx::open_vdz(&hw).unwrap();
             let hdb = TagDb::parse(crate::swx::stream(&mut c, "/Services/TagDatabase").unwrap(), crate::swx::stream(&mut c, "/Services/NameServer").unwrap()).unwrap();
-            let te = hdb.types.iter().find(|t| t.name == "TEWdgtVal").expect("TEWdgtVal debe parsearse con sus 3 miembros");
+            let te = hdb.types.iter().find(|t| t.name == "TEWdgtVal").expect("TEWdgtVal should parse with its 3 members");
             assert_eq!(te.members.len(), 3);
             assert_eq!(te.members[1].1, "sDateRst");
             assert_eq!(te.member_props[&2][0].int(), Some(80));
@@ -1501,16 +1500,16 @@ mod tests {
         assert_eq!(find(&all, "Bombas.B1.Etiqueta").extra.get("NoOfBytes").map(String::as_str), Some("32"));
     }
 
-    /// Variables indirectas: el bloque `ndyn = 3` generado coincide byte a byte con `wRefComErrorCode` de Vijeo 6.3,
-    /// y la creación / edición / reescritura de plantillas hace round-trip limpio.
+    /// Indirect variables: generated `ndyn = 3` block matches `wRefComErrorCode` from Vijeo 6.3 byte-for-byte,
+    /// and creation / editing / template rewriting round-trips cleanly.
     #[test]
     fn indirect_variables_and_template_rewrite() {
         let Some(mut db) = modbus() else { return };
-        // Comparar byte a byte el bloque ndyn generado contra el real de `wRefComErrorCode` (vid=310).
+        // Compare the generated ndyn block byte-for-byte against the real one from `wRefComErrorCode` (vid=310).
         let orig = db.find_var("wRefComErrorCode").unwrap().clone();
-        let orig_dyn = &db.b[orig.props_end..orig.end - 8]; // antes de n_children(4) + MARK(4)
+        let orig_dyn = &db.b[orig.props_end..orig.end - 8]; // before n_children(4) + MARK(4)
         let (_, pfull, praw) = db.tag_link("sRefStringForComErrCodes").unwrap();
-        assert_eq!(build_indirect_dyn(&praw, &pfull), orig_dyn, "bloque ndyn de variable indirecta idéntico byte a byte a Vijeo 6.3");
+        assert_eq!(build_indirect_dyn(&praw, &pfull), orig_dyn, "indirect variable ndyn block must match Vijeo 6.3 byte-for-byte");
 
         db.add_indirect_variable("McpInd", "UINT", "MyController.%s.wComErrorCode", "sRefStringForComErrCodes", Some("Indirecta prueba")).unwrap();
         db.set_indirect_template("McpInd", "MyController.Sub.%s.wComErrorCode").unwrap();
@@ -1525,7 +1524,7 @@ mod tests {
         assert_eq!(find(&all, "wRefComErrorCode").extra.get("Reference").map(String::as_str), Some("Plc1.%s.wComErrorCode"));
     }
 
-    /// Renombrar grupo de alarmas en bloque 4010 + NameServer.
+    /// Renames an alarm group in block 4010 + NameServer.
     #[test]
     fn renames_alarm_group_in_4010_and_nameserver() {
         let Some(mut db) = modbus() else { return };
@@ -1538,7 +1537,7 @@ mod tests {
         assert!(!again.groups["alarm"].values().any(|n| n == "Motor1"));
     }
 
-    /// Importación masiva desde CSV generado por `varcsv::build` (incluidas carpetas, bits, alarmas BOOL, Sharing y Retentive).
+    /// Bulk import from CSV generated by `varcsv::build` (including folders, bits, BOOL alarms, Sharing, and Retentive).
     #[test]
     fn imports_csv_generated_by_varcsv() {
         let Some((mut db, mut lang)) = alarm_project() else { return };
@@ -1550,13 +1549,13 @@ mod tests {
         ]))
         .unwrap();
         let csv = crate::varcsv::build(&specs, "Language1", "6.3.0").unwrap();
-        // Dry-run no toca nada.
+        // Dry-run leaves everything untouched.
         let snap = (db.b.clone(), lang.b.clone());
         let dry = db.import_csv(&csv.text, Some(&mut lang), &CsvImportOptions { replace_existing: false, dry_run: true }).unwrap();
         assert_eq!((dry.added, dry.skipped.len(), dry.folders_created), (3, 1, 1));
         assert_eq!((&db.b, &lang.b), (&snap.0, &snap.1));
 
-        // Import real desde bytes UTF-16LE con BOM.
+        // Actual import from UTF-16LE bytes with BOM.
         let (utf16_bytes, _) = crate::varcsv::encode(&csv.text, true);
         let rep = db.import_csv_bytes(&utf16_bytes, Some(&mut lang), &CsvImportOptions { replace_existing: false, dry_run: false }).unwrap();
         assert_eq!((rep.added, rep.updated, rep.skipped.len()), (3, 0, 1));
@@ -1584,26 +1583,26 @@ mod tests {
         Some((db, lang))
     }
 
-    /// Decodificación exacta de `analogicalarm.SwxCF`: `REAL01` (LoLo=0, Lo=23, Hi=123, HiHi=1241, AlarmGroup1),
-    /// `DINT01` (alarma habilitada sin límites activos) e `Integer01` (sin alarma).
+    /// Exact decoding of `analogicalarm.SwxCF`: `REAL01` (LoLo=0, Lo=23, Hi=123, HiHi=1241, AlarmGroup1),
+    /// `DINT01` (enabled alarm with no active limits), and `Integer01` (no alarm).
     #[test]
     fn decodes_analog_alarm_corpus() {
         let Some((db, _lang)) = analog_alarm_project() else { return };
-        let real_info = db.alarm_info_by_name("REAL01").expect("REAL01 debe tener alarma");
+        let real_info = db.alarm_info_by_name("REAL01").expect("REAL01 should have an alarm");
         assert!(real_info.enabled);
         assert_eq!(real_info.group, "AlarmGroup1");
         assert_eq!(real_info.severity, 1);
         assert_eq!(real_info.message, None);
-        let num = real_info.numeric.expect("REAL01 debe tener NumericAlarmInfo");
+        let num = real_info.numeric.expect("REAL01 should have NumericAlarmInfo");
         assert_eq!(num.alarm_type, NumericAlarmType::Limit);
         assert_eq!(num.deadband, 0.0);
         assert_eq!((num.lolo, num.lo, num.hi, num.hihi), (Some(0.0), Some(23.0), Some(123.0), Some(1241.0)));
         assert_eq!((num.target, num.minor, num.major), (None, None, None));
 
-        let dint_info = db.alarm_info_by_name("DINT01").expect("DINT01 debe tener alarma");
+        let dint_info = db.alarm_info_by_name("DINT01").expect("DINT01 should have an alarm");
         assert!(dint_info.enabled);
         assert_eq!(dint_info.group, "AlarmGroup1");
-        let dnum = dint_info.numeric.expect("DINT01 debe tener NumericAlarmInfo");
+        let dnum = dint_info.numeric.expect("DINT01 should have NumericAlarmInfo");
         assert_eq!(dnum.alarm_type, NumericAlarmType::Limit);
         assert_eq!((dnum.lolo, dnum.lo, dnum.hi, dnum.hihi), (None, None, None, None));
 
@@ -1622,12 +1621,12 @@ mod tests {
         assert!(!find(&all, "Integer01").extra.contains_key("Alarm"));
     }
 
-    /// Edición de límites/deadband/mensaje en `REAL01`, creación de alarma numérica en variable nueva (`INT` con negativos
-    /// y `REAL` por desviación), validaciones, borrado y round-trip completo desde bytes.
+    /// Editing limits/deadband/message on `REAL01`, creating numeric alarms on new variables (`INT` with negative
+    /// limits and `REAL` deviation alarm), validation errors, deletion, and full round-trip from bytes.
     #[test]
     fn edits_creates_and_deletes_numeric_alarms_round_trip() {
         let Some((mut db, mut lang)) = analog_alarm_project() else { return };
-        // 1. Editar REAL01: cambiar límites, deadband, mensaje, severidad y desactivar LoLo.
+        // 1. Edit REAL01: update limits, deadband, message, severity, and disable LoLo.
         db.set_numeric_alarm(
             "REAL01",
             &NumericAlarmSettings {
@@ -1644,7 +1643,7 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Añadir alarma de límites a una variable INT nueva (con límite negativo -> ty=3 i32).
+        // 2. Add a limit alarm to a new INT variable (with negative limit -> ty=3 i32).
         db.add_variable("TempInt", "INT", &Settings { initial_value: Some("20".into()), ..Default::default() }).unwrap();
         db.set_numeric_alarm(
             "TempInt",
@@ -1663,7 +1662,7 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Añadir alarma por desviación fija a una variable REAL nueva.
+        // 3. Add a fixed deviation alarm to a new REAL variable.
         db.add_variable("PresionReal", "REAL", &Settings { initial_value: Some("50.0".into()), ..Default::default() }).unwrap();
         db.set_numeric_alarm(
             "PresionReal",
@@ -1682,14 +1681,14 @@ mod tests {
         )
         .unwrap();
 
-        // Validaciones: límites desordenados, fracción en INT, grupo inexistente, tipo BOOL rechazado.
+        // Validation: out-of-order limits, fractional value on INT, nonexistent group, BOOL type rejected.
         assert!(db.set_numeric_alarm("TempInt", &NumericAlarmSettings { lo: Some(Some(90.0)), ..Default::default() }, &mut lang).is_err());
         assert!(db.set_numeric_alarm("TempInt", &NumericAlarmSettings { deadband: Some(0.5), ..Default::default() }, &mut lang).is_err());
         assert!(db.set_numeric_alarm("TempInt", &NumericAlarmSettings { group: Some("NoExiste".into()), ..Default::default() }, &mut lang).is_err());
         db.add_variable("SoloBool", "BOOL", &Settings::default()).unwrap();
         assert!(db.set_numeric_alarm("SoloBool", &NumericAlarmSettings { enabled: Some(true), ..Default::default() }, &mut lang).is_err());
 
-        // 4. Round-trip completo desde los streams binarios.
+        // 4. Full round-trip from binary streams.
         let mut db = reread(db, &lang);
         let r = db.alarm_info_by_name("REAL01").unwrap();
         assert!(r.enabled);
@@ -1703,7 +1702,7 @@ mod tests {
         assert_eq!((ti.severity, ti.group.as_str()), (2, "AlarmGroup1"));
         let tin = ti.numeric.unwrap();
         assert_eq!((tin.deadband, tin.lolo, tin.lo, tin.hi, tin.hihi), (1.0, Some(-20.0), Some(-5.0), Some(60.0), Some(80.0)));
-        // Verificar codificación ty=3 en INT y ty=5 en REAL.
+        // Verify ty=3 encoding on INT and ty=5 encoding on REAL.
         let ti_var = db.find_var("TempInt").unwrap();
         assert_eq!(get(&ti_var.props, prop::ALARM_LOLO).unwrap().ty, 3);
         let r_var = db.find_var("REAL01").unwrap();
@@ -1721,7 +1720,7 @@ mod tests {
         assert_eq!(pr_desc.extra.get("AlarmMinor").map(String::as_str), Some("5"));
         assert_eq!(pr_desc.extra.get("AlarmMajor").map(String::as_str), Some("12.5"));
 
-        // 5. Borrar alarmas numéricas (y limpiar mensajes en LangTable) + round-trip.
+        // 5. Delete numeric alarms (and clean up LangTable messages) + round-trip.
         let texts_before = lang.entries.len();
         db.delete_alarm("TempInt", &mut lang).unwrap();
         assert_eq!(lang.entries.len(), texts_before - 1);
@@ -1741,9 +1740,9 @@ mod tests {
         let Some(mut db) = modbus() else { return };
         let sg_id = db.add_scan_group(9999, "PLC_EXTRA").unwrap();
         assert_eq!(db.groups["scan"].get(&sg_id).map(String::as_str), Some("PLC_EXTRA"));
-        assert!(db.add_scan_group(9998, "PLC_EXTRA").is_err(), "duplicado debe fallar");
+        assert!(db.add_scan_group(9998, "PLC_EXTRA").is_err(), "duplicate must fail");
 
-        // Clonar una variable externa existente al nuevo grupo de escaneo.
+        // Clone an existing external variable into the new scan group.
         let src_name = db
             .vars
             .iter()

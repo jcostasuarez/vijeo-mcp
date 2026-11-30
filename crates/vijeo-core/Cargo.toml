@@ -1,6 +1,6 @@
 [package]
 name = "vijeo-core"
-description = "Modelo de dominio, capacidades y traits de backend del MCP de Vijeo-Designer (independiente de versión)"
+description = "Version-independent domain model, capabilities, and backend traits for the Vijeo-Designer MCP"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

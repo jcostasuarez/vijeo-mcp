@@ -1,14 +1,14 @@
-//! Objetos de pantalla generados desde cero: la serialización propia de cada clase (lo que va detrás de la
-//! cabecera común de [`crate::objects`]) en el formato del portapapeles de Vijeo 6.3 (flags de guardado 9).
+//! Screen objects generated from scratch: per-class serialization (following the common header from
+//! [`crate::objects`]) in Vijeo 6.3 clipboard format (save flags 9).
 //!
-//! Descifrado con Ghidra y comprobado con los objetos copiados de los proyectos de ejemplo: cada módulo lee y
-//! vuelve a escribir byte a byte todos los objetos de su clase del corpus (inventario §13.3).
+//! Reverse-engineered with Ghidra and verified against objects copied from sample projects: each module
+//! reads and writes back byte-for-byte every object of its class in the corpus (inventory §13.3).
 //!
-//! - [`bin`]: tipos primitivos (`IStream::Write` directo, BSTR, CString de MFC).
-//! - [`expr`]: `CExpression` (PFUtility), las referencias a variables y expresiones.
-//! - [`action`]: `CNativeAction` (HMIManagers), las acciones de los botones.
-//! - [`hmi`]: bloques compartidos de HMIManagers: colores, etiquetas y fuentes, imágenes y estilo nativo.
-//! - [`switch`]: el botón (`Switch`, versión 6).
+//! - [`bin`]: primitive types (direct `IStream::Write`, BSTR, MFC CString).
+//! - [`expr`]: `CExpression` (PFUtility), variable references and expressions.
+//! - [`action`]: `CNativeAction` (HMIManagers), switch actions.
+//! - [`hmi`]: shared HMIManagers blocks: colors, labels and fonts, images, and native style.
+//! - [`switch`]: switch widget (`Switch`, version 6).
 
 pub mod action;
 pub mod alarm_summary;
@@ -32,8 +32,8 @@ pub mod trend;
 
 #[cfg(test)]
 mod corpus {
-    //! Ida y vuelta con objetos reales copiados de Vijeo: `VIJEO_MCP_CORPUS` = carpeta con portapapeles
-    //! (`*.bin`, compound files con `/ObjectData/ObjectData`). Sin la variable, la prueba no hace nada.
+    //! Roundtrip with real objects copied from Vijeo: `VIJEO_MCP_CORPUS` = folder with clipboard dumps
+    //! (`*.bin`, compound files with `/ObjectData/ObjectData`). Without the env var, the test is a no-op.
     use crate::objects::{Clip, Node};
 
     fn class_roundtrip(kind: &str, data: &[u8]) -> Option<Result<Vec<u8>, String>> {
@@ -70,11 +70,11 @@ mod corpus {
         }
         if let Some(r) = super::smartobj::read(n) {
             if let Ok(t) = &r {
-                // Cada variable configurada se reconstruye con `tag_expr` (sin ids, `$`, marcadores ni el nibble
-                // alto de las flags, que no se reproducen).
+                // Each configured variable is reconstructed with `tag_expr` (excluding ids, `$`, markers, and the
+                // upper nibble of flags, which are not reproduced).
                 for p in &t.props {
                     let (Some(v), super::smartobj::PropValue::Tag { expr, .. }) = (p.variable(), &p.value) else { continue };
-                    let e = stats.entry("SmartObject (variables reconstruidas)".into()).or_default();
+                    let e = stats.entry("SmartObject (reconstructed variables)".into()).or_default();
                     e.0 += 1;
                     let mut want = super::smartobj::tag_expr(&v);
                     want.raw = expr.raw.clone();
@@ -87,31 +87,31 @@ mod corpus {
                     }
                 }
             }
-            let e = stats.entry("SmartObject (cola)".into()).or_default();
+            let e = stats.entry("SmartObject (tail)".into()).or_default();
             e.0 += 1;
             match r {
                 Ok(t) if Some(&t.write()[..]) == tail_of(n) => e.1 += 1,
-                Ok(_) => bad.push(format!("{file} {}: cola distinta", n.name())),
-                Err(err) => bad.push(format!("{file} {}: cola: {err}", n.name())),
+                Ok(_) => bad.push(format!("{file} {}: tail mismatch", n.name())),
+                Err(err) => bad.push(format!("{file} {}: tail: {err}", n.name())),
             }
-            let e = stats.entry("SmartObject (animación tipada)".into()).or_default();
+            let e = stats.entry("SmartObject (typed animation)".into()).or_default();
             e.0 += 1;
             if super::smartobj::item_id(n).is_some() {
                 e.1 += 1;
             } else {
-                bad.push(format!("{file} {}: animación SmartObject sin tipar", n.name()));
+                bad.push(format!("{file} {}: untyped SmartObject animation", n.name()));
             }
         }
         if n.is_group() && n.kind() != "SmartObject" {
             return;
         }
         if let Some(ext) = n.extension() {
-            let e = stats.entry("(animaciones)".into()).or_default();
+            let e = stats.entry("(animations)".into()).or_default();
             e.0 += 1;
             match super::anim::parse_ext(ext).and_then(|a| super::anim::write_ext(&a)) {
                 Ok(b) if b == ext => e.1 += 1,
-                Ok(_) => bad.push(format!("{file} {}: extensión distinta", n.name())),
-                Err(err) => bad.push(format!("{file} {}: extensión: {err}", n.name())),
+                Ok(_) => bad.push(format!("{file} {}: extension mismatch", n.name())),
+                Err(err) => bad.push(format!("{file} {}: extension: {err}", n.name())),
             }
         }
         let kind = n.kind();
@@ -121,7 +121,7 @@ mod corpus {
             e.0 += 1;
             match r {
                 Ok(b) if b == data => e.1 += 1,
-                Ok(_) => bad.push(format!("{file} {} ({kind}): distinto", n.name())),
+                Ok(_) => bad.push(format!("{file} {} ({kind}): mismatch", n.name())),
                 Err(err) => bad.push(format!("{file} {} ({kind}): {err}", n.name())),
             }
         }

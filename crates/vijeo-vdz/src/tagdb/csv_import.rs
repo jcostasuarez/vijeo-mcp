@@ -1,11 +1,11 @@
-//! Importación masiva desde CSV de Vijeo (`Export/Import Variables` 6.3) sobre `TagDb`.
+//! Bulk import from Vijeo CSV (`Export/Import Variables` 6.3) into `TagDb`.
 
 use serde::{Deserialize, Serialize};
 
 use super::edit::{AlarmSettings, DataScalingSpec, ExtraSettings, InputRangeSpec, Settings};
 use super::TagDb;
 
-/// Opciones de importación masiva desde CSV de Vijeo (`import_csv` / `import_csv_bytes`).
+/// Options for bulk import from Vijeo CSV (`import_csv` / `import_csv_bytes`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsvImportOptions {
     #[serde(default)]
@@ -14,7 +14,7 @@ pub struct CsvImportOptions {
     pub dry_run: bool,
 }
 
-/// Resumen de importación CSV offline sobre `TagDb`.
+/// Summary of an offline CSV import into `TagDb`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsvImportReport {
     pub added: usize,
@@ -25,7 +25,7 @@ pub struct CsvImportReport {
 }
 
 impl TagDb {
-    /// Importa variables y carpetas desde los bytes de un CSV de Vijeo (UTF-16 LE con BOM, UTF-8 con/sin BOM, o OEM/Latin-1).
+    /// Imports variables and folders from raw Vijeo CSV bytes (UTF-16 LE with BOM, UTF-8 with/without BOM, or OEM/Latin-1).
     pub fn import_csv_bytes(
         &mut self,
         bytes: &[u8],
@@ -36,8 +36,8 @@ impl TagDb {
         self.import_csv(&text, lang, opts)
     }
 
-    /// Importa masivamente carpetas y variables desde el texto de un CSV de Vijeo (`varcsv.rs` / Export Variables 6.3)
-    /// dentro de un lote transaccional O(N). Si `opts.dry_run`, valida todo y descarta los cambios al terminar.
+    /// Bulk-imports folders and variables from Vijeo CSV text (`varcsv.rs` / Export Variables 6.3)
+    /// inside an O(N) transactional batch. If `opts.dry_run` is set, validates everything and discards changes on exit.
     pub fn import_csv(
         &mut self,
         csv_text: &str,
@@ -78,11 +78,11 @@ impl TagDb {
                             Some(t) => {
                                 db.set_alarm(&row.name, alarm, t)?;
                             }
-                            None => report.warnings.push(format!("{}: alarma omitida (sin tabla de textos LangTable)", row.name)),
+                            None => report.warnings.push(format!("{}: alarm skipped (no LangTable text table)", row.name)),
                         }
                     } else {
                         report.warnings.push(format!(
-                            "{}: alarma numérica ({}) no soportada offline sin fixture verificado; variable importada sin alarma",
+                            "{}: numeric alarm ({}) not supported offline without a verified fixture; variable imported without alarm",
                             row.name, row.data_type
                         ));
                     }
@@ -181,7 +181,7 @@ fn split_csv_line(line: &str, delim: char) -> Vec<String> {
 
 fn parse_vijeo_csv(text: &str) -> Result<ParsedCsv, String> {
     let mut lines = text.lines().enumerate().peekable();
-    // Saltar línea de versión `'5.1.0, Vijeo-Designer ...` si está presente.
+    // Skip version header line `'5.1.0, Vijeo-Designer ...` if present.
     while let Some(&(_, l)) = lines.peek() {
         let t = l.trim();
         if t.is_empty() || t.starts_with('\'') {
@@ -191,15 +191,15 @@ fn parse_vijeo_csv(text: &str) -> Result<ParsedCsv, String> {
         }
     }
     let Some((_, header_line)) = lines.next() else {
-        return Err("CSV vacío".into());
+        return Err("empty CSV".into());
     };
     let delim = if header_line.matches(';').count() > header_line.matches(',').count() { ';' } else { ',' };
     let headers: Vec<String> = split_csv_line(header_line, delim).into_iter().map(|h| h.trim().to_ascii_lowercase()).collect();
     let col = |names: &[&str]| headers.iter().position(|h| names.iter().any(|n| h == n));
 
-    let c_type = col(&["type"]).ok_or("falta la columna Type en la cabecera CSV")?;
-    let c_name = col(&["name"]).ok_or("falta la columna Name en la cabecera CSV")?;
-    let c_dt = col(&["data type"]).ok_or("falta la columna Data Type en la cabecera CSV")?;
+    let c_type = col(&["type"]).ok_or("missing Type column in CSV header")?;
+    let c_name = col(&["name"]).ok_or("missing Name column in CSV header")?;
+    let c_dt = col(&["data type"]).ok_or("missing Data Type column in CSV header")?;
     let c_src = col(&["data source"]);
     let c_desc = col(&["description"]);
     let c_init = col(&["initial value"]);
@@ -245,9 +245,9 @@ fn parse_vijeo_csv(text: &str) -> Result<ParsedCsv, String> {
             continue;
         }
         if name.is_empty() {
-            return Err(format!("línea {line_no}: variable sin nombre"));
+            return Err(format!("line {line_no}: variable without name"));
         }
-        let data_type = get_f(Some(c_dt)).ok_or_else(|| format!("línea {line_no}: «{name}» sin Data Type"))?.to_owned();
+        let data_type = get_f(Some(c_dt)).ok_or_else(|| format!("line {line_no}: '{name}' missing Data Type"))?.to_owned();
         let source = get_f(c_src).map(str::to_owned);
         let external = source.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("External"));
         let address = match (get_f(c_addr), get_f(c_bit)) {
@@ -256,7 +256,7 @@ fn parse_vijeo_csv(text: &str) -> Result<ParsedCsv, String> {
             (None, _) => None,
         };
         let string_bytes = match get_f(c_bytes) {
-            Some(s) => Some(s.parse::<u32>().map_err(|_| format!("línea {line_no}: NumofBytes «{s}» no válido"))?),
+            Some(s) => Some(s.parse::<u32>().map_err(|_| format!("line {line_no}: invalid NumofBytes '{s}'"))?),
             None => None,
         };
         let settings = Settings {
@@ -289,7 +289,7 @@ fn parse_vijeo_csv(text: &str) -> Result<ParsedCsv, String> {
         let extra = ExtraSettings { sharing, retentive, input_range, data_scaling };
         let alarm = if get_f(c_alarm).is_some_and(|s| s.eq_ignore_ascii_case("Enable") || s.eq_ignore_ascii_case("Enabled")) {
             let severity = match get_f(c_sev) {
-                Some(s) => Some(s.parse::<u32>().map_err(|_| format!("línea {line_no}: Severity «{s}» no válida"))?),
+                Some(s) => Some(s.parse::<u32>().map_err(|_| format!("line {line_no}: invalid Severity '{s}'"))?),
                 None => None,
             };
             Some(AlarmSettings {

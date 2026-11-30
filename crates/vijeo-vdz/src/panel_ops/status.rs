@@ -1,4 +1,4 @@
-//! StatusFlags, ObjectID, navegación sobre [PanelObjects] y contexto offline (TagDb, scripts y referencias).
+//! `StatusFlags`, `ObjectID`, navigation over [PanelObjects], and offline context (`TagDb`, scripts, and references).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -11,7 +11,7 @@ use crate::widgets::build::RefKind;
 use super::Cfb;
 
 // ---------------------------------------------------------------------------------------------------------------
-// StatusFlags: dependencias de variables `(1)<oid>` y recursos (`RL:…`, `LG:…`) del panel
+// StatusFlags: panel variable dependencies `(1)<oid>` and resources (`RL:...`, `LG:...`)
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -29,7 +29,7 @@ impl StatusFlags {
 
     pub(super) fn parse(b: &[u8]) -> Result<Self, String> {
         if b.len() < 8 {
-            return Err("StatusFlags demasiado corto".into());
+            return Err("StatusFlags is too short".into());
         }
         let flags = u32::from_le_bytes(b[0..4].try_into().unwrap());
         let version = u16::from_le_bytes(b[4..6].try_into().unwrap());
@@ -38,19 +38,19 @@ impl StatusFlags {
         let mut deps = Vec::with_capacity(n);
         for _ in 0..n {
             if p + 4 > b.len() {
-                return Err("StatusFlags cortado leyendo dependencias".into());
+                return Err("StatusFlags truncated while reading dependencies".into());
             }
             let len = u32::from_le_bytes(b[p..p + 4].try_into().unwrap()) as usize;
             p += 4;
             if len < 2 || !len.is_multiple_of(2) || p + len > b.len() {
-                return Err("StatusFlags: cadena de dependencia inválida".into());
+                return Err("StatusFlags: invalid dependency string".into());
             }
             let body = &b[p..p + len];
             if body[len - 2..] != [0, 0] {
-                return Err("StatusFlags: dependencia sin terminador NUL".into());
+                return Err("StatusFlags: dependency missing NUL terminator".into());
             }
             let units: Vec<u16> = body[..len - 2].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            deps.push(String::from_utf16(&units).map_err(|_| "StatusFlags: UTF-16 inválido".to_owned())?);
+            deps.push(String::from_utf16(&units).map_err(|_| "StatusFlags: invalid UTF-16".to_owned())?);
             p += len;
         }
         Ok(StatusFlags { flags, version, deps, tail: b[p..].to_vec() })
@@ -71,7 +71,7 @@ impl StatusFlags {
         out
     }
 
-    /// Reemplaza las entradas de variables `(1)<oid>` manteniendo el resto (`RL:…`, `LG:…`).
+    /// Replaces variable entries `(1)<oid>` while preserving the rest (`RL:...`, `LG:...`).
     pub(super) fn update_var_deps(&mut self, var_ids: &[u32]) {
         let non_vars: Vec<String> = self.deps.iter().filter(|s| !s.starts_with("(1)")).cloned().collect();
         let mut next = Vec::with_capacity(var_ids.len() + non_vars.len());
@@ -86,7 +86,7 @@ impl StatusFlags {
     }
 }
 
-/// Extrae todos los OIDs de variables (`{T,2:1.<id>,…}` y `{T,3:1.<id>.<m>,…}`) referenciados en el panel.
+/// Extracts all variable OIDs (`{T,2:1.<id>,...}` and `{T,3:1.<id>.<m>,...}`) referenced in the panel.
 pub(super) fn collect_panel_var_ids(panel: &PanelObjects) -> Vec<u32> {
     fn visit(n: &Node, out: &mut Vec<u32>, seen: &mut BTreeSet<u32>) {
         for s in strings_in(&n.own_bytes(), 0) {
@@ -120,7 +120,7 @@ pub(super) fn collect_panel_var_ids(panel: &PanelObjects) -> Vec<u32> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// ObjectID y navegación sobre PanelObjects
+// ObjectID and navigation over PanelObjects
 // ---------------------------------------------------------------------------------------------------------------
 
 pub(super) fn node_object_id(n: &Node) -> u32 {
@@ -195,11 +195,11 @@ pub(super) fn panel_resolve(panel: &PanelObjects, want: &str) -> Result<ObjPath,
         1 => Ok(by_name[0].0.clone()),
         0 => {
             let some: Vec<&str> = all.iter().take(40).map(|(_, p)| p.as_str()).collect();
-            Err(format!("no hay ningún objeto «{want}» en el panel (hay: {})", some.join(", ")))
+            Err(format!("no object named '{want}' in the panel (found: {})", some.join(", ")))
         }
         _ => {
             let paths: Vec<&str> = by_name.iter().map(|(_, p)| p.as_str()).collect();
-            Err(format!("«{want}» se repite: indica la ruta ({})", paths.join(", ")))
+            Err(format!("'{want}' is ambiguous: specify the full path ({})", paths.join(", ")))
         }
     }
 }
@@ -217,7 +217,7 @@ pub(super) fn panel_node_mut<'a>(panel: &'a mut PanelObjects, path: &[usize]) ->
     for &i in &path[1..] {
         n = match n {
             Node::Group { children, .. } => &mut children[i].1,
-            Node::Leaf(_) => unreachable!("ruta a través de un objeto que no es un grupo"),
+            Node::Leaf(_) => unreachable!("path traverses a non-group object"),
         };
     }
     n
@@ -245,7 +245,7 @@ pub(super) fn panel_remove(panel: &mut PanelObjects, path: &[usize]) -> Result<N
     let parent = panel_node_mut(panel, &path[..path.len() - 1]);
     let Node::Group { children, .. } = parent else { unreachable!() };
     if children.len() == 1 {
-        return Err(format!("es el único objeto del grupo «{}»: borra el grupo", parent.name()));
+        return Err(format!("it is the only object in group '{}': delete the group instead", parent.name()));
     }
     let (_, n) = children.remove(*path.last().unwrap());
     let mut anc = path[..path.len() - 1].to_vec();
@@ -256,12 +256,12 @@ pub(super) fn panel_remove(panel: &mut PanelObjects, path: &[usize]) -> Result<N
 
 
 // ---------------------------------------------------------------------------------------------------------------
-// Contexto offline para paneles y compilación de scripts
+// Offline context for panels and script compilation
 // ---------------------------------------------------------------------------------------------------------------
 
 pub(super) fn load_tagdb(cfb: &mut Cfb, target_index: usize) -> Result<TagDb, String> {
-    let t = crate::swx::stream(cfb, "/Services/TagDatabase").ok_or("el .SwxCF no tiene /Services/TagDatabase")?;
-    let ns = crate::swx::stream(cfb, "/Services/NameServer").ok_or("el .SwxCF no tiene /Services/NameServer")?;
+    let t = crate::swx::stream(cfb, "/Services/TagDatabase").ok_or(".SwxCF is missing /Services/TagDatabase")?;
+    let ns = crate::swx::stream(cfb, "/Services/NameServer").ok_or(".SwxCF is missing /Services/NameServer")?;
     let mut db = TagDb::parse(t, ns).map_err(|e| e.to_string())?;
     db.select(target_index).map_err(|e| e.to_string())?;
     Ok(db)
@@ -282,9 +282,9 @@ pub(super) fn compile_offline_scripts(
     if unique.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let dir = frame_dir.ok_or("los scripts de acción requieren `frame_dir` con ScriptEngine.dll para compilarse offline")?;
+    let dir = frame_dir.ok_or("action scripts require `frame_dir` with ScriptEngine.dll to compile offline")?;
     if !crate::script::is_available(dir) {
-        return Err(format!("ScriptEngine.dll no está en {}", dir.display()));
+        return Err(format!("ScriptEngine.dll was not found in {}", dir.display()));
     }
     let symbols = crate::script::symbols_from_tagdb(db);
     let mut objects = Vec::new();
@@ -301,7 +301,7 @@ pub(super) fn compile_offline_scripts(
             out.insert(src, java);
         } else {
             let msgs: Vec<String> = res.errors.iter().map(|m| format!("L{}:{}: {}", m.line, m.column, m.message)).collect();
-            return Err(format!("el script no compila: {}", msgs.join("; ")));
+            return Err(format!("script failed to compile: {}", msgs.join("; ")));
         }
     }
     Ok(out)
@@ -325,7 +325,7 @@ pub(super) fn resolve_offline_ref(
         RefKind::Script => compiled
             .get(query)
             .cloned()
-            .ok_or_else(|| "el script no se pudo compilar offline".into()),
+            .ok_or_else(|| "script could not be compiled offline".into()),
     }
 }
 

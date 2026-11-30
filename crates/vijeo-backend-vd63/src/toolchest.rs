@@ -1,7 +1,7 @@
-//! Toolchest de la instalación (`Vijeo-Frame\Toolchest`): cada biblioteca es un `TCParts.tcp`, un
-//! compound file con un stream `PartNNN` por pieza, que es el mismo contenido del portapapeles de
-//! objetos con 8 bytes delante (inventario §13.2). Las de `Image_Library` usan una cabecera de objeto
-//! antigua (versión 2) que no se lee: se cuentan aparte.
+//! Installation Toolchest (`Vijeo-Frame\Toolchest`): each library is a `TCParts.tcp`
+//! compound file with one `PartNNN` stream per part, containing the same object clipboard payload
+//! preceded by 8 bytes (inventory §13.2). Parts in `Image_Library` use an older object header
+//! (version 2) that is not parsed and are counted separately.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -19,10 +19,10 @@ const CACHE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone)]
 pub struct Library {
-    /// Carpeta dentro de `Toolchest`, con `\` (`Graph\BarGraph\Vertical`).
+    /// Folder path inside `Toolchest`, separated by `\` (`Graph\BarGraph\Vertical`).
     pub name: String,
     pub file: PathBuf,
-    /// Streams `PartNNN`, en orden.
+    /// `PartNNN` streams, in order.
     pub parts: Vec<String>,
 }
 
@@ -30,7 +30,7 @@ pub fn root(frame_dir: &Path) -> PathBuf {
     frame_dir.join("Toolchest")
 }
 
-/// Bibliotecas de la Toolchest (sólo lee el directorio de cada compound file).
+/// Toolchest libraries (only reads the directory of each compound file).
 pub fn libraries(frame_dir: &Path) -> Vec<Library> {
     let root = root(frame_dir);
     let mut out = Vec::new();
@@ -61,21 +61,21 @@ pub fn libraries(frame_dir: &Path) -> Vec<Library> {
 
 type Tcp = cfb::CompoundFile<std::io::Cursor<Vec<u8>>>;
 
-/// Abre la biblioteca en memoria (leerla del disco sector a sector es mucho más lento).
+/// Opens the library in memory (reading it sector by sector from disk is much slower).
 fn open(lib: &Library) -> Result<Tcp, String> {
-    let bytes = std::fs::read(&lib.file).map_err(|e| format!("no se pudo leer {}: {e}", lib.file.display()))?;
-    cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(|e| format!("{} no es un compound file válido: {e}", lib.file.display()))
+    let bytes = std::fs::read(&lib.file).map_err(|e| format!("failed to read {}: {e}", lib.file.display()))?;
+    cfb::CompoundFile::open(std::io::Cursor::new(bytes)).map_err(|e| format!("{} is not a valid compound file: {e}", lib.file.display()))
 }
 
 fn read_from(c: &mut Tcp, lib: &Library, part: &str) -> Result<Clip, String> {
     let mut raw = Vec::new();
-    c.open_stream(format!("/{part}")).map_err(|e| format!("no está {part} en {}: {e}", lib.name))?.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    c.open_stream(format!("/{part}")).map_err(|e| format!("{part} not found in {}: {e}", lib.name))?.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     Clip::from_bytes(&raw)
 }
 
 fn read_from_fast(c: &mut Tcp, lib: &Library, part: &str) -> Result<Clip, String> {
     let mut raw = Vec::new();
-    c.open_stream(format!("/{part}")).map_err(|e| format!("no está {part} en {}: {e}", lib.name))?.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    c.open_stream(format!("/{part}")).map_err(|e| format!("{part} not found in {}: {e}", lib.name))?.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     Clip::from_bytes_fast(&raw)
 }
 
@@ -83,7 +83,7 @@ pub fn read_part(lib: &Library, part: &str) -> Result<Clip, String> {
     read_from(&mut open(lib)?, lib, part)
 }
 
-/// Todas las piezas de la biblioteca, abriéndola una vez (con verificación de ida y vuelta).
+/// All parts in the library, opening it once (with round-trip verification).
 pub fn read_all(lib: &Library) -> Vec<(String, Result<Clip, String>)> {
     match open(lib) {
         Ok(mut c) => lib.parts.iter().map(|p| (p.clone(), read_from(&mut c, lib, p))).collect(),
@@ -91,7 +91,7 @@ pub fn read_all(lib: &Library) -> Vec<(String, Result<Clip, String>)> {
     }
 }
 
-/// Todas las piezas de la biblioteca con parseo rápido (sin reserializar cada pieza; sólo lectura).
+/// All parts in the library using fast parsing (no re-serialization; read-only).
 pub fn read_all_fast(lib: &Library) -> Vec<(String, Result<Clip, String>)> {
     match open(lib) {
         Ok(mut c) => lib.parts.iter().map(|p| (p.clone(), read_from_fast(&mut c, lib, p))).collect(),
@@ -103,7 +103,7 @@ pub fn summary(lib: &Library) -> ToolchestLibrary {
     ToolchestLibrary { library: lib.name.clone(), parts: lib.parts.len() }
 }
 
-/// Descripción de una pieza ya leída.
+/// Description of an already-parsed part.
 pub fn describe(lib: &Library, part: &str, clip: &Clip) -> ToolchestPart {
     let mut kinds: Vec<String> = Vec::new();
     for (path, _) in clip.walk() {
@@ -125,14 +125,14 @@ pub fn describe(lib: &Library, part: &str, clip: &Clip) -> ToolchestPart {
     }
 }
 
-/// Busca la pieza `id` (`Biblioteca\PartNNN` o `Biblioteca\<nombre de su objeto>`) y la lee.
+/// Finds part `id` (`Library\PartNNN` or `Library\<object name>`) and reads it.
 pub fn find(libs: &[Library], id: &str) -> Result<(ToolchestPart, Clip), String> {
     let id = id.trim().replace('/', "\\");
-    let (lib_name, part) = id.rsplit_once('\\').ok_or_else(|| format!("«{id}» no es Biblioteca\\Pieza (usa el id de toolchest_list)"))?;
+    let (lib_name, part) = id.rsplit_once('\\').ok_or_else(|| format!("\"{id}\" is not in Library\\Part format (use the id from toolchest_list)"))?;
     let lib = libs
         .iter()
         .find(|l| l.name.eq_ignore_ascii_case(lib_name))
-        .ok_or_else(|| format!("no hay ninguna biblioteca «{lib_name}» en la Toolchest (toolchest_list las enumera)"))?;
+        .ok_or_else(|| format!("no library named \"{lib_name}\" in the Toolchest (toolchest_list lists them)"))?;
     if let Some(p) = lib.parts.iter().find(|p| p.eq_ignore_ascii_case(part)) {
         let clip = read_part(lib, p)?;
         return Ok((describe(lib, p, &clip), clip));
@@ -147,13 +147,13 @@ pub fn find(libs: &[Library], id: &str) -> Result<(ToolchestPart, Clip), String>
     }
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => Err(format!("no hay ninguna pieza «{part}» en «{}»", lib.name)),
-        _ => Err(format!("hay {} piezas «{part}» en «{}»: usa su id ({})", found.len(), lib.name, found.iter().map(|(d, _)| d.id.as_str()).collect::<Vec<_>>().join(", "))),
+        0 => Err(format!("no part named \"{part}\" in \"{}\"", lib.name)),
+        _ => Err(format!("found {} parts named \"{part}\" in \"{}\": use its id ({})", found.len(), lib.name, found.iter().map(|(d, _)| d.id.as_str()).collect::<Vec<_>>().join(", "))),
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Caché en memoria y en disco de metadatos de piezas (keyed por tamaño + mtime de cada TCParts.tcp)
+// In-memory and on-disk cache of part metadata (keyed by size + mtime of each TCParts.tcp)
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,7 +201,7 @@ struct CachedLibrary {
     size: u64,
     mtime: u64,
     parts: Vec<String>,
-    /// `None` si aún no se escanearon las piezas de esta biblioteca.
+    /// `None` if this library's parts have not been scanned yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entries: Option<Vec<CachedPartEntry>>,
 }
@@ -213,7 +213,7 @@ struct ToolchestCacheFile {
     libraries: Vec<CachedLibrary>,
 }
 
-/// Resultado de buscar piezas en [`ToolchestIndex::search`].
+/// Result of searching parts in [`ToolchestIndex::search`].
 #[derive(Debug, Clone, Default)]
 pub struct ToolchestSearchResult {
     pub parts: Vec<ToolchestPart>,
@@ -251,7 +251,7 @@ fn mem_cache() -> &'static RwLock<HashMap<MemCacheKey, Vec<CachedPartEntry>>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// Metadatos de todas las piezas de `lib` con caché en memoria por `(ruta, tamaño, mtime)`.
+/// Metadata for all parts in `lib`, cached in memory by `(path, size, mtime)`.
 pub fn part_entries_cached(lib: &Library) -> Vec<CachedPartEntry> {
     let stamp = file_stamp(&lib.file);
     if let Some((size, mtime)) = stamp {
@@ -270,9 +270,9 @@ pub fn part_entries_cached(lib: &Library) -> Vec<CachedPartEntry> {
     scan_entries(lib)
 }
 
-/// Índice cacheado (en memoria + disco) de las bibliotecas y piezas de la Toolchest.
-/// Cada biblioteca se valida por `(tamaño, mtime)` de su `TCParts.tcp` y sus piezas se escanean de forma
-/// perezosa la primera vez que una búsqueda las consulta, persistiendo el resultado en disco.
+/// Cached index (in-memory + on-disk) of Toolchest libraries and parts.
+/// Each library is validated by `(size, mtime)` of its `TCParts.tcp`, and its parts are lazily scanned
+/// the first time a search queries them, persisting the result to disk.
 pub struct ToolchestIndex {
     toolchest_dir: PathBuf,
     cache_file: Option<PathBuf>,
@@ -280,8 +280,8 @@ pub struct ToolchestIndex {
 }
 
 impl ToolchestIndex {
-    /// Carga el índice de la Toolchest de `frame_dir`, reutilizando `cache_file` para todas las bibliotecas
-    /// cuyo `TCParts.tcp` conserve el mismo tamaño y fecha de modificación.
+    /// Loads the Toolchest index from `frame_dir`, reusing `cache_file` for all libraries
+    /// whose `TCParts.tcp` retains the same size and modification time.
     pub fn load(frame_dir: &Path, cache_file: Option<PathBuf>) -> Self {
         let tc_dir = root(frame_dir);
         let disk = cache_file.as_deref().and_then(|f| read_disk_cache(f, &tc_dir));
@@ -332,25 +332,25 @@ impl ToolchestIndex {
         idx
     }
 
-    /// Lista de bibliotecas (`ToolchestLibrary`) sin reabrir ficheros.
+    /// List of libraries (`ToolchestLibrary`) without reopening files.
     pub fn libraries(&self) -> Vec<ToolchestLibrary> {
         let guard = self.libs.read().unwrap_or_else(|e| e.into_inner());
         guard.iter().map(|l| ToolchestLibrary { library: l.name.clone(), parts: l.parts.len() }).collect()
     }
 
-    /// Vista como `Vec<Library>` compatible con [`find`] / [`read_part`].
+    /// View as `Vec<Library>` compatible with [`find`] / [`read_part`].
     pub fn as_libraries(&self) -> Vec<Library> {
         let guard = self.libs.read().unwrap_or_else(|e| e.into_inner());
         guard.iter().map(|l| Library { name: l.name.clone(), file: l.file.clone(), parts: l.parts.clone() }).collect()
     }
 
-    /// Busca piezas por filtro de biblioteca y texto usando caché en memoria/disco; sólo lee de disco los
-    /// `TCParts.tcp` coincidentes que aún no estaban cacheados (o cuyo tamaño/mtime cambió).
+    /// Searches parts by library and text filter using the in-memory/on-disk cache; only reads matching
+    /// `TCParts.tcp` files from disk if not yet cached (or if their size/mtime changed).
     pub fn search(&self, library_filter: Option<&str>, text_filter: Option<&str>, max_parts: usize) -> ToolchestSearchResult {
         let lib_f = library_filter.map(|s| s.trim().replace('/', "\\").to_lowercase()).filter(|s| !s.is_empty());
         let text_f = text_filter.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
 
-        // Determinar qué bibliotecas coincidentes necesitan ser escaneadas.
+        // Determine which matching libraries need to be scanned.
         let to_scan: Vec<(usize, Library, u64, u64)> = {
             let guard = self.libs.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -411,7 +411,7 @@ impl ToolchestIndex {
         let Some(file) = &self.cache_file else { return };
         let libs = self.libs.read().unwrap_or_else(|e| e.into_inner()).clone();
         if let Err(e) = write_disk_cache(file, &self.toolchest_dir, &libs) {
-            tracing::warn!(file = %file.display(), "no se pudo guardar la caché de la Toolchest: {e}");
+            tracing::warn!(file = %file.display(), "failed to save Toolchest cache: {e}");
         }
     }
 }
@@ -422,7 +422,7 @@ fn read_disk_cache(file: &Path, tc_dir: &Path) -> Option<ToolchestCacheFile> {
         Ok(c) if c.schema_version == CACHE_SCHEMA_VERSION && crate::probe::same_dir(&c.toolchest_dir, tc_dir) => Some(c),
         Ok(_) => None,
         Err(e) => {
-            tracing::warn!(file = %file.display(), "caché de la Toolchest corrupta: {e}");
+            tracing::warn!(file = %file.display(), "corrupted Toolchest cache: {e}");
             None
         }
     }
@@ -457,7 +457,7 @@ mod tests {
         let tcp = lib_dir.join(FILE);
         let cache_file = dir.join("toolchest-test.json");
 
-        // Crear un TCParts.tcp sintético con 1 pieza válida (`Part001`).
+        // Create a synthetic TCParts.tcp with 1 valid part (`Part001`).
         let clip = Clip::parse(&crate::objects::tests_support::sample(), crate::objects::EMPTY_TAGS.to_vec()).unwrap();
         let mut part_bytes = vec![2, 0, 0, 0, 0, 0, 1, 0];
         part_bytes.extend_from_slice(&clip.to_cfb().unwrap());
@@ -468,7 +468,7 @@ mod tests {
             std::fs::write(&tcp, c.into_inner().into_inner()).unwrap();
         }
 
-        // Primera carga + búsqueda: escanea y persiste en disco.
+        // First load + search: scans and persists to disk.
         let idx1 = ToolchestIndex::load(&frame, Some(cache_file.clone()));
         assert_eq!(idx1.libraries().len(), 1);
         assert_eq!(idx1.libraries()[0].library, "Custom\\Buttons");
@@ -477,13 +477,13 @@ mod tests {
         assert_eq!(r1.parts[0].id, "Custom\\Buttons\\Part001");
         assert!(cache_file.is_file());
 
-        // Segunda carga: lee metadatos directo de la caché en disco sin re-escanear.
+        // Second load: reads metadata directly from the disk cache without re-scanning.
         let idx2 = ToolchestIndex::load(&frame, Some(cache_file.clone()));
         let r2 = idx2.search(None, Some("Grupo01"), 50);
         assert_eq!(r2.parts.len(), 1);
         assert_eq!(r2.parts[0].name, "Grupo01, Suelto");
 
-        // Añadir otra pieza en el mismo TCParts.tcp (cambia tamaño) → invalida caché y re-escanea.
+        // Add another part to the same TCParts.tcp (size changes) → invalidates cache and re-scans.
         {
             let mut c = cfb::CompoundFile::create_with_version(cfb::Version::V3, std::io::Cursor::new(Vec::new())).unwrap();
             c.create_stream("/Part001").unwrap().write_all(&part_bytes).unwrap();

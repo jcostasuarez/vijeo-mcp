@@ -1,8 +1,8 @@
-//! Medidor de aguja (`Meter.dll`, versión 3, XML `<Meter>`): muestra una variable analógica sobre un dial
-//! circular con ángulos de inicio/fin, pivote y radio (`f32`), divisiones principales y secundarias, aguja,
-//! etiquetas (`LabelStorage`), tabla de colores (`ColorBlock`) y estilo nativo (`Meter_0002`…).
+//! Analog needle meter (`Meter.dll`, version 3, XML `<Meter>`): displays an analog variable on a
+//! circular dial with start/end angles, pivot and radius (`f32`), major and minor divisions, needle,
+//! labels (`LabelStorage`), color table (`ColorBlock`), and native style (`Meter_0002`, ...).
 //!
-//! Verificado byte a byte contra `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
+//! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
 #![allow(dead_code)]
 
 use super::bargraph::bar_col;
@@ -10,73 +10,73 @@ use super::bin::{Reader, Writer, R};
 use super::expr::Expr;
 use super::hmi::{ColorBlock, LabelStorage};
 
-/// GUID de clase de Meter (`Meter.dll`).
+/// Class GUID for Meter (`Meter.dll`).
 pub const GUID_METER: &str = "{EA3D9D75-06D9-416C-B794-7E520FD73B7A}";
 
 const END_MARK: u32 = 0x1CED_50DA;
 
-/// Columnas de color de `Meter` (mismo esquema que `BarGraph`: fila 1 = Normal).
+/// Color columns for `Meter` (same layout as `BarGraph`: row 1 = Normal).
 pub mod meter_col {
     pub use super::bar_col::{BACK_COLOR, BORDER_COLOR, FRAME_COLOR, PLATE_COLOR, SCALE_COLOR, TEXT_COLOR};
-    /// Color de la aguja / indicador (`0x107`).
+    /// Needle / pointer color (`0x107`).
     pub const NEEDLE_COLOR: u32 = super::bar_col::BAR_COLOR;
 }
 
-/// Datos de clase de un `Meter` (`Meter.dll`, versión 3).
+/// Class data for a `Meter` (`Meter.dll`, version 3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meter {
     pub version: u32,
-    /// Banderas de guardado (0 en `.SwxCF`, bit 0 = textos/bibliotecas incrustados en portapapeles).
+    /// Save flags (0 in `.SwxCF`, bit 0 = embedded texts/libraries in clipboard).
     pub save_flags: u8,
     pub header_flag: u8,
-    /// Expresión de la variable analógica mostrada.
+    /// Expression for the displayed analog variable.
     pub variable: Expr,
-    /// Bandera tras `variable` (`0x0E` en el corpus).
+    /// Flag following `variable` (`0x0E` in the corpus).
     pub var_flag: u8,
-    /// Expresión del valor mínimo del rango (por defecto `"0"`).
+    /// Expression for the minimum range value (default `"0"`).
     pub min_expr: Expr,
-    /// Expresión del valor máximo del rango (por defecto `"100"`).
+    /// Expression for the maximum range value (default `"100"`).
     pub max_expr: Expr,
-    /// Banderas de visualización del dial (`0x0F` en el corpus).
+    /// Dial display flags (`0x0F` in the corpus).
     pub meter_flags: u8,
-    /// Dirección del barrido (0 = Antihorario, 1 = Horario).
+    /// Sweep direction (0 = Counter-clockwise, 1 = Clockwise).
     pub direction: u8,
-    /// Ángulo de inicio del dial en grados (225° por defecto).
+    /// Dial start angle in degrees (default 225°).
     pub start_angle: u16,
-    /// Ángulo final del dial en grados (315° por defecto).
+    /// Dial end angle in degrees (default 315°).
     pub end_angle: u16,
-    /// Divisiones principales de la escala (10 por defecto).
+    /// Major scale divisions (default 10).
     pub major_divisions: u8,
-    /// Divisiones secundarias / marcas totales (30 por defecto).
+    /// Minor divisions / total tick marks (default 30).
     pub minor_divisions: u8,
-    /// Estilo de la aguja (1 por defecto).
+    /// Needle style (default 1).
     pub needle_style: u8,
-    /// Estilo de la escala (2 por defecto).
+    /// Scale style (default 2).
     pub scale_style: u8,
-    /// Longitud relativa de la aguja en porcentaje (50 por defecto).
+    /// Relative needle length as a percentage (default 50).
     pub needle_length_pct: u8,
     pub needle_flags: u8,
-    /// Radio del arco de escala en píxeles (`f32`).
+    /// Scale arc radius in pixels (`f32`).
     pub radius: f32,
-    /// Coordenada X del pivote de la aguja en coordenadas del panel (`f32`).
+    /// Needle pivot X coordinate in panel coordinates (`f32`).
     pub center_x: f32,
-    /// Coordenada Y del pivote de la aguja en coordenadas del panel (`f32`).
+    /// Needle pivot Y coordinate in panel coordinates (`f32`).
     pub center_y: f32,
-    /// Bloque intermedio de escala/imagen (19 bytes; incluye clave transparente `0x007B08FF`).
+    /// Intermediate scale/image block (19 bytes; includes transparent key `0x007B08FF`).
     pub scale_extra: [u8; 19],
-    /// Almacén de etiquetas de la escala (`CLabelStorage`).
+    /// Scale label storage (`CLabelStorage`).
     pub labels: LabelStorage,
-    /// Parámetros de escala/tick tras `LabelStorage` (8 bytes).
+    /// Scale/tick parameters after `LabelStorage` (8 bytes).
     pub post_label: [u8; 8],
-    /// Expresión auxiliar de paso/habilitación (por defecto `"1"`).
+    /// Auxiliary step/enable expression (default `"1"`).
     pub scale_expr: Expr,
-    /// Cadena auxiliar previa al bloque de colores.
+    /// Auxiliary string preceding the color block.
     pub aux_bstr: String,
-    /// Tabla de colores de placa, marco, aguja y bandas de alarma (`CColorLibrary`, 7 filas).
+    /// Color table for plate, frame, needle, and alarm bands (`CColorLibrary`, 7 rows).
     pub colors: ColorBlock,
-    /// Grupo de seguridad (`SecurityGroup`).
+    /// Security group (`SecurityGroup`).
     pub security_group: String,
-    /// Nombre del estilo nativo (p. ej. `"Meter_0002"`).
+    /// Native style name (e.g., `"Meter_0002"`).
     pub style_name: String,
 }
 
@@ -102,7 +102,7 @@ impl Meter {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version != 3 {
-            return Err(format!("Meter: versión {version} no soportada (se esperaba 3)"));
+            return Err(format!("Meter: unsupported version {version} (expected 3)"));
         }
         let save_flags = r.u8()?;
         let header_flag = r.u8()?;
@@ -133,7 +133,7 @@ impl Meter {
         let style_name = r.bstr()?;
         r.expect_u32(END_MARK, "Meter END_MARK")?;
         if r.left() != 0 {
-            return Err(format!("Meter: sobran {} bytes en {:#x}", r.left(), r.p));
+            return Err(format!("Meter: {} trailing bytes at {:#x}", r.left(), r.p));
         }
         Ok(Meter {
             version,
@@ -201,12 +201,12 @@ impl Meter {
         w.o
     }
 
-    /// Nombre limpio de la variable principal del medidor (si está enlazada).
+    /// Clean name of the meter's primary variable (if bound).
     pub fn variable_name(&self) -> Option<String> {
         expr_var_name(&self.variable)
     }
 
-    /// Todas las variables referenciadas en las expresiones del widget (`variable`, `min_expr`, `max_expr`, `scale_expr`).
+    /// All variables referenced in the widget's expressions (`variable`, `min_expr`, `max_expr`, `scale_expr`).
     pub fn variables(&self) -> Vec<String> {
         let mut out = Vec::new();
         for e in [&self.variable, &self.min_expr, &self.max_expr, &self.scale_expr] {
@@ -219,7 +219,7 @@ impl Meter {
         out
     }
 
-    /// Valor mínimo de la escala (texto de `min_expr`).
+    /// Minimum scale value (text of `min_expr`).
     pub fn min_text(&self) -> &str {
         if !self.min_expr.raw.is_empty() {
             &self.min_expr.raw
@@ -228,7 +228,7 @@ impl Meter {
         }
     }
 
-    /// Valor máximo de la escala (texto de `max_expr`).
+    /// Maximum scale value (text of `max_expr`).
     pub fn max_text(&self) -> &str {
         if !self.max_expr.raw.is_empty() {
             &self.max_expr.raw
@@ -237,7 +237,7 @@ impl Meter {
         }
     }
 
-    /// Color de la fila Normal (`row == 1`) para una columna (`meter_col::*`).
+    /// Color of the Normal row (`row == 1`) for a column (`meter_col::*`).
     pub fn normal_color(&self, col: u32) -> Option<u32> {
         self.colors.library.as_ref()?.row(1)?.color(col)
     }

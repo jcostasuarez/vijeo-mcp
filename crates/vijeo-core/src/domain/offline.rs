@@ -19,62 +19,62 @@ where
 
 // ---------------------------------------------------------------- vdz_panel_render
 
-/// Incidencia de diseño detectada al renderizar un panel a SVG.
+/// Layout issue detected while rendering a panel to SVG.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LayoutIssue {
-    /// `"out_of_bounds"` o `"overlap"`.
+    /// `"out_of_bounds"` or `"overlap"`.
     pub kind: String,
     pub object: String,
     pub detail: String,
 }
 
-/// Opciones de renderizado SVG offline de un panel.
+/// Offline SVG rendering options for a panel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PanelRenderOptions {
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Grupo de paneles: `base`, `master` o `popup` (opcional).
+    /// Panel group: `base`, `master`, or `popup` (optional).
     #[serde(default)]
     pub group: Option<String>,
-    /// Panel (`BP:\Carpeta\Panel`, `Carpeta\Panel`, `Ventana\Panel` o nombre único).
+    /// Panel (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, or unique name).
     pub panel: String,
-    /// Ancho explícito en píxeles (por defecto se toma del target/catálogo).
+    /// Explicit width in pixels (defaults to the target/catalog resolution).
     #[serde(default)]
     pub width: Option<u32>,
-    /// Alto explícito en píxeles (por defecto se toma del target/catálogo).
+    /// Explicit height in pixels (defaults to the target/catalog resolution).
     #[serde(default)]
     pub height: Option<u32>,
-    /// Mostrar etiquetas de texto en botones/lámparas (por defecto `true`).
+    /// Show text labels on buttons/lamps (defaults to `true`).
     #[serde(default = "default_true")]
     pub show_labels: bool,
-    /// Mostrar nombres de variables en objetos vinculados (por defecto `true`).
+    /// Show variable names on bound objects (defaults to `true`).
     #[serde(default = "default_true")]
     pub show_variables: bool,
-    /// Dibujar rejilla de 20/100 px (por defecto `false`).
+    /// Draw a 20/100 px grid (defaults to `false`).
     #[serde(default)]
     pub show_grid: bool,
-    /// Resaltar objetos fuera de límites o solapados (por defecto `true`).
+    /// Highlight out-of-bounds or overlapping objects (defaults to `true`).
     #[serde(default = "default_true")]
     pub highlight_issues: bool,
-    /// Ruta absoluta `.svg` donde guardar el resultado (opcional).
+    /// Absolute `.svg` path to save the output (optional).
     #[serde(default)]
     pub save_svg: Option<PathBuf>,
-    /// Ruta absoluta `.png` donde guardar el render rasterizado (opcional).
+    /// Absolute `.png` path to save the rasterized render (optional).
     #[serde(default)]
     pub save_png: Option<PathBuf>,
-    /// Reemplazar `save_svg` / `save_png` si ya existen.
+    /// Replace `save_svg` / `save_png` if they already exist.
     #[serde(default)]
     pub overwrite: bool,
-    /// Incluir la cadena SVG en la respuesta JSON (por defecto `false` si se pasa `save_svg`, `save_png` o `include_image: true`; `true` en caso contrario).
+    /// Include the SVG string in the JSON response (defaults to `false` if `save_svg`, `save_png`, or `include_image: true` is set; `true` otherwise).
     #[serde(default)]
     pub include_svg: Option<bool>,
-    /// Incluir vista previa visual PNG como bloque `image/png` en la respuesta MCP (por defecto `false`).
+    /// Include a visual PNG preview as an `image/png` block in the MCP response (defaults to `false`).
     #[serde(default)]
     pub include_image: bool,
 }
 
-/// Resultado de `vdz_panel_render`.
+/// Result of `vdz_panel_render`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzPanelRenderResult {
     pub target: String,
@@ -90,7 +90,7 @@ pub struct VdzPanelRenderResult {
     pub png_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub svg: Option<String>,
-    /// PNG en base64 para el bloque `ContentBlock::image` de MCP (no se serializa en el JSON de texto).
+    /// Base64-encoded PNG for the MCP `ContentBlock::image` block (not serialized in the text JSON).
     #[serde(skip)]
     pub png_base64: Option<String>,
     pub layout_issues: Vec<LayoutIssue>,
@@ -98,16 +98,16 @@ pub struct VdzPanelRenderResult {
 
 // ---------------------------------------------------------------- vdz_diff
 
-/// Opciones de comparación semántica entre dos `.vdz` / `.SwxCF`.
+/// Semantic comparison options between two `.vdz` / `.SwxCF` files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzDiffOptions {
-    /// Filtrar por un target concreto (opcional).
+    /// Filter by a specific target (optional).
     #[serde(default)]
     pub target: Option<String>,
-    /// Comparar objetos gráficos dentro de cada pantalla (por defecto `true`).
+    /// Compare graphical objects inside each screen (defaults to `true`).
     #[serde(default = "default_true")]
     pub include_objects: bool,
-    /// Comparar acciones y scripts extraídos (por defecto `true`).
+    /// Compare extracted actions and scripts (defaults to `true`).
     #[serde(default = "default_true")]
     pub include_scripts: bool,
 }
@@ -118,7 +118,7 @@ impl Default for VdzDiffOptions {
     }
 }
 
-/// Contadores resumen de `vdz_diff`.
+/// Summary counters for `vdz_diff`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzDiffSummary {
     pub targets_added: usize,
@@ -140,7 +140,7 @@ pub struct VdzDiffSummary {
     pub scripts_changed: usize,
 }
 
-/// Informe semántico de diferencias entre dos `.vdz` / `.SwxCF`.
+/// Semantic diff report between two `.vdz` / `.SwxCF` files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzDiffResult {
     pub path_a: String,
@@ -157,28 +157,28 @@ pub struct VdzDiffResult {
 
 // ---------------------------------------------------------------- vdz_doc_export
 
-/// Opciones de exportación de documentación Markdown offline.
+/// Offline Markdown documentation export options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzDocExportOptions {
-    /// Filtrar por un target concreto (opcional).
+    /// Filter by a specific target (optional).
     #[serde(default)]
     pub target: Option<String>,
-    /// Incluir variables de sistema (`_…`, por defecto `false`).
+    /// Include system variables (`_…`, defaults to `false`).
     #[serde(default)]
     pub include_system_vars: bool,
-    /// Incluir bloques de scripts de acciones (por defecto `true`).
+    /// Include action script blocks (defaults to `true`).
     #[serde(default = "default_true")]
     pub include_scripts: bool,
-    /// Incluir resumen de referencias cruzadas y variables sin usar (por defecto `true`).
+    /// Include cross-reference and unused-variable summary (defaults to `true`).
     #[serde(default = "default_true")]
     pub include_xrefs: bool,
-    /// Ruta absoluta `.md` donde guardar la documentación (opcional).
+    /// Absolute `.md` path to save the documentation (optional).
     #[serde(default)]
     pub save_to: Option<PathBuf>,
-    /// Reemplazar `save_to` si ya existe.
+    /// Replace `save_to` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Incluir el Markdown completo en la respuesta JSON (por defecto `false` si se pasa `save_to`, `true` en caso contrario).
+    /// Include the full Markdown in the JSON response (defaults to `false` if `save_to` is set, `true` otherwise).
     #[serde(default)]
     pub include_markdown: Option<bool>,
 }
@@ -197,7 +197,7 @@ impl Default for VdzDocExportOptions {
     }
 }
 
-/// Resultado de `vdz_doc_export`.
+/// Result of `vdz_doc_export`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzDocExportResult {
     pub targets: Vec<String>,
@@ -214,56 +214,56 @@ pub struct VdzDocExportResult {
 
 // ---------------------------------------------------------------- vdz_action_edit
 
-/// Especificación de disparador para acciones globales o de panel (`vdz_action_edit`).
+/// Trigger specification for global or panel actions (`vdz_action_edit`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionTriggerSpec {
-    /// Disparador periódico (en un panel equivale a `While Open`).
+    /// Periodic trigger (on a panel, equivalent to `While Open`).
     Periodic {
-        /// Periodo en segundos (> 0).
+        /// Period in seconds (> 0).
         frequency: f32,
-        /// `"Monitored"`, `"Normal"` (por defecto) o `"Low"`.
+        /// `"Monitored"`, `"Normal"` (default), or `"Low"`.
         #[serde(default)]
         scheduling: Option<String>,
     },
-    /// Alias para acciones de panel `While Open`.
+    /// Alias for panel `While Open` actions.
     WhileOpen {
-        /// Periodo en segundos (> 0).
+        /// Period in seconds (> 0).
         frequency: f32,
-        /// `"Monitored"`, `"Normal"` (por defecto) o `"Low"`.
+        /// `"Monitored"`, `"Normal"` (default), or `"Low"`.
         #[serde(default)]
         scheduling: Option<String>,
     },
-    /// Disparador programado (`Daily` o `Weekly`).
+    /// Scheduled trigger (`Daily` or `Weekly`).
     Scheduled {
-        /// `"Daily"` (por defecto) o `"Weekly"`.
+        /// `"Daily"` (default) or `"Weekly"`.
         #[serde(default)]
         schedule_kind: Option<String>,
         hour: u16,
         minute: u16,
         #[serde(default)]
         repeat_minutes: u16,
-        /// Máscara de días (bit 0 = domingo … bit 6 = sábado).
+        /// Days bitmask (bit 0 = Sunday … bit 6 = Saturday).
         #[serde(default)]
         days_mask: u8,
     },
-    /// Disparador condicional sobre una variable (`WhenTrue`, `WhenFalse`, `OnDataChange`).
+    /// Conditional trigger on a variable (`WhenTrue`, `WhenFalse`, `OnDataChange`).
     Conditional {
         variable: String,
         condition: String,
     },
-    /// Disparador por evento (`OnStartup`, `OnShutdown`, `OnLowSpace`, `WhenTouch`, `OnOpen`, `OnClose`).
+    /// Event trigger (`OnStartup`, `OnShutdown`, `OnLowSpace`, `WhenTouch`, `OnOpen`, `OnClose`).
     Event {
         event: String,
     },
-    /// Disparador por alarma de variable (`Active`, `Acknowledged`, `ReturnNormal`, `StateChange`).
+    /// Variable alarm trigger (`Active`, `Acknowledged`, `ReturnNormal`, `StateChange`).
     VariableAlarm {
         variable: String,
         condition: String,
     },
-    /// Disparador por grupo de alarmas (`OverZero`, `ReturnZero`).
+    /// Alarm group trigger (`OverZero`, `ReturnZero`).
     AlarmGroup {
-        /// Id numérico del grupo (si se omite, se resuelve por `group_name` en `TagDb`).
+        /// Numeric group ID (if omitted, resolved via `group_name` in `TagDb`).
         #[serde(default)]
         group_id: Option<u32>,
         group_name: String,
@@ -271,11 +271,11 @@ pub enum ActionTriggerSpec {
     },
 }
 
-/// Operación CRUD offline sobre acciones globales o de panel (`vdz_action_edit`).
+/// Offline CRUD operation on global or panel actions (`vdz_action_edit`).
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ActionEditOp {
-    /// Añade una acción global al target.
+    /// Adds a global action to the target.
     AddGlobal {
         trigger: ActionTriggerSpec,
         #[serde(default)]
@@ -284,25 +284,25 @@ pub enum ActionEditOp {
         description: Option<String>,
         operations: Vec<SwitchAction>,
     },
-    /// Actualiza una acción global existente por índice base 1 (`ActionInfo::index`).
+    /// Updates an existing global action by 1-based index (`ActionInfo::index`).
     UpdateGlobal {
         index: u32,
         #[serde(default)]
         trigger: Option<ActionTriggerSpec>,
-        /// Cadena fija enclavamiento, `null` lo quita, omitido lo deja igual.
+        /// String sets interlock, `null` clears it, omitted leaves it unchanged.
         #[serde(default, deserialize_with = "deserialize_double_option")]
         interlock: Option<Option<String>>,
-        /// Cadena fija descripción, `null` la quita, omitido la deja igual.
+        /// String sets description, `null` clears it, omitted leaves it unchanged.
         #[serde(default, deserialize_with = "deserialize_double_option")]
         description: Option<Option<String>>,
         #[serde(default)]
         operations: Option<Vec<SwitchAction>>,
     },
-    /// Elimina una acción global existente por índice base 1.
+    /// Deletes an existing global action by 1-based index.
     DeleteGlobal {
         index: u32,
     },
-    /// Añade una acción de panel (base, maestro o ventana emergente).
+    /// Adds a panel action (base, master, or popup window).
     AddPanelAction {
         #[serde(default)]
         group: Option<String>,
@@ -314,7 +314,7 @@ pub enum ActionEditOp {
         description: Option<String>,
         operations: Vec<SwitchAction>,
     },
-    /// Actualiza una acción de panel existente por índice base 1.
+    /// Updates an existing panel action by 1-based index.
     UpdatePanelAction {
         #[serde(default)]
         group: Option<String>,
@@ -329,7 +329,7 @@ pub enum ActionEditOp {
         #[serde(default)]
         operations: Option<Vec<SwitchAction>>,
     },
-    /// Elimina una acción de panel existente por índice base 1.
+    /// Deletes an existing panel action by 1-based index.
     DeletePanelAction {
         #[serde(default)]
         group: Option<String>,
@@ -338,31 +338,31 @@ pub enum ActionEditOp {
     },
 }
 
-/// Petición de `vdz_action_edit`.
+/// Request for `vdz_action_edit`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzActionEditRequest {
-    /// Ruta absoluta del `.vdz` (offline).
+    /// Absolute path of the `.vdz` (offline).
     pub path: PathBuf,
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Lista ordenada de operaciones CRUD sobre acciones globales o de panel.
+    /// Ordered list of CRUD operations on global or panel actions.
     pub operations: Vec<ActionEditOp>,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo validar y compilar scripts sin escribir el fichero.
+    /// Validate and compile scripts only, without writing the file.
     #[serde(default)]
     pub dry_run: bool,
-    /// Si es `true`, valida offline antes y después de escribir y devuelve `validation_diff`.
+    /// If `true`, validates offline before and after writing and returns `validation_diff`.
     #[serde(default)]
     pub validate: Option<bool>,
 }
 
-/// Resultado de `vdz_action_edit`.
+/// Result of `vdz_action_edit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzActionEditResult {
     pub path: PathBuf,
@@ -372,7 +372,7 @@ pub struct VdzActionEditResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub global_count: usize,
-    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate: true`.
+    /// Offline diagnostic delta (`before` vs `after`) when `validate: true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_diff: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -381,7 +381,7 @@ pub struct VdzActionEditResult {
 
 // ---------------------------------------------------------------- vdz_subsystems & vdz_security_user_edit
 
-/// Sección de subsistemas a leer con `vdz_subsystems`.
+/// Subsystem section to read with `vdz_subsystems`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SubsystemSection {
@@ -392,7 +392,7 @@ pub enum SubsystemSection {
     DataLogging,
 }
 
-/// Informe de seguridad / usuarios de un target.
+/// Security and user report for a target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecurityReport {
     pub enabled: bool,
@@ -403,7 +403,7 @@ pub struct SecurityReport {
     pub password_policy: Option<PasswordPolicy>,
 }
 
-/// Grupo de seguridad de un target.
+/// Security group of a target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecurityGroup {
     pub name: String,
@@ -411,7 +411,7 @@ pub struct SecurityGroup {
     pub raw_flags: [u8; 8],
 }
 
-/// Usuario de seguridad del proyecto/target.
+/// Security user of the project/target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecurityUser {
     pub id: u32,
@@ -423,7 +423,7 @@ pub struct SecurityUser {
     pub group: Option<String>,
 }
 
-/// Política de contraseñas de seguridad.
+/// Security password policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PasswordPolicy {
     pub expire_after_days: u16,
@@ -435,14 +435,14 @@ pub struct PasswordPolicy {
     pub min_digits_or_special: u32,
 }
 
-/// Informe de recetas y grupos de recetas de un target.
+/// Recipes and recipe groups report for a target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecipesReport {
     pub groups: Vec<RecipeGroup>,
     pub controls: Vec<RecipeControl>,
 }
 
-/// Control de recetas registrado en el gestor.
+/// Recipe control registered in the manager.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecipeControl {
     pub name: String,
@@ -450,7 +450,7 @@ pub struct RecipeControl {
     pub control_index: u32,
 }
 
-/// Grupo de recetas de un target.
+/// Recipe group of a target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecipeGroup {
     pub stream_name: String,
@@ -463,7 +463,7 @@ pub struct RecipeGroup {
     pub recipes: Vec<Recipe>,
 }
 
-/// Ingrediente de un grupo de recetas.
+/// Ingredient in a recipe group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecipeIngredient {
     pub index: usize,
@@ -472,7 +472,7 @@ pub struct RecipeIngredient {
     pub label: Option<String>,
 }
 
-/// Receta individual dentro de un grupo de recetas.
+/// Individual recipe within a recipe group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Recipe {
     pub id: u32,
@@ -482,7 +482,7 @@ pub struct Recipe {
     pub values: Vec<String>,
 }
 
-/// Informe de registro de datos (Data Logging) de un target.
+/// Data Logging report for a target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DataLoggingReport {
     pub flush_time: String,
@@ -490,7 +490,7 @@ pub struct DataLoggingReport {
     pub groups: Vec<DataLogGroup>,
 }
 
-/// Grupo individual de registro de datos.
+/// Individual data logging group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DataLogGroup {
     pub name: String,
@@ -513,7 +513,7 @@ pub struct DataLogGroup {
     pub num_files_to_keep: u16,
 }
 
-/// Resultado de `vdz_subsystems`.
+/// Result of `vdz_subsystems`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzSubsystemsResult {
     pub target: String,
@@ -526,11 +526,11 @@ pub struct VdzSubsystemsResult {
     pub data_logging: Option<DataLoggingReport>,
 }
 
-/// Operación sobre usuarios de seguridad en `vdz_security_user_edit`.
+/// Security user operation in `vdz_security_user_edit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SecurityUserEditOp {
-    /// Añade un usuario nuevo.
+    /// Adds a new user.
     Add {
         name: String,
         #[serde(default)]
@@ -540,55 +540,55 @@ pub enum SecurityUserEditOp {
         #[serde(default)]
         group: Option<String>,
     },
-    /// Actualiza contraseña, descripción y/o grupo de un usuario existente.
+    /// Updates password, description, and/or group of an existing user.
     Set {
         name: String,
         #[serde(default)]
         password: Option<String>,
         #[serde(default)]
         description: Option<String>,
-        /// Cadena asigna grupo, `null` quita el grupo, omitido lo deja igual.
+        /// String assigns group, `null` removes group, omitted leaves it unchanged.
         #[serde(default, deserialize_with = "deserialize_double_option")]
         group: Option<Option<String>>,
     },
-    /// Elimina un usuario existente.
+    /// Removes an existing user.
     Remove {
         name: String,
     },
-    /// Añade un grupo de seguridad (inicializando el gestor de seguridad del target si no existe).
+    /// Adds a security group (initializing the target's security manager if missing).
     AddGroup {
         name: String,
         #[serde(default)]
         level: Option<u16>,
     },
-    /// Elimina un grupo de seguridad existente (y limpia sus asignaciones de usuarios).
+    /// Removes an existing security group (and clears user assignments to it).
     RemoveGroup {
         name: String,
     },
 }
 
-/// Petición de `vdz_security_user_edit`.
+/// Request for `vdz_security_user_edit`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzSecurityUserEditRequest {
-    /// Ruta absoluta del `.vdz` (offline).
+    /// Absolute path of the `.vdz` (offline).
     pub path: PathBuf,
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Lista ordenada de operaciones sobre usuarios (`add`, `set`, `remove`).
+    /// Ordered list of user operations (`add`, `set`, `remove`).
     pub operations: Vec<SecurityUserEditOp>,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo comprobar y previsualizar cambios sin escribir.
+    /// Validate and preview changes only, without writing.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Resultado de `vdz_security_user_edit`.
+/// Result of `vdz_security_user_edit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzSecurityUserEditResult {
     pub path: PathBuf,
@@ -602,29 +602,29 @@ pub struct VdzSecurityUserEditResult {
 
 // ---------------------------------------------------------------- vdz_recipes_edit & vdz_datalogging_edit
 
-/// Especificación de ingrediente al crear un grupo de recetas offline (`RecipeEditOp::AddGroup`).
+/// Ingredient specification when creating a recipe group offline (`RecipeEditOp::AddGroup`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RecipeIngredientSpec {
-    /// Etiqueta del ingrediente en la tabla de idiomas del target.
+    /// Ingredient label in the target's language table.
     #[serde(alias = "name")]
     pub label: String,
-    /// Variable del target vinculada al ingrediente (obligatoria para que Vijeo compile sin `Error 4309`).
+    /// Target variable bound to the ingredient (required so Vijeo builds without `Error 4309`).
     #[serde(default)]
     pub variable: Option<String>,
 }
 
-/// Operación CRUD offline sobre recetas y grupos de recetas (`vdz_recipes_edit`).
+/// Offline CRUD operation on recipes and recipe groups (`vdz_recipes_edit`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecipeEditOp {
-    /// Crea un grupo de recetas nuevo con sus ingredientes (inicializando `RecipeGroups` si no existe).
+    /// Creates a new recipe group with its ingredients (initializing `RecipeGroups` if missing).
     AddGroup {
         name: String,
         #[serde(default)]
         label: Option<String>,
         ingredients: Vec<RecipeIngredientSpec>,
     },
-    /// Añade una receta a un grupo de recetas existente.
+    /// Adds a recipe to an existing recipe group.
     AddRecipe {
         group: String,
         name: String,
@@ -632,7 +632,7 @@ pub enum RecipeEditOp {
         label: Option<String>,
         values: Vec<String>,
     },
-    /// Actualiza etiqueta y/o valores de una receta existente.
+    /// Updates label and/or values of an existing recipe.
     SetRecipe {
         group: String,
         name: String,
@@ -641,9 +641,9 @@ pub enum RecipeEditOp {
         #[serde(default)]
         values: Option<Vec<String>>,
     },
-    /// Elimina una receta de un grupo.
+    /// Deletes a recipe from a group.
     DeleteRecipe { group: String, name: String },
-    /// Renombra un grupo de recetas (y opcionalmente actualiza su etiqueta).
+    /// Renames a recipe group (and optionally updates its label).
     RenameGroup {
         group: String,
         new_name: String,
@@ -652,28 +652,28 @@ pub enum RecipeEditOp {
     },
 }
 
-/// Petición de `vdz_recipes_edit`.
+/// Request for `vdz_recipes_edit`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzRecipesEditRequest {
-    /// Ruta absoluta del `.vdz` (offline).
+    /// Absolute path of the `.vdz` (offline).
     pub path: PathBuf,
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Lista ordenada de operaciones sobre recetas (`add_recipe`, `set_recipe`, `delete_recipe`, `rename_group`).
+    /// Ordered list of recipe operations (`add_recipe`, `set_recipe`, `delete_recipe`, `rename_group`).
     pub operations: Vec<RecipeEditOp>,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo comprobar y previsualizar cambios sin escribir.
+    /// Validate and preview changes only, without writing.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Resultado de `vdz_recipes_edit`.
+/// Result of `vdz_recipes_edit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzRecipesEditResult {
     pub path: PathBuf,
@@ -687,11 +687,11 @@ pub struct VdzRecipesEditResult {
     pub notes: Vec<String>,
 }
 
-/// Operación CRUD offline sobre grupos y horario de registro de datos (`vdz_datalogging_edit`).
+/// Offline CRUD operation on data logging groups and schedule (`vdz_datalogging_edit`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DataLogEditOp {
-    /// Crea un grupo de registro de datos.
+    /// Creates a data logging group.
     AddGroup {
         name: String,
         #[serde(default)]
@@ -711,7 +711,7 @@ pub enum DataLogEditOp {
         #[serde(default)]
         num_files_to_keep: Option<u16>,
     },
-    /// Modifica propiedades y/o renombra un grupo de registro de datos existente.
+    /// Modifies properties and/or renames an existing data logging group.
     SetGroup {
         name: String,
         #[serde(default)]
@@ -733,9 +733,9 @@ pub enum DataLogEditOp {
         #[serde(default)]
         num_files_to_keep: Option<u16>,
     },
-    /// Elimina un grupo de registro de datos existente.
+    /// Deletes an existing data logging group.
     DeleteGroup { name: String },
-    /// Cambia el horario global (`flush_time` / `start_of_day` en formato `HH:MM`).
+    /// Updates the global schedule (`flush_time` / `start_of_day` in `HH:MM` format).
     SetSchedule {
         #[serde(default)]
         flush_time: Option<String>,
@@ -744,28 +744,28 @@ pub enum DataLogEditOp {
     },
 }
 
-/// Petición de `vdz_datalogging_edit`.
+/// Request for `vdz_datalogging_edit`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzDataLoggingEditRequest {
-    /// Ruta absoluta del `.vdz` (offline).
+    /// Absolute path of the `.vdz` (offline).
     pub path: PathBuf,
-    /// Target (opcional si el proyecto sólo tiene uno).
+    /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Lista ordenada de operaciones sobre registro de datos (`add_group`, `set_group`, `delete_group`, `set_schedule`).
+    /// Ordered list of data logging operations (`add_group`, `set_group`, `delete_group`, `set_schedule`).
     pub operations: Vec<DataLogEditOp>,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Sólo comprobar y previsualizar cambios sin escribir.
+    /// Validate and preview changes only, without writing.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Resultado de `vdz_datalogging_edit`.
+/// Result of `vdz_datalogging_edit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzDataLoggingEditResult {
     pub path: PathBuf,
@@ -781,24 +781,24 @@ pub struct VdzDataLoggingEditResult {
 
 // ---------------------------------------------------------------- vdz_batch
 
-/// Paso individual de un lote transaccional offline (`vdz_batch`).
+/// Single step of an offline transactional batch (`vdz_batch`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum VdzBatchStep {
-    /// Edita variables y carpetas en `TagDatabase` (equivalente a `vdz_variable_edit`).
+    /// Edits variables and folders in `TagDatabase` (equivalent to `vdz_variable_edit`).
     Variables {
         #[serde(alias = "edits")]
         operations: Vec<VariableEdit>,
     },
-    /// Edita configuración de red, propiedades, drivers y equipos (equivalente a `target_config_set`).
+    /// Edits network configuration, properties, drivers, and equipment (equivalent to `target_config_set`).
     Config { changes: ExtendedTargetConfigChanges },
-    /// Crea un panel base vacío (opcionalmente dentro de `folder`).
+    /// Creates an empty base panel (optionally inside `folder`).
     PanelCreate {
         name: String,
         #[serde(default)]
         folder: Option<String>,
     },
-    /// Clona un panel base, maestro o ventana emergente existente (con `empty: true` lo vacía en paneles base).
+    /// Clones an existing base, master, or popup panel (with `empty: true`, clears base panel contents).
     PanelClone {
         #[serde(default)]
         group: Option<String>,
@@ -813,14 +813,14 @@ pub enum VdzBatchStep {
         #[serde(default)]
         master_panel_id: Option<u32>,
     },
-    /// Renombra un panel base, maestro o ventana emergente.
+    /// Renames a base, master, or popup panel.
     PanelRename {
         #[serde(default)]
         group: Option<String>,
         panel: String,
         new_name: String,
     },
-    /// Borra un panel base, maestro o ventana emergente.
+    /// Deletes a base, master, or popup panel.
     PanelDelete {
         #[serde(default)]
         group: Option<String>,
@@ -828,12 +828,12 @@ pub enum VdzBatchStep {
         #[serde(default)]
         force: bool,
     },
-    /// Crea una carpeta de paneles base.
+    /// Creates a base panel folder.
     PanelFolderCreate {
         #[serde(alias = "folder")]
         path: String,
     },
-    /// Edita objetos de un panel base, maestro o popup.
+    /// Edits objects on a base, master, or popup panel.
     PanelEdit {
         #[serde(default)]
         group: Option<String>,
@@ -841,16 +841,16 @@ pub enum VdzBatchStep {
         #[serde(alias = "ops")]
         operations: Vec<PanelEditOp>,
     },
-    /// Inserta objetos (`create` o `from_panel`) en un panel base, maestro o popup.
+    /// Inserts objects (`create` or `from_panel`) into a base, master, or popup panel.
     PanelInsert {
         #[serde(default)]
         group: Option<String>,
         panel: String,
         items: Vec<PanelInsertItem>,
     },
-    /// Crea, actualiza o elimina acciones globales y de panel.
+    /// Creates, updates, or deletes global and panel actions.
     Actions { operations: Vec<ActionEditOp> },
-    /// Añade/clona un equipo Modbus TCP bajo un driver existente.
+    /// Adds/clones a Modbus TCP equipment item under an existing driver.
     EquipmentAdd {
         driver: String,
         name: String,
@@ -863,13 +863,13 @@ pub enum VdzBatchStep {
         #[serde(default)]
         scan_rate_ms: Option<u32>,
     },
-    /// Elimina un equipo de un driver.
+    /// Removes an equipment item from a driver.
     EquipmentRemove {
         driver: String,
         #[serde(alias = "equipment")]
         name: String,
     },
-    /// Edita la frecuencia (`scan_rate_ms`) y/o renombra un grupo de escaneo.
+    /// Edits the scan rate (`scan_rate_ms`) and/or renames a scan group.
     ScanGroupEdit {
         #[serde(default)]
         driver: Option<String>,
@@ -881,42 +881,42 @@ pub enum VdzBatchStep {
         #[serde(default)]
         new_name: Option<String>,
     },
-    /// Crea, modifica o elimina usuarios de seguridad.
+    /// Creates, modifies, or deletes security users.
     SecurityUsers { operations: Vec<SecurityUserEditOp> },
-    /// Crea, modifica o elimina recetas y grupos de recetas.
+    /// Creates, modifies, or deletes recipes and recipe groups.
     Recipes { operations: Vec<RecipeEditOp> },
-    /// Crea, modifica o elimina grupos y horario de registro de datos (`data_logging`).
+    /// Creates, modifies, or deletes data logging groups and schedule (`data_logging`).
     DataLogging { operations: Vec<DataLogEditOp> },
 }
 
-/// Petición de `vdz_batch`: aplica múltiples pasos en memoria sobre un único `.vdz` y escribe una sola vez.
+/// Request for `vdz_batch`: applies multiple steps in memory on a single `.vdz` and writes once.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzBatchRequest {
-    /// Ruta absoluta del `.vdz` (offline).
+    /// Absolute path of the `.vdz` (offline).
     pub path: PathBuf,
-    /// Target sobre el que se aplican todos los pasos (opcional si el proyecto sólo tiene uno).
+    /// Target on which all steps are applied (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Pasos a ejecutar en orden sobre el mismo `.SwxCF` en memoria. Si alguno falla, no se escribe nada.
+    /// Steps to execute in order on the same in-memory `.SwxCF`. If any step fails, nothing is written.
     pub steps: Vec<VdzBatchStep>,
-    /// Ejecutar `vdz_validate` al final del lote sobre el `.SwxCF` resultante (por defecto `true`).
+    /// Run `vdz_validate` at the end of the batch on the resulting `.SwxCF` (defaults to `true`).
     #[serde(default = "default_true")]
     pub validate_after: bool,
-    /// Si `validate_after` introduce nuevos errores, abortar sin escribir el `.vdz` (por defecto `true`).
+    /// If `validate_after` introduces new errors, abort without writing the `.vdz` (defaults to `true`).
     #[serde(default = "default_true")]
     pub fail_on_validation_errors: bool,
-    /// Guardar en otro `.vdz` (ruta absoluta). Sin él, reescribe `path`.
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
-    /// Reemplazar `save_as` si ya existe.
+    /// Replace `save_as` if it already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Ejecutar y validar todo en memoria sin escribir el fichero.
+    /// Execute and validate everything in memory without writing the file.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// Resultado de `vdz_batch`.
+/// Result of `vdz_batch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzBatchResult {
     pub path: PathBuf,
@@ -926,7 +926,7 @@ pub struct VdzBatchResult {
     pub step_summaries: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation: Option<ValidationReport>,
-    /// Delta de diagnósticos offline (`before` vs `after`) cuando `validate_after: true`.
+    /// Offline diagnostic delta (`before` vs `after`) when `validate_after: true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_diff: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -935,7 +935,7 @@ pub struct VdzBatchResult {
 
 // ---------------------------------------------------------------- vdz_overview
 
-/// Resumen compacto de una pantalla en `vdz_overview`.
+/// Compact summary of a screen in `vdz_overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OverviewPanelEntry {
     pub group: String,
@@ -944,7 +944,7 @@ pub struct OverviewPanelEntry {
     pub objects: usize,
 }
 
-/// Resumen de pantallas de un target en `vdz_overview`.
+/// Screen summary for a target in `vdz_overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OverviewPanels {
     pub base: usize,
@@ -954,7 +954,7 @@ pub struct OverviewPanels {
     pub list: Vec<OverviewPanelEntry>,
 }
 
-/// Resumen de variables de un target en `vdz_overview`.
+/// Variable summary for a target in `vdz_overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OverviewVariables {
     pub total: usize,
@@ -965,7 +965,7 @@ pub struct OverviewVariables {
     pub by_type: std::collections::BTreeMap<String, usize>,
 }
 
-/// Resumen de un equipo de comunicación y sus grupos de escaneo en `vdz_overview`.
+/// Summary of a communication equipment item and its scan groups in `vdz_overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OverviewEquipment {
     pub driver: String,
@@ -976,7 +976,7 @@ pub struct OverviewEquipment {
     pub scan_groups: Vec<String>,
 }
 
-/// Contadores de subsistemas de un target en `vdz_overview`.
+/// Subsystem counters for a target in `vdz_overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OverviewSubsystems {
     pub security_enabled: bool,
@@ -987,7 +987,7 @@ pub struct OverviewSubsystems {
     pub data_logging_groups: usize,
 }
 
-/// Resumen ejecutivo de un target en `vdz_overview`.
+/// Executive overview of a target in `vdz_overview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OverviewTarget {
     pub name: String,
@@ -1012,10 +1012,16 @@ pub struct OverviewTarget {
     pub subsystems: OverviewSubsystems,
 }
 
-/// Resultado de `vdz_overview`: resumen ejecutivo de un `.vdz`/`.SwxCF` o proyecto abierto en una sola llamada.
+/// Result of `vdz_overview`: executive overview of a `.vdz`/`.SwxCF` or open project in a single call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzOverviewResult {
     pub source: PathBuf,
+    /// Vijeo-Designer version that last saved the `.SwxCF` (from root `/Version`), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_version: Option<String>,
+    /// Vijeo-Designer version that originally created the `.SwxCF` (from root `/Version`), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_version: Option<String>,
     pub targets: Vec<OverviewTarget>,
 }
 

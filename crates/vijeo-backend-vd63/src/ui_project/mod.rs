@@ -1,13 +1,13 @@
-//! Proyecto abierto en una instancia normal de Vijeo-Frame, sin COM (inventario §12.10).
+//! Project open in a normal Vijeo-Frame instance, without COM (inventory §12.10).
 //!
-//! Las instancias COM trabajan siempre en modo SoMachine (MSD, §12.9). Aquí Vijeo se lanza como
-//! ejecutable y se maneja como lo haría el usuario: comandos de menú (`WM_COMMAND` al marco), los
-//! diálogos de cada comando y el árbol del Navigator.
+//! COM instances always run in SoMachine mode (MSD, §12.9). Here Vijeo is launched as a normal
+//! executable and driven as a user would: menu commands (`WM_COMMAND` to the main frame), each
+//! command's dialogs, and the Navigator tree.
 //!
-//! El proyecto vive en `Vijeo-Manager\<nombre temporal>` (`MCP_TMP_*`): `/Import` desempaqueta ahí una
-//! copia con ese nombre, y New Project lo crea ahí. `save` lo guarda en esa carpeta y `package`
-//! empaqueta el `.vdz` con el nombre final (el nombre del proyecto es sólo el de la entrada `.SwxCF`).
-//! La carpeta se borra al cerrar, pase lo que pase.
+//! The project lives in `Vijeo-Manager\<temp_name>` (`MCP_TMP_*`): `/Import` unpacks a copy there
+//! under that name, and New Project creates it there. `save` writes to that folder and `package`
+//! packs the `.vdz` with the final name (the project name is only the `.SwxCF` entry name).
+//! The folder is deleted on close no matter what.
 
 mod dialogs;
 mod equipment;
@@ -22,159 +22,106 @@ use vijeo_ui::feedback::{feedback_lines, FeedbackReader};
 use vijeo_ui::ui::{UiDialog, UiInstance};
 use vijeo_core::{FeedbackLog, VijeoError, VijeoResult};
 
+use crate::profile::UiProfile;
 use crate::{feedback, vdz};
 use dialogs::{mtime, sorted_buttons, Backoff};
 
-/// Ids del recurso `MENU 1008` de `Main.ENU` (6.3.0.103).
-const CMD_NEW_PROJECT: u16 = 0xC095;
-const CMD_SAVE: u16 = 0xC098;
-const CMD_CLOSE_PROJECT: u16 = 0xC09A;
-const CMD_BUILD_ALL: u16 = 0xC09E;
-const CMD_NEW_TARGET: u16 = 0xC418;
-/// Variable › Import Variables… (también en el menú contextual del nodo Variables, `MENU 3550`).
-const CMD_IMPORT_VARIABLES: u16 = 0xC419;
-/// Export Project del menú Import/Export cuando `SupportsXMLImportExport` está activo (el `0xC0A7` del
-/// recurso no abre nada).
-const CMD_EXPORT_PROJECT: u16 = 0xC147;
-/// Edición en el editor de paneles (`Main.ENU`, inventario §13.1). Los ids estándar de MFC no hacen nada.
-const CMD_CUT: u16 = 0xC03C;
-const CMD_COPY: u16 = 0xC03D;
-const CMD_PASTE: u16 = 0xC03E;
-const CMD_SELECT_ALL: u16 = 0xC043;
-/// New Panel (recurso `Main.ENU`; `0xC066` hace lo mismo): con «Base Panels» seleccionado crea un panel base.
-const CMD_NEW_PANEL: u16 = 0xC065;
-/// «Insert» del Navigator (menús 4802/4803 de `Main.ENU`): New Driver con «IO Manager» seleccionado, New
-/// Equipment con un driver seleccionado.
-const CMD_INSERT: u16 = 0xC066;
-/// Configuration… de un equipo (menú 4814).
-const CMD_EQUIPMENT_CONFIG: u16 = 0xC424;
-const IO_MANAGER_NODE: &str = "IO Manager";
-/// Diálogo New Driver: combo de fabricantes, lista de drivers y lista de tipos de equipo (también en Equipment Selection).
-const NEW_DRIVER_MANUFACTURER: i32 = 4817;
-const NEW_DRIVER_LIST: i32 = 2584;
-const EQUIPMENT_LIST: i32 = 4826;
-/// Equipment Configuration de un equipo de red (Modbus TCP): IP (`SysIPAddress32`) y Unit ID.
-const EQUIP_IP: i32 = 1000;
-const EQUIP_UNIT_ID: i32 = 1002;
-/// Lo que se espera a que termine un Copy/Cut/Paste antes de mirar si abrió un diálogo.
+/// How long to wait for a Copy/Cut/Paste command to finish before checking if it opened a dialog.
 const EDIT_COMMAND_WAIT: Duration = Duration::from_secs(10);
 
-/// Casilla «Do not show project conversion help topics» del aviso de actualizar de versión.
-const CONVERSION_CHECKBOX: i32 = 10030;
-/// Campo «Revision History Comment:» del diálogo que abre Save Project en los proyectos con historial de
-/// revisiones (Edit 11216, Static 11217 y la pregunta «Do you wish to save the changes…?» en 11218; Yes/Cancel/No).
-const REVISION_COMMENT: i32 = 11216;
-const REVISION_LABEL: i32 = 11217;
-/// Comentario que deja el MCP en el historial de revisiones al guardar.
-const REVISION_TEXT: &str = "Guardado por Vijeo MCP";
+/// Comment recorded by the MCP in revision history on save.
+const REVISION_TEXT: &str = "Saved by Vijeo MCP";
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
 const IDYES: i32 = 6;
 const IDNO: i32 = 7;
 
-/// Diálogo de fichero (`Save As`/`Open`): nombre, tipo y botón principal.
-const FILE_NAME: i32 = 1148;
-const FILE_TYPE: i32 = 1136;
-/// Controles propios del diálogo de fichero de Import Variables: delimitador (`, Comma` / `; Semicolon`) y
-/// los radios «Do not overwrite existing variables» / «Overwrite existing variables».
-const IMPORT_DELIMITER: i32 = 6092;
-const IMPORT_KEEP_EXISTING: i32 = 6087;
-const IMPORT_OVERWRITE: i32 = 6088;
-/// Asistentes «Create New Project» / «Create New Target».
-const WIZ_PROJECT_NAME: i32 = 7032;
-const WIZ_TARGET_NAME: i32 = 7072;
-const WIZ_TARGET_TYPE: i32 = 7061;
-const WIZ_MODEL: i32 = 7062;
-const WIZ_NEXT: i32 = 12324;
-const WIZ_FINISH: i32 = 12325;
-/// Árbol de la pestaña de proyecto del Navigator: raíz = proyecto, hijos = targets.
-const NAVIGATOR_TREE: i32 = 2001;
-/// Nodo de los paneles base bajo cada target (`<target>` › `Graphical Panels` › `Base Panels`).
-const BASE_PANELS_NODE: [&str; 1] = ["Base Panels"];
-/// Nodo del Navigator con las ventanas emergentes (`1: ComErrorCodes` › `10001: Panel1`).
-const POPUP_WINDOWS_NODE: &str = "Popup Windows";
-/// Lo que puede tardar el Navigator en llenarse tras abrir un proyecto.
+/// How long the Navigator may take to populate after opening a project.
 const NAVIGATOR_FILL: Duration = Duration::from_secs(15);
-/// Lo que puede tardar el editor en mostrar un panel tras abrirlo en el Navigator.
+/// How long the editor may take to display a panel after opening it in the Navigator.
 const OPEN_PANEL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// La salida tiene que quedarse quieta este tiempo, con el resumen ya escrito, para dar la compilación por acabada.
+/// How long output must remain quiet after the summary line to consider the build finished.
 const SETTLE: Duration = Duration::from_secs(2);
-/// Lo mismo si el último resumen no se reconoce como el de la compilación (otro idioma, o el de validación).
+/// Same when the last summary is not recognized as the build summary (other UI language, or validation summary).
 const UNRECOGNIZED_SETTLE: Duration = Duration::from_secs(20);
-/// Un fichero que Vijeo escribe (guardar, exportar) está acabado cuando lleva este tiempo sin cambiar.
+/// A file written by Vijeo (save, export) is considered finished once it stops changing for this long.
 const FILE_SETTLE: Duration = Duration::from_secs(2);
-/// Save Project sin cambios que guardar: tiempo tras el que se da por hecho aunque Vijeo no reescriba el fichero.
+/// Save Project with nothing dirty: timeout after which it is assumed done even if Vijeo does not rewrite the file.
 const UNCHANGED_SAVE: Duration = Duration::from_secs(8);
-/// Vijeo arrancado sin proyecto: tiempo que la ventana tiene que estar quieta antes de abrir New Project.
+/// Vijeo launched without a project: how long the window must stay quiet before invoking New Project.
 const STARTUP_SETTLE: Duration = Duration::from_secs(5);
-/// Para cerrar el proyecto y salir de Vijeo.
+/// Timeout to close the project and exit Vijeo.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 const OTHER_DIALOG_GRACE: Duration = Duration::from_secs(30);
-/// Lo que puede tardar un diálogo en aparecer tras su comando.
+/// How long a dialog may take to appear after its command is sent.
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(30);
-/// Export Project prepara el proyecto antes de abrir el diálogo de fichero: en los grandes tarda más.
+/// Export Project prepares the project before opening the file dialog: takes longer on large projects.
 const EXPORT_DIALOG_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
-    /// Hasta que el proyecto queda abierto (incluye actualizar la versión de la copia).
+    /// Until the project is open (includes version upgrade of the working copy).
     pub open: Duration,
     pub build: Duration,
-    /// Guardar, exportar y los asistentes.
+    /// Save, export, and wizards.
     pub call: Duration,
-    /// Tiempo que un diálogo desconocido puede seguir abierto antes de abortar.
+    /// How long an unknown dialog may stay open before aborting.
     pub dialog_grace: Duration,
 }
 
 pub struct UiProject {
     ui: UiInstance,
+    profile: &'static UiProfile,
     temp: String,
     workspace: PathBuf,
     t: Timeouts,
     unknown_since: Option<Instant>,
-    /// Lo que respondió el MCP en los diálogos conocidos, sin repetir.
+    /// Deduplicated notes for known dialogs answered by the MCP.
     notes: Vec<String>,
 }
 
 impl UiProject {
-    /// Abre una copia de `vdz` con el nombre temporal `temp` (que no debe existir en `workspace`).
-    pub fn open(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts) -> VijeoResult<Self> {
-        Self::open_inner(frame_dir, workspace, vdz, work, temp, t, true)
+    /// Opens a copy of `vdz` under temporary name `temp` (which must not exist in `workspace`).
+    pub fn open(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts, profile: &'static UiProfile) -> VijeoResult<Self> {
+        Self::open_inner(frame_dir, workspace, vdz, work, temp, t, profile, true)
     }
 
-    fn open_inner(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts, save_after_open: bool) -> VijeoResult<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts, profile: &'static UiProfile, save_after_open: bool) -> VijeoResult<Self> {
         let copy = work.join(format!("{temp}.vdz"));
         vdz::copy_with_project_name(vdz, &copy, temp)?;
         let ui = UiInstance::launch(&frame_dir.join("Vijeo-Frame.exe"), [std::ffi::OsStr::new("/Import"), copy.as_os_str()])?;
-        let mut p = Self::new(ui, workspace, temp, t);
+        let mut p = Self::new(ui, profile, workspace, temp, t);
         p.wait_open()?;
         if save_after_open {
-            // La carpeta tiene ya el proyecto (convertido si hacía falta): se guarda para leer de ahí.
+            // The folder now holds the project (upgraded if needed): save so we can read from it.
             p.save()?;
         }
         let _ = std::fs::remove_file(&copy);
         Ok(p)
     }
 
-    /// Proyecto nuevo `temp` con un target (asistente New Project).
-    pub fn create(frame_dir: &Path, workspace: &Path, temp: &str, target: &NewTarget, t: Timeouts) -> VijeoResult<Self> {
+    /// Creates a new project `temp` with one target (New Project wizard).
+    pub fn create(frame_dir: &Path, workspace: &Path, temp: &str, target: &NewTarget, t: Timeouts, profile: &'static UiProfile) -> VijeoResult<Self> {
         let ui = UiInstance::launch(&frame_dir.join("Vijeo-Frame.exe"), std::iter::empty::<&str>())?;
-        let mut p = Self::new(ui, workspace, temp, t);
-        // Con el asistente abierto nada más aparecer la ventana, Finish no hace nada (verificado): Vijeo
-        // sigue arrancando. Se espera a que la ventana lleve un rato quieta y sin diálogos.
+        let mut p = Self::new(ui, profile, workspace, temp, t);
+        // Opening the wizard immediately after the window appears causes Finish to do nothing (verified):
+        // Vijeo is still initializing. Wait until the window has been quiet with no dialogs for a while.
         let mut since: Option<Instant> = None;
-        p.wait_until("arrancar Vijeo", t.open, |p| {
+        p.wait_until("start Vijeo", t.open, |p| {
             if p.ui.title().is_none() || !p.ui.dialogs().is_empty() {
                 since = None;
                 return None;
             }
             (since.get_or_insert_with(Instant::now).elapsed() >= STARTUP_SETTLE).then_some(())
         })?;
-        p.command(CMD_NEW_PROJECT)?;
-        let d = p.wait_dialog("New Project", |d| d.has_control(WIZ_PROJECT_NAME))?;
-        if !d.enter_text(WIZ_PROJECT_NAME, temp) || !d.press(WIZ_NEXT) {
-            return Err(VijeoError::Internal("no se pudo rellenar el nombre en el asistente New Project".into()));
+        let wiz_name = p.profile.wiz_project_name;
+        let wiz_next = p.profile.wiz_next;
+        p.command(p.profile.cmd_new_project)?;
+        let d = p.wait_dialog("New Project", |d| d.has_control(wiz_name))?;
+        if !d.enter_text(wiz_name, temp) || !d.press(wiz_next) {
+            return Err(VijeoError::Internal("failed to enter project name in New Project wizard".into()));
         }
         p.fill_target_page(target)?;
         p.wait_open()?;
@@ -182,8 +129,8 @@ impl UiProject {
         Ok(p)
     }
 
-    fn new(ui: UiInstance, workspace: &Path, temp: &str, t: Timeouts) -> Self {
-        Self { ui, temp: temp.to_owned(), workspace: workspace.to_path_buf(), t, unknown_since: None, notes: Vec::new() }
+    fn new(ui: UiInstance, profile: &'static UiProfile, workspace: &Path, temp: &str, t: Timeouts) -> Self {
+        Self { ui, profile, temp: temp.to_owned(), workspace: workspace.to_path_buf(), t, unknown_since: None, notes: Vec::new() }
     }
 
     pub fn pid(&self) -> u32 {
@@ -194,12 +141,12 @@ impl UiProject {
         self.ui.is_alive()
     }
 
-    /// Notas de los diálogos que se respondieron (actualizar la versión, convertir un modelo…).
+    /// Notes from known dialogs that were answered (version upgrade, model conversion, etc.).
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
 
-    /// Nombre del proyecto dentro de Vijeo (`MCP_TMP_*`).
+    /// Project name inside Vijeo (`MCP_TMP_*`).
     pub fn temp_name(&self) -> &str {
         &self.temp
     }
@@ -208,7 +155,7 @@ impl UiProject {
         self.workspace.join(&self.temp)
     }
 
-    /// `.SwxCF` del proyecto tal como quedó en el último `save`.
+    /// Project `.SwxCF` as written by the last `save`.
     pub fn swx(&self) -> PathBuf {
         self.folder().join(format!("{}.SwxCF", self.temp))
     }
@@ -217,21 +164,21 @@ impl UiProject {
         if self.ui.command(id) {
             Ok(())
         } else {
-            Err(VijeoError::Internal("no se encontró la ventana principal de Vijeo".into()))
+            Err(VijeoError::Internal("Vijeo main window was not found".into()))
         }
     }
 
-    /// Save Project: Vijeo reescribe `<temp>.SwxCF` en la carpeta del proyecto. Termina cuando el fichero
-    /// lleva [`FILE_SETTLE`] sin cambiar y no hay diálogos; si no había nada que guardar puede que Vijeo no
-    /// lo reescriba, y basta con que pase [`UNCHANGED_SAVE`]. El `*` del título no sirve para saberlo: con
-    /// Compact_Hardwired aparece justo después de guardar y con el ejemplo Modbus desaparece (verificado).
+    /// Save Project: Vijeo rewrites `<temp>.SwxCF` in the project folder. Finishes when the file has
+    /// remained unchanged for [`FILE_SETTLE`] and no dialogs are open; if nothing was dirty Vijeo may
+    /// skip rewriting it, in which case [`UNCHANGED_SAVE`] suffices. The `*` in the title is unreliable:
+    /// on Compact_Hardwired it appears right after saving, whereas on the Modbus example it disappears (verified).
     pub fn save(&mut self) -> VijeoResult<()> {
         let f = self.swx();
         let before = mtime(&f);
         let start = Instant::now();
-        self.command(CMD_SAVE)?;
+        self.command(self.profile.cmd_save)?;
         let mut last: Option<(Option<SystemTime>, Instant)> = None;
-        self.wait_until("guardar el proyecto", self.t.call, |p| {
+        self.wait_until("save project", self.t.call, |p| {
             let now = mtime(&f);
             match last {
                 Some((m, since)) if m == now => {
@@ -246,9 +193,9 @@ impl UiProject {
         })
     }
 
-    /// Empaqueta lo guardado como `dest`, con el proyecto llamado `name`, sin dejar un `.vdz` a medias.
+    /// Packages the saved project to `dest` under project name `name`, atomically so no partial `.vdz` is left behind.
     pub fn package(&self, dest: &Path, name: &str) -> VijeoResult<()> {
-        let dir = dest.parent().ok_or_else(|| VijeoError::invalid("save_as", "ruta sin carpeta"))?;
+        let dir = dest.parent().ok_or_else(|| VijeoError::invalid("save_as", "path has no parent directory"))?;
         let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("project");
         let tmp = dir.join(format!("{stem}.mcp-tmp-{}.vdz", std::process::id()));
         let r = vdz::package_vdz(&self.folder(), &self.temp, name, &tmp).and_then(|_| std::fs::rename(&tmp, dest).map_err(|e| VijeoError::io(dest, e)));
@@ -258,19 +205,19 @@ impl UiProject {
         r
     }
 
-    /// Build All. Devuelve las líneas de la Feedback Zone tal cual (con los marcadores de tipo).
+    /// Build All. Returns raw Feedback Zone lines (including type markers).
     pub fn build(&mut self) -> VijeoResult<Vec<String>> {
         let mut reader = FeedbackReader::new(self.pid());
         let before = reader.poll().map(|s| s.to_vec()).unwrap_or_default();
-        self.command(CMD_BUILD_ALL)?;
+        self.command(self.profile.cmd_build_all)?;
         let mut last: Option<(Vec<String>, Instant)> = None;
-        // Vijeo vacía la salida al empezar: recompilar sin cambios acaba con las mismas líneas que antes.
+        // Vijeo clears the output at the start: rebuilding without changes ends with the same lines as before.
         let mut started = false;
         self.wait_until("Build All", self.t.build, |p| {
             let lines = reader.poll().unwrap_or(&[]);
             started |= lines != before.as_slice();
             let busy = !p.ui.dialogs().is_empty();
-            // Tras el resumen de validación sigue la generación de código, que puede pasar un rato sin escribir.
+            // After the validation summary comes code generation, which may run silently for a while.
             let settle = match feedback::summary(lines) {
                 Some(s) if s.build => Some(SETTLE),
                 Some(_) => Some(UNRECOGNIZED_SETTLE),
@@ -288,36 +235,39 @@ impl UiProject {
 
     pub fn feedback(&self) -> VijeoResult<FeedbackLog> {
         let pid = self.pid();
-        let lines = feedback_lines(pid).ok_or_else(|| VijeoError::Internal(format!("no se pudo leer la ventana de salida (Feedback Zone) de Vijeo-Frame (PID {pid})")))?;
+        let lines = feedback_lines(pid).ok_or_else(|| VijeoError::Internal(format!("failed to read Vijeo-Frame output window (Feedback Zone) (PID {pid})")))?;
         Ok(feedback::parse(&lines))
     }
 
-    /// Export Project a `out` (`.vxml`, XML público). Vijeo deja al lado una carpeta `<nombre>` con las
-    /// imágenes. Necesita `SupportsXMLImportExport` en el registro: sin él sólo ofrece `.zdat`.
+    /// Export Project to `out` (`.vxml`, public XML). Vijeo creates a sibling `<name>` folder with images.
+    /// Requires `SupportsXMLImportExport` in the registry; without it only `.zdat` is offered.
     pub fn export_xml(&mut self, out: &Path) -> VijeoResult<()> {
         if out.exists() {
             std::fs::remove_file(out).map_err(|e| VijeoError::io(out, e))?;
         }
-        self.command(CMD_EXPORT_PROJECT)?;
-        let is_save = |d: &UiDialog| d.has_control(FILE_TYPE) && d.has_control(FILE_NAME);
+        let file_type = self.profile.file_type;
+        let file_name = self.profile.file_name;
+        self.command(self.profile.cmd_export_project)?;
+        let is_save = |d: &UiDialog| d.has_control(file_type) && d.has_control(file_name);
         let t0 = Instant::now();
         let d = self.wait_dialog_for("Export Project", EXPORT_DIALOG_TIMEOUT, is_save)?;
-        tracing::info!(ms = t0.elapsed().as_millis() as u64, "diálogo de Export Project abierto");
-        let types = d.combo_items(FILE_TYPE);
+        tracing::info!(ms = t0.elapsed().as_millis() as u64, "Export Project dialog opened");
+        let types = d.combo_items(file_type);
         let Some(i) = types.iter().position(|t| t.to_ascii_lowercase().contains("*.vxml")) else {
             let _ = d.press(IDCANCEL);
             return Err(VijeoError::Unsupported {
                 capability: vijeo_core::Capability::Reports,
-                version: "6.3".into(),
+                version: self.profile.version_label.into(),
                 reason: format!(
-                    "Export Project sólo ofrece {types:?}: activa HKLM\\SOFTWARE\\WOW6432Node\\Schneider Electric\\Vijeo-Designer63\\Vijeo-Frame\\Options\\SupportsXMLImportExport = 1"
+                    "Export Project only offers {types:?}: enable HKLM\\SOFTWARE\\WOW6432Node\\Schneider Electric\\{}\\Vijeo-Frame\\Options\\SupportsXMLImportExport = 1",
+                    self.profile.registry_product_key
                 ),
             });
         };
-        // El tipo cuenta: Vijeo escribe `.vxml` sólo si el filtro elegido es el primero (FUN_004ae510).
-        if !d.select(FILE_TYPE, i) || !d.set_text(FILE_NAME, "Edit", &out.to_string_lossy()) || !d.press(IDOK) {
+        // The file type matters: Vijeo writes `.vxml` only if the selected filter is the first one (FUN_004ae510).
+        if !d.select(file_type, i) || !d.set_text(file_name, "Edit", &out.to_string_lossy()) || !d.press(IDOK) {
             let _ = d.press(IDCANCEL);
-            return Err(VijeoError::Internal("no se pudo rellenar el diálogo Export Project".into()));
+            return Err(VijeoError::Internal("failed to fill Export Project dialog".into()));
         }
         let mut last: Option<(Option<SystemTime>, Instant)> = None;
         self.wait_until("Export Project", self.t.build, |p| {
@@ -332,16 +282,17 @@ impl UiProject {
         })
     }
 
-    /// Cierra el proyecto sin guardar y sale. Si algo no sale como se espera, se termina el proceso.
+    /// Closes the project without saving and exits. Kills the process if anything goes wrong.
     fn shutdown(&mut self) {
         let name = self.temp.clone();
-        if self.ui.is_alive() && self.ui.command(CMD_CLOSE_PROJECT) {
+        let rev_comment = self.profile.revision_comment;
+        if self.ui.is_alive() && self.ui.command(self.profile.cmd_close_project) {
             let start = Instant::now();
             let mut backoff = Backoff::new();
             while self.ui.is_alive() && start.elapsed() < CLOSE_TIMEOUT {
-                // «Do you wish to save the changes you made to <proyecto>?» (Yes/No/Cancel): No. Con historial de
-                // revisiones es el diálogo del comentario, que no es un MessageBox.
-                let ask = |d: &UiDialog| (d.info.message_box || d.has_control(REVISION_COMMENT)) && sorted_buttons(d) == [IDCANCEL, IDYES, IDNO] && d.info.text.contains(&name);
+                // "Do you wish to save the changes you made to <project>?" (Yes/No/Cancel): click No.
+                // With revision history enabled, this is the comment dialog rather than a MessageBox.
+                let ask = |d: &UiDialog| (d.info.message_box || d.has_control(rev_comment)) && sorted_buttons(d) == [IDCANCEL, IDYES, IDNO] && d.info.text.contains(&name);
                 if let Some(d) = self.ui.dialogs().into_iter().find(ask) {
                     d.click(IDNO);
                 }
@@ -357,15 +308,15 @@ impl UiProject {
         }
     }
 
-    /// Cierra Vijeo y borra la carpeta temporal. Devuelve un aviso si no se pudo borrar.
+    /// Closes Vijeo and deletes the temporary folder. Returns a warning if deletion fails.
     pub fn close(mut self) -> Option<String> {
         self.shutdown();
         self.remove_folder()
     }
 
     fn remove_folder(&mut self) -> Option<String> {
-        let r = vdz::remove_temp_project(&self.workspace, &self.temp).err().map(|e| format!("no se pudo borrar la carpeta temporal Vijeo-Manager\\{}: {e}", self.temp));
-        // Ya borrada: que `Drop` no lo repita.
+        let r = vdz::remove_temp_project(&self.workspace, &self.temp).err().map(|e| format!("failed to delete temporary folder Vijeo-Manager\\{}: {e}", self.temp));
+        // Already removed: prevent `Drop` from repeating it.
         self.temp.clear();
         r
     }
@@ -382,27 +333,27 @@ impl Drop for UiProject {
     }
 }
 
-/// Target para los asistentes, con los nombres que muestra Vijeo (los comerciales del catálogo).
+/// Target parameters for wizards, using Vijeo's displayed names (the catalog's commercial names).
 #[derive(Debug, Clone)]
 pub struct NewTarget {
     pub name: String,
-    /// Familia (`HMIGTO Series`).
+    /// Family (`HMIGTO Series`).
     pub family: String,
-    /// Modelo (`HMIGTO1300 (320x240)`).
+    /// Model (`HMIGTO1300 (320x240)`).
     pub model: String,
-    /// Pantalla de los modulares (`HMIDT351 (800x480)`).
+    /// Display unit for modular targets (`HMIDT351 (800x480)`).
     pub display: Option<String>,
 }
 
 pub struct UiBuild {
-    /// Líneas tal cual (con los marcadores de tipo).
+    /// Raw lines (including type markers).
     pub lines: Vec<String>,
     pub notes: Vec<String>,
 }
 
-/// Compila una copia de `vdz` con el nombre temporal `temp` y la cierra sin guardar.
-pub fn build_copy(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts) -> VijeoResult<UiBuild> {
-    let mut p = UiProject::open_inner(frame_dir, workspace, vdz, work, temp, t, false)?;
+/// Builds a copy of `vdz` under temporary name `temp` and closes it without saving.
+pub fn build_copy(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, temp: &str, t: Timeouts, profile: &'static UiProfile) -> VijeoResult<UiBuild> {
+    let mut p = UiProject::open_inner(frame_dir, workspace, vdz, work, temp, t, profile, false)?;
     let lines = p.build();
     let mut notes = p.notes().to_vec();
     notes.extend(p.close());
@@ -439,8 +390,8 @@ mod tests {
         assert_eq!(pick(&drivers, "modbus (rtu)"), Ok(1));
         assert_eq!(pick(&drivers, "Modbus TCP"), Ok(3));
         assert_eq!(pick(&drivers, "xway"), Ok(4));
-        assert!(pick(&drivers, "modbus").unwrap_err().contains("ambiguo"));
-        assert!(pick(&drivers, "Profibus").unwrap_err().contains("no está"));
+        assert!(pick(&drivers, "modbus").unwrap_err().contains("ambiguous"));
+        assert!(pick(&drivers, "Profibus").unwrap_err().contains("is not in"));
         assert_eq!(node_name("M221_Controller [ 172.20.10.167 ]"), "M221_Controller");
         assert_eq!(node_name("ModbusRTU01 [ COM1 ]"), "ModbusRTU01");
         assert_eq!(node_name("ModbusTCP"), "ModbusTCP");
@@ -460,33 +411,34 @@ mod tests {
     fn finds_families_by_prefix_only_if_unique() {
         let items: Vec<String> = ["iPC Series", "HMIGTU Series", "HMIGTUX Series", "Tablets and Smartphones"].map(String::from).to_vec();
         assert_eq!(find_family(&items, "Tablet"), Some(3));
-        assert_eq!(find_family(&items, "HMIGTU Series"), Some(1), "exacto antes que prefijo");
-        assert_eq!(find_family(&items, "HMIGTU"), None, "prefijo ambiguo");
+        assert_eq!(find_family(&items, "HMIGTU Series"), Some(1), "exact before prefix");
+        assert_eq!(find_family(&items, "HMIGTU"), None, "ambiguous prefix");
         assert_eq!(find_family(&items, "HMISCU Series"), None);
     }
 
     #[test]
     fn known_dialogs() {
-        let conversion = dialog("Opening the project will update it…", false, &[(11553, "Static"), (CONVERSION_CHECKBOX, "Button"), (6, "Button"), (7, "Button"), (9, "Button")]);
-        assert!(matches!(classify(&conversion), Answer::Click(IDYES, _)));
+        let p = &crate::profile::VD63_UI_PROFILE;
+        let conversion = dialog("Opening the project will update it…", false, &[(11553, "Static"), (p.conversion_checkbox, "Button"), (6, "Button"), (7, "Button"), (9, "Button")]);
+        assert!(matches!(classify(p, &conversion), Answer::Click(IDYES, _)));
         let target = dialog("The project was created with a Target Type that is not supported in this version", true, &[(6, "Button"), (7, "Button"), (0xFFFF, "Static")]);
-        assert!(matches!(classify(&target), Answer::Click(IDNO, _)));
-        assert_eq!(classify(&dialog("", false, &[(100, "msctls_progress32")])), Answer::Wait);
-        assert_eq!(classify(&dialog("Progress", false, &[(IDCANCEL, "Button"), (100, "msctls_progress32")])), Answer::Wait, "Building All");
-        let wizard = dialog("Project Name", true, &[(0xFFFF, "Static"), (WIZ_NEXT, "Button"), (WIZ_FINISH, "Button"), (IDCANCEL, "Button")]);
-        assert_eq!(classify(&wizard), Answer::Wait);
+        assert!(matches!(classify(p, &target), Answer::Click(IDNO, _)));
+        assert_eq!(classify(p, &dialog("", false, &[(100, "msctls_progress32")])), Answer::Wait);
+        assert_eq!(classify(p, &dialog("Progress", false, &[(IDCANCEL, "Button"), (100, "msctls_progress32")])), Answer::Wait, "Building All");
+        let wizard = dialog("Project Name", true, &[(0xFFFF, "Static"), (p.wiz_next, "Button"), (p.wiz_finish, "Button"), (IDCANCEL, "Button")]);
+        assert_eq!(classify(p, &wizard), Answer::Wait);
         let many = dialog("You already have 3 instance(s) of Vijeo-Frame running.  You may experience slower performance", true, &[(1, "Button"), (0xFFFF, "Static")]);
-        assert!(matches!(classify(&many), Answer::Click(IDOK, _)));
+        assert!(matches!(classify(p, &many), Answer::Click(IDOK, _)));
         let many_cancel = dialog("You already have 4 instance(s) of Vijeo-Frame running.", true, &[(IDCANCEL, "Button"), (0xFFFF, "Static")]);
-        assert!(matches!(classify(&many_cancel), Answer::Click(IDCANCEL, _)));
-        // Save Project en un proyecto con historial de revisiones (PROYC): comentario y Yes.
+        assert!(matches!(classify(p, &many_cancel), Answer::Click(IDCANCEL, _)));
+        // Save Project on a project with revision history enabled (PROYC): comment and Yes.
         let revision = dialog(
             "Revision History Comment: Do you wish to save the changes you made to MCP_TMP_1_2?",
             false,
-            &[(6, "Button"), (2, "Button"), (7, "Button"), (REVISION_COMMENT, "Edit"), (REVISION_LABEL, "Static"), (11218, "Static")],
+            &[(6, "Button"), (2, "Button"), (7, "Button"), (p.revision_comment, "Edit"), (p.revision_label, "Static"), (11218, "Static")],
         );
-        assert!(matches!(classify(&revision), Answer::Fill(REVISION_COMMENT, REVISION_TEXT, IDYES, _)));
-        // Un Yes/No cualquiera no se contesta.
-        assert_eq!(classify(&dialog("Delete everything?", true, &[(6, "Button"), (7, "Button"), (0xFFFF, "Static")])), Answer::Unknown);
+        assert!(matches!(classify(p, &revision), Answer::Fill(id, REVISION_TEXT, IDYES, _) if id == p.revision_comment));
+        // Arbitrary Yes/No dialogs are not answered automatically.
+        assert_eq!(classify(p, &dialog("Delete everything?", true, &[(6, "Button"), (7, "Button"), (0xFFFF, "Static")])), Answer::Unknown);
     }
 }

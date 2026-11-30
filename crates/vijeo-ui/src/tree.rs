@@ -1,8 +1,8 @@
-//! Árbol del Navigator (`SysTreeView32`) de una instancia normal de Vijeo-Frame.
+//! Navigator tree (`SysTreeView32`) of a regular Vijeo-Frame instance.
 //!
-//! Los mensajes del TreeView que llevan estructuras no se traducen entre procesos: el `TVITEMW` se
-//! escribe en memoria de Vijeo (`VirtualAllocEx`) con el formato de 32 bits, porque `Vijeo-Frame.exe`
-//! 6.3 es un proceso de 32 bits. Sólo se usa con instancias lanzadas por el MCP.
+//! TreeView messages carrying structs are not marshaled across processes: `TVITEMW` is written
+//! into Vijeo's address space (`VirtualAllocEx`) using the 32-bit layout, because `Vijeo-Frame.exe`
+//! 6.3 is a 32-bit process. Used only with instances launched by the MCP server.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -32,7 +32,7 @@ const TVGN_NEXT: usize = 1;
 const TVGN_CHILD: usize = 4;
 const TVGN_CARET: usize = 9;
 const TVIF_TEXT: u32 = 1;
-/// `TVITEMW` de 32 bits: 10 campos de 4 bytes.
+/// 32-bit `TVITEMW`: 10 fields of 4 bytes.
 const TVITEM32_LEN: usize = 40;
 const TEXT_CHARS: usize = 512;
 
@@ -42,8 +42,8 @@ fn send(h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
     (ok.0 != 0).then_some(result as isize)
 }
 
-/// Memoria reservada en otro proceso; se libera al soltarla.
-/// Guarda handle y dirección como enteros para poder reutilizarse en `RemoteTree` (`Send + Sync`).
+/// Memory allocated in another process; freed on drop.
+/// Stores handle and address as integers so it can be reused inside `RemoteTree` (`Send + Sync`).
 struct RemoteBuf {
     process: isize,
     addr: usize,
@@ -92,11 +92,11 @@ impl Drop for RemoteBuf {
     }
 }
 
-/// Elemento del árbol (`HTREEITEM` del otro proceso).
+/// Tree item handle (`HTREEITEM` in the remote process).
 pub type TreeItem = isize;
 
-/// Un `SysTreeView32` de la instancia `pid`, buscado por su id de control (el Navigator de proyecto es 2001).
-/// Reutiliza un único `RemoteBuf` (`OpenProcess` + `VirtualAllocEx`) para leer el texto de todos los nodos.
+/// A `SysTreeView32` in process `pid`, located by its control ID (the project Navigator is 2001).
+/// Reuses a single `RemoteBuf` (`OpenProcess` + `VirtualAllocEx`) to read text from all nodes.
 pub struct RemoteTree {
     hwnd: isize,
     pid: u32,
@@ -112,7 +112,7 @@ impl RemoteTree {
             .map(|h| Self { hwnd: h.0 as isize, pid, buf: Mutex::new(None) })
     }
 
-    /// Todos los `SysTreeView32` de la instancia: (id de control, visible, textos de sus raíces). Diagnóstico.
+    /// All `SysTreeView32` controls in the instance: (control ID, visible, root labels). Diagnostic helper.
     pub fn describe_all(pid: u32) -> Vec<(i32, bool, Vec<String>)> {
         top_windows_of(pid)
             .into_iter()
@@ -165,7 +165,7 @@ impl RemoteTree {
             *slot = Some(RemoteBuf::new(self.pid, TVITEM32_LEN + TEXT_CHARS * 2)?);
         }
         let buf = slot.as_ref().unwrap();
-        // 40 bytes de TVITEMW + 2 bytes NUL al inicio del buffer de texto para no leer restos del nodo anterior.
+        // 40 bytes of TVITEMW + 2 NUL bytes at the start of the text buffer to avoid stale data from the previous node.
         let mut tv = [0u8; TVITEM32_LEN + 2];
         tv[0..4].copy_from_slice(&TVIF_TEXT.to_le_bytes());
         tv[4..8].copy_from_slice(&(item as u32).to_le_bytes());
@@ -183,9 +183,9 @@ impl RemoteTree {
         send(self.h(), TVM_SELECTITEM, TVGN_CARET, item).is_some_and(|r| r != 0)
     }
 
-    /// Renombra como al editar la etiqueta: `TVM_EDITLABEL` → texto → `TVM_ENDEDITLABELNOW`. El Navigator
-    /// recibe `TVN_ENDLABELEDIT` y aplica el nombre (o lo rechaza y deja el anterior). `TVM_EDITLABEL` sólo abre
-    /// la edición si el árbol tiene el foco (con un panel recién abierto lo tiene el editor y devolvía 0).
+    /// Renames via inline label editing: `TVM_EDITLABEL` -> text -> `TVM_ENDEDITLABELNOW`. The Navigator
+    /// receives `TVN_ENDLABELEDIT` and applies the name (or rejects it and keeps the old one). `TVM_EDITLABEL`
+    /// only opens the edit box if the tree has focus (after opening a panel, focus was on the editor and it returned 0).
     pub fn rename(&self, item: TreeItem, name: &str) -> bool {
         if !self.focus(item) {
             return false;
@@ -195,28 +195,28 @@ impl RemoteTree {
         send(HWND(edit as *mut _), WM_SETTEXT, 0, wide.as_ptr() as isize).is_some() && send(self.h(), TVM_ENDEDITLABELNOW, 0, 0).is_some()
     }
 
-    /// Despliega `item` (el Navigator rellena algunos nodos al desplegarlos).
+    /// Expands `item` (the Navigator populates some nodes lazily on expansion).
     pub fn expand(&self, item: TreeItem) -> bool {
         send(self.h(), TVM_EXPAND, TVE_EXPAND, item).is_some()
     }
 
-    /// Selecciona `item`, da el foco al árbol y pulsa Supr, como el usuario (el Navigator abre su
-    /// confirmación; `WM_COMMAND` Delete al marco no llega porque el foco está en el editor de paneles).
+    /// Selects `item`, focuses the tree, and presses Delete, just like a user (the Navigator opens its
+    /// confirmation dialog; sending `WM_COMMAND` Delete to the main frame fails when focus is in the panel editor).
     pub fn press_delete(&self, item: TreeItem) -> bool {
         self.press_key(item, VK_DELETE.0, 0x53)
     }
 
-    /// Selecciona `item`, da el foco al árbol y pulsa Intro (abre el panel, como el doble clic).
+    /// Selects `item`, focuses the tree, and presses Enter (opens the panel, like double-clicking).
     pub fn press_enter(&self, item: TreeItem) -> bool {
         self.press_key(item, VK_RETURN.0, 0x1C)
     }
 
-    /// Selecciona `item` y da el foco al árbol, como al hacer clic en él: los comandos de menú que dependen de
-    /// lo seleccionado en el Navigator (Import Variables) sólo están activos con el foco ahí.
+    /// Selects `item` and focuses the tree, as if clicked: menu commands that depend on the Navigator
+    /// selection (e.g., Import Variables) are only enabled while the tree has focus.
     ///
-    /// Antes, `WM_MOUSEACTIVATE` como en un clic real (sube por los padres): así el Navigator pasa a ser el panel
-    /// activo del marco. Sin eso, en cuanto Vijeo activa otro panel (la Feedback Zone al importar variables o al
-    /// compilar), MFC da por deshabilitados los comandos del Navigator y descarta el `WM_COMMAND` (visto en vivo).
+    /// First sends `WM_MOUSEACTIVATE` like a real click (bubbles up to parents) so the Navigator becomes
+    /// the frame's active pane. Without this, once Vijeo activates another pane (such as the Feedback Zone
+    /// during variable import or build), MFC considers Navigator commands disabled and drops `WM_COMMAND` (verified live).
     pub fn focus(&self, item: TreeItem) -> bool {
         if !self.select(item) {
             return false;
@@ -236,7 +236,7 @@ impl RemoteTree {
         true
     }
 
-    /// `WM_KEYDOWN`/`WM_KEYUP` de la tecla `vk` (código de exploración `scan`) con el foco en el árbol.
+    /// Sends `WM_KEYDOWN`/`WM_KEYUP` for key `vk` (scan code `scan`) with focus on the tree.
     fn press_key(&self, item: TreeItem, vk: u16, scan: u32) -> bool {
         if !self.focus(item) {
             return false;
@@ -248,7 +248,7 @@ impl RemoteTree {
         unsafe { PostMessageW(Some(self.h()), WM_KEYDOWN, w, LPARAM(down as isize)).is_ok() && PostMessageW(Some(self.h()), WM_KEYUP, w, LPARAM(up as isize)).is_ok() }
     }
 
-    /// Elemento seleccionado.
+    /// Currently selected item.
     pub fn caret(&self) -> Option<TreeItem> {
         self.next(TVGN_CARET, 0)
     }

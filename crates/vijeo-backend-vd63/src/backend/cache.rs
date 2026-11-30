@@ -1,4 +1,4 @@
-//! Caché LRU acotada de bytes `.SwxCF` y generación de rutas temporales únicas.
+//! Bounded LRU cache of `.SwxCF` bytes and unique temporary path generation.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,9 @@ use crate::vdz;
 
 use super::Cfb;
 
-/// Caché acotada en memoria de bytes `.SwxCF` (ya descomprimidos de `.vdz` o leídos de disco),
-/// indexada por `(ruta normalizada, tamaño, mtime)`. Evita descomprimir el mismo ZIP varias veces
-/// en lecturas offline consecutivas.
+/// Bounded in-memory cache of `.SwxCF` bytes (already decompressed from `.vdz` or read from disk),
+/// indexed by `(normalized path, size, mtime)`. Avoids decompressing the same ZIP multiple times
+/// across consecutive offline reads.
 const SWX_CACHE_CAP: usize = 6;
 
 struct SwxCacheEntry {
@@ -76,13 +76,13 @@ impl SwxCache {
     pub(super) fn open_vdz(&self, vdz: &Path) -> VijeoResult<Cfb> {
         let bytes = self.get_or_load(vdz, vdz::read_swx_bytes)?;
         cfb::CompoundFile::open(Cursor::new(bytes.as_ref().clone()))
-            .map_err(|e| VijeoError::io(vdz, format!("el .SwxCF dentro del .vdz no es un compound file válido: {e}")))
+            .map_err(|e| VijeoError::io(vdz, format!("the .SwxCF inside the .vdz is not a valid compound file: {e}")))
     }
 
     pub(super) fn open_swx(&self, swx_path: &Path) -> VijeoResult<Cfb> {
         let bytes = self.get_or_load(swx_path, |p| std::fs::read(p).map_err(|e| VijeoError::io(p, e)))?;
         cfb::CompoundFile::open(Cursor::new(bytes.as_ref().clone()))
-            .map_err(|e| VijeoError::io(swx_path, format!("no es un compound file válido: {e}")))
+            .map_err(|e| VijeoError::io(swx_path, format!("not a valid compound file: {e}")))
     }
 
     pub(super) fn invalidate(&self, path: &Path) {
@@ -96,7 +96,7 @@ impl SwxCache {
     }
 }
 
-/// Nombre temporal único junto a `dest` (`<dest>.mcp-tmp-<pid>-<n>`) para evitar colisiones concurrentes.
+/// Unique temporary filename next to `dest` (`<dest>.mcp-tmp-<pid>-<n>`) to avoid concurrent collisions.
 pub(super) fn unique_tmp_path(dest: &Path) -> PathBuf {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);

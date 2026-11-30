@@ -1,6 +1,6 @@
-﻿# Genera la tabla de modelos HMI a partir de los catálogos descifrados con vjd-dat.
-# Uso: extract_models.ps1 -DecryptedDir <dir con Targets.xml y Models_*.xml> -OutJson <models.json>
-#        [-OutMd <models.md>] [-ValidationCsv <models_validation.csv de com_probe.ps1 -Step models>]
+﻿# Generates the HMI model table from catalogs decrypted with vjd-dat.
+# Usage: extract_models.ps1 -DecryptedDir <dir with Targets.xml and Models_*.xml> -OutJson <models.json>
+#        [-OutMd <models.md>] [-ValidationCsv <models_validation.csv from com_probe.ps1 -Step models>]
 param(
   [Parameter(Mandatory)] [string]$DecryptedDir,
   [Parameter(Mandatory)] [string]$OutJson,
@@ -25,8 +25,8 @@ foreach ($t in (Load (Join-Path $DecryptedDir 'Targets.xml')).SelectNodes('/Targ
   }
 }
 
-# Vijeo enlaza familia → catálogo por <ModelList>; el <Identity/Target> del modelo no siempre coincide
-# (p.ej. Tablets declara "Target_Tablets" y la familia es "Tablet Series").
+# Vijeo links family -> catalog via <ModelList>; the model's <Identity/Target> does not always match
+# (e.g. Tablets declares "Target_Tablets" while the family is "Tablet Series").
 $byCatalog = @{}
 foreach ($fam in $families.Values) { if ($fam.model_list) { $byCatalog[$fam.model_list] = $fam } }
 
@@ -36,8 +36,8 @@ foreach ($f in Get-ChildItem $DecryptedDir -Filter 'Models_*.xml' | Sort-Object 
   foreach ($m in (Load $f.FullName).SelectNodes('/ModelList/Model')) {
     $dl = $m.SelectSingleNode('Download/DownloadTypes')
     $types = if ($dl) { @($dl.ChildNodes | Where-Object { $_.NodeType -eq 'Element' -and $_.InnerText -eq 'true' } | ForEach-Object { $_.Name }) } else { @() }
-    # Modelos modulares (HMIGTU…): NewTarget exige "<modelo>:<nombre completo de la pantalla>".
-    # DefaultDisplayUnit es un índice base 0 en la lista (verificado: índice 2 → HMIDT651).
+    # Modular models (HMIGTU...): NewTarget requires "<model>:<full display unit name>".
+    # DefaultDisplayUnit is a 0-based index into the list (verified: index 2 -> HMIDT651).
     $du = $m.SelectSingleNode('Display/DisplayUnits')
     $units = if ($du) { @($du.ChildNodes | Where-Object { $_.NodeType -eq 'Element' -and $_.Name -ne 'DefaultDisplayUnit' } | ForEach-Object { $_.Name }) } else { @() }
     $defaultUnit = $null
@@ -71,24 +71,24 @@ if ($ValidationCsv) {
 }
 
 $doc = [ordered]@{
-  source   = 'Vijeo-Designer 6.3 TargetInfo (descifrado con tools/vjd-dat)'
+  source   = 'Vijeo-Designer 6.3 TargetInfo (decrypted with tools/vjd-dat)'
   families = @($families.Values | Sort-Object { $_.internal_name })
   models   = @($models | Sort-Object { $_.family }, { $_.internal_name })
 }
 $doc | ConvertTo-Json -Depth 5 | Out-File -Encoding utf8 $OutJson
-"familias: $($families.Count)  modelos: $($models.Count)"
+"families: $($families.Count)  models: $($models.Count)"
 
 if ($OutMd) {
-  $lines = @('| `hmi_type` para `NewTarget` | Nombre comercial | Familia | Resolución | SO runtime | Descarga | COM |', '|---|---|---|---|---|---|---|')
+  $lines = @('| `hmi_type` for `NewTarget` | Commercial Name | Family | Resolution | Runtime OS | Download | COM |', '|---|---|---|---|---|---|---|')
   foreach ($m in $doc.models | Where-Object { $_.supported }) {
-    $com = if ($m.Contains('com_creatable')) { if ($m.com_creatable) { '✅' } elseif (-not $m.somachine) { '❌ sin `<SoMachine>`' } else { '❌ licencia' } } else { '?' }
+    $com = if ($m.Contains('com_creatable')) { if ($m.com_creatable) { '✅' } elseif (-not $m.somachine) { '❌ no `<SoMachine>`' } else { '❌ license' } } else { '?' }
     $res = if ($m.screen_width) { '{0}x{1}' -f $m.screen_width, $m.screen_height } else { '—' }
     $lines += '| `{0}` | {1} | {2} | {3} | {4} | {5} | {6} |' -f $m.hmi_type, $m.name, $m.family_name, $res, $m.target_os, ($m.download_types -join ', '), $com
   }
   $orphans = @($doc.models | Where-Object { -not $_.supported })
   if ($orphans.Count) {
     $lines += ''
-    $lines += 'Modelos en catálogos cuya familia está desactivada en `Targets.dat` (no se pueden crear): ' + (($orphans | ForEach-Object { '`' + $_.internal_name + '`' }) -join ', ')
+    $lines += 'Models in catalogs whose family is disabled in `Targets.dat` (cannot be created): ' + (($orphans | ForEach-Object { '`' + $_.internal_name + '`' }) -join ', ')
   }
   $lines | Out-File -Encoding utf8 $OutMd
 }

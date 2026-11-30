@@ -1,5 +1,5 @@
-//! Operaciones de `panel_objects`, `panel_edit` y `panel_insert` tanto sobre objetos en portapapeles
-//! ([`crate::objects::Clip`]) como directamente offline sobre `.SwxCF`.
+//! `panel_objects`, `panel_edit`, and `panel_insert` operations both on clipboard objects
+//! ([`crate::objects::Clip`]) and directly offline on `.SwxCF`.
 
 use std::io::Cursor;
 
@@ -29,31 +29,31 @@ pub use clip::{
 pub use offline_edit::{edit_panel_offline, edit_panel_offline_with_frame};
 pub use offline_insert::insert_panel_offline;
 
-/// Resultado de [`edit_panel_offline`] / [`edit_panel_offline_with_frame`].
+/// Result of [`edit_panel_offline`] / [`edit_panel_offline_with_frame`].
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OfflinePanelEditResult {
     pub screen: ScreenFile,
-    /// `true` si se escribieron los cambios en el `.SwxCF` (`false` con `dry_run`).
+    /// `true` if changes were written to `.SwxCF` (`false` on `dry_run`).
     pub applied: bool,
-    /// Descripción de cada operación aplicada, en orden.
+    /// Description of each applied operation, in order.
     pub changes: Vec<String>,
-    /// Objetos del panel tras los cambios (con `dry_run`, como quedarían).
+    /// Panel objects after the changes (with `dry_run`, as they would appear).
     pub objects: Vec<PanelObject>,
     pub warnings: Vec<String>,
     pub notes: Vec<String>,
 }
 
-/// Resultado de [`insert_panel_offline`].
+/// Result of [`insert_panel_offline`].
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OfflinePanelInsertResult {
     pub screen: ScreenFile,
-    /// `true` si se escribieron los cambios en el `.SwxCF` (`false` con `dry_run`).
+    /// `true` if changes were written to `.SwxCF` (`false` on `dry_run`).
     pub applied: bool,
-    /// Descripción de cada inserción aplicada, en orden.
+    /// Description of each applied insertion, in order.
     pub changes: Vec<String>,
-    /// Objetos del panel tras las inserciones (con `dry_run`, como quedarían).
+    /// Panel objects after the insertions (with `dry_run`, as they would appear).
     pub objects: Vec<PanelObject>,
     pub warnings: Vec<String>,
     pub notes: Vec<String>,

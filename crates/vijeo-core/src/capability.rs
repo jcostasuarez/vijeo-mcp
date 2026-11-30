@@ -3,53 +3,53 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Funcionalidades que una versión de Vijeo puede ofrecer (o no) a través de su backend.
+/// Features that a Vijeo version may or may not offer through its backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    /// Crear, abrir, guardar y cerrar proyectos `.vdz`.
+    /// Create, open, save, and close `.vdz` projects.
     ProjectLifecycle,
-    /// Listar, añadir y borrar targets.
+    /// List, add, and delete targets.
     TargetManage,
-    /// Compilar proyecto o target.
+    /// Build a project or target.
     Build,
-    /// Export Project (`.vxml`) y lectura de variables, paneles y acciones de ese XML.
+    /// Export Project (`.vxml`) and read variables, panels, and actions from that XML.
     Reports,
-    /// Existencia y tipo de una variable, del XML del proyecto.
+    /// Variable existence and type lookup from the project XML.
     VariableLookup,
-    /// Catálogo de familias y modelos HMI descifrado de la instalación.
+    /// HMI family and model catalog decrypted from the installation.
     ModelCatalog,
-    /// Drivers de comunicación instalados (`HMI IO\*_PDL.dll`).
+    /// Installed communication drivers (`HMI IO\*_PDL.dll`).
     DriverCatalog,
-    /// Drivers, equipos y propiedades del target leídos del `.vdz`.
+    /// Target drivers, equipment, and properties read from the `.vdz`.
     ProjectConfig,
-    /// IP de descarga del target y dirección de sus equipos escritas en el `.vdz`.
+    /// Target download IP and equipment addresses written to the `.vdz`.
     ConfigEdit,
-    /// Variables y carpetas leídas y cambiadas directamente en el `.vdz`, sin Vijeo.
+    /// Variables and folders read and modified directly in the `.vdz`, without Vijeo.
     OfflineVariables,
-    /// Copiar, renombrar y mandar a la Papelera ficheros `.vdz`, sin Vijeo.
+    /// Copy, rename, and send `.vdz` files to the Recycle Bin, without Vijeo.
     VdzFiles,
-    /// Validar un `.vxml` contra el `public.xsd` de la instalación, sin Vijeo.
+    /// Validate a `.vxml` file against the installation's `public.xsd`, without Vijeo.
     XmlValidate,
-    /// Revisar los scripts del proyecto (o un texto suelto) contra sus variables y la API de scripts.
+    /// Check project scripts (or a standalone snippet) against target variables and the script API.
     ScriptLint,
-    /// Escribir un CSV de variables para «Import Variables» de Vijeo.
+    /// Write a variable CSV for Vijeo's "Import Variables".
     VariableCsv,
-    /// Convertir recetas y registros de datos con `DataConverter.exe`.
+    /// Convert recipes and data logs using `DataConverter.exe`.
     DataConvert,
-    /// Abrir un panel en la ventana de Vijeo de un proyecto abierto (Navigator).
+    /// Open a panel in the Vijeo window of an open project (Navigator).
     PanelOpen,
-    /// Crear paneles base nuevos en un proyecto abierto (New Panel en el Navigator).
+    /// Create new base panels in an open project (New Panel in the Navigator).
     PanelCreate,
-    /// Añadir drivers y equipos de comunicación a un target de un proyecto abierto (New Driver en el Navigator).
+    /// Add communication drivers and equipment to a target in an open project (New Driver in the Navigator).
     EquipmentAdd,
-    /// Renombrar y borrar paneles base y ventanas emergentes de un proyecto abierto (Navigator).
+    /// Rename and delete base panels and popup windows in an open project (Navigator).
     PanelManage,
-    /// Importar variables de un CSV en un target de un proyecto abierto (Variables › Import Variables).
+    /// Import variables from a CSV into a target of an open project (Variables › Import Variables).
     VariableImport,
-    /// Leer, editar e insertar objetos en los paneles base de un proyecto abierto (portapapeles de Vijeo).
+    /// Read, edit, and insert objects in base panels of an open project (via the Vijeo clipboard).
     PanelObjects,
-    /// Piezas de la Toolchest de la instalación.
+    /// Parts from the installation's Toolchest.
     Toolchest,
 }
 
@@ -117,12 +117,12 @@ impl std::fmt::Display for Capability {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CapabilityState {
     Supported,
-    /// Existe pero requiere activar una opción de configuración.
+    /// Exists but requires enabling a configuration option.
     Gated { option: String },
     Unsupported { reason: String },
 }
 
-/// Estado de cada capacidad en un backend. Las que no aparecen se consideran no soportadas.
+/// State of each capability in a backend. Any omitted capability is considered unsupported.
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct CapabilitySet(BTreeMap<Capability, CapabilityState>);
@@ -149,7 +149,7 @@ impl CapabilitySet {
         self.0
             .get(&cap)
             .cloned()
-            .unwrap_or_else(|| CapabilityState::Unsupported { reason: "no implementada en este backend".into() })
+            .unwrap_or_else(|| CapabilityState::Unsupported { reason: "not implemented in this backend".into() })
     }
 
     pub fn is_supported(&self, cap: Capability) -> bool {

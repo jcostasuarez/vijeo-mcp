@@ -1,10 +1,10 @@
-//! Catálogo de familias y modelos HMI, descifrado en tiempo de ejecución de `TargetInfo\*.dat`.
+//! Catalog of HMI families and models, decrypted at runtime from `TargetInfo\*.dat`.
 //!
-//! Regla de creabilidad (D5, §12.7 del inventario): la familia está activa en `Targets.dat` y la
-//! `RequiredKey` del modelo está cubierta por la licencia. El MCP no puede leer la licencia; se asume la
-//! estándar ([`ASSUMED_LICENSE_MASK`]). Los targets se crean con el asistente de la interfaz (modo normal):
-//! el bloque `<SoMachine>` (`somachine`) sólo lo exigía la API COM, que trabaja en modo SoMachine.
-//! Lo que dé `--probe-models` (crear de verdad cada modelo, [`crate::probe`]) manda sobre la regla.
+//! Creatability rule (D5, inventory §12.7): the family is active in `Targets.dat` and the model's
+//! `RequiredKey` is covered by the license. The MCP cannot read the license; the standard license is
+//! assumed ([`ASSUMED_LICENSE_MASK`]). Targets are created via the UI wizard (normal mode): the
+//! `<SoMachine>` (`somachine`) block was only required by the COM API, which runs in SoMachine mode.
+//! Results from `--probe-models` (actually creating each model, [`crate::probe`]) override this rule.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,15 +18,15 @@ use vijeo_core::{
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
 
-/// Bits de licencia que se suponen presentes: todos salvo los de productos aparte (p.ej. Easy iPC,
-/// `0x10000000`). Los SCU piden `0x200` y sí se crean.
+/// License bits assumed to be present: all except separate products (e.g., Easy iPC, `0x10000000`).
+/// SCU models require `0x200` and are creatable.
 pub const ASSUMED_LICENSE_MASK: u64 = 0x0FFF_FFFF;
 
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub families: Vec<FamilyInfo>,
     pub models: Vec<ModelInfo>,
-    /// Motivo por el que no es creable, por `internal_name`.
+    /// Reason why a model is not creatable, keyed by `internal_name`.
     not_creatable: HashMap<String, String>,
 }
 
@@ -50,7 +50,7 @@ fn text(n: Node, p: &str) -> Option<String> {
 }
 
 fn parse_err(what: &str, e: roxmltree::Error) -> VijeoError {
-    VijeoError::Internal(format!("catálogo {what} no es XML válido: {e}"))
+    VijeoError::Internal(format!("catalog {what} is not valid XML: {e}"))
 }
 
 fn parse_families(xml: &str) -> VijeoResult<Vec<Family>> {
@@ -85,7 +85,7 @@ fn parse_models(xml: &str, catalog: &str, family: Option<&Family>) -> VijeoResul
                     .collect()
             })
             .unwrap_or_default();
-        // DefaultDisplayUnit es un índice base 0 (verificado: 2 → HMIDT651).
+        // DefaultDisplayUnit is a 0-based index (verified: 2 -> HMIDT651).
         let default_unit = text(m, "Display/DisplayUnits/DefaultDisplayUnit")
             .and_then(|i| i.parse::<usize>().ok())
             .and_then(|i| units.get(i))
@@ -126,9 +126,9 @@ fn parse_models(xml: &str, catalog: &str, family: Option<&Family>) -> VijeoResul
 
 fn creatable_reason(m: &ModelInfo, supported: bool) -> Option<String> {
     if !supported {
-        Some("su familia está desactivada en Targets.dat".into())
+        Some("its family is disabled in Targets.dat".into())
     } else if m.required_key & !ASSUMED_LICENSE_MASK != 0 {
-        Some(format!("exige una licencia aparte (RequiredKey = 0x{:X})", m.required_key))
+        Some(format!("requires a separate license (RequiredKey = 0x{:X})", m.required_key))
     } else {
         None
     }
@@ -138,13 +138,13 @@ fn norm(s: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
-/// Trozos alfanuméricos de un nombre comercial: `HMIS5T(HMIS65/S85)` → `hmis5t`, `hmis65`, `s85`.
+/// Alphanumeric tokens of a commercial name: `HMIS5T(HMIS65/S85)` -> `hmis5t`, `hmis65`, `s85`.
 fn tokens(s: &str) -> impl Iterator<Item = String> + '_ {
     s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(|t| t.to_ascii_lowercase())
 }
 
 impl Catalog {
-    /// Descifra y parsea `TargetInfo\Targets.dat` y `TargetInfo\Models_*.dat`.
+    /// Decrypts and parses `TargetInfo\Targets.dat` and `TargetInfo\Models_*.dat`.
     pub fn load(frame_dir: &Path) -> VijeoResult<Self> {
         let dir = frame_dir.join("TargetInfo");
         let read = |p: &Path| -> VijeoResult<String> {
@@ -164,10 +164,10 @@ impl Catalog {
         Self::from_xml(&targets, &catalogs)
     }
 
-    /// `catalogs`: pares (nombre del catálogo sin extensión, XML descifrado).
+    /// `catalogs`: pairs of (catalog name without extension, decrypted XML).
     pub fn from_xml(targets_xml: &str, catalogs: &[(String, String)]) -> VijeoResult<Self> {
         let families = parse_families(targets_xml)?;
-        // Vijeo enlaza familia → catálogo por <ModelList>; el <Identity/Target> del modelo no siempre coincide.
+        // Vijeo links family -> catalog via <ModelList>; the model's <Identity/Target> does not always match.
         let by_catalog: HashMap<&str, &Family> = families.iter().filter_map(|f| f.model_list.as_deref().map(|l| (l, f))).collect();
         let mut cat = Catalog::default();
         for (name, xml) in catalogs {
@@ -236,15 +236,15 @@ impl Catalog {
         };
         match candidates.as_slice() {
             [m] => Ok(m),
-            [] => Err(VijeoError::invalid("model", format!("no hay ningún modelo «{query}» en el catálogo; usa catalog_list_models para ver los disponibles"))),
+            [] => Err(VijeoError::invalid("model", format!("no model '{query}' found in catalog; use catalog_list_models to see available models"))),
             many => {
-                // Si sólo uno es creable, es el que se quiere.
+                // If only one candidate is creatable, pick it.
                 let creatable: Vec<_> = many.iter().filter(|m| m.creatable).collect();
                 if let [m] = creatable.as_slice() {
                     return Ok(m);
                 }
                 let names: Vec<String> = many.iter().map(|m| format!("{} ({})", m.internal_name, m.name)).collect();
-                Err(VijeoError::invalid("model", format!("«{query}» es ambiguo: {}", names.join(", "))))
+                Err(VijeoError::invalid("model", format!("'{query}' is ambiguous: {}", names.join(", "))))
             }
         }
     }
@@ -256,18 +256,18 @@ impl Catalog {
         };
         let display_q = match (inline_display, sel.display.as_deref()) {
             (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b.trim()) => {
-                return Err(VijeoError::invalid("display", format!("contradice la pantalla indicada en model («{a}»)")));
+                return Err(VijeoError::invalid("display", format!("conflicts with display specified in model ('{a}')")));
             }
             (a, b) => a.or(b.map(str::trim)).filter(|d| !d.is_empty()),
         };
         let m = self.find(model_q)?;
         if !m.creatable {
             let why = self.not_creatable.get(&m.internal_name).cloned().unwrap_or_default();
-            return Err(VijeoError::invalid("model", format!("{} ({}) no se puede crear: {why}", m.internal_name, m.name)));
+            return Err(VijeoError::invalid("model", format!("{} ({}) cannot be created: {why}", m.internal_name, m.name)));
         }
         let hmi_type = if m.display_units.is_empty() {
             if let Some(d) = display_q {
-                return Err(VijeoError::invalid("display", format!("{} no es modular y no admite pantalla («{d}»)", m.internal_name)));
+                return Err(VijeoError::invalid("display", format!("{} is not modular and does not accept a display ('{d}')", m.internal_name)));
             }
             m.internal_name.clone()
         } else {
@@ -284,7 +284,7 @@ impl Catalog {
                         _ => {
                             return Err(VijeoError::invalid(
                                 "display",
-                                format!("«{d}» no identifica una única pantalla de {}: {}", m.internal_name, m.display_units.join(", ")),
+                                format!("'{d}' does not uniquely identify a display for {}: {}", m.internal_name, m.display_units.join(", ")),
                             ))
                         }
                     }
@@ -295,16 +295,16 @@ impl Catalog {
         Ok(ResolvedModel { model: m.clone(), hmi_type })
     }
 
-    /// Interpreta lo que devuelve `Target.Type()`: `Model_X`, `Model_X:Pantalla` o
-    /// `Target=Model_X[:Pantalla],Control=True`.
+    /// Parses the string returned by `Target.Type()`: `Model_X`, `Model_X:Display`, or
+    /// `Target=Model_X[:Display],Control=True`.
     pub fn identify(&self, hmi_type: &str) -> Option<ModelRef> {
         let (internal, display) = split_hmi_type(hmi_type);
         let m = self.by_internal(internal)?;
         Some(ModelRef { internal_name: m.internal_name.clone(), name: m.name.clone(), display: display.map(str::to_owned) })
     }
 
-    /// `hmi_type` de un target guardado: el modelo del fichero y, en los modulares, la única pantalla con
-    /// esa resolución (`1280x800` es ambigua entre HMIDT651 y HMIDT652: entonces queda sólo el modelo).
+    /// `hmi_type` of a saved target: the model from the file and, for modular targets, the unique display matching
+    /// that resolution (`1280x800` is ambiguous between HMIDT651 and HMIDT652, so only the model is returned).
     pub fn hmi_type_of(&self, model: &str, resolution: Option<&str>) -> String {
         let Some(m) = self.by_internal(model) else { return model.to_owned() };
         let Some(res) = resolution.map(|r| format!("({})", r.replace(' ', ""))) else { return m.internal_name.clone() };
@@ -315,7 +315,7 @@ impl Catalog {
         }
     }
 
-    /// Aplica lo que dio `--probe-models`, que manda sobre la regla. Un `failed` no cambia `creatable`.
+    /// Applies results from `--probe-models`, overriding the default rule. A `failed` probe does not change `creatable`.
     pub fn apply_probes(&mut self, probes: &[ModelProbe]) {
         for p in probes {
             let Some(m) = self.models.iter_mut().find(|m| m.internal_name.eq_ignore_ascii_case(&p.internal_name)) else { continue };
@@ -327,33 +327,33 @@ impl Catalog {
                 }
                 ProbeOutcome::Rejected => {
                     m.creatable = false;
-                    let why = p.detail.as_deref().unwrap_or("sin detalle");
-                    self.not_creatable.insert(m.internal_name.clone(), format!("Vijeo no lo creó al probarlo con --probe-models ({why})"));
+                    let why = p.detail.as_deref().unwrap_or("no detail");
+                    self.not_creatable.insert(m.internal_name.clone(), format!("Vijeo rejected it during --probe-models ({why})"));
                 }
                 ProbeOutcome::Failed => {}
             }
         }
     }
 
-    /// Si el modelo (código interno) tiene segunda Ethernet; `None` si no está en el catálogo.
+    /// Whether the model (internal name) supports dual Ethernet; `None` if not in the catalog.
     pub fn dual_ethernet(&self, model: &str) -> Option<bool> {
         self.by_internal(model).map(|m| m.dual_ethernet)
     }
 
-    /// Familia del modelo con el nombre que muestra el asistente de Vijeo (`HMIGTU Series`).
+    /// Family display name as shown by the Vijeo wizard (`HMIGTU Series`).
     pub fn family_name(&self, m: &ModelInfo) -> String {
         m.family_name.clone().or_else(|| self.families.iter().find(|f| f.internal_name == m.family).map(|f| f.name.clone())).unwrap_or_else(|| m.family.clone())
     }
 
-    /// Carga el catálogo usando una caché JSON en disco keyed por `probe::catalog_stamp`. Si la caché no existe,
-    /// está desactualizada o corrupta, descifra `TargetInfo\*.dat` con [`Catalog::load`] y guarda la caché (sin
-    /// fallar si escribirla no es posible).
+    /// Loads the catalog using an on-disk JSON cache keyed by `probe::catalog_stamp`. If the cache is missing,
+    /// stale, or corrupt, decrypts `TargetInfo\*.dat` via [`Catalog::load`] and writes the cache (without
+    /// failing if writing is not possible).
     pub fn load_cached(frame_dir: &Path, cache_file: Option<&Path>, product_version: &str) -> VijeoResult<Self> {
         let stamp = crate::probe::catalog_stamp(frame_dir);
         if let Some(file) = cache_file {
             if !stamp.is_empty() {
                 if let Some(cat) = read_catalog_cache(file, frame_dir, product_version, &stamp) {
-                    tracing::debug!(file = %file.display(), models = cat.models.len(), "catálogo HMI cargado desde caché en disco");
+                    tracing::debug!(file = %file.display(), models = cat.models.len(), "HMI catalog loaded from disk cache");
                     return Ok(cat);
                 }
             }
@@ -362,15 +362,15 @@ impl Catalog {
         if let Some(file) = cache_file {
             if !stamp.is_empty() {
                 if let Err(e) = write_catalog_cache(file, frame_dir, product_version, &stamp, &cat) {
-                    tracing::warn!(file = %file.display(), "no se pudo guardar la caché del catálogo: {e}");
+                    tracing::warn!(file = %file.display(), "could not write catalog cache: {e}");
                 }
             }
         }
         Ok(cat)
     }
 
-    /// Variante de [`Catalog::load_cached`] que resuelve el fichero de caché a partir de `inst` y `cache_dir`
-    /// (por defecto `%LOCALAPPDATA%\vijeo-mcp\catalog-<versión>.json`).
+    /// Variant of [`Catalog::load_cached`] that resolves the cache file from `inst` and `cache_dir`
+    /// (default `%LOCALAPPDATA%\vijeo-mcp\catalog-<version>.json`).
     pub fn load_cached_for(inst: &Installation, cache_dir: Option<&Path>) -> VijeoResult<Self> {
         let file = cache_dir
             .map(Path::to_path_buf)
@@ -380,8 +380,8 @@ impl Catalog {
     }
 }
 
-/// Cargador perezoso del catálogo (hilo-seguro): difiere el descifrado/lectura de `TargetInfo` hasta la primera
-/// consulta, usando caché en disco y aplicando automáticamente la caché de `--probe-models`.
+/// Thread-safe lazy catalog loader: defers decrypting/reading `TargetInfo` until the first query,
+/// using the on-disk cache and automatically applying the `--probe-models` cache.
 pub struct LazyCatalog {
     inst: Installation,
     cache_dir: Option<PathBuf>,
@@ -393,7 +393,7 @@ impl LazyCatalog {
         Self { inst, cache_dir, cell: OnceLock::new() }
     }
 
-    /// Devuelve el catálogo, cargándolo (con caché de disco + sondas `--probe-models`) en la primera llamada.
+    /// Returns the catalog, loading it (with disk cache + `--probe-models` probes) on the first call.
     pub fn get(&self) -> VijeoResult<&Catalog> {
         let res = self.cell.get_or_init(|| {
             let mut cat = Catalog::load_cached_for(&self.inst, self.cache_dir.as_deref())?;
@@ -416,7 +416,7 @@ impl LazyCatalog {
         }
     }
 
-    /// Devuelve el catálogo sólo si ya está cargado en memoria.
+    /// Returns the catalog only if it is already loaded in memory.
     pub fn get_if_loaded(&self) -> Option<&Catalog> {
         self.cell.get().and_then(|r| r.as_ref().ok())
     }
@@ -502,11 +502,11 @@ fn read_catalog_cache(file: &Path, frame_dir: &Path, product_version: &str, stam
             })
         }
         Ok(_) => {
-            tracing::debug!(file = %file.display(), "caché de catálogo desactualizada o de otra instalación");
+            tracing::debug!(file = %file.display(), "catalog cache is stale or from another installation");
             None
         }
         Err(e) => {
-            tracing::warn!(file = %file.display(), "caché de catálogo corrupta, se recalcula: {e}");
+            tracing::warn!(file = %file.display(), "corrupt catalog cache, rebuilding: {e}");
             None
         }
     }
@@ -560,7 +560,7 @@ fn write_catalog_cache(file: &Path, frame_dir: &Path, product_version: &str, sta
     Ok(())
 }
 
-/// Separa código interno y pantalla de un `hmi_type` (cualquiera de sus formas).
+/// Splits internal model name and display unit from an `hmi_type` (any of its forms).
 pub fn split_hmi_type(hmi_type: &str) -> (&str, Option<&str>) {
     let s = hmi_type.trim();
     let s = s.strip_prefix("Target=").map(|r| r.split(',').next().unwrap_or(r)).unwrap_or(s);
@@ -627,12 +627,12 @@ mod tests {
         assert_eq!(g3u.download_types, vec!["Ethernet"]);
         assert!(g3u.creatable);
         assert_eq!((c.dual_ethernet("Model_HMIG3U"), c.dual_ethernet("Model_HMIS5T"), c.dual_ethernet("Model_Nada")), (Some(true), Some(false), None));
-        assert!(c.by_internal("Model_HMIG5U").unwrap().creatable, "sin <SoMachine>: se crea con el asistente");
-        assert!(c.by_internal("Model_HMIS5T").unwrap().creatable, "512 cubierto por la licencia");
-        assert!(!c.by_internal("MODEL_EIPC").unwrap().creatable, "licencia aparte");
+        assert!(c.by_internal("Model_HMIG5U").unwrap().creatable, "no <SoMachine>: creatable via wizard");
+        assert!(c.by_internal("Model_HMIS5T").unwrap().creatable, "512 covered by assumed license");
+        assert!(!c.by_internal("MODEL_EIPC").unwrap().creatable, "separate license");
         let x = c.by_internal("Model_X").unwrap();
-        assert!(!x.creatable && x.family == "Target_X", "familia desactivada");
-        assert!(c.by_internal("Model_HMISTU855").is_none(), "comentado");
+        assert!(!x.creatable && x.family == "Target_X", "disabled family");
+        assert!(c.by_internal("Model_HMISTU855").is_none(), "commented out");
     }
 
     #[test]
@@ -644,9 +644,9 @@ mod tests {
         assert_eq!(r("HMIG3U", Some("HMIDT351")).unwrap().hmi_type, "Model_HMIG3U:HMIDT351 (800x480)");
         assert_eq!(r("Model_HMIG3U:HMIDT351 (800x480)", None).unwrap().hmi_type, "Model_HMIG3U:HMIDT351 (800x480)");
         assert_eq!(r("HMIG3U", None).unwrap().hmi_type, "Model_HMIG3U:HMIDT651 (1280x800)");
-        assert!(r("HMIG3U", Some("HMIDT65")).is_err(), "prefijo ambiguo");
-        assert!(r("HMIS5T", Some("X")).is_err(), "no modular");
-        assert!(r("Easy iPC", None).is_err(), "no creable");
+        assert!(r("HMIG3U", Some("HMIDT65")).is_err(), "ambiguous prefix");
+        assert!(r("HMIS5T", Some("X")).is_err(), "not modular");
+        assert!(r("Easy iPC", None).is_err(), "not creatable");
         assert!(r("nada", None).is_err());
     }
 
@@ -654,7 +654,7 @@ mod tests {
     fn hmi_type_from_file() {
         let c = cat();
         assert_eq!(c.hmi_type_of("Model_HMIG3U", Some("800x480")), "Model_HMIG3U:HMIDT351 (800x480)");
-        assert_eq!(c.hmi_type_of("Model_HMIG3U", Some("1280x800")), "Model_HMIG3U", "dos pantallas con esa resolución");
+        assert_eq!(c.hmi_type_of("Model_HMIG3U", Some("1280x800")), "Model_HMIG3U", "two displays with that resolution");
         assert_eq!(c.hmi_type_of("Model_HMIS5T", Some("800x480")), "Model_HMIS5T");
         assert_eq!(c.hmi_type_of("Model_Nope", None), "Model_Nope");
     }
@@ -674,17 +674,17 @@ mod tests {
         let mut c = cat();
         let probe = |name: &str, outcome, detail: Option<&str>| ModelProbe { internal_name: name.into(), hmi_type: name.into(), outcome, detail: detail.map(Into::into), duration_ms: 1 };
         c.apply_probes(&[
-            probe("model_hmis5t", ProbeOutcome::Rejected, Some("el asistente no lo ofrece")),
+            probe("model_hmis5t", ProbeOutcome::Rejected, Some("not offered by wizard")),
             probe("MODEL_EIPC", ProbeOutcome::Created, None),
             probe("Model_HMIG5U", ProbeOutcome::Failed, Some("timeout")),
             probe("Model_Nada", ProbeOutcome::Created, None),
         ]);
         let m = |n: &str| c.by_internal(n).unwrap().clone();
         assert!(!m("Model_HMIS5T").creatable && m("Model_HMIS5T").probe == Some(ProbeOutcome::Rejected));
-        assert!(m("MODEL_EIPC").creatable, "la prueba manda sobre la licencia supuesta");
-        assert!(m("Model_HMIG5U").creatable && m("Model_HMIG5U").probe == Some(ProbeOutcome::Failed), "un fallo no cambia la regla");
+        assert!(m("MODEL_EIPC").creatable, "probe overrides assumed license");
+        assert!(m("Model_HMIG5U").creatable && m("Model_HMIG5U").probe == Some(ProbeOutcome::Failed), "a failure does not change the rule");
         let err = c.resolve(&ModelSelector { model: "HMIS5T".into(), display: None }).unwrap_err().to_string();
-        assert!(err.contains("--probe-models") && err.contains("no lo ofrece"), "{err}");
+        assert!(err.contains("--probe-models") && err.contains("not offered"), "{err}");
         assert!(c.resolve(&ModelSelector { model: "Easy iPC".into(), display: None }).is_ok());
     }
 
@@ -710,20 +710,20 @@ mod tests {
         let original = cat();
         write_catalog_cache(&cache, &frame, "6.3.0.103", &stamp, &original).unwrap();
 
-        // Hit con la misma huella, versión y carpeta.
+        // Cache hit with matching stamp, version, and directory.
         let loaded = Catalog::load_cached(&frame, Some(&cache), "6.3.0.103").unwrap();
         assert_eq!(loaded.families.len(), original.families.len());
         assert_eq!(loaded.models.len(), original.models.len());
         assert_eq!(loaded.by_internal("Model_HMIG3U").unwrap().hmi_type, "Model_HMIG3U:HMIDT651 (1280x800)");
         assert!(loaded.resolve(&ModelSelector { model: "Easy iPC".into(), display: None }).is_err());
 
-        // Otra versión → miss.
+        // Different version -> miss.
         assert!(read_catalog_cache(&cache, &frame, "6.3.0.104", &stamp).is_none());
-        // Caché corrupta → None (y load_cached haría fallback a Catalog::load).
+        // Corrupt cache -> None (and load_cached falls back to Catalog::load).
         std::fs::write(&cache, "{corrupt json").unwrap();
         assert!(read_catalog_cache(&cache, &frame, "6.3.0.103", &stamp).is_none());
 
-        // LazyCatalog con caché válida no requiere .dat descifrables.
+        // LazyCatalog with a valid cache does not require decryptable .dat files.
         write_catalog_cache(&cache, &frame, "6.3.0.103", &stamp, &original).unwrap();
         let inst = Installation { product_version: vijeo_core::Version::parse("6.3.0.103").unwrap(), frame_dir: frame.clone(), registry_key: String::new() };
         let lazy = LazyCatalog::new(inst, Some(dir.clone()));
@@ -731,7 +731,7 @@ mod tests {
         assert_eq!(lazy.get().unwrap().models.len(), original.models.len());
         assert!(lazy.get_if_loaded().is_some());
 
-        // Cambio en TargetInfo invalida la caché.
+        // Change in TargetInfo invalidates the cache.
         std::fs::write(ti.join("Targets.dat"), b"changed-dat-content").unwrap();
         let new_stamp = crate::probe::catalog_stamp(&frame);
         assert_ne!(new_stamp, stamp);

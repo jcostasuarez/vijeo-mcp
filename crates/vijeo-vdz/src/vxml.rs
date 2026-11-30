@@ -1,11 +1,11 @@
-//! Lectura del XML público de un proyecto (`.vxml` de Export Project, public.xsd): variables, paneles,
-//! acciones y referencias cruzadas. Sustituye a los informes HTML de `GenerateAllReports`, que sin COM
-//! Vijeo sólo muestra en su propia ventana.
+//! Reader for a project's public XML (`.vxml` from Export Project, public.xsd): variables, panels,
+//! actions, and cross-references. Replaces the HTML reports of `GenerateAllReports`, which without COM
+//! Vijeo only displays inside its own window.
 //!
-//! Estructura (6.3.0.103): `<Project Name>` → `<Target Name Model Type>` → `Variables` (`Folder` anidadas y
-//! `Variable Name Type Source DeviceAddress…` con `<Description>`), `Actions/Action` (`Trigger` + operaciones:
-//! `Script`, `Bit`, `Decision`…) y `GraphicalPanels` (`BasePanels/Panel`, `MasterPanels/MasterPanel`,
-//! `PopupWindows/Window`, con `Folder` posibles y `Actions` propias en cada panel).
+//! Structure (6.3.0.103): `<Project Name>` -> `<Target Name Model Type>` -> `Variables` (nested `Folder` and
+//! `Variable Name Type Source DeviceAddress...` with `<Description>`), `Actions/Action` (`Trigger` + operations:
+//! `Script`, `Bit`, `Decision`...) and `GraphicalPanels` (`BasePanels/Panel`, `MasterPanels/MasterPanel`,
+//! `PopupWindows/Window`, with optional `Folder` and per-panel `Actions`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,7 @@ use vijeo_core::{ActionInfo, CrossReference, PanelReport, PanelRef, VariableInfo
 
 pub fn parse(text: &str) -> VijeoResult<Document<'_>> {
     Document::parse_with_options(text, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })
-        .map_err(|e| VijeoError::Internal(format!("el XML exportado por Vijeo no es válido: {e}")))
+        .map_err(|e| VijeoError::Internal(format!("XML exported by Vijeo is invalid: {e}")))
 }
 
 fn elements<'a, 'i>(n: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
@@ -35,15 +35,15 @@ fn text_of(n: Node) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
-/// Nombre del proyecto (`<Project Name>`).
+/// Project name (`<Project Name>`).
 pub fn project_name(doc: &Document) -> Option<String> {
     attr(doc.root_element(), "Name")
 }
 
-/// Targets del proyecto, en el orden del XML.
+/// Project targets, in XML order.
 pub fn targets<'a, 'i>(doc: &'a Document<'i>) -> Vec<Node<'a, 'i>> {
     let root = doc.root_element();
-    // Algunos XML agrupan los targets en <Targets>.
+    // Some XML exports wrap targets inside <Targets>.
     let holder = child(root, "Targets").unwrap_or(root);
     elements(holder).filter(|n| n.has_tag_name("Target")).collect()
 }
@@ -52,7 +52,7 @@ pub fn target_name(t: Node) -> String {
     attr(t, "Name").unwrap_or_default()
 }
 
-/// Targets elegidos: todos o el de nombre `wanted` (sin distinguir mayúsculas).
+/// Selected targets: all of them, or the one named `wanted` (case-insensitive).
 pub fn select_targets<'a, 'i>(doc: &'a Document<'i>, wanted: Option<&str>) -> VijeoResult<Vec<Node<'a, 'i>>> {
     let all = targets(doc);
     let Some(w) = wanted else { return Ok(all) };
@@ -65,7 +65,7 @@ pub fn select_targets<'a, 'i>(doc: &'a Document<'i>, wanted: Option<&str>) -> Vi
 
 // ---------- variables ----------
 
-/// Variables del target con el nombre completo (`Carpeta.Subcarpeta.Variable`, como en los scripts).
+/// Target variables with their full dotted name (`Folder.Subfolder.Variable`, as used in scripts).
 pub fn variables(t: Node) -> Vec<VariableInfo> {
     let target = target_name(t);
     let mut out = Vec::new();
@@ -75,9 +75,9 @@ pub fn variables(t: Node) -> Vec<VariableInfo> {
     out
 }
 
-/// Variables del target con su tipo para el compilador de scripts (`crate::script`): las simples (`BOOL`, `INTEGER`,
-/// `REAL`, `STRING`), las instancias de estructura (`BaseTag`) y sus miembros con el tipo de `<DataTypes>`. Las de otros
-/// tipos no se dan: un script que las use no compila.
+/// Target variables with their types for the script compiler (`crate::script`): primitives (`BOOL`, `INTEGER`,
+/// `REAL`, `STRING`), structure instances (`BaseTag`), and their members with types from `<DataTypes>`. Other
+/// types are omitted: a script referencing them does not compile.
 pub fn script_symbols(t: Node) -> Vec<(String, String)> {
     let mut structs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let root = t.ancestors().find(|a| a.has_tag_name("Project"));
@@ -104,8 +104,8 @@ pub fn script_symbols(t: Node) -> Vec<(String, String)> {
     out
 }
 
-/// Nombres que se pueden usar como variable en un objeto: las variables del target y los miembros de las
-/// estructuradas (`Var.miembro`), tanto los que van dentro de la variable como los de su tipo en `<DataTypes>`.
+/// Names usable as a variable in an object: target variables and members of structured variables
+/// (`Var.member`), both inline inside the variable and from its type definition in `<DataTypes>`.
 pub fn variable_names(t: Node) -> Vec<String> {
     let mut structs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let root = t.ancestors().find(|a| a.has_tag_name("Project"));
@@ -142,7 +142,7 @@ fn collect_variables(n: Node, prefix: &str, target: &str, out: &mut Vec<Variable
     }
 }
 
-/// Atributos que tienen campo propio o que no aportan (valores por defecto).
+/// Attributes that have a dedicated field or carry no extra info (default values).
 const VARIABLE_FIELDS: [&str; 5] = ["Name", "Type", "Source", "DeviceAddress", "LogUserOperations"];
 
 fn variable(v: Node, name: String, target: &str) -> VariableInfo {
@@ -154,7 +154,7 @@ fn variable(v: Node, name: String, target: &str) -> VariableInfo {
             extra.insert(k.to_owned(), val.to_owned());
         }
     }
-    // Variables estructuradas (p.ej. `Authorization`): sus miembros son <Variable> sin tipo.
+    // Structured variables (e.g., `Authorization`): their members are untyped <Variable> children.
     let members: Vec<String> = elements(v).filter(|c| c.has_tag_name("Variable")).filter_map(|c| attr(c, "Name")).collect();
     if !members.is_empty() {
         extra.insert("Members".into(), members.join(", "));
@@ -167,7 +167,7 @@ fn variable(v: Node, name: String, target: &str) -> VariableInfo {
     if alarms > 0 {
         extra.insert("Alarms".into(), alarms.to_string());
     }
-    // La alarma (de un BOOL: una): activa si lleva condición o severidad; las desactivadas sólo traen el mensaje.
+    // Alarm (for a BOOL: a single one): enabled if it has a trigger condition or severity; disabled ones only carry the message.
     if let Some(a) = elements(v).find(|c| c.has_tag_name("Alarm")) {
         let enabled = ["AlarmTriggerCondition", "AlarmSeverity"].iter().any(|k| a.attribute(*k).is_some());
         extra.insert("Alarm".into(), if enabled { "Enabled" } else { "Disabled" }.into());
@@ -191,9 +191,9 @@ fn variable(v: Node, name: String, target: &str) -> VariableInfo {
     }
 }
 
-// ---------- acciones ----------
+// ---------- actions ----------
 
-/// Acciones globales del target.
+/// Global actions of the target.
 pub fn global_actions(t: Node) -> Vec<ActionInfo> {
     actions_of(t, &target_name(t))
 }
@@ -234,7 +234,7 @@ fn action(a: Node, index: u32, target: &str) -> ActionInfo {
     }
 }
 
-/// Texto de una operación: el código si es un script; si no, `Etiqueta(atributo=valor, …)` con sus hijas.
+/// Operation text: the source code for a script; otherwise `Tag(attr=value, ...)` with its children.
 fn operation(o: Node) -> String {
     if o.has_tag_name("Script") {
         return o.text().map(|s| s.trim_end().to_owned()).unwrap_or_default();
@@ -248,16 +248,16 @@ fn operation(o: Node) -> String {
     s
 }
 
-// ---------- paneles ----------
+// ---------- panels ----------
 
-/// (contenedor, elemento, grupo con el nombre del informe de Vijeo, prefijo de `vdz_panel_list`).
+/// (container, element, Vijeo report group name, prefix for `vdz_panel_list`).
 const PANEL_GROUPS: [(&str, &str, &str, Option<&str>); 3] = [
     ("BasePanels", "Panel", "Base Panels", Some("BP:")),
     ("MasterPanels", "MasterPanel", "Master Panels", None),
     ("PopupWindows", "Window", "Popup Windows", None),
 ];
 
-/// Paneles base, maestros y ventanas emergentes con sus acciones de panel.
+/// Base panels, master panels, and popup windows with their panel actions.
 pub fn panels(t: Node) -> Vec<PanelReport> {
     let target = target_name(t);
     let mut out = Vec::new();
@@ -283,7 +283,7 @@ fn collect_panels<'a, 'i>(n: Node<'a, 'i>, tag: &str, prefix: &str, f: &mut dyn 
     for c in elements(n) {
         let Some(name) = attr(c, "Name") else { continue };
         let path = if prefix.is_empty() { name } else { format!("{prefix}\\{name}") };
-        // Vijeo exporta las carpetas de pantallas como `<PanelFolder>` (comprobado con `live_offline_panel_list`).
+        // Vijeo exports screen folders as `<PanelFolder>` (verified with `live_offline_panel_list`).
         if c.tag_name().name().ends_with("Folder") {
             collect_panels(c, tag, &path, f);
         } else if c.has_tag_name(tag) {
@@ -292,24 +292,23 @@ fn collect_panels<'a, 'i>(n: Node<'a, 'i>, tag: &str, prefix: &str, f: &mut dyn 
     }
 }
 
-/// Panel con su id interno (`ID="P2"` en el XML), que es lo que guardan las acciones Change Panel y las de las
-/// ventanas emergentes.
+/// Panel with its internal id (`ID="P2"` in XML), as stored by Change Panel and popup window actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelId {
-    /// `Base Panels`, `Master Panels` o `Popup Windows`.
+    /// `Base Panels`, `Master Panels`, or `Popup Windows`.
     pub group: String,
-    /// Ruta dentro del grupo (`Carpeta\Panel`).
+    /// Path within the group (`Folder\Panel`).
     pub path: String,
     pub name: String,
-    /// `P2`, `P10001`…
+    /// `P2`, `P10001`...
     pub id: String,
-    /// Ventanas emergentes: nombre de la ventana (`<Window Name=…>`) que contiene el panel; vacío en el resto.
+    /// Popup windows: name of the containing window (`<Window Name=...>`); empty for others.
     pub window: String,
 }
 
-/// Paneles base, maestros y ventanas emergentes con su id. Una ventana emergente (`<Window WindowID="W1">`) no
-/// tiene id de panel: lo tienen sus paneles (`<Panels><Panel ID="P10001">`), que son los que abren y cierran las acciones;
-/// su ruta es `Carpeta\Ventana\Panel`.
+/// Base panels, master panels, and popup windows with their ids. A popup window (`<Window WindowID="W1">`) does not
+/// have a panel id; its child panels (`<Panels><Panel ID="P10001">`) do, and those are what actions open and close;
+/// their path is `Folder\Window\Panel`.
 pub fn panel_ids(t: Node) -> Vec<PanelId> {
     let mut out = Vec::new();
     let Some(gp) = child(t, "GraphicalPanels") else { return out };
@@ -332,20 +331,20 @@ pub fn panel_ids(t: Node) -> Vec<PanelId> {
     }
     out
 }
-/// Pantalla que se puede renombrar o borrar desde el Navigator: un panel base o una ventana emergente.
+/// Screen that can be renamed or deleted from the Navigator: a base panel or a popup window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub popup: bool,
-    /// Ruta dentro del grupo (`Carpeta\Panel`; en los popups, `Carpeta\Ventana`).
+    /// Path within the group (`Folder\Panel`; for popups, `Folder\Window`).
     pub path: String,
     pub name: String,
-    /// Número del Navigator (`21: RFID_1`, `1: ComErrorCodes`): PanelID de los paneles base, WindowID de los popups.
+    /// Navigator number (`21: RFID_1`, `1: ComErrorCodes`): PanelID for base panels, WindowID for popups.
     pub number: u32,
-    /// Ids que guardan las acciones (`P21`; en los popups, los de sus paneles: `P10001`).
+    /// Ids stored by actions (`P21`; for popups, the ids of their panels: `P10001`).
     pub panel_ids: Vec<String>,
 }
 
-/// Paneles base y ventanas emergentes del target, con sus ids.
+/// Base panels and popup windows of the target, with their ids.
 pub fn screens(t: Node) -> Vec<Screen> {
     let mut out = Vec::new();
     let Some(gp) = child(t, "GraphicalPanels") else { return out };
@@ -368,9 +367,9 @@ pub fn screens(t: Node) -> Vec<Screen> {
     out
 }
 
-/// Dónde se usa alguno de los ids de panel `ids` (`P21`): atributos del target con ese valor exacto
-/// (`ChangePanelID`, `PopupPanelID`, `InitialPanelID`, seguridad…) fuera de los propios paneles: lo que está dentro
-/// (el botón del popup que lo cierra) se borra con ellos.
+/// Where any of the panel `ids` (`P21`) is referenced: target attributes with that exact value
+/// (`ChangePanelID`, `PopupPanelID`, `InitialPanelID`, security...) outside the panels themselves
+/// (anything inside, such as a popup's own close button, is deleted with them).
 pub fn panel_id_references(t: Node, ids: &[String]) -> Vec<String> {
     let own = |n: &Node| n.ancestors().any(|a| a.has_tag_name("Panel") && a.attribute("ID").is_some_and(|id| ids.iter().any(|x| x == id)));
     let mut out = Vec::new();
@@ -385,29 +384,29 @@ pub fn panel_id_references(t: Node, ids: &[String]) -> Vec<String> {
 }
 
 
-/// Rutas de los paneles base (`BP:\Panel`, `BP:\Carpeta\Panel`).
+/// Paths of base panels (`BP:\Panel`, `BP:\Folder\Panel`).
 pub fn base_panel_refs(t: Node) -> Vec<PanelRef> {
     panels(t).into_iter().filter_map(|p| p.panel_ref).map(|path| PanelRef { path }).collect()
 }
 
-// ---------- referencias cruzadas ----------
+// ---------- cross-references ----------
 
-/// Atributos que nunca son referencias a variables.
+/// Attributes that are never variable references.
 const NOT_REFERENCES: [&str; 6] = ["Name", "ID", "InternalID", "Type", "Description", "ResourceID"];
 
-/// Dónde aparece cada variable del target: en atributos y textos (scripts, expresiones) del resto del
-/// XML, como identificador completo (`Carpeta.Variable`, seguido o no de `.método()`).
+/// Where each variable in the target appears: in attributes and text nodes (scripts, expressions) across the
+/// rest of the XML, as a full identifier (`Folder.Variable`, optionally followed by `.method()`).
 pub fn cross_references(t: Node) -> Vec<CrossReference> {
     let target = target_name(t);
     let vars: Vec<VariableInfo> = variables(t);
     let names: BTreeSet<&str> = vars.iter().map(|v| v.name.as_str()).collect();
     let mut refs: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut add = |text: &str, here: &dyn Fn() -> String| {
-        // `$Carpeta.Sub$.miembro` (placeholder de los objetos) es `Carpeta.Sub.miembro`. Las plantillas
-        // `Carpeta.%s.miembro` de las referencias se resuelven en runtime y no se cuentan.
+        // `$Folder.Sub$.member` (object placeholder) resolves to `Folder.Sub.member`. Runtime templates
+        // like `Folder.%s.member` are resolved at runtime and not counted.
         let text = text.replace('$', "");
         for token in identifiers(&text) {
-            // `Carpeta.Var.getIntValue` → la variable es el prefijo más largo que exista.
+            // `Folder.Var.getIntValue` -> the variable is the longest existing prefix.
             let mut cut = token.len();
             loop {
                 let cand = &token[..cut];
@@ -423,7 +422,7 @@ pub fn cross_references(t: Node) -> Vec<CrossReference> {
         }
     };
     for n in t.descendants().filter(|n| n.is_element()) {
-        // El nombre de la propia variable o carpeta no es un uso.
+        // The variable's or folder's own definition is not a usage.
         let own_definition = n.has_tag_name("Variable") || n.has_tag_name("Folder");
         for a in n.attributes() {
             if NOT_REFERENCES.contains(&a.name()) || (own_definition && a.name() == "Name") {
@@ -450,7 +449,7 @@ pub fn cross_references(t: Node) -> Vec<CrossReference> {
 
 // ---------- scripts ----------
 
-/// Scripts del target (acciones globales y de panel, objetos, alarmas…): (dónde, `ScriptType`, código).
+/// Target scripts (global and panel actions, objects, alarms...): (location, `ScriptType`, source).
 pub fn scripts(t: Node) -> Vec<(String, Option<String>, String)> {
     t.descendants()
         .filter(|n| n.is_element() && n.has_tag_name("Script"))
@@ -458,8 +457,7 @@ pub fn scripts(t: Node) -> Vec<(String, Option<String>, String)> {
         .collect()
 }
 
-/// Variables (con los miembros de las estructuras) y nombres del resto de objetos del target, para
-/// revisar sus scripts.
+/// Variables (including structure members) and names of all other target objects, for linting scripts.
 pub fn lint_context(t: Node) -> crate::lint::Context {
     let mut ctx = crate::lint::Context::default();
     for v in variables(t) {
@@ -479,19 +477,19 @@ pub fn lint_context(t: Node) -> crate::lint::Context {
     ctx
 }
 
-/// Nombre del primer idioma del proyecto (`<UserLanguage Name="Español" UserLanguageID="L1">`).
+/// Name of the project's first language (`<UserLanguage Name="English" UserLanguageID="L1">`).
 pub fn first_language(doc: &Document) -> Option<String> {
     let langs: Vec<Node> = doc.descendants().filter(|n| n.has_tag_name("UserLanguage")).collect();
     langs.iter().find(|n| n.attribute("UserLanguageID") == Some("L1")).or(langs.first()).and_then(|n| attr(*n, "Name"))
 }
 
-/// Identificadores con puntos (`a.b.c`) de un texto.
+/// Dotted identifiers (`a.b.c`) in a string.
 pub(crate) fn identifiers(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).map(|t| t.trim_matches('.')).filter(|t| t.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_'))
 }
 
-/// Ruta legible de un elemento dentro de su target: sección y elementos con nombre
-/// (`GraphicalPanels › Panel «Start» › Switch «Switch1»`); las acciones sin nombre van numeradas.
+/// Human-readable path of an element within its target: section and named elements
+/// (`GraphicalPanels › Panel «Start» › Switch «Switch1»`); unnamed actions are numbered.
 fn location(n: Node) -> String {
     let mut chain: Vec<Node> = n.ancestors().filter(|a| a.is_element()).take_while(|a| !a.has_tag_name("Target")).collect();
     chain.reverse();
@@ -501,7 +499,7 @@ fn location(n: Node) -> String {
         if let Some(name) = attr(*a, "Name") {
             parts.push(format!("{tag} «{name}»"));
         } else if tag == "Action" {
-            // `prev_siblings` empieza por el propio nodo.
+            // `prev_siblings` starts with the node itself.
             let k = a.prev_siblings().filter(|s| s.has_tag_name("Action")).count();
             parts.push(format!("Action {k}"));
         } else if i == 0 || i + 1 == chain.len() {
@@ -581,7 +579,7 @@ mod tests {
         );
         assert_eq!(p[0].actions[0].trigger, "Event - OnOpen");
         assert_eq!(base_panel_refs(t).len(), 2);
-        // Las ventanas emergentes no tienen id: lo tienen sus paneles (<Window><Panels><Panel ID>).
+        // Popup windows do not have an id: their panels do (<Window><Panels><Panel ID>).
         let all = panel_ids(t);
         let ids: Vec<(&str, &str, &str, &str)> = all.iter().map(|p| (p.group.as_str(), p.path.as_str(), p.id.as_str(), p.window.as_str())).collect();
         assert_eq!(
@@ -610,7 +608,7 @@ mod tests {
         assert_eq!(
             get("Ctl.Alm"),
             ["GraphicalPanels › Panel «Start» › Switch «Switch1» › Bit @DestinationVariable", "Variables › Variable «Ctl.Alm» › Alarm (1)"],
-            "placeholder $Carpeta$.miembro y alarma propia"
+            "placeholder $Folder$.member and own alarm"
         );
     }
 
@@ -626,7 +624,7 @@ mod tests {
         for (_, _, code) in &s {
             assert!(crate::lint::lint(code, &ctx).is_empty(), "{code}");
         }
-        assert!(crate::lint::lint("Auth.UserName.getStringValue();\nSwitch1.write(1);", &ctx).is_empty(), "miembros y objetos con nombre");
+        assert!(crate::lint::lint("Auth.UserName.getStringValue();\nSwitch1.write(1);", &ctx).is_empty(), "members and named objects");
         assert_eq!(crate::lint::lint("Ctl.Sex.getIntValue();", &ctx).len(), 1);
     }
 

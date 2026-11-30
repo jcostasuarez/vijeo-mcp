@@ -1,4 +1,4 @@
-//! Operaciones de paneles sobre la UI de Vijeo-Frame (portapapeles, Toolchest y diagnóstico).
+//! Panel operations over the Vijeo-Frame UI (clipboard, Toolchest, and diagnostics).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -11,19 +11,19 @@ use crate::{objects, panel_ops, probe, script, screens, swx, toolchest, vxml};
 use super::offline_ops::{read_tagdb, target_index};
 use super::{select_target, Instance, Vd63Backend};
 
-/// Ruta de un panel base sin `BP:\` (`Carpeta\Panel`), como la usa el Navigator.
+/// Base panel path without `BP:\` (`Folder\Panel`), as used in the Navigator.
 pub(super) fn panel_path(r: &PanelRef) -> String {
     r.path.trim_start_matches("BP:\\").to_owned()
 }
 
-/// PanelID como texto (`P2` → `2`, `P10001` → `10001`) de un panel base («cambiar de panel») o de una ventana
-/// emergente (abrir/cerrar popup), buscado por ruta (`Carpeta\Panel`; en los popups `Carpeta\Ventana\Panel`) o por
-/// nombre si no hay otro igual. Un popup también se encuentra por el nombre de su ventana si ésta tiene un solo panel.
+/// PanelID as text (`P2` → `2`, `P10001` → `10001`) of a base panel ("change panel") or a popup window
+/// (open/close popup), looked up by path (`Folder\Panel`; for popups `Folder\Window\Panel`) or by
+/// name if unique. A popup can also be found by its window name if that window has a single panel.
 fn find_panel(ids: &[vxml::PanelId], kind: RefKind, want: &str) -> Result<String, String> {
     let (group, what) = match kind {
-        RefKind::Base => ("Base Panels", "un panel base"),
-        RefKind::Popup => ("Popup Windows", "un panel de ventana emergente"),
-        RefKind::Script => return Err("find_panel no busca scripts".into()),
+        RefKind::Base => ("Base Panels", "a base panel"),
+        RefKind::Popup => ("Popup Windows", "a popup window panel"),
+        RefKind::Script => return Err("find_panel does not look up scripts".into()),
     };
     let w = want.trim();
     let w = if kind == RefKind::Base { w.trim_start_matches("BP:").trim_start_matches("bp:") } else { w }.trim_matches('\\');
@@ -39,16 +39,16 @@ fn find_panel(ids: &[vxml::PanelId], kind: RefKind, want: &str) -> Result<String
         .or_else(|| unique(&|p| p.name.eq_ignore_ascii_case(w)))
         .or_else(|| unique(&|p| !p.window.is_empty() && p.window.eq_ignore_ascii_case(w)));
     match hit {
-        Some(p) => p.id.strip_prefix('P').map(str::to_owned).ok_or_else(|| format!("id de panel inesperado «{}»", p.id)),
-        None if all.is_empty() => Err(format!("«{want}» no es {what}: el target no tiene ninguna")),
-        None => Err(format!("«{want}» no es {what} (hay: {})", all.iter().map(|p| p.path.as_str()).collect::<Vec<_>>().join(", "))),
+        Some(p) => p.id.strip_prefix('P').map(str::to_owned).ok_or_else(|| format!("unexpected panel id \"{}\"", p.id)),
+        None if all.is_empty() => Err(format!("\"{want}\" is not {what}: the target has none")),
+        None => Err(format!("\"{want}\" is not {what} (available: {})", all.iter().map(|p| p.path.as_str()).collect::<Vec<_>>().join(", "))),
     }
 }
 
-/// Referencias de las acciones: paneles por su id ([`find_panel`]) y scripts por su Java ya compilado.
+/// Action references: panels by their ID ([`find_panel`]) and scripts by their already-compiled Java.
 fn resolve_ref(ids: &[vxml::PanelId], compiled: &BTreeMap<String, String>, kind: RefKind, want: &str) -> Result<String, String> {
     match kind {
-        RefKind::Script => compiled.get(want).cloned().ok_or_else(|| "script sin compilar".to_owned()),
+        RefKind::Script => compiled.get(want).cloned().ok_or_else(|| "uncompiled script".to_owned()),
         _ => find_panel(ids, kind, want),
     }
 }
@@ -57,27 +57,27 @@ fn uses_change_panel(l: &[SwitchAction]) -> bool {
     build::uses_panels(l)
 }
 
-/// El portapapeles es uno para todo el sistema: una operación de objetos a la vez.
+/// The clipboard is system-wide: serialize object operations one at a time.
 static CLIPBOARD: Mutex<()> = Mutex::new(());
 
 fn clip_error(e: String) -> VijeoError {
-    VijeoError::Internal(format!("no se entendió el contenido del portapapeles de Vijeo: {e}"))
+    VijeoError::Internal(format!("could not parse Vijeo clipboard payload: {e}"))
 }
 
-/// Comprueba que existen `vars` entre las variables `known` del target (del XML). Las del sistema (`_CurPanelID`…)
-/// no salen en el XML y los índices de matriz (`Var[3]`) no se comprueban.
+/// Verifies that `vars` exist among the target's `known` variables (from XML). System variables (`_CurPanelID`…)
+/// do not appear in XML, and array indices (`Var[3]`) are not checked.
 fn check_variables(known: &[String], vars: &[String], target: &str) -> VijeoResult<()> {
     let exists = |v: &str| known.iter().any(|k| *k == v.split('[').next().unwrap_or(v));
     let missing: Vec<String> = vars
         .iter()
         .filter(|v| !v.starts_with('_') && !exists(v))
         .map(|v| match known.iter().find(|k| k.eq_ignore_ascii_case(v)) {
-            Some(k) => format!("{v} (¿{k}?)"),
+            Some(k) => format!("{v} (did you mean {k}?)"),
             None => v.to_string(),
         })
         .collect();
     if !missing.is_empty() {
-        return Err(VijeoError::invalid("variables", format!("no existen en «{target}»: {} (vdz_variable_list las lista)", missing.join(", "))));
+        return Err(VijeoError::invalid("variables", format!("do not exist in \"{target}\": {} (use vdz_variable_list to list them)", missing.join(", "))));
     }
     Ok(())
 }
@@ -86,15 +86,15 @@ fn read_clip(raw: Option<Vec<u8>>) -> VijeoResult<Option<objects::Clip>> {
     raw.map(|b| objects::Clip::from_bytes(&b).map_err(clip_error)).transpose()
 }
 
-/// Lo que Vijeo desplaza cada Paste respecto al anterior después de un Copy (verificado en vivo: +5, +10…;
-/// tras un Cut, el primer Paste no se desplaza).
+/// Pixel offset Vijeo applies to each Paste relative to the previous one after a Copy (verified live: +5, +10…;
+/// after a Cut, the first Paste is not shifted).
 const PASTE_STEP: i32 = 5;
 
-/// Piezas como mucho en una respuesta de toolchest_list.
+/// Maximum number of parts returned in a single toolchest_list response.
 const MAX_TOOLCHEST_PARTS: usize = 300;
 
-/// Combina varios `Clip` en uno solo para un único Paste cuando comparten un `DetachedTagSet` compatible
-/// (todos vacíos o un único bloque no vacío compartido).
+/// Merges several `Clip`s into one for a single Paste when they share a compatible `DetachedTagSet`
+/// (all empty or a single shared non-empty block).
 fn merge_clips(clips: &[objects::Clip]) -> Option<objects::Clip> {
     if clips.is_empty() {
         return None;
@@ -117,8 +117,8 @@ fn merge_clips(clips: &[objects::Clip]) -> Option<objects::Clip> {
 }
 
 impl Vd63Backend {
-    /// Pantallas del target `target` leídas directamente del `.SwxCF` (sin Export Project `.vxml`),
-    /// en el mismo formato que `vxml::screens` (un `Screen` por panel base y uno por ventana popup).
+    /// Screens of `target` read directly from `.SwxCF` (without Export Project `.vxml`),
+    /// in the same format as `vxml::screens` (one `Screen` per base panel and one per popup window).
     pub(super) fn swx_screens_of_target(&self, inst: &Instance, target: &str) -> VijeoResult<(usize, Vec<vxml::Screen>)> {
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
@@ -160,7 +160,7 @@ impl Vd63Backend {
         Ok((k, out))
     }
 
-    /// Todos los `PanelId` (paneles base y popups) del target leídos directamente del `.SwxCF`.
+    /// All `PanelId`s (base panels and popups) of the target read directly from `.SwxCF`.
     fn swx_panel_ids(&self, inst: &Instance, target: &str) -> VijeoResult<Vec<vxml::PanelId>> {
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
@@ -177,8 +177,8 @@ impl Vd63Backend {
             .collect())
     }
 
-    /// Carga rápida (`<10ms`) de `TagDb` + `HmiCapabilities` del target desde `.SwxCF` para validar
-    /// expresiones y acciones en pre-flight antes de ejecutar Cut+Paste en la UI de Vijeo.
+    /// Fast load (`<10ms`) of the target's `TagDb` + `HmiCapabilities` from `.SwxCF` to pre-flight validate
+    /// expressions and actions before executing Cut+Paste in the Vijeo UI.
     fn load_preflight_context(
         &self,
         inst: &Instance,
@@ -194,15 +194,15 @@ impl Vd63Backend {
         Some((db, caps))
     }
 
-    /// Nombres de todas las variables (incluyendo miembros de estructuras) del target leídos de `TagDatabase`.
+    /// Names of all variables (including structure members) in the target read from `TagDatabase`.
     fn swx_variable_names(&self, inst: &Instance, target: &str) -> VijeoResult<Vec<String>> {
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         let (db, _) = read_tagdb(&mut cfb, Some(target))?;
         Ok(db.variables(target, true, true).into_iter().map(|v| v.name).collect())
     }
 
-    /// Proyecto, nombre real del target y panel base (leído del `.SwxCF`, sin Export Project).
-    /// `field` es el argumento que da el panel, para el error.
+    /// Resolves the project, canonical target name, and base panel (read from `.SwxCF`, without Export Project).
+    /// `field` is the argument name providing the panel, used in error messages.
     pub(super) fn resolve_panel(&self, p: ProjectId, target: &str, panel: &str, field: &str) -> VijeoResult<(Arc<Instance>, String, PanelRef)> {
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0);
@@ -214,19 +214,19 @@ impl Vd63Backend {
             .map(|s| PanelRef { path: format!("BP:\\{}", s.path) })
             .collect();
         let found = panels.iter().find(|r| r.path.trim_start_matches("BP:\\").eq_ignore_ascii_case(&want)).or_else(|| {
-            // Sólo el nombre, si no hay otro igual en otra carpeta.
+            // Bare name only, if no other folder has a panel with the same name.
             let by_name: Vec<&PanelRef> = panels.iter().filter(|r| r.path.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(&want))).collect();
             (by_name.len() == 1).then(|| by_name[0])
         });
         let Some(found) = found.cloned() else {
             let all: Vec<&str> = panels.iter().map(|r| r.path.as_str()).collect();
-            return Err(VijeoError::invalid(field, format!("«{panel}» no es un panel base de «{}» (hay: {})", t.name, all.join(", "))));
+            return Err(VijeoError::invalid(field, format!("\"{panel}\" is not a base panel of \"{}\" (available: {})", t.name, all.join(", "))));
         };
         Ok((inst, t.name, found))
     }
 
-    /// Comprueba en el `.SwxCF` del proyecto que existen `vars` y devuelve los paneles (para «cambiar de panel») si
-    /// `need_panels`. Sin exportar `.vxml`.
+    /// Checks against the project's `.SwxCF` that `vars` exist and returns panels (for "change panel") if
+    /// `need_panels` is true. Does not export `.vxml`.
     fn object_context(&self, p: ProjectId, target: &str, vars: &[String], need_panels: bool) -> VijeoResult<Vec<vxml::PanelId>> {
         let inst = self.get(p)?;
         if vars.iter().any(|v| !v.starts_with('_')) {
@@ -239,8 +239,8 @@ impl Vd63Backend {
         }
     }
 
-    /// Compila con el compilador de Vijeo los scripts de acción de una operación (fuente normalizada → Java), con las
-    /// variables del target sacadas de `TagDatabase` (sin `.vxml`). Si alguno no compila, nada se toca y se devuelven sus errores.
+    /// Compiles action scripts for an operation with Vijeo's compiler (normalized source → Java), using target
+    /// variables from `TagDatabase` (without `.vxml`). If any script fails to compile, nothing is touched and errors are returned.
     fn compile_scripts(&self, p: ProjectId, target: &str, sources: &[String]) -> VijeoResult<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
         if sources.is_empty() {
@@ -263,7 +263,7 @@ impl Vd63Backend {
             }
         }
         if !bad.is_empty() {
-            return Err(VijeoError::invalid("script", format!("no compila con el compilador de Vijeo: {}", bad.join(" | "))));
+            return Err(VijeoError::invalid("script", format!("failed to compile with Vijeo script compiler: {}", bad.join(" | "))));
         }
         Ok(out)
     }
@@ -276,44 +276,44 @@ impl Vd63Backend {
         }))
     }
 
-    /// Controles de los diálogos que abre el comando de menú `cmd` con el nodo `node` del target seleccionado
-    /// (diagnóstico para las pruebas en vivo; los diálogos se cancelan).
+    /// Controls of dialogs opened by menu command `cmd` with the target's `node` selected
+    /// (diagnostic helper for live tests; dialogs are cancelled).
     pub fn probe_command(&self, p: ProjectId, target: &str, node: &str, cmd: u16) -> VijeoResult<Vec<String>> {
-        self.get(p)?.with_ui("probar un comando", |u| u.probe_command(target, node, cmd))
+        self.get(p)?.with_ui("probe command", |u| u.probe_command(target, node, cmd))
     }
 
     #[doc(hidden)]
     pub fn cancel_dialogs(&self, p: ProjectId) -> VijeoResult<()> {
-        self.get(p)?.with_ui("cancelar diálogos", |u| {
+        self.get(p)?.with_ui("cancel dialogs", |u| {
             u.cancel_dialogs();
             Ok(())
         })
     }
 
-    /// Diagnóstico (pruebas en vivo): ver `UiProject::probe_node_command`.
+    /// Diagnostics (live tests): see `UiProject::probe_node_command`.
     #[doc(hidden)]
     pub fn probe_node_command(&self, p: ProjectId, target: &str, path: &[&str], cmd: u16) -> VijeoResult<Vec<String>> {
         let inst = self.get(p)?;
-        let out = inst.with_ui("probar un comando", |u| u.probe_node_command(target, path, cmd))?;
+        let out = inst.with_ui("probe command", |u| u.probe_node_command(target, path, cmd))?;
         inst.mark_needs_ui_sync();
         Ok(out)
     }
 
-    /// Navigator bajo un target (`depth` niveles), para diagnosticar `open_panel` en las pruebas en vivo.
+    /// Navigator outline under a target (`depth` levels), to diagnose `open_panel` in live tests.
     pub fn navigator_outline(&self, p: ProjectId, target: &str, depth: usize) -> VijeoResult<Vec<String>> {
         self.get(p)?.with_ui("Navigator", |u| u.navigator_outline(target, depth))
     }
 
-    /// Contenido del portapapeles de objetos (compound file) tras Select All + Copy en el panel `panel`, sin
-    /// interpretar: diagnóstico para las pruebas en vivo y para ampliar el corpus. Guarda y devuelve el texto
-    /// del portapapeles como `panel_objects`.
+    /// Raw object clipboard payload (compound file) after Select All + Copy on `panel`, unparsed:
+    /// diagnostic helper for live tests and expanding the corpus. Saves and restores clipboard text
+    /// like `panel_objects`.
     #[doc(hidden)]
     pub fn copy_panel_raw(&self, p: ProjectId, target: &str, panel: &str) -> VijeoResult<Option<Vec<u8>>> {
         let (inst, t, found) = self.resolve_panel(p, target, panel, "panel")?;
         let path = panel_path(&found);
         let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
         let mut backup = vijeo_ui::clipboard::TextBackup::take();
-        let raw = inst.with_ui("copiar los objetos del panel", |u| u.copy_objects(&t, &path, false));
+        let raw = inst.with_ui("copy panel objects", |u| u.copy_objects(&t, &path, false));
         backup.restore();
         raw
     }
@@ -327,14 +327,14 @@ impl PanelOps for Vd63Backend {
         let raw = {
             let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             let mut backup = vijeo_ui::clipboard::TextBackup::take();
-            let r = inst.with_ui("copiar los objetos del panel", |u| u.copy_objects(&t, &path, false));
+            let r = inst.with_ui("copy panel objects", |u| u.copy_objects(&t, &path, false));
             backup.restore();
             r
         };
         let objects = raw?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.map(|c| panel_ops::to_objects(&c)).unwrap_or_default();
         let mut notes = Vec::new();
         if objects.is_empty() {
-            notes.push("el panel no tiene objetos".into());
+            notes.push("the panel has no objects".into());
         }
         Ok(PanelObjectsResult { target: t, panel: found.path, count: panel_ops::count(&objects), objects, notes })
     }
@@ -342,7 +342,7 @@ impl PanelOps for Vd63Backend {
     fn edit(&self, req: &PanelEditRequest) -> VijeoResult<PanelChangeResult> {
         self.require(Capability::PanelObjects)?;
         if req.operations.is_empty() {
-            return Err(VijeoError::invalid("operations", "no hay ninguna operación"));
+            return Err(VijeoError::invalid("operations", "no operations specified"));
         }
         let (inst, t, found) = self.resolve_panel(req.project, &req.target, &req.panel, "panel")?;
         let path = panel_path(&found);
@@ -365,17 +365,17 @@ impl PanelOps for Vd63Backend {
             .collect();
         let compiled = self.compile_scripts(req.project, &t, &sources)?;
         let lookup = |k: RefKind, p: &str| resolve_ref(&ids, &compiled, k, p);
-        // Las propiedades de los smart objects sólo se sabe si son variables tras copiar el panel: se comprueban
-        // contra TagDatabase (.SwxCF), sin exportar .vxml.
+        // Whether smart object properties are variables is only known after copying the panel: check
+        // against TagDatabase (.SwxCF), without exporting .vxml.
         let known = if panel_ops::has_property_edits(&req.operations) { Some(self.swx_variable_names(&inst, &t)?) } else { None };
         let mut touched = false;
         let preflight_ctx = self.load_preflight_context(&inst, &t);
         let r = {
             let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             let mut backup = vijeo_ui::clipboard::TextBackup::take();
-            let res = inst.with_ui("editar los objetos del panel", |u| {
-                // 1. Copiar una vez, validar y aplicar las operaciones en memoria (un solo apply).
-                let orig_bytes = u.copy_objects(&t, &path, false)?.ok_or_else(|| VijeoError::invalid("panel", "el panel no tiene objetos"))?;
+            let res = inst.with_ui("edit panel objects", |u| {
+                // 1. Copy once, validate, and apply operations in memory (single apply).
+                let orig_bytes = u.copy_objects(&t, &path, false)?.ok_or_else(|| VijeoError::invalid("panel", "the panel has no objects"))?;
                 let mut edited = objects::Clip::from_bytes(&orig_bytes).map_err(clip_error)?;
                 if let Some(known) = &known {
                     check_variables(known, &panel_ops::edit_property_variables(&edited, &req.operations)?, &t)?;
@@ -392,16 +392,16 @@ impl PanelOps for Vd63Backend {
                     return Ok((false, changes, objs, Vec::new()));
                 }
                 let edited_cfb = edited.to_cfb().map_err(clip_error)?;
-                // 2. Cortar todo y pegar directamente el Clip editado (sin segundo apply/parse).
+                // 2. Cut everything and paste the edited Clip directly (no second apply/parse).
                 touched = true;
                 let cut = u.copy_objects(&t, &path, true)?;
                 let rollback = cut.as_deref().unwrap_or(&orig_bytes);
                 let pasted = u.paste_objects(&edited_cfb);
-                // 3. Comprobar lo que quedó; si el panel quedó vacío, se vuelve a pegar el original.
+                // 3. Verify what remains; if the panel ended up empty, paste back the original.
                 let after = u.copy_objects(&t, &path, false)?;
                 let Some(after) = after.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()? else {
                     let _ = u.paste_objects(rollback);
-                    return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo no pegó los objetos editados: se volvió a pegar el contenido original del panel".into())));
+                    return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo did not paste the edited objects: restored the original panel contents".into())));
                 };
                 pasted?;
                 let warnings = panel_ops::differences(&edited.objects, &after.objects);
@@ -416,7 +416,7 @@ impl PanelOps for Vd63Backend {
         }
         let (applied, changes, objects, warnings) = r?;
         if applied && !req.defer_save {
-            inst.with_ui("guardar tras editar el panel", |u| u.save())?;
+            inst.with_ui("save after panel edit", |u| u.save())?;
             inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
         } else if applied && req.defer_save {
@@ -424,11 +424,11 @@ impl PanelOps for Vd63Backend {
         }
         let mut notes = Vec::new();
         if applied {
-            notes.push("Vijeo renumera los ObjectID de los objetos del panel al pegarlos".into());
+            notes.push("Vijeo renumbers ObjectIDs of panel objects when pasting".into());
             if req.defer_save {
-                notes.push("defer_save=true: cambios sin Ctrl+S todavía en la copia de trabajo (guarda al terminar con project_save o una edición sin defer_save)".into());
+                notes.push("defer_save=true: changes are not yet Ctrl+S saved in the working copy (save when finished with project_save or an edit without defer_save)".into());
             } else {
-                notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+                notes.push("the project has unsaved changes not yet in the .vdz: call project_save to keep them".into());
             }
         }
         Ok(PanelChangeResult { target: t, panel: found.path, applied, changes, objects, warnings, notes })
@@ -437,11 +437,11 @@ impl PanelOps for Vd63Backend {
     fn insert(&self, req: &PanelInsertRequest) -> VijeoResult<PanelChangeResult> {
         self.require(Capability::PanelObjects)?;
         if req.items.is_empty() {
-            return Err(VijeoError::invalid("items", "no hay nada que insertar"));
+            return Err(VijeoError::invalid("items", "nothing to insert"));
         }
         let (inst, t, found) = self.resolve_panel(req.project, &req.target, &req.panel, "panel")?;
         let path = panel_path(&found);
-        // Lo que no necesita Vijeo se resuelve antes: piezas de la Toolchest y rutas de los paneles de origen.
+        // Resolve everything that does not need Vijeo upfront: Toolchest parts and source panel paths.
         enum Source {
             Part(String, objects::Clip),
             Panel(String, String),
@@ -474,13 +474,13 @@ impl PanelOps for Vd63Backend {
                     let (_, _, src) = self.resolve_panel(req.project, &t, panel, &format!("{field}.from_panel"))?;
                     Source::Panel(panel_path(&src), object.clone())
                 }
-                _ => return Err(VijeoError::invalid(&field, "indica `create`, `toolchest`, o `from_panel` y `object`")),
+                _ => return Err(VijeoError::invalid(&field, "specify `create`, `toolchest`, or `from_panel` and `object`")),
             };
             if item.create.is_none() && (item.width.is_some() || item.height.is_some()) {
-                return Err(VijeoError::invalid(&field, "`width` y `height` sólo valen con `create`"));
+                return Err(VijeoError::invalid(&field, "`width` and `height` are only valid with `create`"));
             }
             if item.toolchest.is_none() && !item.properties.is_empty() {
-                return Err(VijeoError::invalid(&field, "`properties` sólo vale con `toolchest` (para otro smart object, panel_edit con set_properties)"));
+                return Err(VijeoError::invalid(&field, "`properties` is only valid with `toolchest` (for other smart objects, use panel_edit with set_properties)"));
             }
             sources.push(s);
         }
@@ -503,7 +503,7 @@ impl PanelOps for Vd63Backend {
         let r = {
             let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             let mut backup = vijeo_ui::clipboard::TextBackup::take();
-            let res = inst.with_ui("insertar objetos en el panel", |u| {
+            let res = inst.with_ui("insert objects into panel", |u| {
                 let mut slots: Vec<Option<objects::Clip>> = Vec::new();
                 let mut changes: Vec<Option<String>> = Vec::new();
                 let mut copied: Vec<(String, objects::Clip)> = Vec::new();
@@ -515,23 +515,23 @@ impl PanelOps for Vd63Backend {
                             changes.push(None);
                             continue;
                         }
-                        Source::Part(id, clip) => (clip.objects, clip.tags, format!("pieza {id}")),
+                        Source::Part(id, clip) => (clip.objects, clip.tags, format!("part {id}")),
                         Source::Panel(src_path, object) => {
                             if !copied.iter().any(|(p, _)| *p == src_path) {
-                                let c = read_clip(u.copy_objects(&t, &src_path, false)?)?.ok_or_else(|| VijeoError::invalid(format!("{field}.from_panel"), "el panel no tiene objetos"))?;
+                                let c = read_clip(u.copy_objects(&t, &src_path, false)?)?.ok_or_else(|| VijeoError::invalid(format!("{field}.from_panel"), "the panel has no objects"))?;
                                 copied.push((src_path.clone(), c));
                             }
                             let c = &copied.iter().find(|(p, _)| *p == src_path).unwrap().1;
                             let at = c.resolve(&object).map_err(|e| VijeoError::invalid(format!("{field}.object"), e))?;
-                            (vec![c.node(&at).clone()], c.tags.clone(), format!("«{object}» de {src_path}"))
+                            (vec![c.node(&at).clone()], c.tags.clone(), format!("\"{object}\" from {src_path}"))
                         }
                     };
                     let clip = panel_ops::prepare_insert(nodes, tags, item, &field)?;
                     let names: Vec<String> = clip.objects.iter().map(|n| n.name()).collect();
-                    changes.push(Some(format!("{what} insertada como «{}» en ({}, {})", names.join(", "), item.x, item.y)));
+                    changes.push(Some(format!("{what} inserted as \"{}\" at ({}, {})", names.join(", "), item.x, item.y)));
                     slots.push(Some(clip));
                 }
-                // Lo que ya hay en el panel (copiado al final: el panel de destino queda activo para pegar).
+                // Existing objects in the panel (copied last so the destination panel stays active for pasting).
                 let current = read_clip(u.copy_objects(&t, &path, false)?)?;
                 let before = current.as_ref().map(|c| c.objects.len()).unwrap_or(0);
                 let mut taken: Vec<String> = current.as_ref().map(|c| c.walk().into_iter().map(|(_, p)| p.rsplit('/').next().unwrap_or(&p).to_owned()).collect()).unwrap_or_default();
@@ -540,7 +540,7 @@ impl PanelOps for Vd63Backend {
                         let field = format!("items[{i}]");
                         let clip = panel_ops::create_insert(item, &field, &lookup, &mut taken)?;
                         let o = &clip.objects[0];
-                        changes[i] = Some(format!("{} nuevo «{}» en ({}, {})", o.kind(), o.name(), item.x, item.y));
+                        changes[i] = Some(format!("new {} \"{}\" at ({}, {})", o.kind(), o.name(), item.x, item.y));
                         slots[i] = Some(clip);
                     }
                 }
@@ -555,32 +555,32 @@ impl PanelOps for Vd63Backend {
                 }
                 let changes: Vec<String> = changes.into_iter().flatten().collect();
                 touched = true;
-                // Agrupación en un solo Paste cuando todos los clips comparten un DetachedTagSet compatible.
+                // Batch into a single Paste when all clips share a compatible DetachedTagSet.
                 if let Some(merged) = merge_clips(&prepared) {
                     u.paste_objects(&panel_ops::shifted(&merged, -PASTE_STEP, -PASTE_STEP)?.to_cfb().map_err(clip_error)?)?;
                 } else {
-                    // Tras un Copy, Vijeo desplaza cada Paste 5 px más que el anterior (+5, +10…): se compensa.
+                    // After a Copy, Vijeo shifts each Paste 5 px further than the previous one (+5, +10…): compensate.
                     for (i, clip) in prepared.iter().enumerate() {
                         let k = PASTE_STEP * (i as i32 + 1);
                         u.paste_objects(&panel_ops::shifted(clip, -k, -k)?.to_cfb().map_err(clip_error)?)?;
                     }
                 }
                 let want: Vec<objects::Node> = prepared.iter().flat_map(|c| c.objects.iter().cloned()).collect();
-                let mut after = u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.ok_or_else(|| VijeoError::Internal("tras pegar, el panel no tiene objetos".into()))?;
+                let mut after = u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.ok_or_else(|| VijeoError::Internal("panel has no objects after pasting".into()))?;
                 let mut notes = Vec::new();
                 if after.objects.len() >= before && !panel_ops::differences(&want, &after.objects[before..]).is_empty() {
-                    // Si aún quedó algo fuera de sitio: cortar todo, recolocarlo y pegarlo de una vez (tras un Cut, el
-                    // primer Paste no se desplaza).
-                    let cut = u.copy_objects(&t, &path, true)?.ok_or_else(|| VijeoError::Internal("Vijeo no cortó los objetos del panel".into()))?;
+                    // If anything is still misaligned: cut all, realign, and paste once (after a Cut, the
+                    // first Paste is not shifted).
+                    let cut = u.copy_objects(&t, &path, true)?.ok_or_else(|| VijeoError::Internal("Vijeo did not cut the panel objects".into()))?;
                     let mut fixed = objects::Clip::from_bytes(&cut).map_err(clip_error)?;
                     if panel_ops::realign(&mut fixed, before, &want)? {
-                        notes.push("Vijeo dejó desplazado lo pegado y se recolocó (cortando y pegando el panel)".to_string());
+                        notes.push("Vijeo shifted the pasted objects; they were realigned (by cutting and re-pasting the panel)".to_string());
                         let pasted = fixed.to_cfb().map_err(clip_error).and_then(|b| u.paste_objects(&b));
                         match u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()? {
                             Some(c) => after = c,
                             None => {
                                 u.paste_objects(&cut)?;
-                                return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo no pegó los objetos recolocados: se volvió a pegar lo que había".into())));
+                                return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo did not paste the realigned objects: restored previous panel contents".into())));
                             }
                         }
                         pasted?;
@@ -589,7 +589,7 @@ impl PanelOps for Vd63Backend {
                         after = u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.unwrap_or(fixed);
                     }
                 }
-                let warnings = if after.objects.len() >= before { panel_ops::differences(&want, &after.objects[before..]) } else { vec!["el panel tiene menos objetos que antes de pegar".into()] };
+                let warnings = if after.objects.len() >= before { panel_ops::differences(&want, &after.objects[before..]) } else { vec!["the panel has fewer objects than before pasting".into()] };
                 let objs = if req.return_objects { panel_ops::to_objects(&after) } else { Vec::new() };
                 Ok((changes, objs, warnings, notes))
             });
@@ -601,25 +601,25 @@ impl PanelOps for Vd63Backend {
         }
         let (changes, objects, warnings, mut notes) = r?;
         if !req.defer_save {
-            inst.with_ui("guardar tras insertar objetos", |u| u.save())?;
+            inst.with_ui("save after inserting objects", |u| u.save())?;
             inst.clear_needs_ui_sync();
             self.swx_cache.invalidate(&inst.swx_path);
         } else {
             inst.mark_needs_ui_sync();
         }
         if req.items.iter().any(|i| i.toolchest.is_some() && i.properties.is_empty()) {
-            notes.push("las piezas de la Toolchest sin `properties` llegan como al arrastrarlas (los smart objects, con las variables vacías): panel_objects muestra sus propiedades y panel_edit set_properties las cambia".into());
+            notes.push("Toolchest parts without `properties` arrive as if dragged in (smart objects have empty variables): panel_objects shows their properties and panel_edit set_properties updates them".into());
         }
         if req.items.iter().any(|i| !i.properties.is_empty()) {
-            notes.push("las variables de las propiedades se enlazan por nombre al pegar: project_build confirma que el smart object compila".into());
+            notes.push("property variables are bound by name on paste: project_build confirms the smart object compiles".into());
         }
         if req.items.iter().any(|i| i.create.is_some()) {
-            notes.push("los objetos nuevos enlazan sus variables por nombre al pegarlos: project_build confirma que todo compila".into());
+            notes.push("new objects bind their variables by name on paste: project_build confirms everything compiles".into());
         }
         if req.defer_save {
-            notes.push("defer_save=true: cambios sin Ctrl+S todavía en la copia de trabajo (guarda al terminar con project_save o una edición sin defer_save)".into());
+            notes.push("defer_save=true: changes are not yet Ctrl+S saved in the working copy (save when finished with project_save or an edit without defer_save)".into());
         } else {
-            notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+            notes.push("the project has unsaved changes not yet in the .vdz: call project_save to keep them".into());
         }
         Ok(PanelChangeResult { target: t, panel: found.path, applied: true, changes, objects, warnings, notes })
     }
@@ -630,21 +630,21 @@ impl PanelOps for Vd63Backend {
         let text_f = f.text.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let mut notes = Vec::new();
         if lib_f.is_none() && text_f.is_none() {
-            notes.push("indica `library` o `text` para ver las piezas".into());
+            notes.push("specify `library` or `text` to list parts".into());
             return Ok(ToolchestResult { libraries: idx.libraries(), parts: Vec::new(), notes });
         }
         let res = idx.search(lib_f.as_deref(), text_f, MAX_TOOLCHEST_PARTS);
         if res.legacy > 0 {
-            notes.push(format!("{} pieza(s) con un formato antiguo (Image Library y algunas plantillas) no se listan: no se pueden insertar", res.legacy));
+            notes.push(format!("{} part(s) with a legacy format (Image Library and some templates) are omitted: they cannot be inserted", res.legacy));
         }
         if res.panels > 0 {
-            notes.push(format!("{} pieza(s) son paneles enteros: no se listan", res.panels));
+            notes.push(format!("{} part(s) are whole panels: omitted", res.panels));
         }
         if res.failed > 0 {
-            notes.push(format!("{} pieza(s) no se pudieron leer", res.failed));
+            notes.push(format!("{} part(s) could not be read", res.failed));
         }
         if res.total_matching > MAX_TOOLCHEST_PARTS {
-            notes.push(format!("hay {} piezas: se muestran las {MAX_TOOLCHEST_PARTS} primeras (afina con library o text)", res.total_matching));
+            notes.push(format!("found {} parts: showing the first {MAX_TOOLCHEST_PARTS} (narrow with library or text)", res.total_matching));
         }
         Ok(ToolchestResult { libraries: Vec::new(), parts: res.parts, notes })
     }

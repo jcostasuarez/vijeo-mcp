@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
-/// Versión de producto (`FileVersion` de `Vijeo-Frame.exe`, p.ej. `6.3.0.103`).
+/// Product version (`FileVersion` of `Vijeo-Frame.exe`, e.g. `6.3.0.103`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Version {
     pub major: u16,
@@ -17,7 +17,7 @@ impl Version {
         Self { major, minor, patch, build }
     }
 
-    /// Acepta de 1 a 4 componentes separados por `.` (`"6.3"`, `"6.3.0.103"`).
+    /// Accepts 1 to 4 dot-separated components (`"6.3"`, `"6.3.0.103"`).
     pub fn parse(s: &str) -> Option<Self> {
         let mut parts = [0u16; 4];
         let mut n = 0;
@@ -31,7 +31,7 @@ impl Version {
         (n > 0).then(|| Self::new(parts[0], parts[1], parts[2], parts[3]))
     }
 
-    /// `major.minor`, que es lo que distingue a un backend.
+    /// `major.minor`, which identifies a backend.
     pub fn short(&self) -> String {
         format!("{}.{}", self.major, self.minor)
     }
@@ -49,6 +49,13 @@ impl Serialize for Version {
     }
 }
 
+impl<'de> Deserialize<'de> for Version {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("invalid Vijeo version: '{s}'")))
+    }
+}
+
 impl JsonSchema for Version {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "Version".into()
@@ -58,14 +65,14 @@ impl JsonSchema for Version {
     }
 }
 
-/// Una instalación de Vijeo-Designer encontrada en el equipo.
+/// A Vijeo-Designer installation found on the machine.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Installation {
-    /// `FileVersion` de `Vijeo-Frame.exe` (o la del registro si no se pudo leer).
+    /// `FileVersion` of `Vijeo-Frame.exe` (or the registry version if unreadable).
     pub product_version: Version,
-    /// Carpeta `...\Vijeo-Frame`.
+    /// `...\Vijeo-Frame` directory.
     pub frame_dir: PathBuf,
-    /// Clave de registro de la instalación (`...\Vijeo-Designer63\06.30`).
+    /// Registry key of the installation (`...\Vijeo-Designer63\06.30`).
     pub registry_key: String,
 }
 
@@ -74,18 +81,18 @@ impl Installation {
         self.frame_dir.join("Vijeo-Frame.exe")
     }
 
-    /// Carpeta raíz de la instalación (padre de `Vijeo-Frame`).
+    /// Root directory of the installation (parent of `Vijeo-Frame`).
     pub fn root_dir(&self) -> PathBuf {
         self.frame_dir.parent().map(PathBuf::from).unwrap_or_else(|| self.frame_dir.clone())
     }
 }
 
-/// Grado en que un backend soporta una instalación.
+/// Degree to which a backend supports an installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Support {
     No,
-    /// Versión no verificada pero cercana: se arranca con las capacidades no verificadas desactivadas.
+    /// Unverified but close version: starts with unverified capabilities disabled.
     Compatible,
     Exact,
 }

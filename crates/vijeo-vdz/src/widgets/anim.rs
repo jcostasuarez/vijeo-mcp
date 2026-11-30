@@ -1,40 +1,40 @@
-//! Animaciones de un objeto gráfico de Vijeo-Designer 6.3 (formato del portapapeles, `ObjectData`).
+//! Animations on a Vijeo-Designer 6.3 graphical object (clipboard format, `ObjectData`).
 //!
-//! Van en la **extensión** de la cabecera común (BaseObject.dll): tras el byte de flags (bit 0 = hay extensión) y
-//! antes de la marca `0x1CED50DA`. La escribe el `AnimationMgrObject` (AnimationManager.dll, `IPersistStream::Save`):
+//! Stored in the common header **extension** (`BaseObject.dll`): after the flags byte (bit 0 = extension present)
+//! and before the `0x1CED50DA` marker. Written by `AnimationMgrObject` (`AnimationManager.dll`, `IPersistStream::Save`):
 //!
 //! ```text
-//! u32 3                                   versión del gestor
-//! { u32 n · GUID de clase (16 B) · n B }*  una por animación, en el orden de las ranuras (ver `Kind`)
-//! u32 0                                   fin
+//! u32 3                                   manager version
+//! { u32 n · class GUID (16 B) · n B }*    one per animation, in slot order (see `Kind`)
+//! u32 0                                   terminator
 //! ```
 //!
-//! Los `n` bytes de cada animación son el `DoPropExchange` del control MFC (.ocx) sobre un `CArchive`
-//! (`CArchivePropExchange`): versión u32 (`ExchangeVersion`), `PX_Bool` = u8, `PX_Short` = i16, `PX_Long` = u32,
-//! `PX_Double` = f64, `PX_String` = CString de MFC y `CExpression::DoExpressionPropExchange` (ver `Expr`).
-//! Los controles que llaman a `COleControl::DoPropExchange` añaden antes la extensión OLE (ver `Extent`).
-//! El gestor no salta al final del bloque tras cargar una animación: los datos tienen que ser exactos.
+//! Each animation's `n` bytes are produced by the MFC control's (`.ocx`) `DoPropExchange` over a `CArchive`
+//! (`CArchivePropExchange`): u32 version (`ExchangeVersion`), `PX_Bool` = u8, `PX_Short` = i16, `PX_Long` = u32,
+//! `PX_Double` = f64, `PX_String` = MFC CString, and `CExpression::DoExpressionPropExchange` (see `Expr`).
+//! Controls that call `COleControl::DoPropExchange` prepend the OLE extent (see `Extent`).
+//! The manager does not skip to the end of the block after loading an animation, so the payload must be exact.
 //!
-//! Sólo std; usa `super::bin` (Reader/Writer).
+//! Std-only; uses `super::bin` (Reader/Writer).
 
 use super::bin::{Reader, Writer, R};
 
 pub const MANAGER_VERSION: u32 = 3;
 pub const EXPR_VERSION: u32 = 0x3F3;
 pub const MARKER: u32 = 0x1CED50DA;
-/// Extensión sin animaciones (gestor presente y vacío), la forma habitual en los objetos sin animar.
+/// Extension with no animations (manager present and empty), the usual form on unanimated objects.
 pub const EMPTY_EXT: [u8; 8] = [3, 0, 0, 0, 0, 0, 0, 0];
 
 pub type Guid = [u8; 16];
 
-/// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` a los 16 bytes del stream (Data1, Data2 y Data3 en little-endian).
+/// Converts `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` to its 16 stream bytes (Data1, Data2, Data3 little-endian).
 pub fn guid(s: &str) -> Guid {
     let h: Vec<u8> = s
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
         .map(|c| c.to_digit(16).unwrap() as u8)
         .collect();
-    assert_eq!(h.len(), 32, "GUID mal formado: {s}");
+    assert_eq!(h.len(), 32, "malformed GUID: {s}");
     let mut b = [0u8; 16];
     for i in 0..16 {
         b[i] = h[2 * i] << 4 | h[2 * i + 1];
@@ -57,18 +57,18 @@ pub fn guid_str(g: &Guid) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Clases (ranuras del gestor)
+// Classes (manager slots)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Las 10 ranuras del gestor, en el orden en que se guardan (tabla de AnimationManager.dll, nombres de
+/// The 10 manager slots, in serialized order (`AnimationManager.dll` table, names from
 /// `HKLM\SOFTWARE\[WOW6432Node\]Schneider Electric\Vijeo-Designer63\Vijeo-Frame\Vijeo-Designer63\GraphicalEditor\Animations`).
-/// Una animación de cada clase como mucho por objeto.
+/// At most one animation of each kind per object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
     Color = 0,
     Fill = 1,
     Size = 2,
-    /// Sin clase registrada en 6.3.
+    /// No class registered in 6.3.
     Slider = 3,
     Position = 4,
     Rotate = 5,
@@ -96,7 +96,7 @@ impl Kind {
         self as usize
     }
 
-    /// GUID tal como va en el stream (ya traducido por `CPFUtility::CLSIDReverseLookup`).
+    /// GUID as written in the stream (already mapped by `CPFUtility::CLSIDReverseLookup`).
     pub fn guid_str(self) -> Option<&'static str> {
         Some(match self {
             Kind::Color => "{67888E8D-9486-4065-A5D5-31B725501695}",
@@ -120,7 +120,7 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.guid().as_ref() == Some(g))
     }
 
-    /// Versión que escribe Vijeo 6.3 (`ExchangeVersion`); `None` si no se tipa.
+    /// Version written by Vijeo 6.3 (`ExchangeVersion`); `None` if untyped.
     pub fn version(self) -> Option<u32> {
         Some(match self {
             Kind::Color => 9,
@@ -135,7 +135,7 @@ impl Kind {
         })
     }
 
-    /// Nombre del elemento del XML (public.xsd) más parecido.
+    /// Closest XML element name (`public.xsd`).
     pub fn xml_name(self) -> &'static str {
         match self {
             Kind::Color => "ForeColorAnimation/BackColorAnimation/LineColorAnimation/StateColorAnimation",
@@ -153,7 +153,7 @@ impl Kind {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Primitivas PX_* sobre CArchive
+// PX_* primitives over CArchive
 // ---------------------------------------------------------------------------------------------------------------
 
 fn rbool(r: &mut Reader) -> R<bool> {
@@ -161,7 +161,7 @@ fn rbool(r: &mut Reader) -> R<bool> {
     match r.u8()? {
         0 => Ok(false),
         1 => Ok(true),
-        v => Err(format!("PX_Bool con valor {v} en {at:#x}")),
+        v => Err(format!("PX_Bool unexpected value {v} at {at:#x}")),
     }
 }
 
@@ -169,9 +169,9 @@ fn wbool(w: &mut Writer, v: bool) {
     w.u8(v as u8);
 }
 
-/// Extensión OLE que escriben los controles que llaman a `COleControl::DoPropExchange` (Color, Size, Position,
-/// Value): `PX_Long _ExtentX`, `PX_Long _ExtentY` (HIMETRIC) y `PX_ULong _StockProps` (siempre 0: sin propiedades de
-/// serie; si no lo es, la animación se conserva en bruto).
+/// OLE extent written by controls that call `COleControl::DoPropExchange` (Color, Size, Position,
+/// Value): `PX_Long _ExtentX`, `PX_Long _ExtentY` (HIMETRIC), and `PX_ULong _StockProps` (always 0: no stock
+/// properties; if non-zero, the animation is kept as raw bytes).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Extent {
     pub cx: i32,
@@ -179,7 +179,7 @@ pub struct Extent {
 }
 
 impl Extent {
-    /// 100 x 50 px: el tamaño por defecto del control, el que llevan todas las del corpus.
+    /// 100 x 50 px: default control size, present on every sample in the corpus.
     pub const DEFAULT: Extent = Extent { cx: 2646, cy: 1323 };
 
     fn read(r: &mut Reader) -> R<Extent> {
@@ -188,7 +188,7 @@ impl Extent {
         let at = r.p;
         let stock = r.u32()?;
         if stock != 0 {
-            return Err(format!("propiedades de serie {stock:#x} en {at:#x}"));
+            return Err(format!("non-zero stock properties {stock:#x} at {at:#x}"));
         }
         Ok(Extent { cx, cy })
     }
@@ -207,35 +207,35 @@ impl Default for Extent {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// CExpression en forma CArchive (CExpression::DoExpressionPropExchange, versión 0x3F3)
+// CExpression in CArchive form (CExpression::DoExpressionPropExchange, version 0x3F3)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Referencia a variable o expresión, tal como la guarda `CExpression::DoExpressionPropExchange` en un CArchive.
-/// Mismos campos que `CExpression::Save` (BSTR), pero con CString, y `PlaceHolderFlagValue` y el tamaño del mapa
-/// de marcadores como i16.
+/// Variable reference or expression as serialized by `CExpression::DoExpressionPropExchange` into a CArchive.
+/// Same fields as `CExpression::Save` (BSTR), but using CString, with `PlaceHolderFlagValue` and the
+/// placeholder map length stored as i16.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expr {
-    /// `RawString`: `{F,2:2.<id>,Carpeta}.{T,2:2.<id>,Var}` (con `$...$` alrededor del marcador de estructura).
+    /// `RawString`: `{F,2:2.<id>,Folder}.{T,2:2.<id>,Var}` (with `$...$` around struct placeholders).
     pub raw: String,
-    /// `BuildString`: compilada, p. ej. `(TagDB.X.getIntValue(0) != 0)`.
+    /// `BuildString`: compiled form, e.g. `(TagDB.X.getIntValue(0) != 0)`.
     pub build: String,
-    /// `CfgBuildString`: normalmente igual a `build` (en las constantes, a veces un resto de otra expresión).
+    /// `CfgBuildString`: normally identical to `build` (for constants, sometimes leftover from another expression).
     pub cfg_build: String,
-    /// `ValidBuild`: 0 compilada; -1 (y 1) sin compilar/no usada.
+    /// `ValidBuild`: 0 compiled; -1 (and 1) uncompiled/unused.
     pub valid_build: i16,
-    /// `ExpressionDataType`: 0x02 bit, 0x10, 0x20 booleana, 0x40 entera, 0x80 real...
+    /// `ExpressionDataType`: 0x02 bit, 0x10, 0x20 boolean, 0x40 integer, 0x80 float, ...
     pub data_type: u32,
-    /// `ExpressionType`: 2 destino, 4 valor, 5 constante, 8 condición, 0x1005 valor de un display...
+    /// `ExpressionType`: 2 destination, 4 value, 5 constant, 8 condition, 0x1005 display value, ...
     pub expr_type: u32,
-    /// `LiteralExprType`: 2 referencia a variable, 1 literal compilado, 0x20 vacía o literal sin compilar.
+    /// `LiteralExprType`: 2 variable ref, 1 compiled literal, 0x20 empty or uncompiled literal.
     pub literal_type: u32,
-    /// `m_mUsedTagName`: variables usadas (`Carpeta.Var\n`).
+    /// `m_mUsedTagName`: referenced variables (`Folder.Var\n`).
     pub used_tags: String,
-    /// `m_mTagListForCGDependence` (`TagDB.Carpeta.Var\n`).
+    /// `m_mTagListForCGDependence` (`TagDB.Folder.Var\n`).
     pub cg_dependence: String,
     /// `m_mArrayTagListForCGDataQuality`.
     pub cg_array_quality: String,
-    /// `m_mSingleTagListForCGDataQuality` (`TagDB.Carpeta.Var\n`).
+    /// `m_mSingleTagListForCGDataQuality` (`TagDB.Folder.Var\n`).
     pub cg_single_quality: String,
     /// `m_mArrayTagNameList`.
     pub array_tags: String,
@@ -245,9 +245,9 @@ pub struct Expr {
     pub array_index: String,
     /// `LastValidatedExprDataType`.
     pub last_validated_type: u32,
-    /// `PlaceHolderFlagValue` (byte de flags de la expresión; 0x06 / 0x26 / 0x36 / 0x46 / 0x66 / 0x76 / 0x86 en el corpus).
+    /// `PlaceHolderFlagValue` (expression flags byte; 0x06 / 0x26 / 0x36 / 0x46 / 0x66 / 0x76 / 0x86 in the corpus).
     pub ph_flags: u16,
-    /// Mapa de marcadores (`$...$`): (marcador en forma raw, descripción).
+    /// Placeholder map (`$...$`): `(raw_placeholder, description)`.
     pub placeholders: Vec<(String, String)>,
 }
 
@@ -273,7 +273,7 @@ impl Expr {
         let at = r.p;
         let n = r.i16()?;
         if !(0..=256).contains(&n) {
-            return Err(format!("mapa de marcadores con {n} entradas en {at:#x}"));
+            return Err(format!("placeholder map has {n} entries at {at:#x}"));
         }
         let mut placeholders = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -335,10 +335,10 @@ impl Expr {
         self.raw.is_empty()
     }
 
-    // --- Constructores (valores copiados de las expresiones del corpus; ver NOTAS) ------------------------------
+    // --- Constructors (values copied from corpus expressions; see NOTAS) ---------------------------------------
 
-    /// Casilla sin usar, como la escribe Vijeo: sólo el tipo de dato y de uso (`ValidBuild` -1, `LiteralExprType`
-    /// y `LastValidatedExprDataType` 0x20). `PlaceHolderFlagValue` 0x06: el nibble alto varía al azar en el corpus.
+    /// Unused slot, as written by Vijeo: only data type and usage (`ValidBuild` -1, `LiteralExprType`
+    /// and `LastValidatedExprDataType` 0x20). `PlaceHolderFlagValue` 0x06: high nibble varies randomly in the corpus.
     pub fn unused(data_type: u32, expr_type: u32) -> Expr {
         Expr {
             raw: String::new(),
@@ -361,18 +361,18 @@ impl Expr {
         }
     }
 
-    /// Condición sin usar (parpadeo desactivado, `InterlockTag`...): dt 0x20, et 8.
+    /// Unused condition (blink disabled, `InterlockTag`, ...): dt 0x20, et 8.
     pub fn unused_cond() -> Expr {
         Expr::unused(0x20, 8)
     }
 
-    /// Control numérico sin usar (eje de posición/tamaño/relleno desactivado): dt 0x40, et 4.
+    /// Unused numeric control (disabled position/size/fill axis): dt 0x40, et 4.
     pub fn unused_value() -> Expr {
         Expr::unused(0x40, 4)
     }
 
-    /// Constante numérica compilada (rangos de un eje activo, ángulos): `ValidBuild` 0, dt 0x40, et 5, lt 1,
-    /// raw = compilada = `CfgBuildString` (en el corpus esta última suele ser un resto de la expresión anterior).
+    /// Compiled numeric constant (active axis ranges, angles): `ValidBuild` 0, dt 0x40, et 5, lt 1,
+    /// raw = build = `CfgBuildString` (in the corpus the latter is often leftover from a previous expression).
     pub fn number(v: f64) -> Expr {
         let s = fmt_num(v);
         let mut e = Expr::unused(0x40, 5);
@@ -385,14 +385,14 @@ impl Expr {
         e
     }
 
-    /// Constante sin compilar (rangos de un eje desactivado: "0", "100"): sólo raw, `ValidBuild` -1, lt 0x20.
+    /// Uncompiled constant (disabled axis ranges: "0", "100"): raw only, `ValidBuild` -1, lt 0x20.
     pub fn number_unbuilt(v: f64) -> Expr {
         let mut e = Expr::unused(0x40, 5);
         e.raw = fmt_num(v);
         e
     }
 
-    /// Valor de un estado de una animación de color ("0", "1"...): sólo raw, `ValidBuild` -1, lt 1, lv 0x40.
+    /// State value for a color animation ("0", "1", ...): raw only, `ValidBuild` -1, lt 1, lv 0x40.
     pub fn state_value(v: f64) -> Expr {
         let mut e = Expr::unused(0x40, 5);
         e.raw = fmt_num(v);
@@ -401,13 +401,13 @@ impl Expr {
         e
     }
 
-    /// Referencia a una variable (`Carpeta.Sub.Var`) con el uso indicado. Los ids de la forma raw van a 0: Vijeo
-    /// vuelve a enlazar por nombre al pegar (verificado con las expresiones BSTR de los botones, no con éstas).
+    /// Reference to a variable (`Folder.Sub.Var`) for the given usage. IDs in raw form are 0: Vijeo
+    /// re-links by name on paste (verified on switch BSTR expressions, not yet on these).
     pub fn var(path: &str, u: Use) -> Expr {
         Expr::var_raw(&raw_ref(path), path, u)
     }
 
-    /// Como `var`, con la forma raw ya hecha (p. ej. `raw_ref_member`); `path` es el nombre con puntos.
+    /// Like `var`, with an already-built raw string (e.g. `raw_ref_member`); `path` is the dotted name.
     pub fn var_raw(raw: &str, path: &str, u: Use) -> Expr {
         let tag = format!("TagDB.{path}");
         let (build, dt, et) = match u {
@@ -429,10 +429,10 @@ impl Expr {
         e
     }
 
-    /// Expresión compuesta ya compilada (`LiteralExprType` 8), como las del corpus: `raw` con las variables en forma
-    /// `{T,2:2.0,Var}`, `build` la compilada (`(TagDB.X.getIntValue(0) != 0)` para un booleano,
-    /// `(TagDB.X.getIntValue(0))` dentro de una comparación, `!` delante para negar) y `vars` las variables usadas
-    /// (`Carpeta.Var`), cada una una vez. Ejemplo del corpus: raw `{F,..}.{T,..,iPopupControl}==1`,
+    /// Pre-compiled composite expression (`LiteralExprType` 8), matching corpus examples: `raw` with variables as
+    /// `{T,2:2.0,Var}`, `build` compiled (`(TagDB.X.getIntValue(0) != 0)` for boolean,
+    /// `(TagDB.X.getIntValue(0))` inside a comparison, leading `!` for negation), and `vars` listing each used
+    /// variable (`Folder.Var`) once. Corpus example: raw `{F,..}.{T,..,iPopupControl}==1`,
     /// build `(TagDB.MyController.LXM28.iPopupControl.getIntValue(0))==1`.
     pub fn composite(raw: &str, build: &str, vars: &[&str], data_type: u32, expr_type: u32) -> Expr {
         let mut e = Expr::unused(data_type, expr_type);
@@ -448,9 +448,9 @@ impl Expr {
         e
     }
 
-    /// Expresión libre sin compilar (`raw` en la sintaxis del editor, con las variables en forma `{T,2:2.0,Var}`;
-    /// ver `raw_ref`). Queda como las casillas que Vijeo aún no ha validado (`ValidBuild` -1, sin compilada).
-    /// No verificado en Vijeo: que la compile al pegar o al compilar el proyecto.
+    /// Free-form uncompiled expression (`raw` in editor syntax, with variables as `{T,2:2.0,Var}`;
+    /// see `raw_ref`). Matches slots Vijeo has not validated yet (`ValidBuild` -1, no build string).
+    /// Unverified in Vijeo whether it compiles on paste or on project build.
     pub fn expression(raw: &str, data_type: u32, expr_type: u32) -> Expr {
         let mut e = Expr::unused(data_type, expr_type);
         e.raw = raw.to_string();
@@ -458,21 +458,21 @@ impl Expr {
     }
 }
 
-/// Uso de una referencia a variable dentro de una animación.
+/// Usage of a variable reference inside an animation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
-    /// Condición booleana (visibilidad, parpadeo, color discreto): `(TagDB.X.getIntValue(0) != 0)`, dt 0x20, et 8.
+    /// Boolean condition (visibility, blink, discrete color): `(TagDB.X.getIntValue(0) != 0)`, dt 0x20, et 8.
     Cond,
-    /// Valor entero (control de posición, tamaño, relleno, rotación; valor entero): `(TagDB.X.getIntValue(0))`,
-    /// dt 0x40, et 4. La posición usa `getIntValue` también con variables reales.
+    /// Integer value (position, size, fill, rotation control; integer value): `(TagDB.X.getIntValue(0))`,
+    /// dt 0x40, et 4. Position uses `getIntValue` even for float variables.
     Int,
-    /// Valor real (animación de valor de una variable real): `(TagDB.X.getFloatValue(0))`, dt 0x80, et 4.
+    /// Floating-point value (value animation of a float variable): `(TagDB.X.getFloatValue(0))`, dt 0x80, et 4.
     Float,
-    /// Variable como límite de un rango (`...ValueRangeFromExpr`): como `Int` pero et 5.
+    /// Variable used as a range bound (`...ValueRangeFromExpr`): like `Int` but et 5.
     Range,
 }
 
-/// `Carpeta.Sub.Var` → `{F,2:2.0,Carpeta}.{F,2:2.0,Sub}.{T,2:2.0,Var}` (carpetas `F`, variable `T`).
+/// `Folder.Sub.Var` → `{F,2:2.0,Folder}.{F,2:2.0,Sub}.{T,2:2.0,Var}` (folders `F`, variable `T`).
 pub fn raw_ref(path: &str) -> String {
     let parts: Vec<&str> = path.split('.').collect();
     let n = parts.len();
@@ -484,14 +484,14 @@ pub fn raw_ref(path: &str) -> String {
         .join(".")
 }
 
-/// Miembro de una variable de estructura: `Carpeta.Estr` + `miembro` →
-/// `{F,2:2.0,Carpeta}.{T,2:2.0,Estr}.{T,3:2.0.0,miembro}` (el miembro lleva 3 componentes de id).
-/// Forma deducida del corpus (`{T,2:1.30,IpWdgtPara}.{T,3:1.30.10,rLvl4}`); con ids 0, sin verificar en Vijeo.
+/// Member of a struct variable: `Folder.Struct` + `member` →
+/// `{F,2:2.0,Folder}.{T,2:2.0,Struct}.{T,3:2.0.0,member}` (member carries 3 ID components).
+/// Format deduced from corpus (`{T,2:1.30,IpWdgtPara}.{T,3:1.30.10,rLvl4}`); with zero IDs, unverified in Vijeo.
 pub fn raw_ref_member(struct_path: &str, member: &str) -> String {
     format!("{}.{{T,3:2.0.0,{member}}}", raw_ref(struct_path))
 }
 
-/// Número como lo escribe el editor (`40`, `-200`, `0.5`).
+/// Number formatted as written by the editor (`40`, `-200`, `0.5`).
 pub fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
@@ -501,12 +501,12 @@ pub fn fmt_num(v: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Visibilidad (Visib.ocx, versión 4)
+// Visibility (Visib.ocx, version 4)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Animación SmartObject (SmartObj.ocx, v1): la llevan los grupos que son smart objects. `DoPropExchange`:
-/// extensión OLE, `PX_Bool SmartObject` y `PX_String SOItemID` (el id de la pieza, p. ej.
-/// `DATEDISP220804184201`; el XML lo exporta como `<SmartObject SOItem=…>`).
+/// SmartObject animation (`SmartObj.ocx`, v1): attached to groups that are smart objects. `DoPropExchange`:
+/// OLE extent, `PX_Bool SmartObject`, and `PX_String SOItemID` (the part ID, e.g.
+/// `DATEDISP220804184201`; XML exports it as `<SmartObject SOItem=...>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmartObjectAnim {
     pub extent: Extent,
@@ -526,18 +526,18 @@ impl SmartObjectAnim {
     }
 }
 
-/// `VisibilityAnimation`. Sin campo de invertir: se invierte con la expresión (`!X`, `X == 0`).
+/// `VisibilityAnimation`. No invert flag: invert via the expression itself (`!X`, `X == 0`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Visibility {
-    /// `VisibBlk` (XML: hay `BlinkControl`).
+    /// `VisibBlk` (XML: `BlinkControl` present).
     pub blink: bool,
     /// XML `BlinkControl`.
     pub blink_expr: Expr,
-    /// `VisibSpeed` (XML `BlinkSpeed`): 0 `Fast`, 1 `Slow` (por defecto; también sin parpadeo).
+    /// `VisibSpeed` (XML `BlinkSpeed`): 0 `Fast`, 1 `Slow` (default; also when blink is off).
     pub blink_speed: i16,
-    /// `VisibVisib` (XML: hay `VisibilityControl`).
+    /// `VisibVisib` (XML: `VisibilityControl` present).
     pub visible: bool,
-    /// XML `VisibilityControl`: visible mientras sea verdadera.
+    /// XML `VisibilityControl`: visible while true.
     pub visible_expr: Expr,
 }
 
@@ -562,12 +562,12 @@ impl Visibility {
         self.visible_expr.write(w);
     }
 
-    /// Visible mientras `cond` sea verdadera.
+    /// Visible while `cond` is true.
     pub fn when(cond: Expr) -> Self {
         Visibility { blink: false, blink_expr: Expr::unused_cond(), blink_speed: 1, visible: true, visible_expr: cond }
     }
 
-    /// Visible mientras la variable booleana valga 1 (o 0 si `invert`).
+    /// Visible while the boolean variable is 1 (or 0 if `invert`).
     pub fn by_var(path: &str, invert: bool) -> Self {
         let mut e = Expr::var(path, Use::Cond);
         if invert {
@@ -576,7 +576,7 @@ impl Visibility {
         Visibility::when(e)
     }
 
-    /// Añade parpadeo mientras `cond` sea verdadera (`fast`: `BlinkSpeed="Fast"`, si no `Slow`).
+    /// Adds blinking while `cond` is true (`fast`: `BlinkSpeed="Fast"`, otherwise `Slow`).
     pub fn with_blink(mut self, cond: Expr, fast: bool) -> Self {
         self.blink = true;
         self.blink_expr = cond;
@@ -585,8 +585,8 @@ impl Visibility {
     }
 }
 
-/// Niega una condición creada con `Expr::var(.., Use::Cond)`, como las negaciones del corpus
-/// (`!{F,...}.{T,...,xStatError}` / `!(TagDB....getIntValue(0) != 0)`, `LiteralExprType` 8 = expresión compuesta).
+/// Negates a condition created with `Expr::var(.., Use::Cond)`, matching corpus negations
+/// (`!{F,...}.{T,...,xStatError}` / `!(TagDB....getIntValue(0) != 0)`, `LiteralExprType` 8 = composite expression).
 pub fn invert_cond(e: &mut Expr) {
     e.raw = format!("!{}", e.raw);
     e.build = format!("!{}", e.build);
@@ -595,13 +595,13 @@ pub fn invert_cond(e: &mut Expr) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Posición (PosAnimation.ocx, versión 4)
+// Position (PosAnimation.ocx, version 4)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Un eje de `PositionAnimation` (`Vertical`/`Horizontal`).
+/// One axis of `PositionAnimation` (`Vertical`/`Horizontal`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PosAxis {
-    /// `PosVerticanEnable` / `PosHorizontalEnable` (XML: hay elemento `Vertical`/`Horizontal`).
+    /// `PosVerticanEnable` / `PosHorizontalEnable` (XML: `Vertical`/`Horizontal` element present).
     pub enable: bool,
     /// XML `VerticalPositionControl`.
     pub control: Expr,
@@ -609,14 +609,14 @@ pub struct PosAxis {
     pub value_from: Expr,
     /// XML `VerticalValueRangeToExpr`.
     pub value_to: Expr,
-    /// XML `VerticalPositionRangeStartExpr` (desplazamiento en px).
+    /// XML `VerticalPositionRangeStartExpr` (offset in px).
     pub pos_start: Expr,
     /// XML `VerticalPositionRangeEndExpr`.
     pub pos_end: Expr,
 }
 
 impl PosAxis {
-    /// Eje desactivado, como lo deja Vijeo (control vacío, rangos 0..100 → 0..100).
+    /// Disabled axis, as left by Vijeo (empty control, ranges 0..100 → 0..100).
     pub fn off() -> Self {
         PosAxis {
             enable: false,
@@ -628,7 +628,7 @@ impl PosAxis {
         }
     }
 
-    /// La variable `var` en [`v_from`, `v_to`] desplaza el objeto de `p_start` a `p_end` px.
+    /// Variable `var` in [`v_from`, `v_to`] shifts the object from `p_start` to `p_end` px.
     pub fn by_var(var: Expr, v_from: f64, v_to: f64, p_start: f64, p_end: f64) -> Self {
         PosAxis {
             enable: true,
@@ -687,10 +687,10 @@ impl Position {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Tamaño (SizeAnimation.ocx, versión 4) — sin ejemplos en el corpus
+// Size (SizeAnimation.ocx, version 4) — no corpus examples
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Un eje de `SizeAnimation`.
+/// One axis of `SizeAnimation`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeAxis {
     /// `SizeVerticalEnable` (XML `VerticalSizeEnabled`).
@@ -705,7 +705,7 @@ pub struct SizeAxis {
     pub size_min: Expr,
     /// `SizeVerticalMax` (XML `VerticalDisplayRangeMaxExpr`, %).
     pub size_max: Expr,
-    /// `SizeVerticalAnchor` (XML `VerticalAnchor`; por defecto 1).
+    /// `SizeVerticalAnchor` (XML `VerticalAnchor`; default 1).
     pub anchor: i16,
 }
 
@@ -722,7 +722,7 @@ impl SizeAxis {
         }
     }
 
-    /// La variable en [`v_from`, `v_to`] lleva el tamaño de `pct_min` a `pct_max` % del original.
+    /// Variable in [`v_from`, `v_to`] scales the size from `pct_min` to `pct_max` % of original.
     pub fn by_var(var: Expr, v_from: f64, v_to: f64, pct_min: f64, pct_max: f64, anchor: i16) -> Self {
         SizeAxis {
             enable: true,
@@ -794,7 +794,7 @@ impl Size {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Relleno (FillAnimation.ocx, versión 5; sin extensión OLE)
+// Fill (FillAnimation.ocx, version 5; no OLE extent)
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -803,7 +803,7 @@ pub struct FillAxis {
     pub enable: bool,
     /// XML `VerticalFillControl`.
     pub control: Expr,
-    /// `FillVerticalAnchor` (XML `VerticalAnchor`; por defecto 3 en vertical y 0 en horizontal).
+    /// `FillVerticalAnchor` (XML `VerticalAnchor`; default 3 for vertical and 0 for horizontal).
     pub anchor: i16,
     /// `FillVerticalMinPercent` (XML `VerticalDisplayRangeMinExpr`).
     pub fill_min: Expr,
@@ -868,12 +868,12 @@ impl FillAxis {
 pub struct Fill {
     pub vertical: FillAxis,
     pub horizontal: FillAxis,
-    /// `FillPpgForeColor` = XML `BackAreaColor` (color de la zona sin rellenar; COLORREF 0x00BBGGRR, el bit
-    /// 0x08000000 = transparente: `0800FF00` en el corpus).
+    /// `FillPpgForeColor` = XML `BackAreaColor` (unfilled area color; COLORREF 0x00BBGGRR, bit
+    /// 0x08000000 = transparent: `0800FF00` in the corpus).
     pub area_color: u32,
-    /// `FillPpgBackColor` (sin atributo en el XML; 0x0000FF00 en el corpus).
+    /// `FillPpgBackColor` (no XML attribute; 0x0000FF00 in the corpus).
     pub ppg_back_color: u32,
-    /// `FillBackAreaPattern` (1 en el corpus).
+    /// `FillBackAreaPattern` (1 in the corpus).
     pub area_pattern: u32,
     /// `Fillforeblk`.
     pub fore_blink: i16,
@@ -883,7 +883,7 @@ pub struct Fill {
 
 impl Fill {
     pub const VERSION: u32 = 5;
-    /// Bit de transparencia de los colores de Vijeo (`08` delante del color en el XML).
+    /// Transparency bit on Vijeo colors (`08` prefix in XML).
     pub const TRANSPARENT: u32 = 0x0800_0000;
 
     fn read(r: &mut Reader) -> R<Self> {
@@ -908,8 +908,8 @@ impl Fill {
         w.i16(self.back_blink);
     }
 
-    /// Relleno vertical (desde abajo) o horizontal (desde la izquierda) por una variable: `v_from..v_to` llena
-    /// del 0 al 100 %. Zona sin rellenar transparente, como en el corpus (`Rectangle13`, `Rectangle18`).
+    /// Vertical (bottom-up) or horizontal (left-to-right) fill driven by a variable: `v_from..v_to` fills
+    /// 0 to 100%. Transparent unfilled area, matching the corpus (`Rectangle13`, `Rectangle18`).
     pub fn by_var(var: Expr, vertical: bool, v_from: f64, v_to: f64) -> Self {
         let on = |anchor| FillAxis::by_var(var.clone(), v_from, v_to, 0.0, 100.0, anchor);
         Fill {
@@ -925,7 +925,7 @@ impl Fill {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Rotación (Rotate.ocx, versión 4; sin extensión OLE)
+// Rotation (Rotate.ocx, version 4; no OLE extent)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// `RotateAnimation`.
@@ -943,7 +943,7 @@ pub struct Rotate {
     pub value_from: Expr,
     /// `To` (XML `ValueRangeToExpr`).
     pub value_to: Expr,
-    /// `X` (XML `OffSetX`): centro de giro relativo.
+    /// `X` (XML `OffSetX`): relative pivot center.
     pub x: f64,
     /// `Y` (XML `OffSetY`).
     pub y: f64,
@@ -980,7 +980,7 @@ impl Rotate {
         w.i16(self.angle_unit);
     }
 
-    /// La variable en [`v_from`, `v_to`] gira el objeto de `a_start` a `a_end` grados.
+    /// Variable in [`v_from`, `v_to`] rotates the object from `a_start` to `a_end` degrees.
     pub fn by_var(var: Expr, v_from: f64, v_to: f64, a_start: f64, a_end: f64) -> Self {
         Rotate {
             enable: true,
@@ -997,7 +997,7 @@ impl Rotate {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Valor (ValueAnimation.ocx, versión 7): texto que muestra una variable
+// Value (ValueAnimation.ocx, version 7): text displaying a variable
 // ---------------------------------------------------------------------------------------------------------------
 
 /// `ValueAnimation`.
@@ -1017,7 +1017,7 @@ pub struct Value {
     pub range_to: f64,
     pub range_min: f64,
     pub range_max: f64,
-    /// `Format` (XML `Format`, enteros): 0 `Dec`.
+    /// `Format` (XML `Format`, integers): 0 `Dec`.
     pub format: i16,
     pub display_digit: bool,
     /// `Integer` (XML `IntegerDigitRange`).
@@ -1032,24 +1032,24 @@ pub struct Value {
     pub barcode_input: bool,
     pub check_digit: bool,
     pub display_length_check: bool,
-    /// `DisplayLength` (XML `DisplayLength`, cadenas).
+    /// `DisplayLength` (XML `DisplayLength`, strings).
     pub display_length: i16,
     /// `ShowHideKeypad` (XML `PopupKeypadEnabled`).
     pub show_hide_keypad: bool,
     /// XML `ValueExpr`.
     pub value_expr: Expr,
     pub popup_keypad: String,
-    /// `InputStatus` (hay `InputStatusTag`).
+    /// `InputStatus` (`InputStatusTag` present).
     pub input_status: bool,
     /// `KeypadBeep` (XML `BeepOnTouch`).
     pub keypad_beep: bool,
-    /// XML `InputStatusTag` (destino de bit).
+    /// XML `InputStatusTag` (bit destination).
     pub input_status_tag: Expr,
-    /// Tercera expresión del control (sin atributo en el XML; destino, tipo 0x10).
+    /// Third control expression (no XML attribute; destination, type 0x10).
     pub expr4: Expr,
-    /// `Interlock` (hay `InterlockTag`).
+    /// `Interlock` (`InterlockTag` present).
     pub interlock: bool,
-    /// XML `InterlockTag` (condición).
+    /// XML `InterlockTag` (condition).
     pub interlock_tag: Expr,
 }
 
@@ -1128,8 +1128,8 @@ impl Value {
         self.interlock_tag.write(w);
     }
 
-    /// Muestra el valor de una variable entera (`real` = false) o real, con `integer` cifras enteras y
-    /// `fraction` decimales (sólo reales). Valores por defecto copiados del corpus (`Number`, `TextL0..4`).
+    /// Displays the value of an integer (`real` = false) or float variable, with `integer` whole digits and
+    /// `fraction` decimal digits (floats only). Defaults copied from the corpus (`Number`, `TextL0..4`).
     pub fn by_var(path: &str, real: bool, integer: i16, fraction: i16, zero_suppress: bool) -> Self {
         Value {
             extent: Extent::DEFAULT,
@@ -1169,23 +1169,23 @@ impl Value {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Color (ColorAnimation.ocx, versión 9)
+// Color (ColorAnimation.ocx, version 9)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Un estado (fila de la rejilla) de una animación de color: XML `ValueRange`.
+/// One state (grid row) of a color animation: XML `ValueRange`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorRow {
-    /// `...GridColor%d` (COLORREF 0x00BBGGRR; el XML lo escribe en hex tal cual, p. ej. `4080FF`).
+    /// `...GridColor%d` (COLORREF 0x00BBGGRR; XML writes it verbatim in hex, e.g. `4080FF`).
     pub color: u32,
-    /// `...GridTran%d`: transparente (el XML antepone `08` al color: `08FFFFFF`).
+    /// `...GridTran%d`: transparent (XML prepends `08` to the color: `08FFFFFF`).
     pub transparent: bool,
     /// `...GridOrig%d` (XML `OriginalColorChecked`).
     pub original: bool,
     /// `...GridBlink%d` (XML `Blink`, `g_blinkMap`): 0 `None`, 1 `Fast`, 2 `Mid`, 3 `Slow`.
     pub blink: i16,
-    /// Valor o condición del estado (XML `ValueRangeExpr`).
+    /// State value or condition (XML `ValueRangeExpr`).
     pub value: Expr,
-    /// `InternalID` (XML `InternalID`): 1, 2, 3...
+    /// `InternalID` (XML `InternalID`): 1, 2, 3, ...
     pub internal_id: u32,
 }
 
@@ -1211,13 +1211,13 @@ impl ColorRow {
     }
 }
 
-/// Color de primer plano, de fondo o de línea.
+/// Foreground, background, or line color target.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorTarget {
     /// `ForeEnable`/`BackEnable`/`LineEnable`.
     pub enable: bool,
-    /// `ForeDataType`... (XML `DataType`, `g_dataTypeMap`): 1 `Discrete` (condición; Vijeo guarda como mucho
-    /// 2 filas), 0 `Integer` (por valor; control dt 0x40).
+    /// `ForeDataType`... (XML `DataType`, `g_dataTypeMap`): 1 `Discrete` (condition; Vijeo saves at most
+    /// 2 rows), 0 `Integer` (by value; control dt 0x40).
     pub data_type: i16,
     /// `ForeTag`... (XML `DataExpr`).
     pub control: Expr,
@@ -1236,29 +1236,29 @@ fn color_row(v: f64, c: Option<u32>, id: u32) -> ColorRow {
 }
 
 impl ColorTarget {
-    /// Destino sin usar, como lo deja Vijeo (control vacío con `ValidBuild` 1, `Discrete`, sin filas).
+    /// Unused target, as left by Vijeo (empty control with `ValidBuild` 1, `Discrete`, no rows).
     pub fn off() -> Self {
         let mut e = Expr::unused_cond();
         e.valid_build = 1;
         ColorTarget { enable: false, data_type: 1, control: e, rows: Vec::new() }
     }
 
-    /// Color discreto por una variable booleana: `off` con 0 y `on` con 1 (COLORREF 0x00BBGGRR; `None` =
-    /// transparente). Igual que `Ellipse02`/`Ellipse04` del corpus.
+    /// Discrete color driven by a boolean variable: `off` when 0 and `on` when 1 (COLORREF 0x00BBGGRR; `None` =
+    /// transparent). Matches `Ellipse02`/`Ellipse04` in the corpus.
     pub fn discrete(path: &str, off: Option<u32>, on: Option<u32>) -> Self {
         ColorTarget { enable: true, data_type: 1, control: Expr::var(path, Use::Cond), rows: vec![color_row(0.0, off, 1), color_row(1.0, on, 2)] }
     }
 
-    /// Color por valor de una variable entera: una fila por (valor, color). Sin ejemplos en el corpus: forma
-    /// deducida de ColorAnimation.ocx (control dt 0x40, filas et 5 / dt 0x40); sin verificar en Vijeo.
+    /// Value-based color driven by an integer variable: one row per (value, color). No corpus examples: layout
+    /// deduced from ColorAnimation.ocx (control dt 0x40, rows et 5 / dt 0x40); unverified in Vijeo.
     pub fn by_value(path: &str, rows: &[(f64, Option<u32>)]) -> Self {
         let rows = rows.iter().enumerate().map(|(i, (v, c))| color_row(*v, *c, i as u32 + 1)).collect();
         ColorTarget { enable: true, data_type: 0, control: Expr::var(path, Use::Int), rows }
     }
 }
 
-/// `ForeColorAnimation` / `BackColorAnimation` / `LineColorAnimation` y `StateColorAnimation`: una sola clase con
-/// los tres destinos por valor y el bloque de estados con biblioteca de colores.
+/// `ForeColorAnimation` / `BackColorAnimation` / `LineColorAnimation` and `StateColorAnimation`: a single class
+/// holding the three value-based targets and the state-color library block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Color {
     pub extent: Extent,
@@ -1267,7 +1267,7 @@ pub struct Color {
     pub line: ColorTarget,
     /// `GridMode`.
     pub grid_mode: i16,
-    /// `Enable`: `StateColorAnimation` activa (colores por estado de una biblioteca de colores).
+    /// `Enable`: `StateColorAnimation` active (per-state colors from a color library).
     pub enable: bool,
     /// `CtrlType` (XML `StateColorAnimation/@DataType`, `g_stateDataTypeMap`: 0 `Integer`, 1 `Discrete`, 2 `String`).
     pub ctrl_type: i16,
@@ -1275,12 +1275,12 @@ pub struct Color {
     pub ctrl_tag: Expr,
     /// `ColorLibraryID` (XML `ColorResourceID`).
     pub color_library_id: String,
-    /// Valores de los estados (XML `Value` de cada estado; `NumOfStates` cadenas; "0".."4" por defecto).
+    /// State values (XML `Value` of each state; `NumOfStates` strings; "0".."4" by default).
     pub states: Vec<String>,
     /// `Invisible` (XML `StateColorAnimation/@InvisibleWhenInvalid`).
     pub invisible: bool,
-    /// Sólo si `color_library_id` no está vacío: `ColorLibrarySize` y, si es > 0, `ColorLibraryData`
-    /// (PX_Blob: u32 n + n bytes de `CColorLibrary::Save`).
+    /// Present only if `color_library_id` is non-empty: `ColorLibrarySize` and, if > 0, `ColorLibraryData`
+    /// (PX_Blob: u32 n + n bytes of `CColorLibrary::Save`).
     pub color_library: Option<(u32, Vec<u8>)>,
 }
 
@@ -1297,7 +1297,7 @@ impl Color {
             let at = r.p;
             let n = r.i16()?;
             if !(0..=256).contains(&n) {
-                return Err(format!("{n} filas de color en {at:#x}"));
+                return Err(format!("{n} color rows at {at:#x}"));
             }
             let mut v = Vec::new();
             for _ in 0..n {
@@ -1311,7 +1311,7 @@ impl Color {
         let at = r.p;
         let n_states = r.i16()?;
         if !(0..=1024).contains(&n_states) {
-            return Err(format!("{n_states} estados de color en {at:#x}"));
+            return Err(format!("{n_states} color states at {at:#x}"));
         }
         let ctrl_tag = Expr::read(r)?;
         let color_library_id = r.cstring()?;
@@ -1389,8 +1389,8 @@ impl Color {
         }
     }
 
-    /// Animación de color con sólo el primer plano (`fore`), el fondo (`back`) o la línea (`line`) activos;
-    /// el resto como lo deja Vijeo. Bloque de estados copiado del corpus (`Ellipse02`).
+    /// Color animation with only foreground (`fore`), background (`back`), or line (`line`) active;
+    /// the rest left as Vijeo defaults. State block copied from the corpus (`Ellipse02`).
     pub fn new(fore: Option<ColorTarget>, back: Option<ColorTarget>, line: Option<ColorTarget>) -> Self {
         let mut ctrl = Expr::unused(0x40, 4);
         ctrl.last_validated_type = 0x40;
@@ -1412,11 +1412,11 @@ impl Color {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Animación (typed o en bruto) y extensión completa
+// Animation (typed or raw) and full extension
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Una animación de un objeto. Las clases sin tipar (Touch, SmartObject, versiones antiguas, propiedades de serie
-/// no vacías...) se conservan en bruto con su GUID.
+/// One animation on an object. Untyped classes (Touch, older versions, non-empty stock properties, ...)
+/// are preserved as raw bytes alongside their GUID.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Animation {
     Color(Color),
@@ -1456,7 +1456,7 @@ impl Animation {
         matches!(self, Animation::Raw { .. })
     }
 
-    /// Datos de la animación (lo que va tras el GUID).
+    /// Animation payload (bytes following the GUID).
     pub fn data(&self) -> Vec<u8> {
         let mut w = Writer::new();
         if let Some(v) = (!self.is_raw()).then(|| self.kind().and_then(Kind::version)).flatten() {
@@ -1476,19 +1476,20 @@ impl Animation {
         w.o
     }
 
-    /// Tipa los datos de una animación si se conoce su clase y versión y se consumen exactos; si no, en bruto.
+    /// Decodes an animation into a typed variant if its class and version are supported and all bytes are consumed;
+    /// otherwise preserves it as `Raw`.
     pub fn from_data(guid: Guid, data: &[u8]) -> Animation {
         Animation::typed(&guid, data).unwrap_or_else(|_| Animation::Raw { guid, data: data.to_vec() })
     }
 
-    /// Como `from_data`, pero devuelve el motivo si no se puede tipar.
+    /// Like `from_data`, but returns the reason if the animation cannot be typed.
     pub fn typed(guid: &Guid, data: &[u8]) -> R<Animation> {
-        let kind = Kind::from_guid(guid).ok_or_else(|| format!("clase desconocida {}", guid_str(guid)))?;
-        let want = kind.version().ok_or_else(|| format!("{kind:?} sin tipar"))?;
+        let kind = Kind::from_guid(guid).ok_or_else(|| format!("unknown animation class {}", guid_str(guid)))?;
+        let want = kind.version().ok_or_else(|| format!("{kind:?} is untyped"))?;
         let mut r = Reader::new(data);
         let v = r.u32()?;
         if v != want {
-            return Err(format!("{kind:?} versión {v} (se tipa la {want})"));
+            return Err(format!("{kind:?} version {v} (expected {want})"));
         }
         let a = match kind {
             Kind::Color => Animation::Color(Color::read(&mut r)?),
@@ -1502,15 +1503,15 @@ impl Animation {
             _ => unreachable!(),
         };
         if r.left() != 0 {
-            return Err(format!("{kind:?}: sobran {} B en {:#x}", r.left(), r.p));
+            return Err(format!("{kind:?}: {} trailing bytes at {:#x}", r.left(), r.p));
         }
         Ok(a)
     }
 }
 
-/// Lee la extensión completa (desde el u32 3 hasta el u32 0 final, incluidos).
+/// Reads the full extension (from the leading u32 3 through the trailing u32 0 inclusive).
 pub fn read_ext(r: &mut Reader) -> R<Vec<Animation>> {
-    r.expect_u32(MANAGER_VERSION, "versión del gestor de animaciones")?;
+    r.expect_u32(MANAGER_VERSION, "animation manager version")?;
     let mut out = Vec::new();
     loop {
         let at = r.p;
@@ -1519,7 +1520,7 @@ pub fn read_ext(r: &mut Reader) -> R<Vec<Animation>> {
             break;
         }
         if n > r.left() {
-            return Err(format!("animación de {n} B en {at:#x} (quedan {})", r.left()));
+            return Err(format!("animation of {n} B at {at:#x} exceeds remaining {} B", r.left()));
         }
         let g: Guid = r.bytes(16)?.try_into().unwrap();
         let data = r.bytes(n)?;
@@ -1528,23 +1529,23 @@ pub fn read_ext(r: &mut Reader) -> R<Vec<Animation>> {
     Ok(out)
 }
 
-/// Extensión completa; tiene que consumirse entera.
+/// Parses a complete extension; all bytes must be consumed.
 pub fn parse_ext(b: &[u8]) -> R<Vec<Animation>> {
     let mut r = Reader::new(b);
     let v = read_ext(&mut r)?;
     if r.left() != 0 {
-        return Err(format!("sobran {} B tras la extensión", r.left()));
+        return Err(format!("{} trailing bytes after extension", r.left()));
     }
     Ok(v)
 }
 
-/// Escribe la extensión. Ordena por ranura (como el gestor) y rechaza dos animaciones de la misma clase.
+/// Serializes the extension. Sorts by slot (matching the manager) and rejects duplicate animation classes.
 pub fn write_ext(anims: &[Animation]) -> R<Vec<u8>> {
     let mut v: Vec<&Animation> = anims.iter().collect();
     v.sort_by_key(|a| a.kind().map(Kind::slot).unwrap_or(usize::MAX));
     for p in v.windows(2) {
         if p[0].guid() == p[1].guid() {
-            return Err(format!("dos animaciones de la clase {}", guid_str(&p[0].guid())));
+            return Err(format!("duplicate animation class {}", guid_str(&p[0].guid())));
         }
     }
     let mut w = Writer::new();
@@ -1559,7 +1560,7 @@ pub fn write_ext(anims: &[Animation]) -> R<Vec<u8>> {
     Ok(w.o)
 }
 
-/// Pone (o sustituye) la animación de su clase en la lista.
+/// Inserts (or replaces) the animation for its class in the list.
 pub fn set(anims: &mut Vec<Animation>, a: Animation) {
     let g = a.guid();
     anims.retain(|x| x.guid() != g);
@@ -1567,7 +1568,7 @@ pub fn set(anims: &mut Vec<Animation>, a: Animation) {
     anims.sort_by_key(|a| a.kind().map(Kind::slot).unwrap_or(usize::MAX));
 }
 
-/// Quita la animación de una clase; devuelve si había.
+/// Removes the animation of the given class; returns whether one was present.
 pub fn remove(anims: &mut Vec<Animation>, k: Kind) -> bool {
     let n = anims.len();
     anims.retain(|x| x.kind() != Some(k));
@@ -1575,11 +1576,11 @@ pub fn remove(anims: &mut Vec<Animation>, k: Kind) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Sobre los bytes de un objeto (GUID de clase + cabecera común + datos de clase)
+// Operations on raw object bytes (class GUID + common header + class data)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Posiciones de la extensión dentro de un objeto: byte de flags, inicio y fin de la extensión (la marca
-/// 0x1CED50DA va en `end`). Sin el bit 0, `start == end`.
+/// Extension positions inside an object: flags byte offset, extension start, and extension end (the
+/// `0x1CED50DA` marker sits at `end`). When bit 0 is clear, `start == end`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExtSpan {
     pub flags_at: usize,
@@ -1587,12 +1588,12 @@ pub struct ExtSpan {
     pub end: usize,
 }
 
-/// Localiza la extensión: GUID (16) · u8 3 · u32 id · 4×i16 · nombre (u32 bytes + UTF-16 con NUL) · u8 flags.
+/// Locates the extension: GUID (16) · u8 3 · u32 id · 4×i16 · name (u32 bytes + UTF-16 with NUL) · u8 flags.
 pub fn ext_span(obj: &[u8]) -> R<ExtSpan> {
     let mut r = Reader::at(obj, 16);
     let v = r.u8()?;
     if v != 3 {
-        return Err(format!("cabecera común versión {v}"));
+        return Err(format!("unsupported common header version {v}"));
     }
     r.bytes(4 + 8)?;
     let n = r.u32()? as usize;
@@ -1606,12 +1607,12 @@ pub fn ext_span(obj: &[u8]) -> R<ExtSpan> {
     let end = r.p;
     let m = r.u32()?;
     if m != MARKER {
-        return Err(format!("sin marca 0x1CED50DA en {end:#x} (hay {m:#x})"));
+        return Err(format!("missing 0x1CED50DA marker at {end:#x} (found {m:#x})"));
     }
     Ok(ExtSpan { flags_at, start, end })
 }
 
-/// Animaciones de un objeto.
+/// Reads an object's animations.
 pub fn get_animations(obj: &[u8]) -> R<Vec<Animation>> {
     let s = ext_span(obj)?;
     if s.start == s.end {
@@ -1620,8 +1621,8 @@ pub fn get_animations(obj: &[u8]) -> R<Vec<Animation>> {
     parse_ext(&obj[s.start..s.end])
 }
 
-/// Devuelve el objeto con estas animaciones (lista vacía = extensión vacía `03 00 00 00 00 00 00 00`, como Vijeo).
-/// Si el objeto contiene hijos con tamaño (grupos), el tamaño de éste lo gestiona quien lo contenga.
+/// Returns the object with these animations (empty list = empty extension `03 00 00 00 00 00 00 00`, matching Vijeo).
+/// If the object is inside a length-prefixed container (groups), the caller updates the container size.
 pub fn set_animations(obj: &[u8], anims: &[Animation]) -> R<Vec<u8>> {
     let s = ext_span(obj)?;
     let ext = write_ext(anims)?;

@@ -1,6 +1,6 @@
-﻿# Vuelca los menús (MENU y MENUEX) y aceleradores de binarios de recursos (p.ej. Vijeo-Frame\Main.ENU),
-# con el id de cada comando para mandarlo con WM_COMMAND.
-# Uso: res_menus.ps1 -Out <fichero.txt> [-Files <dll/ENU>...]   (§13 del inventario de APIs)
+﻿# Dumps menus (MENU and MENUEX) and accelerators from resource binaries (e.g. Vijeo-Frame\Main.ENU),
+# with each command ID for sending via WM_COMMAND.
+# Usage: res_menus.ps1 -Out <file.txt> [-Files <dll/ENU>...]   (§13 of the API inventory)
 param([string[]]$Files = @('C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame\Main.ENU'), [Parameter(Mandatory)][string]$Out)
 Add-Type -TypeDefinition @'
 using System;

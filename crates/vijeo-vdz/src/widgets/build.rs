@@ -1,7 +1,7 @@
-//! De los tipos del dominio (`NewObject`, `AnimationSpec`, `SwitchAction`) a objetos de Vijeo: lo que usan
-//! panel_insert (crear) y panel_edit (animaciones, acciones y colores).
+//! Converts domain types (`NewObject`, `AnimationSpec`, `SwitchAction`) into Vijeo objects:
+//! used by `panel_insert` (create) and `panel_edit` (animations, actions, and colors).
 //!
-//! Los colores del dominio son `RRGGBB` (como en un editor de imágenes); Vijeo guarda COLORREF `0x00BBGGRR`.
+//! Domain colors are `RRGGBB` (like an image editor); Vijeo stores COLORREF `0x00BBGGRR`.
 
 use vijeo_core::{
     AnimationKind, AnimationSpec, Arrows, BarDirection as DomainBarDirection, ColorPart, FillDirection, FontSize, HAlign, LampShape, NewObject,
@@ -25,45 +25,45 @@ use crate::objects::{guid_bytes, Node, EMPTY_EXTENSION};
 
 pub const GUID_SWITCH: &str = "{347CCED5-5E26-497A-A140-EA017D0272BA}";
 
-/// Lo que las acciones necesitan sacar del proyecto.
+/// Project references needed by actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefKind {
-    /// Paneles base («cambiar de panel»): su PanelID.
+    /// Base panels ("change panel"): their PanelID.
     Base,
-    /// Ventanas emergentes (abrir y cerrar popup): su PanelID.
+    /// Popup windows (open and close popup): their PanelID.
     Popup,
-    /// Script de acción: su Java compilado (`crate::script`), a partir de la fuente normalizada.
+    /// Action script: its compiled Java (`crate::script`), from normalized source.
     Script,
 }
 
-/// Referencias de las acciones: PanelID de un panel como texto (`P2` → `2`, `P10001` → `10001`) a partir de su nombre o
-/// ruta, o el Java compilado de un script a partir de su fuente.
+/// Action reference resolver: panel PanelID as text (`P2` → `2`, `P10001` → `10001`) from its name or
+/// path, or a script's compiled Java from its source.
 pub type PanelLookup<'a> = &'a dyn Fn(RefKind, &str) -> Result<String, String>;
 
-/// `RRGGBB` → COLORREF; `none` (o `transparent`) → `None`.
+/// `RRGGBB` → COLORREF; `none` (or `transparent`) → `None`.
 pub fn color(s: &str) -> Result<Option<u32>, String> {
     let t = s.trim().trim_start_matches('#');
     if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("transparent") {
         return Ok(None);
     }
     if t.len() != 6 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("color no válido «{s}»: se espera RRGGBB en hexadecimal (p. ej. 00FF00) o `none`"));
+        return Err(format!("invalid color '{s}': expected 6-digit hex RRGGBB (e.g., 00FF00) or `none`"));
     }
     let v = u32::from_str_radix(t, 16).unwrap();
     let (r, g, b) = (v >> 16, (v >> 8) & 0xFF, v & 0xFF);
     Ok(Some(r | g << 8 | b << 16))
 }
 
-/// Color obligatorio (sin `none`).
+/// Required solid color (`none` not allowed).
 fn solid(s: &str) -> Result<u32, String> {
-    color(s)?.ok_or_else(|| format!("«{s}»: aquí no vale un color transparente"))
+    color(s)?.ok_or_else(|| format!("'{s}': transparent color is not allowed here"))
 }
 
 fn solid_or(s: &Option<String>, default: u32) -> Result<u32, String> {
     s.as_deref().map(solid).transpose().map(|c| c.unwrap_or(default))
 }
 
-/// Cara GP, ancho y alto de cada tamaño de fuente.
+/// GP font face, width, and height for each font size.
 fn gp(size: FontSize) -> (u32, i32, i32) {
     match size {
         FontSize::Small => (9, 6, 10),
@@ -72,7 +72,7 @@ fn gp(size: FontSize) -> (u32, i32, i32) {
     }
 }
 
-/// Fuente de las etiquetas de botones, lámparas y displays.
+/// Label font for switches, lamps, and displays.
 fn label_font(size: FontSize, bold: bool) -> LanguageFont {
     match size {
         FontSize::Medium => lamp::font_8x13(bold),
@@ -95,12 +95,12 @@ fn halign(a: Option<HAlign>, default: u32) -> u32 {
 fn check_var(field: &str, v: &str) -> Result<(), String> {
     let v = v.trim();
     if v.is_empty() || v.contains(|c: char| c.is_whitespace() || "(){}$\"'".contains(c)) {
-        return Err(format!("{field}: «{v}» no es un nombre de variable (Carpeta.Variable)"));
+        return Err(format!("{field}: '{v}' is not a valid variable name (Folder.Variable)"));
     }
     Ok(())
 }
 
-/// Variables de una acción (para comprobar que existen).
+/// Variables referenced by an action (to verify they exist).
 pub fn action_variables(a: &SwitchAction) -> Vec<&str> {
     use SwitchAction::*;
     match a {
@@ -112,28 +112,28 @@ pub fn action_variables(a: &SwitchAction) -> Vec<&str> {
                 vec![variable, value]
             }
         }
-        // Las variables de un script las comprueba el compilador.
+        // Variables inside a script are checked by the script compiler.
         ChangePanel { .. } | PreviousPanel | OpenPopup { .. } | ClosePopup { .. } | Script { .. } => vec![],
     }
 }
 
-/// ¿Alguna acción necesita buscar paneles (los ids salen del XML)?
+/// Returns whether any action needs panel lookup (IDs come from XML).
 pub fn uses_panels(l: &[SwitchAction]) -> bool {
     l.iter().any(|a| matches!(a, SwitchAction::ChangePanel { .. } | SwitchAction::OpenPopup { .. } | SwitchAction::ClosePopup { .. }))
 }
 
-/// Fuentes de los scripts de unas acciones, normalizadas como las guarda Vijeo (`\r\n`).
+/// Script sources from a list of actions, normalized as Vijeo stores them (`\r\n`).
 pub fn scripts(l: &[SwitchAction]) -> Vec<String> {
     l.iter().filter_map(|a| if let SwitchAction::Script { script } = a { Some(crate::script::normalize(script)) } else { None }).collect()
 }
 
-/// Coordenada de un popup: constante entera (`PopupPanelPosX="20"` en los ejemplos). Su `compiled2` en los ejemplos
-/// es el contexto de la acción anterior; Vijeo lo acepta vacío.
+/// Popup coordinate: integer constant (`PopupPanelPosX="20"` in samples). In samples its `compiled2`
+/// holds the previous action's context; Vijeo accepts it empty.
 fn popup_coord(v: i32) -> Expr {
     Expr::constant(&v.to_string(), "")
 }
 
-/// Variables que usa un objeto nuevo.
+/// Variables used by a new object.
 pub fn object_variables(o: &NewObject) -> Vec<&str> {
     let mut v: Vec<&str> = Vec::new();
     match o {
@@ -184,11 +184,11 @@ fn word_operand(dest: &str, value: &str) -> Expr {
     }
 }
 
-/// Acción del dominio → acción de Vijeo.
+/// Domain action → Vijeo action.
 pub fn op(a: &SwitchAction, panels: PanelLookup) -> Result<Op, String> {
     use SwitchAction::*;
     for v in action_variables(a) {
-        check_var("acción", v)?;
+        check_var("action", v)?;
     }
     Ok(match a {
         Set { variable } => Op::BitSet(Expr::bit_dest(variable.trim())),
@@ -208,16 +208,16 @@ pub fn op(a: &SwitchAction, panels: PanelLookup) -> Result<Op, String> {
             match (x, y) {
                 (Some(x), Some(y)) => Op::PopupOpen { x: popup_coord(*x), y: popup_coord(*y), target },
                 (None, None) => Op::PopupOpenCentered(target),
-                _ => return Err("open_popup: indica `x` e `y` (las dos) o ninguna (centrado)".into()),
+                _ => return Err("open_popup: specify both `x` and `y`, or neither (centered)".into()),
             }
         }
-        // «-1» (cerrar el popup en el que está el botón) da el error 2010 en un panel base, que es donde trabajan
-        // panel_insert y panel_edit: sólo se cierra un popup por su nombre.
+        // "-1" (close the popup containing the switch) triggers Error 2010 on a base panel, where
+        // panel_insert and panel_edit operate: only close popups by name.
         ClosePopup { popup } => Op::PopupClose(panels(RefKind::Popup, popup)?),
         Script { script } => {
             let source = crate::script::normalize(script);
             if source.trim().is_empty() {
-                return Err("script: el script está vacío".into());
+                return Err("script: script is empty".into());
             }
             let compiled = panels(RefKind::Script, &source)?;
             Op::Script { source, compiled }
@@ -229,7 +229,7 @@ fn ops(l: &[SwitchAction], panels: PanelLookup) -> Result<Vec<Op>, String> {
     l.iter().map(|a| op(a, panels)).collect()
 }
 
-/// Tamaño por defecto de cada tipo (ancho, alto).
+/// Default size for each object kind (width, height).
 fn default_size(o: &NewObject) -> (i32, i32) {
     match o {
         NewObject::Switch { .. } => (58, 18),
@@ -266,7 +266,7 @@ fn analog_range_expr(val: Option<&str>, default: &str, float: bool) -> Result<Ex
     if s.parse::<f64>().is_ok() {
         Ok(Expr::constant(s, ""))
     } else {
-        check_var("límite", s)?;
+        check_var("limit", s)?;
         Ok(if float { Expr::float_value(s) } else { Expr::int_value(s) })
     }
 }
@@ -375,10 +375,10 @@ fn gauge_colors(v28: u32, plate: u32, scale: u32, frame: u32, indicator: u32) ->
 
 fn check_points(kind: &str, points: &[(f64, f64)], min_len: usize) -> Result<(), String> {
     if points.len() < min_len {
-        return Err(format!("{kind}: se necesitan al menos {min_len} puntos (recibidos {})", points.len()));
+        return Err(format!("{kind}: at least {min_len} points are required (got {})", points.len()));
     }
     if points.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
-        return Err(format!("{kind}: todos los puntos deben ser coordenadas finitas"));
+        return Err(format!("{kind}: all points must have finite coordinates"));
     }
     Ok(())
 }
@@ -392,8 +392,8 @@ fn map_arrows(arrows: Option<Arrows>) -> shapes::Arrows {
     }
 }
 
-/// Objeto nuevo en (`x`, `y`). `name`: nombre del objeto (Vijeo cambia los repetidos). `visibility` va dentro del
-/// botón; en el resto la pone quien llama como animación.
+/// Builds a new object at (`x`, `y`). `name` is the object name (Vijeo renames duplicates). `visibility` is
+/// stored inside switches; for all other kinds, the caller attaches it as an animation.
 #[allow(clippy::too_many_arguments)]
 pub fn new_object(
     o: &NewObject,
@@ -408,7 +408,7 @@ pub fn new_object(
     let (dw, dh) = default_size(o);
     let (w, h) = (width.unwrap_or(dw), height.unwrap_or(dh));
     if !matches!(o, NewObject::Line { .. } | NewObject::Polyline { .. } | NewObject::Polygon { .. }) && (w < 2 || h < 2) {
-        return Err(format!("tamaño no válido: {w}×{h}"));
+        return Err(format!("invalid size: {w}×{h}"));
     }
     let rect = [x, y, w, h];
     match o {
@@ -435,7 +435,7 @@ pub fn new_object(
             let off = StateColors { text, ..StateColors::standard(solid_or(off_color, 0xC0C0C0)?) };
             let style = style.as_deref().unwrap_or("Square03");
             if style.is_empty() || style.contains(['\\', '/', '.']) {
-                return Err(format!("estilo no válido «{style}»"));
+                return Err(format!("invalid style '{style}'"));
             }
             let spec = ButtonSpec {
                 label: (!label.is_empty()).then_some(label.as_str()),
@@ -460,7 +460,7 @@ pub fn new_object(
                 (None, None, None) => LampLabels::None,
                 (Some(t), None, None) => LampLabels::Static(t),
                 (None, on, off) => LampLabels::PerState(vec![off.as_deref().unwrap_or(""), on.as_deref().unwrap_or("")]),
-                _ => return Err("indica `label` o bien `on_label`/`off_label`, no los dos".into()),
+                _ => return Err("specify either `label` or `on_label`/`off_label`, not both".into()),
             };
             let style = match shape {
                 LampShape::BlankArea => lamp::STYLE_BLANK_AREA,
@@ -468,7 +468,7 @@ pub fn new_object(
                 LampShape::Round => lamp::STYLE_ROUND04,
             };
             if *shape == LampShape::Round && !matches!(labels, LampLabels::None) {
-                return Err("la lámpara redonda no lleva texto".into());
+                return Err("round lamps do not support labels".into());
             }
             let mut spec = LampSpec::bool(variable.trim());
             spec.states = vec![st(solid_or(off_color, 0xC0C0C0)?), st(solid_or(on_color, 0x00FF00)?)];
@@ -487,15 +487,15 @@ pub fn new_object(
                 if b.parse::<f64>().is_ok() {
                     Ok(Bound::Const(b))
                 } else {
-                    check_var("límite", b)?;
+                    check_var("limit", b)?;
                     Ok(Bound::Var(b))
                 }
             }
             s.range = match (min, max) {
                 (None, None) => None,
                 (Some(a), Some(b)) if *input => Some((bound(a)?, bound(b)?)),
-                (Some(_), Some(_)) => return Err("`min` y `max` sólo valen con `input`".into()),
-                _ => return Err("indica `min` y `max` juntos".into()),
+                (Some(_), Some(_)) => return Err("`min` and `max` only apply when `input` is enabled".into()),
+                _ => return Err("specify `min` and `max` together".into()),
             };
             display_style(&mut s, plate_color, text_color, *font, *bold, *align)?;
             let d = DataDisplay::numeric(&s, *float, digits.unwrap_or(5), decimals.unwrap_or(if *float { 2 } else { 0 }));
@@ -508,13 +508,13 @@ pub fn new_object(
             display_style(&mut s, plate_color, text_color, *font, *bold, *align)?;
             let n = length.unwrap_or(10);
             if !(1..=300).contains(&n) {
-                return Err("`length` va de 1 a 300".into());
+                return Err("`length` must be between 1 and 300".into());
             }
             leaf(&crate::objects::guid_str(&display::DD_CLSID), name, rect, &DataDisplay::string(&s, n).to_bytes())
         }
         NewObject::Text { text, color: c, background, border, font, bold, align } => {
             if text.is_empty() {
-                return Err("el texto está vacío".into());
+                return Err("text is empty".into());
             }
             let mut t = Text::default_text(text);
             t.text_color = Color(solid_or(c, 0)?);
@@ -553,7 +553,7 @@ pub fn new_object(
         }
         NewObject::Line { end_x, end_y, color: c, width: lw, arrows } => {
             if width.is_some() || height.is_some() {
-                return Err("una línea va de (x, y) a (end_x, end_y): sin `width` ni `height`".into());
+                return Err("a line goes from (x, y) to (end_x, end_y): omit `width` and `height`".into());
             }
             let mut l = Line::default_line(x, y, *end_x, *end_y);
             l.line_color = Color(solid_or(c, 0x319400)?);
@@ -594,7 +594,7 @@ pub fn new_object(
             };
             let style = style_name.as_deref().unwrap_or("BarGraph_0001").trim();
             if style.is_empty() || style.contains(['\\', '/', '.']) {
-                return Err(format!("estilo no válido «{style}»"));
+                return Err(format!("invalid style '{style}'"));
             }
             let bar_c = solid_or(fill_color, 0x00FF_0000)?;
             let plate_c = solid_or(back_color, 0x00FF_FFFF)?;
@@ -653,7 +653,7 @@ pub fn new_object(
             let max_expr = analog_range_expr(max.as_deref(), "100", *float)?;
             let style = style_name.as_deref().unwrap_or("Meter_0002").trim();
             if style.is_empty() || style.contains(['\\', '/', '.']) {
-                return Err(format!("estilo no válido «{style}»"));
+                return Err(format!("invalid style '{style}'"));
             }
             let needle_c = solid_or(needle_color, 0x00FF_0000)?;
             let scale_c = solid_or(scale_color, 0x0000_0000)?;
@@ -699,13 +699,13 @@ pub fn new_object(
             let mut a = Arc::default_arc();
             if let Some(deg) = start_angle {
                 if !deg.is_finite() {
-                    return Err("arc: `start_angle` debe ser finito".into());
+                    return Err("arc: `start_angle` must be finite".into());
                 }
                 a.start_angle = deg.to_radians();
             }
             if let Some(deg) = end_angle {
                 if !deg.is_finite() {
-                    return Err("arc: `end_angle` debe ser finito".into());
+                    return Err("arc: `end_angle` must be finite".into());
                 }
                 a.end_angle = deg.to_radians();
             }
@@ -713,7 +713,7 @@ pub fn new_object(
             a.back_color = Color(solid_or(back_color, Color::BLACK.0)?);
             if let Some(lw) = line_width {
                 if !lw.is_finite() || *lw < 0.0 {
-                    return Err("arc: `line_width` debe ser un número finito ≥ 0".into());
+                    return Err("arc: `line_width` must be a finite number >= 0".into());
                 }
                 a.line_width = *lw;
             }
@@ -724,12 +724,12 @@ pub fn new_object(
         }
         NewObject::Polyline { points, line_color, back_color, line_width, line_style, arrows } => {
             if width.is_some() || height.is_some() {
-                return Err("una polilínea se define por `points`: sin `width` ni `height`".into());
+                return Err("a polyline is defined by `points`: omit `width` and `height`".into());
             }
             check_points("polyline", points, 2)?;
             let lw = line_width.unwrap_or(2.0);
             if !lw.is_finite() || lw < 0.0 {
-                return Err("polyline: `line_width` debe ser un número finito ≥ 0".into());
+                return Err("polyline: `line_width` must be a finite number >= 0".into());
             }
             let p = Polyline {
                 version: 3,
@@ -751,12 +751,12 @@ pub fn new_object(
         }
         NewObject::Polygon { points, fill_color, line_color, back_color, line_width, line_style, pattern } => {
             if width.is_some() || height.is_some() {
-                return Err("un polígono se define por `points`: sin `width` ni `height`".into());
+                return Err("a polygon is defined by `points`: omit `width` and `height`".into());
             }
             check_points("polygon", points, 3)?;
             let lw = line_width.unwrap_or(2.0);
             if !lw.is_finite() || lw < 0.0 {
-                return Err("polygon: `line_width` debe ser un número finito ≥ 0".into());
+                return Err("polygon: `line_width` must be a finite number >= 0".into());
             }
             let mut p = Polygon {
                 version: 3,
@@ -785,7 +785,7 @@ pub fn new_object(
         NewObject::TrendGraph { channels, min, max, num_samples, scroll, plate_color, border_color, description } => {
             if channels.is_empty() || channels.len() > trend::CHANNEL_COUNT {
                 return Err(format!(
-                    "trend_graph: indica entre 1 y {} canales (recibidos {})",
+                    "trend_graph: specify between 1 and {} channels (got {})",
                     trend::CHANNEL_COUNT,
                     channels.len()
                 ));
@@ -793,15 +793,15 @@ pub fn new_object(
             let range_min = min.unwrap_or(0.0);
             let range_max = max.unwrap_or(100.0);
             if !range_min.is_finite() || !range_max.is_finite() || range_min >= range_max {
-                return Err("trend_graph: `min` y `max` deben ser finitos con `min < max`".into());
+                return Err("trend_graph: `min` and `max` must be finite with `min < max`".into());
             }
             let samples = num_samples.unwrap_or(480);
             if samples < 2 {
-                return Err("trend_graph: `num_samples` debe ser al menos 2".into());
+                return Err("trend_graph: `num_samples` must be at least 2".into());
             }
             let scr = scroll.unwrap_or(10);
             if scr < 1 {
-                return Err("trend_graph: `scroll` debe ser al menos 1".into());
+                return Err("trend_graph: `scroll` must be at least 1".into());
             }
             let mut tg = TrendGraph::default_trend(w, h);
             if let Some(desc) = description {
@@ -820,12 +820,12 @@ pub fn new_object(
                 let line_c = solid_or(&ch.color, trend::DEFAULT_CHANNEL_COLORS[i])?;
                 let lw = ch.line_width.unwrap_or(1.0);
                 if !lw.is_finite() || lw < 0.0 {
-                    return Err(format!("trend_graph: channels[{i}].line_width debe ser un número finito ≥ 0"));
+                    return Err(format!("trend_graph: channels[{i}].line_width must be a finite number >= 0"));
                 }
                 let ch_min = ch.min.unwrap_or(range_min);
                 let ch_max = ch.max.unwrap_or(range_max);
                 if !ch_min.is_finite() || !ch_max.is_finite() || ch_min >= ch_max {
-                    return Err(format!("trend_graph: channels[{i}] `min` y `max` deben ser finitos con `min < max`"));
+                    return Err(format!("trend_graph: channels[{i}] `min` and `max` must be finite with `min < max`"));
                 }
                 tg.channels[i] = TrendChannel::active(ch.variable.trim(), Color(line_c), lw, ch_min, ch_max);
             }
@@ -882,7 +882,7 @@ fn set_fill_line(c: &mut Color, trans: &mut u32, v: &Option<String>) -> Result<(
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Animaciones
+// Animations
 // ---------------------------------------------------------------------------------------------------------
 
 fn kind_of(k: AnimationKind) -> Kind {
@@ -897,7 +897,7 @@ fn kind_of(k: AnimationKind) -> Kind {
     }
 }
 
-/// Animaciones actuales de un objeto (vacías si no tiene extensión).
+/// Current animations of an object (empty if it has no extension).
 pub fn animations_of(n: &Node) -> Result<Vec<Animation>, String> {
     match n.extension() {
         Some(e) => anim::parse_ext(e),
@@ -905,17 +905,17 @@ pub fn animations_of(n: &Node) -> Result<Vec<Animation>, String> {
     }
 }
 
-/// Aplica `specs` sobre las animaciones del objeto: cada una sustituye a la de su clase; `visibility` y `blink`
-/// cambian cada una su parte de la animación de visibilidad.
+/// Applies `specs` onto the object's animations: each replaces the animation of its kind; `visibility` and `blink`
+/// each update their own part of the visibility animation.
 pub fn animate(n: &mut Node, specs: &[AnimationSpec]) -> Result<Vec<String>, String> {
     if n.is_group() {
-        return Err("los grupos no se animan: anima sus objetos".into());
+        return Err("groups cannot be animated: animate their child objects instead".into());
     }
     let mut list = animations_of(n)?;
     let mut done = Vec::new();
     for s in specs {
         let var = animation_variables(s).trim();
-        check_var("animación", var)?;
+        check_var("animation", var)?;
         match s {
             AnimationSpec::Visibility { invert, .. } | AnimationSpec::Blink { fast: invert, .. } => {
                 let mut v = match list.iter().find_map(|a| if let Animation::Visibility(v) = a { Some(v.clone()) } else { None }) {
@@ -929,10 +929,10 @@ pub fn animate(n: &mut Node, specs: &[AnimationSpec]) -> Result<Vec<String>, Str
                 if matches!(s, AnimationSpec::Visibility { .. }) {
                     let w = anim::Visibility::by_var(var, *invert);
                     (v.visible, v.visible_expr) = (w.visible, w.visible_expr);
-                    done.push(format!("visible con {}{var}", if *invert { "!" } else { "" }));
+                    done.push(format!("visible when {}{var}", if *invert { "!" } else { "" }));
                 } else {
                     v = v.with_blink(anim::Expr::var(var, Use::Cond), *invert);
-                    done.push(format!("parpadea con {var}"));
+                    done.push(format!("blinks on {var}"));
                 }
                 anim::set(&mut list, Animation::Visibility(v));
             }
@@ -944,19 +944,19 @@ pub fn animate(n: &mut Node, specs: &[AnimationSpec]) -> Result<Vec<String>, Str
                     ColorPart::Line => anim::Color::new(None, None, Some(t)),
                 };
                 anim::set(&mut list, Animation::Color(c));
-                done.push(format!("color según {var}"));
+                done.push(format!("color driven by {var}"));
             }
             AnimationSpec::Fill { min, max, direction, .. } => {
                 if min == max {
-                    return Err("relleno: `min` y `max` no pueden ser iguales".into());
+                    return Err("fill: `min` and `max` cannot be equal".into());
                 }
                 let f = anim::Fill::by_var(anim::Expr::var(var, Use::Int), *direction == FillDirection::Up, *min, *max);
                 anim::set(&mut list, Animation::Fill(f));
-                done.push(format!("relleno según {var}"));
+                done.push(format!("fill driven by {var}"));
             }
             AnimationSpec::Position { min, max, dx, dy, .. } => {
                 if min == max || (*dx == 0 && *dy == 0) {
-                    return Err("posición: hace falta `min` ≠ `max` y algún desplazamiento (`dx`, `dy`)".into());
+                    return Err("position: requires `min` != `max` and a non-zero offset (`dx`, `dy`)".into());
                 }
                 let axis = |d: i32| {
                     if d == 0 {
@@ -966,7 +966,7 @@ pub fn animate(n: &mut Node, specs: &[AnimationSpec]) -> Result<Vec<String>, Str
                     }
                 };
                 anim::set(&mut list, Animation::Position(anim::Position::new(axis(*dy), axis(*dx))));
-                done.push(format!("posición según {var}"));
+                done.push(format!("position driven by {var}"));
             }
         }
     }
@@ -974,7 +974,7 @@ pub fn animate(n: &mut Node, specs: &[AnimationSpec]) -> Result<Vec<String>, Str
     Ok(done)
 }
 
-/// Quita animaciones (todas sin `kinds`). Devuelve cuántas quitó.
+/// Removes animations (all removable kinds if `kinds` is empty). Returns how many were removed.
 pub fn remove_animations(n: &mut Node, kinds: &[AnimationKind]) -> Result<usize, String> {
     let mut list = animations_of(n)?;
     let before = list.len();
@@ -993,10 +993,10 @@ pub fn remove_animations(n: &mut Node, kinds: &[AnimationKind]) -> Result<usize,
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Acciones y colores de objetos existentes
+// Actions and colors on existing objects
 // ---------------------------------------------------------------------------------------------------------
 
-/// Sustituye las listas de acciones indicadas de un botón (y lo que su estilo repite de ellas).
+/// Replaces the specified action lists on a switch (and mirrors them into its native style).
 pub fn set_actions(
     n: &mut Node,
     on_touch: Option<&[SwitchAction]>,
@@ -1005,7 +1005,7 @@ pub fn set_actions(
     panels: PanelLookup,
 ) -> Result<(), String> {
     if n.kind() != "Switch" {
-        return Err(format!("es un {}: las acciones son de los botones (Switch)", n.kind()));
+        return Err(format!("object is a {}: actions are only supported on switches (Switch)", n.kind()));
     }
     let mut s = Switch::parse(n.class_data())?;
     let lists = [(&mut s.on_touch, on_touch), (&mut s.on_release, on_release), (&mut s.while_pressed, while_pressed)];
@@ -1014,7 +1014,7 @@ pub fn set_actions(
             *dst = ops(src, panels)?.into_iter().map(|o| Action::new(o, 0)).collect();
         }
     }
-    // InternalID 1, 2… en el orden del XML (al tocar, al soltar, mientras se pulsa), como los botones nuevos.
+    // InternalID 1, 2, ... in XML order (on touch, on release, while pressed), matching newly created switches.
     let mut id = 1;
     for l in [&mut s.on_touch, &mut s.on_release, &mut s.while_pressed] {
         for a in l.iter_mut() {
@@ -1031,10 +1031,10 @@ pub fn set_actions(
     n.set_class_data(&s.to_bytes())
 }
 
-/// Pone `c` en la celda `col` de las filas `rows` de la biblioteca de colores del objeto, que pasa a ser
-/// propia (sin depender de una biblioteca del proyecto).
+/// Sets `c` in cell `col` of rows `rows` in the object's color library, making it object-owned
+/// (detached from any project library).
 fn set_cells(b: &mut ColorBlock, rows: &[u32], col: u32, c: u32) -> Result<(), String> {
-    let lib = b.library.as_mut().ok_or("el objeto no lleva sus colores")?;
+    let lib = b.library.as_mut().ok_or("object does not embed its own colors")?;
     let mut n = 0;
     for r in lib.rows.iter_mut().filter(|r| rows.contains(&r.row)) {
         if let Some((_, w)) = r.cells.iter_mut().find(|(k, _)| *k == col) {
@@ -1043,7 +1043,7 @@ fn set_cells(b: &mut ColorBlock, rows: &[u32], col: u32, c: u32) -> Result<(), S
         }
     }
     if n == 0 {
-        return Err("el objeto no tiene ese color".into());
+        return Err("object does not have that color".into());
     }
     b.resource.clear();
     b.flag_c = 0;
@@ -1059,14 +1059,14 @@ pub struct ColorChange<'a> {
     pub off: Option<&'a str>,
 }
 
-/// Cambia los colores de un objeto según su tipo.
+/// Updates an object's colors according to its kind.
 pub fn set_colors(n: &mut Node, c: &ColorChange) -> Result<(), String> {
     let kind = n.kind();
-    let not = |what: &str| Err(format!("un {kind} no tiene color `{what}`"));
+    let not = |what: &str| Err(format!("a {kind} does not have a `{what}` color"));
     let given: Vec<(&str, &str)> =
         [("fill", c.fill), ("line", c.line), ("text", c.text), ("on", c.on), ("off", c.off)].into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
     if given.is_empty() {
-        return Err("no se indicó ningún color".into());
+        return Err("no colors specified".into());
     }
     let data = n.class_data().to_vec();
     let out = match kind.as_str() {
@@ -1152,7 +1152,7 @@ pub fn set_colors(n: &mut Node, c: &ColorChange) -> Result<(), String> {
             }
             l.write()
         }
-        _ => return Err(format!("los colores de un {kind} no se pueden cambiar todavía")),
+        _ => return Err(format!("colors for {kind} cannot be changed yet")),
     };
     n.set_class_data(&out)
 }
@@ -1166,7 +1166,7 @@ mod tests {
             (RefKind::Base, "Cabinet") => Ok("2".into()),
             (RefKind::Popup, "Errores") => Ok("10001".into()),
             (RefKind::Script, src) => Ok(format!("end:{{{src}}}")),
-            _ => Err(format!("no hay panel {p}")),
+            _ => Err(format!("panel not found: {p}")),
         }
     }
 
@@ -1226,7 +1226,7 @@ mod tests {
                 "Polygon" => Polygon::parse(data).map(|p| p.write()),
                 "TrendGraph" => TrendGraph::parse(data).map(|t| t.write()),
                 "AlarmSummary" => AlarmSummary::parse(data).map(|a| a.write()),
-                k => panic!("tipo {k}"),
+                k => panic!("unexpected kind {k}"),
             }
             .unwrap();
             assert_eq!(back, data, "{}", n.kind());
@@ -1333,7 +1333,7 @@ mod tests {
         let Animation::Visibility(v) = &list[3] else { panic!() };
         assert!(v.visible && v.blink && v.blink_speed == 0);
         assert!(n.strings().iter().any(|s| s.contains("A.xAlarm")));
-        // Se vuelve a leer igual (lo que Vijeo carga sin colocarse con el tamaño).
+        // Reads back identically (what Vijeo loads without size mismatch).
         assert_eq!(anim::write_ext(&list).unwrap(), n.extension().unwrap());
         assert_eq!(remove_animations(&mut n, &[AnimationKind::Fill]).unwrap(), 1);
         assert_eq!(remove_animations(&mut n, &[]).unwrap(), 3);
@@ -1349,7 +1349,7 @@ mod tests {
         let s = Switch::parse(n.class_data()).unwrap();
         assert_eq!((s.on_touch.len(), s.on_release.len()), (1, 1));
         assert_eq!(s.on_release[0].internal_id, 2);
-        // Igual que si se hubiera creado con esas acciones.
+        // Identical to creating the switch with those actions from the start.
         let o2 = obj(serde_json::json!({"type": "switch", "label": "X", "on_touch": [{"op": "set", "variable": "A.x"}],
             "on_release": [{"op": "word_add", "variable": "A.i", "value": "5"}]}));
         let n2 = new_object(&o2, "B", 0, 0, None, None, None, &panels).unwrap();

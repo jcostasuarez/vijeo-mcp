@@ -1,22 +1,22 @@
-//! Visor de alarmas (`Alarm.dll`, versión 34, XML `<AlarmSummary>`): tabla de alarmas activas/históricas
-//! con 16 columnas configurables, títulos, colores por estado/severidad y enlace al grupo de alarmas.
+//! Alarm summary viewer (`Alarm.dll`, version 34, XML `<AlarmSummary>`): active/historical alarm table
+//! with 16 configurable columns, titles, per-state/severity colors, and alarm group link.
 //!
-//! Verificado byte a byte contra `docs/reference/vd-6.3/corpus/clips/Alarms.bin` (portapapeles `save_flags = 9`)
-//! y contra los `.vdz` reales en disco (`save_flags = 0`: `Compact_Hardwired_M221.vdz`,
-//! `Compact_Modbus SL_M221_Book.vdz` y `MaterialWork_Drill_HW_M221.vdz`).
+//! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/clips/Alarms.bin` (clipboard `save_flags = 9`)
+//! and against real on-disk `.vdz` files (`save_flags = 0`: `Compact_Hardwired_M221.vdz`,
+//! `Compact_Modbus SL_M221_Book.vdz`, and `MaterialWork_Drill_HW_M221.vdz`).
 #![allow(dead_code)]
 
 use super::bin::{Reader, Writer, R};
 use super::hmi::{LanguageData, LanguageDataList, LanguageFont};
 use super::shapes::Color;
 
-/// GUID de clase de `AlarmSummary` (`Alarm.dll`).
+/// Class GUID for `AlarmSummary` (`Alarm.dll`).
 pub const GUID_ALARM_SUMMARY: &str = "{86C17F2F-F0DF-4BC0-9DC0-68AB418587C3}";
 
-/// Número fijo de columnas serializadas en `AlarmSummary` v34.
+/// Fixed number of columns serialized in `AlarmSummary` v34.
 pub const COLUMN_COUNT: usize = 16;
 
-/// Índices de las columnas más usadas en `AlarmSummary` v34 (verificados contra los XML del corpus).
+/// Indices of the most commonly used columns in `AlarmSummary` v34 (verified against corpus XMLs).
 pub mod col_idx {
     pub const STATE: usize = 0;
     pub const DATE: usize = 1;
@@ -24,7 +24,7 @@ pub mod col_idx {
     pub const TIME: usize = 12;
 }
 
-/// Estilo de marco o separador de filas (24 bytes: `Frame`, `RowSeparator`).
+/// Frame or row separator border style (24 bytes: `Frame`, `RowSeparator`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorderStyle {
     pub enabled: u32,
@@ -54,7 +54,7 @@ impl BorderStyle {
     }
 }
 
-/// Referencia a un texto/fuente en `LangTable` (`string_id` + `save_flags`: `0` en disco, `9` en portapapeles).
+/// Reference to a text/font in `LangTable` (`string_id` + `save_flags`: `0` on disk, `9` on clipboard).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlarmLabel {
     pub string_id: u32,
@@ -78,7 +78,7 @@ impl AlarmLabel {
         }
     }
 
-    /// Crea una etiqueta en formato portapapeles (`save_flags = 9`) con texto y fuente opcional.
+    /// Creates a clipboard-format label (`save_flags = 9`) with text and an optional font.
     pub fn clipboard(text: &str, font: Option<LanguageFont>) -> Self {
         Self {
             string_id: 0,
@@ -98,7 +98,7 @@ impl AlarmLabel {
     }
 }
 
-/// Una columna de `AlarmSummary` (versión 7).
+/// One column of `AlarmSummary` (version 7).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlarmColumn {
     pub version: u32,
@@ -112,7 +112,7 @@ impl AlarmColumn {
     fn parse(r: &mut Reader) -> R<Self> {
         let version = r.u32()?;
         if version != 7 {
-            return Err(format!("AlarmColumn: versión {version} no soportada en {:#x}", r.p - 4));
+            return Err(format!("AlarmColumn: unsupported version {version} at {:#x}", r.p - 4));
         }
         let visible = r.u32()?;
         let width = r.u16()?;
@@ -132,7 +132,7 @@ impl AlarmColumn {
     }
 }
 
-/// Cabecera de títulos de columna (`<Columns ShowColumnTitle TitleTextColor TitleBackColor>`).
+/// Column title header (`<Columns ShowColumnTitle TitleTextColor TitleBackColor>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnTitle {
     pub version: u32,
@@ -146,7 +146,7 @@ impl ColumnTitle {
     fn parse(r: &mut Reader) -> R<Self> {
         let version = r.u32()?;
         if version != 7 {
-            return Err(format!("AlarmSummary ColumnTitle: versión {version} en {:#x}", r.p - 4));
+            return Err(format!("AlarmSummary ColumnTitle: unsupported version {version} at {:#x}", r.p - 4));
         }
         Ok(Self {
             version,
@@ -166,7 +166,7 @@ impl ColumnTitle {
     }
 }
 
-/// Color de fondo y parpadeo de un estado de alarma (Active, ACK, RTN, UNACK; 10 bytes).
+/// Background color and blink for an alarm state (Active, ACK, RTN, UNACK; 10 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlarmStateColor {
     pub enabled: u32,
@@ -186,7 +186,7 @@ impl AlarmStateColor {
     }
 }
 
-/// Entrada de colores por severidad (`<Colors SeverityValue="…">`, 88 bytes).
+/// Per-severity color entry (`<Colors SeverityValue="...">`, 88 bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeverityEntry {
     pub severity: u32,
@@ -220,16 +220,16 @@ impl SeverityEntry {
     }
 }
 
-/// Datos de clase de un `AlarmSummary` (`Alarm.dll`, versión 34).
+/// Class data for an `AlarmSummary` (`Alarm.dll`, version 34).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlarmSummary {
     pub version: u32,
-    /// Tipo de lista de alarmas (`2` = Active, `0` = History, `1` = Log…).
+    /// Alarm list type (`2` = Active, `0` = History, `1` = Log, ...).
     pub alarm_list: u32,
-    /// Tipo de visor (`0` = AlarmSummary).
+    /// Viewer type (`0` = AlarmSummary).
     pub summary_type: u32,
     pub reserved0: u16,
-    /// `0` = sin botones, `1` = botones pequeños (`Small`).
+    /// `0` = no buttons, `1` = small buttons (`Small`).
     pub show_buttons: u16,
     pub reserved1: u16,
     pub reserved2: u32,
@@ -237,36 +237,36 @@ pub struct AlarmSummary {
     pub display_mode: u32,
     pub scroll_or_cursor: u32,
     pub reserved3: u32,
-    /// Formato de fecha (`4` = `yy/mm/dd`, `7` = `dd/mm/yy`).
+    /// Date format (`4` = `yy/mm/dd`, `7` = `dd/mm/yy`).
     pub date_format: u32,
     pub reserved4: [u8; 32],
     pub grid_color: Color,
-    /// Color de fondo del área de alarmas (`BackColor`).
+    /// Alarm area background color (`BackColor`).
     pub back_color: Color,
     pub frame: BorderStyle,
     pub row_separator: BorderStyle,
     pub direct_selection: u32,
     pub layout_flags: u32,
-    /// Las 16 columnas del visor.
+    /// The 16 columns of the viewer.
     pub columns: Vec<AlarmColumn>,
     pub column_title: ColumnTitle,
     pub reserved5: u32,
     pub message_font: AlarmLabel,
     pub reserved6: u16,
-    /// Flags de colores de estado (`1` en Hardwired/Drill, `3` en Modbus).
+    /// State color flags (`1` in Hardwired/Drill, `3` in Modbus).
     pub state_color_flags: u16,
     pub active_color: AlarmStateColor,
     pub ack_color: AlarmStateColor,
     pub rtn_color: AlarmStateColor,
     pub unack_color: AlarmStateColor,
-    /// Nombre del grupo en copias de portapapeles (`save_flags == 9`).
+    /// Group name in clipboard copies (`save_flags == 9`).
     pub clip_alarm_group: Option<String>,
     pub footer_prefix: [u8; 26],
     pub use_severity_colors: u32,
     pub severity_mode: u16,
     pub severities: Vec<SeverityEntry>,
     pub group_flag: u8,
-    /// Nombre del grupo de alarmas (`AlarmGroup="AlarmGroup1"`).
+    /// Alarm group name (`AlarmGroup="AlarmGroup1"`).
     pub alarm_group_name: String,
     pub tail: [u8; 5],
 }
@@ -276,7 +276,7 @@ impl AlarmSummary {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version != 34 {
-            return Err(format!("AlarmSummary: versión {version} no soportada (se esperaba 34)"));
+            return Err(format!("AlarmSummary: unsupported version {version} (expected 34)"));
         }
         let alarm_list = r.u32()?;
         let summary_type = r.u32()?;
@@ -322,7 +322,7 @@ impl AlarmSummary {
         let severity_mode = r.u16()?;
         let sev_count = r.u16()? as usize;
         if sev_count > 64 {
-            return Err(format!("AlarmSummary: demasiadas severidades ({sev_count}) en {:#x}", r.p - 2));
+            return Err(format!("AlarmSummary: too many severities ({sev_count}) at {:#x}", r.p - 2));
         }
         let mut severities = Vec::with_capacity(sev_count);
         for _ in 0..sev_count {
@@ -332,7 +332,7 @@ impl AlarmSummary {
         let alarm_group_name = r.bstr()?;
         let tail: [u8; 5] = r.bytes(5)?.try_into().unwrap();
         if r.left() != 0 {
-            return Err(format!("AlarmSummary: sobran {} bytes en {:#x}", r.left(), r.p));
+            return Err(format!("AlarmSummary: {} trailing bytes at {:#x}", r.left(), r.p));
         }
         Ok(Self {
             version,
@@ -430,7 +430,7 @@ impl AlarmSummary {
         w.o
     }
 
-    /// Construye un `AlarmSummary` v34 con valores por defecto de Vijeo 6.3 en formato portapapeles (`save_flags = 9`).
+    /// Builds a Vijeo 6.3 default `AlarmSummary` v34 in clipboard format (`save_flags = 9`).
     pub fn default_alarm_summary(alarm_group: &str, font: LanguageFont) -> Self {
         let mut columns = Vec::with_capacity(COLUMN_COUNT);
         let default_widths: [(u16, u16); COLUMN_COUNT] = [
@@ -530,7 +530,7 @@ impl AlarmSummary {
         }
     }
 
-    /// Todos los `AlarmLabel` del objeto (títulos de columnas visibles, fuente de títulos y fuente de mensajes).
+    /// All `AlarmLabel`s in the object (visible column titles, title font, and message font).
     pub fn labels_mut(&mut self) -> Vec<&mut AlarmLabel> {
         let mut out = Vec::new();
         for c in &mut self.columns {
@@ -543,7 +543,7 @@ impl AlarmSummary {
         out
     }
 
-    /// Todos los `string_id` en disco (`save_flags == 0`) de este `AlarmSummary`.
+    /// All on-disk `string_id`s (`save_flags == 0`) in this `AlarmSummary`.
     pub fn disk_string_ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
         let mut push = |l: &AlarmLabel| {

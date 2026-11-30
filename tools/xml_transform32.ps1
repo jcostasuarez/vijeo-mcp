@@ -1,7 +1,7 @@
-﻿# 32 bits: aplica CXMLFileFormatUtility::TransformToPrivate/TransformToPublic de INDEXML.dll a un XML.
-# Uso: C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -File xml_transform32.ps1 -In public.xml -Out private.xml [-Public] [-Flag 1]
+﻿# 32-bit: applies CXMLFileFormatUtility::TransformToPrivate/TransformToPublic from INDEXML.dll to an XML file.
+# Usage: C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -File xml_transform32.ps1 -In public.xml -Out private.xml [-Public] [-Flag 1]
 param([string]$In, [string]$Out, [switch]$Public, [int]$Flag = 1)
-if ([IntPtr]::Size -ne 4) { throw 'ejecutar con PowerShell de 32 bits (SysWOW64)' }
+if ([IntPtr]::Size -ne 4) { throw 'run with 32-bit PowerShell (SysWOW64)' }
 $vf = 'C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame'
 Add-Type @'
 using System;
@@ -22,7 +22,7 @@ $doc = New-Object -ComObject 'Msxml2.DOMDocument.4.0'
 $doc.async = $false
 $doc.preserveWhiteSpace = $true
 if (-not $doc.load($In)) { throw "load: $($doc.parseError.reason)" }
-"cargado: raíz=$($doc.documentElement.nodeName)"
+"loaded: root=$($doc.documentElement.nodeName)"
 $unk = [Runtime.InteropServices.Marshal]::GetIUnknownForObject($doc)
 $iid = [Guid]'2933BF95-7B36-11d2-B20E-00C04F983E60' # IXMLDOMDocument2
 $p2 = [IntPtr]::Zero
@@ -32,9 +32,9 @@ $wrap = [Runtime.InteropServices.Marshal]::AllocHGlobal(64)
 [void][X]::DocCtor($wrap, $p2, 1)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 if ($Public) { [X]::ToPublic($wrap, [bool]$Flag) } else { [X]::ToPrivate($wrap, [bool]$Flag) }
-"transformado en $($sw.ElapsedMilliseconds) ms"
+"transformed in $($sw.ElapsedMilliseconds) ms"
 $res = [Runtime.InteropServices.Marshal]::ReadIntPtr($wrap, 4)
 $obj = [Runtime.InteropServices.Marshal]::GetObjectForIUnknown($res)
-"raíz resultado: $($obj.documentElement.nodeName)"
+"result root: $($obj.documentElement.nodeName)"
 $obj.save($Out)
-"guardado: $Out ($((Get-Item $Out).Length) bytes)"
+"saved: $Out ($((Get-Item $Out).Length) bytes)"

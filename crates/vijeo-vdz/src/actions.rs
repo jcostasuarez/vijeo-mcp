@@ -1,13 +1,13 @@
-//! Lectura offline de acciones y scripts desde `.SwxCF` (`.vdz`), sin exportar `.vxml` ni abrir Vijeo.
+//! Offline reading and editing of actions and scripts directly from `.SwxCF` (`.vdz`), without exporting `.vxml` or opening Vijeo.
 //!
-//! Cubre tres orígenes dentro de los streams de un target:
-//! 1. **Acciones globales**: `<comp>/ActionsManagerStorage/ActionsManagerStream`
-//! 2. **Acciones de panel** (paneles base, maestros y ventanas emergentes): `<panel_dir>/ActionsManagerStorage/ActionsManagerStream`
-//! 3. **Acciones de botones (`Switch`)**: listas `WhenTouch`, `WhileTouch` y `WhenRelease` dentro de `GraphicalObject`
+//! Covers three sources within a target's streams:
+//! 1. **Global actions**: `<comp>/ActionsManagerStorage/ActionsManagerStream`
+//! 2. **Panel actions** (base panels, master panels, and popup windows): `<panel_dir>/ActionsManagerStorage/ActionsManagerStream`
+//! 3. **Switch button actions (`Switch`)**: `WhenTouch`, `WhileTouch`, and `WhenRelease` lists inside `GraphicalObject`
 //!
-//! Formato de `ActionsManagerStream` (`HMIManagers.dll`, `CActionsManager::Load/Save`, versión 2):
+//! Format of `ActionsManagerStream` (`HMIManagers.dll`, `CActionsManager::Load/Save`, version 2):
 //! ```text
-//! u8   version        (2 en Vijeo 6.3)
+//! u8   version        (2 in Vijeo 6.3)
 //! u32  reserved       (0)
 //! u8   trigger_count
 //! trigger_count × (u16 trigger_kind, CTrigger*)
@@ -18,10 +18,10 @@
 //!   kind 4 (Event):              u16 event (1=OnStartup, 2=OnShutdown, 3=OnLowSpace, 4=WhenTouch, 5=OnOpen, 6=OnClose)
 //!   kind 5 (VariableAlarm):      CExpression variable | u16 condition (1=Active, 2=Acknowledged, 3=ReturnNormal, 4=StateChange)
 //!   kind 6 (AlarmGroupCategory): u32 group_id | BSTR group_name | u16 condition (1=OverZero, 2=ReturnZero)
-//! u8   action_count   (pareado 1:1 con triggers)
+//! u8   action_count   (paired 1:1 with triggers)
 //! action_count × (BSTR description, CActionList)
-//!   CActionList: u8 op_count | op_count × CNativeAction (versiones 1..=7; en 6+ lleva u32 internal_id al final)
-//! u32  0x1CED50DA     (marca de fin; puede seguir un byte de relleno ignorado por Vijeo)
+//!   CActionList: u8 op_count | op_count × CNativeAction (versions 1..=7; v6+ appends u32 internal_id)
+//! u32  0x1CED50DA     (end marker; may be followed by a padding byte ignored by Vijeo)
 //! ```
 
 use std::collections::BTreeMap;
@@ -43,21 +43,21 @@ use crate::widgets::switch::mask as switch_mask;
 
 const END_MARK: u32 = 0x1CED_50DA;
 
-/// Disparador de una acción en `ActionsManagerStream`.
+/// Trigger for an action in `ActionsManagerStream`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trigger {
     Periodic {
         frequency: f32,
-        /// `"Monitored"`, `"Normal"`, `"Low"` (o código si desconocido).
+        /// `"Monitored"`, `"Normal"`, `"Low"` (or unknown code).
         scheduling: String,
     },
     Scheduled {
-        /// `"Daily"` o `"Weekly"`.
+        /// `"Daily"` or `"Weekly"`.
         kind: String,
         hour: u16,
         minute: u16,
         repeat_minutes: u16,
-        /// Máscara de días (bit 0 = domingo … bit 6 = sábado).
+        /// Day bitmask (bit 0 = Sunday … bit 6 = Saturday).
         days_mask: u8,
     },
     Conditional {
@@ -83,7 +83,7 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    /// Texto legible del disparador, compatible con el formato del informe / `.vxml`.
+    /// Human-readable trigger string, compatible with the report / `.vxml` format.
     pub fn display(&self) -> String {
         match self {
             Trigger::Periodic { frequency, scheduling } => format!("Periodic - {scheduling}, {frequency}s"),
@@ -133,10 +133,10 @@ impl Trigger {
     }
 }
 
-/// Acción deserializada de `ActionsManagerStream`.
+/// Deserialized action from `ActionsManagerStream`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredAction {
-    /// Índice base 1 dentro del stream.
+    /// 1-based index within the stream.
     pub index: u32,
     pub trigger_id: u16,
     pub publish_to: u16,
@@ -144,50 +144,50 @@ pub struct StoredAction {
     pub interlock: Option<String>,
     pub description: Option<String>,
     pub operations: Vec<Action>,
-    /// Preserva la expresión cruda del interlock para roundtrip byte-exacto.
+    /// Preserves the raw interlock expression for byte-exact round-tripping.
     pub(crate) interlock_expr: Option<Expr>,
-    /// Preserva la expresión cruda del disparador (`Conditional` / `VariableAlarm`) para roundtrip byte-exacto.
+    /// Preserves the raw trigger expression (`Conditional` / `VariableAlarm`) for byte-exact round-tripping.
     pub(crate) trigger_expr: Option<Expr>,
-    /// `true` si el BSTR de `description` era nulo (`00 00 00 00`) en vez de vacío (`02 00 00 00 00 00`).
+    /// `true` if the `description` BSTR was null (`00 00 00 00`) rather than empty (`02 00 00 00 00 00`).
     pub(crate) description_null: bool,
-    /// Valor exacto de `description` (incluyendo espacios en blanco) si existía en disco.
+    /// Exact `description` string (including whitespace) if present on disk.
     pub(crate) description_raw: Option<String>,
-    /// `true` si el BSTR de `group_name` (AlarmGroup) era nulo (`00 00 00 00`).
+    /// `true` if the `group_name` BSTR (AlarmGroup) was null (`00 00 00 00`).
     pub(crate) group_name_null: bool,
 }
 
-/// Script extraído de acciones globales, acciones de panel o botones `Switch`.
+/// Script extracted from global actions, panel actions, or `Switch` buttons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedScript {
-    /// Ubicación legible (`Global Action #1`, `Panel «Start» › Action #1`, `Panel «Start» › Switch «Switch01» › WhenTouch`).
+    /// Human-readable location (`Global Action #1`, `Panel «Start» › Action #1`, `Panel «Start» › Switch «Switch01» › WhenTouch`).
     pub location: String,
-    /// Código fuente limpio (sin marcadores de enlace `{F,…}` / `{T,…}`).
+    /// Clean source code (without `{F,…}` / `{T,…}` link markers).
     pub source: String,
-    /// Java traducido por Vijeo (puede estar vacío si no se compiló todavía).
+    /// Java code compiled by Vijeo (may be empty if not yet compiled).
     pub compiled: String,
 }
 
-/// Referencia a un `PanelID` desde una acción de cambio de panel o popup.
+/// Reference to a `PanelID` from a panel-change or popup action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelIdRef {
     pub location: String,
-    /// `"ChangePanel"`, `"PopupOpen"`, `"PopupOpenCentered"` o `"PopupClose"`.
+    /// `"ChangePanel"`, `"PopupOpen"`, `"PopupOpenCentered"`, or `"PopupClose"`.
     pub kind: &'static str,
-    /// PanelID numérico (`u32::MAX` corresponde a `-1`, es decir, cerrar el propio popup).
+    /// Numeric PanelID (`u32::MAX` represents `-1`, i.e., close the current popup).
     pub panel_id: u32,
-    /// `true` si apunta a un panel de ventana emergente; `false` si apunta a un panel base.
+    /// `true` if targeting a popup window panel; `false` if targeting a base panel.
     pub is_popup: bool,
-    /// `true` si la acción vive dentro de un panel de ventana emergente.
+    /// `true` if the action lives inside a popup window panel.
     pub from_popup: bool,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Limpieza de enlaces de variables y formateo de operaciones
+// Stripping variable link markers and formatting operations
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Elimina los marcadores internos de enlace de variables/carpetas (`{F,2:1.1,Carpeta}`, `{T,2:1.42,Var}`,
-/// `{T,3:1.42.0,Miembro}`) sustituyéndolos por el nombre legible (`Carpeta`, `Var`, `Miembro`).
-/// No toca las llaves `{ ... }` propias del código Java.
+/// Strips internal variable/folder link markers (`{F,2:1.1,Folder}`, `{T,2:1.42,Var}`,
+/// `{T,3:1.42.0,Member}`), replacing them with their plain names (`Folder`, `Var`, `Member`).
+/// Leaves regular Java `{ ... }` braces untouched.
 pub fn strip_tag_links(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -213,7 +213,7 @@ pub fn strip_tag_links(s: &str) -> String {
     out
 }
 
-/// Texto legible de una `CExpression` (sin marcadores `{F,…}`, `{T,…}` ni `$`).
+/// Human-readable text of a `CExpression` (without `{F,…}`, `{T,…}`, or `$`).
 pub fn expr_text(e: &Expr) -> String {
     let raw = strip_tag_links(&e.raw).replace('$', "");
     let raw = raw.trim();
@@ -224,7 +224,7 @@ pub fn expr_text(e: &Expr) -> String {
     }
 }
 
-/// Nombre corto de la operación (compatible con las etiquetas XML de `.vxml`).
+/// Short operation name (compatible with `.vxml` XML tags).
 pub fn op_kind_name(op: &Op) -> &'static str {
     match op {
         Op::BitSet(_) | Op::BitReset(_) | Op::BitToggle(_) | Op::BitMomentaryOn(_) | Op::BitMomentaryOff(_) => "Bit",
@@ -246,7 +246,7 @@ pub fn op_kind_name(op: &Op) -> &'static str {
     }
 }
 
-/// Representación en texto plano de una operación (mismo estilo que `vxml.rs`).
+/// Plain-text representation of an operation (matching `vxml.rs` style).
 pub fn format_op(op: &Op) -> String {
     match op {
         Op::Script { source, .. } => strip_tag_links(source).trim_end().to_owned(),
@@ -287,7 +287,7 @@ pub fn format_op(op: &Op) -> String {
     }
 }
 
-/// Convierte una [`StoredAction`] al tipo de dominio [`ActionInfo`].
+/// Converts a [`StoredAction`] into the domain type [`ActionInfo`].
 pub fn to_action_info(target: &str, a: &StoredAction) -> ActionInfo {
     let kind = (!a.operations.is_empty()).then(|| a.operations.iter().map(|o| op_kind_name(&o.op)).collect::<Vec<_>>().join(", "));
     let body = (!a.operations.is_empty()).then(|| a.operations.iter().map(|o| format_op(&o.op)).collect::<Vec<_>>().join("\n"));
@@ -303,7 +303,7 @@ pub fn to_action_info(target: &str, a: &StoredAction) -> ActionInfo {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Parser binario de CNativeAction (versiones 1..=7) y ActionsManagerStream
+// Binary parser for CNativeAction (versions 1..=7) and ActionsManagerStream
 // ---------------------------------------------------------------------------------------------------------------
 
 fn op_from_parts(k: u32, mut exprs: Vec<Expr>, mut strings: Vec<String>) -> Op {
@@ -340,13 +340,13 @@ fn op_from_parts(k: u32, mut exprs: Vec<Expr>, mut strings: Vec<String>) -> Op {
     }
 }
 
-/// Parsea una `CNativeAction` soportando las versiones 1..=7 (`ActionsManagerStream` de proyectos
-/// 6.2/6.3 usa tanto v6 como v7; `widgets::action::Action::parse` sólo acepta v7).
+/// Parses a `CNativeAction` supporting versions 1..=7 (`ActionsManagerStream` in 6.2/6.3 projects
+/// uses both v6 and v7; `widgets::action::Action::parse` only accepts v7).
 pub fn parse_native_action(r: &mut Reader) -> R<Action> {
     let at = r.p;
     let version = r.u32()?;
     if !(1..=7).contains(&version) {
-        return Err(format!("CNativeAction versión {version} no soportada en {at:#x}"));
+        return Err(format!("unsupported CNativeAction version {version} at {at:#x}"));
     }
     let reserved = r.u32()?;
     let k = r.u32()?;
@@ -357,7 +357,7 @@ pub fn parse_native_action(r: &mut Reader) -> R<Action> {
         let internal_id = if version >= 6 { r.u32()? } else { 0 };
         return Ok(Action { version, reserved, op: Op::Decision { cond, if_true, if_false }, internal_id });
     }
-    let (ne, ns) = action::layout(k).ok_or_else(|| format!("CNativeAction de tipo {k:#x} no soportado en {at:#x}"))?;
+    let (ne, ns) = action::layout(k).ok_or_else(|| format!("unsupported CNativeAction kind {k:#x} at {at:#x}"))?;
     let mut exprs = Vec::with_capacity(ne);
     for _ in 0..ne {
         exprs.push(Expr::parse(r)?);
@@ -370,7 +370,7 @@ pub fn parse_native_action(r: &mut Reader) -> R<Action> {
     Ok(Action { version, reserved, op: op_from_parts(k, exprs, strings), internal_id })
 }
 
-/// `CActionList::Load`: `u8 n` + `n` acciones (`CNativeAction`).
+/// `CActionList::Load`: `u8 n` + `n` actions (`CNativeAction`).
 fn parse_action_list_u8(r: &mut Reader) -> R<Vec<Action>> {
     let n = r.u8()? as usize;
     let mut out = Vec::with_capacity(n);
@@ -380,12 +380,12 @@ fn parse_action_list_u8(r: &mut Reader) -> R<Vec<Action>> {
     Ok(out)
 }
 
-/// `CArray<CNativeAction>` (usado en `Switch`): `u32 n` + `n` acciones.
+/// `CArray<CNativeAction>` (used in `Switch`): `u32 n` + `n` actions.
 fn parse_action_list_u32(r: &mut Reader) -> R<Vec<Action>> {
     let at = r.p;
     let n = r.u32()? as usize;
     if n > 256 {
-        return Err(format!("lista de {n} acciones en {at:#x}"));
+        return Err(format!("action list too large ({n} actions) at {at:#x}"));
     }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -459,7 +459,7 @@ fn scheduling_code(s: &str) -> R<u16> {
         "monitored" => Ok(1),
         "normal" => Ok(2),
         "low" => Ok(3),
-        _ => parse_unknown_code(s).ok_or_else(|| format!("scheduling desconocido: «{s}» (usa Monitored, Normal o Low)")),
+        _ => parse_unknown_code(s).ok_or_else(|| format!("unknown scheduling: «{s}» (use Monitored, Normal, or Low)")),
     }
 }
 
@@ -467,7 +467,7 @@ fn scheduled_kind_code(s: &str) -> R<u16> {
     match s.trim().to_ascii_lowercase().as_str() {
         "daily" => Ok(1),
         "weekly" => Ok(2),
-        _ => parse_unknown_code(s).ok_or_else(|| format!("tipo de programación desconocido: «{s}» (usa Daily o Weekly)")),
+        _ => parse_unknown_code(s).ok_or_else(|| format!("unknown schedule kind: «{s}» (use Daily or Weekly)")),
     }
 }
 
@@ -476,7 +476,7 @@ fn condition_code(s: &str) -> R<u16> {
         "whentrue" => Ok(1),
         "whenfalse" => Ok(2),
         "ondatachange" => Ok(3),
-        _ => parse_unknown_code(s).ok_or_else(|| format!("condición desconocida: «{s}» (usa WhenTrue, WhenFalse o OnDataChange)")),
+        _ => parse_unknown_code(s).ok_or_else(|| format!("unknown condition: «{s}» (use WhenTrue, WhenFalse, or OnDataChange)")),
     }
 }
 
@@ -489,7 +489,7 @@ fn event_code(s: &str) -> R<u16> {
         "onopen" => Ok(5),
         "onclose" => Ok(6),
         _ => parse_unknown_code(s)
-            .ok_or_else(|| format!("evento desconocido: «{s}» (usa OnStartup, OnShutdown, OnLowSpace, WhenTouch, OnOpen o OnClose)")),
+            .ok_or_else(|| format!("unknown event: «{s}» (use OnStartup, OnShutdown, OnLowSpace, WhenTouch, OnOpen, or OnClose)")),
     }
 }
 
@@ -500,7 +500,7 @@ fn var_alarm_condition_code(s: &str) -> R<u16> {
         "returnnormal" | "returntonormal" => Ok(3),
         "statechange" => Ok(4),
         _ => parse_unknown_code(s)
-            .ok_or_else(|| format!("condición de alarma desconocida: «{s}» (usa Active, Acknowledged, ReturnNormal o StateChange)")),
+            .ok_or_else(|| format!("unknown alarm condition: «{s}» (use Active, Acknowledged, ReturnNormal, or StateChange)")),
     }
 }
 
@@ -508,18 +508,18 @@ fn alarm_group_condition_code(s: &str) -> R<u16> {
     match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
         "overzero" => Ok(1),
         "returnzero" | "returntozero" => Ok(2),
-        _ => parse_unknown_code(s).ok_or_else(|| format!("condición de grupo de alarmas desconocida: «{s}» (usa OverZero o ReturnZero)")),
+        _ => parse_unknown_code(s).ok_or_else(|| format!("unknown alarm group condition: «{s}» (use OverZero or ReturnZero)")),
     }
 }
 
-/// Lee un BSTR devolviendo `(cadena, es_nulo)` para distinguir `00 00 00 00` de `02 00 00 00 00 00`.
+/// Reads a BSTR returning `(string, is_null)` to distinguish `00 00 00 00` from `02 00 00 00 00 00`.
 fn read_bstr_nullable(r: &mut Reader) -> R<(String, bool)> {
     let is_null = r.b.get(r.p..r.p + 4) == Some(&[0, 0, 0, 0]);
     let s = r.bstr()?;
     Ok((s, is_null))
 }
 
-/// Cabecera y cola exacta de un stream `ActionsManagerStream` (para roundtrip byte-exacto).
+/// Exact header and trailing bytes of an `ActionsManagerStream` (for byte-exact round-tripping).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamHeader {
     pub version: u8,
@@ -533,7 +533,7 @@ impl Default for StreamHeader {
     }
 }
 
-/// Parsea un stream `ActionsManagerStream` devolviendo también su [`StreamHeader`] exacto.
+/// Parses an `ActionsManagerStream`, also returning its exact [`StreamHeader`].
 pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredAction>)> {
     if bytes.is_empty() {
         return Ok((StreamHeader::default(), Vec::new()));
@@ -541,7 +541,7 @@ pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredActi
     let mut r = Reader::new(bytes);
     let version = r.u8()?;
     if version != 1 && version != 2 {
-        return Err(format!("ActionsManagerStream versión {version} no soportada"));
+        return Err(format!("unsupported ActionsManagerStream version {version}"));
     }
     let reserved = r.u32()?;
     let trigger_count = r.u8()? as usize;
@@ -552,7 +552,7 @@ pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredActi
         let publish_to = r.u16()?;
         let has_interlock = r.u16()?;
         let (interlock, interlock_expr) = if has_interlock == 1 {
-            let e = Expr::parse(&mut r).map_err(|e| format!("interlock de disparador #{i}: {e}"))?;
+            let e = Expr::parse(&mut r).map_err(|e| format!("trigger #{i} interlock: {e}"))?;
             let t = expr_text(&e);
             ((!t.is_empty()).then_some(t), Some(e))
         } else {
@@ -575,7 +575,7 @@ pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredActi
                 Trigger::Scheduled { kind, hour, minute, repeat_minutes, days_mask }
             }
             3 => {
-                let expr = Expr::parse(&mut r).map_err(|e| format!("variable de disparador #{i}: {e}"))?;
+                let expr = Expr::parse(&mut r).map_err(|e| format!("trigger #{i} variable: {e}"))?;
                 let condition = condition_name(r.u16()?);
                 let variable = expr_text(&expr);
                 trigger_expr = Some(expr);
@@ -586,7 +586,7 @@ pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredActi
                 Trigger::Event { event }
             }
             5 => {
-                let expr = Expr::parse(&mut r).map_err(|e| format!("alarma de disparador #{i}: {e}"))?;
+                let expr = Expr::parse(&mut r).map_err(|e| format!("trigger #{i} alarm: {e}"))?;
                 let condition = var_alarm_condition_name(r.u16()?);
                 let variable = expr_text(&expr);
                 trigger_expr = Some(expr);
@@ -599,7 +599,7 @@ pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredActi
                 let condition = alarm_group_condition_name(r.u16()?);
                 Trigger::AlarmGroup { group_id, group_name, condition }
             }
-            other => return Err(format!("tipo de disparador desconocido {other} en índice {i} ({:#x})", r.p)),
+            other => return Err(format!("unknown trigger kind {other} at index {i} ({:#x})", r.p)),
         };
         triggers.push((trigger_id, publish_to, trigger, interlock, interlock_expr, trigger_expr, group_name_null));
     }
@@ -607,16 +607,16 @@ pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredActi
     let action_count = r.u8()? as usize;
     let mut actions_lists = Vec::with_capacity(action_count);
     for i in 0..action_count {
-        let (desc, desc_null) = read_bstr_nullable(&mut r).map_err(|e| format!("descripción de acción #{i}: {e}"))?;
+        let (desc, desc_null) = read_bstr_nullable(&mut r).map_err(|e| format!("action #{i} description: {e}"))?;
         let description = (!desc.trim().is_empty()).then_some(desc.clone());
-        let ops = parse_action_list_u8(&mut r).map_err(|e| format!("operaciones de acción #{i}: {e}"))?;
+        let ops = parse_action_list_u8(&mut r).map_err(|e| format!("action #{i} operations: {e}"))?;
         actions_lists.push((description, desc_null, Some(desc), ops));
     }
 
     if r.left() >= 4 {
         let mark = r.u32()?;
         if mark != END_MARK {
-            return Err(format!("marca final de ActionsManagerStream: esperado {END_MARK:#x}, leído {mark:#x}"));
+            return Err(format!("ActionsManagerStream end marker mismatch: expected {END_MARK:#x}, read {mark:#x}"));
         }
     }
     let trailing = r.b[r.p..].to_vec();
@@ -648,18 +648,18 @@ pub fn parse_stream_with_header(bytes: &[u8]) -> R<(StreamHeader, Vec<StoredActi
     Ok((StreamHeader { version, reserved, trailing }, out))
 }
 
-/// Parsea el contenido binario de un stream `ActionsManagerStream` (global o de panel).
+/// Parses the binary contents of an `ActionsManagerStream` (global or panel).
 pub fn parse_stream(bytes: &[u8]) -> R<Vec<StoredAction>> {
     parse_stream_with_header(bytes).map(|(_, actions)| actions)
 }
 
-/// Serializa una lista de [`StoredAction`] con un [`StreamHeader`] exacto (roundtrip byte a byte).
+/// Serializes a list of [`StoredAction`] items with an exact [`StreamHeader`] (byte-for-byte round-trip).
 pub fn write_stream_with_header(actions: &[StoredAction], header: &StreamHeader) -> Result<Vec<u8>, String> {
     if header.version != 1 && header.version != 2 {
-        return Err(format!("ActionsManagerStream versión {} no soportada (usa 1 o 2)", header.version));
+        return Err(format!("unsupported ActionsManagerStream version {} (use 1 or 2)", header.version));
     }
     if actions.len() > u8::MAX as usize {
-        return Err(format!("ActionsManagerStream admite como máximo {} acciones (hay {})", u8::MAX, actions.len()));
+        return Err(format!("ActionsManagerStream supports at most {} actions (got {})", u8::MAX, actions.len()));
     }
     let mut w = Writer::new();
     w.u8(header.version);
@@ -729,7 +729,7 @@ pub fn write_stream_with_header(actions: &[StoredAction], header: &StreamHeader)
             }
         }
         if a.operations.len() > u8::MAX as usize {
-            return Err(format!("acción #{}: admite como máximo {} operaciones (hay {})", i + 1, u8::MAX, a.operations.len()));
+            return Err(format!("action #{}: supports at most {} operations (got {})", i + 1, u8::MAX, a.operations.len()));
         }
     }
 
@@ -757,11 +757,11 @@ pub fn write_stream_with_header(actions: &[StoredAction], header: &StreamHeader)
     Ok(w.o)
 }
 
-/// Serializa una lista de [`StoredAction`] al formato binario canónico de `ActionsManagerStream`
-/// (`HMIManagers.dll`, `CActionsManager::Save`, versión `1` o `2`).
+/// Serializes a list of [`StoredAction`] items into the canonical binary format of `ActionsManagerStream`
+/// (`HMIManagers.dll`, `CActionsManager::Save`, version `1` or `2`).
 pub fn write_stream(actions: &[StoredAction], version: u32) -> Result<Vec<u8>, String> {
     if version != 1 && version != 2 {
-        return Err(format!("ActionsManagerStream versión {version} no soportada (usa 1 o 2)"));
+        return Err(format!("unsupported ActionsManagerStream version {version} (use 1 or 2)"));
     }
     let header = StreamHeader {
         version: version as u8,
@@ -772,10 +772,10 @@ pub fn write_stream(actions: &[StoredAction], version: u32) -> Result<Vec<u8>, S
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Lectura sobre streams de un target
+// Reading from a target's streams
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Componente gráfico del target (`/Targets/Target 1/Component 1` o el que tenga `WindowList`/`ActionsManagerStorage`).
+/// Target graphics component (`/Targets/Target 1/Component 1` or whichever holds `WindowList`/`ActionsManagerStorage`).
 fn graphics_component(streams: &BTreeMap<String, Vec<u8>>) -> Option<String> {
     streams
         .keys()
@@ -783,13 +783,13 @@ fn graphics_component(streams: &BTreeMap<String, Vec<u8>>) -> Option<String> {
         .or_else(|| {
             streams.keys().find_map(|p| {
                 let (c, _) = p.split_once("/ActionsManagerStorage/ActionsManagerStream")?;
-                // Excluye subcarpetas de paneles (`.../WindowList/...` o `.../PopupWindowList/...`).
+                // Exclude panel subfolders (`.../WindowList/...` or `.../PopupWindowList/...`).
                 (!c.contains("/WindowList/") && !c.contains("/PopupWindowList/")).then(|| c.to_owned())
             })
         })
 }
 
-/// Acciones globales del target (desde `<comp>/ActionsManagerStorage/ActionsManagerStream`).
+/// Global actions of the target (from `<comp>/ActionsManagerStorage/ActionsManagerStream`).
 pub fn global_actions_raw(streams: &BTreeMap<String, Vec<u8>>) -> R<Vec<StoredAction>> {
     let Some(comp) = graphics_component(streams) else {
         return Ok(Vec::new());
@@ -801,12 +801,12 @@ pub fn global_actions_raw(streams: &BTreeMap<String, Vec<u8>>) -> R<Vec<StoredAc
     }
 }
 
-/// Acciones globales del target convertidas a [`ActionInfo`].
+/// Global actions of the target converted to [`ActionInfo`].
 pub fn global_actions(streams: &BTreeMap<String, Vec<u8>>, target: &str) -> R<Vec<ActionInfo>> {
     Ok(global_actions_raw(streams)?.iter().map(|a| to_action_info(target, a)).collect())
 }
 
-/// Acciones de un panel concreto dado su almacén (`ScreenFile::dir`).
+/// Actions of a specific panel given its storage path (`ScreenFile::dir`).
 pub fn panel_actions_raw(streams: &BTreeMap<String, Vec<u8>>, panel_dir: &str) -> R<Vec<StoredAction>> {
     let path = format!("{panel_dir}/ActionsManagerStorage/ActionsManagerStream");
     match streams.get(&path) {
@@ -815,9 +815,9 @@ pub fn panel_actions_raw(streams: &BTreeMap<String, Vec<u8>>, panel_dir: &str) -
     }
 }
 
-/// Informe offline de todos los paneles del target (base, maestros y popups) con sus acciones de panel.
-/// En ventanas emergentes (`Popup Windows`) coincide con el formato `.vxml` de Vijeo: una entrada por ventana
-/// con su nombre/ruta de ventana (p.ej. `"ComErrorCodes"`, `"Window1"`, `"Avisos"`), no `"Ventana\\Panel"`.
+/// Offline report of all panels in the target (base, master, and popup) with their panel actions.
+/// For popup windows (`Popup Windows`), matches Vijeo's `.vxml` format: one entry per window using its
+/// window name/path (e.g. `"ComErrorCodes"`, `"Window1"`, `"Avisos"`), rather than `"Window\\Panel"`.
 pub fn panel_reports(streams: &BTreeMap<String, Vec<u8>>, target: &str) -> Vec<PanelReport> {
     let mut out: Vec<PanelReport> = Vec::new();
     for s in screens::screens(streams) {
@@ -863,16 +863,16 @@ pub fn panel_reports(streams: &BTreeMap<String, Vec<u8>>, target: &str) -> Vec<P
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Extracción de acciones de Switch (WhenTouch / WhileTouch / WhenRelease)
+// Extracting Switch actions (WhenTouch / WhileTouch / WhenRelease)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Extrae las 3 listas de acciones (`on_touch`, `while_pressed`, `on_release`) de los `class_data` de un `Switch`.
-/// Soporta `CNativeAction` versiones 1..=7 y se detiene justo después de las 3 listas (sin parsear colores/etiquetas).
+/// Extracts the 3 action lists (`on_touch`, `while_pressed`, `on_release`) from a `Switch`'s `class_data`.
+/// Supports `CNativeAction` versions 1..=7 and stops right after the 3 lists (without parsing colors/labels).
 pub fn parse_switch_actions(class_data: &[u8]) -> R<(Vec<Action>, Vec<Action>, Vec<Action>)> {
     let mut r = Reader::new(class_data);
     let version = r.u32()?;
     if version != 6 {
-        return Err(format!("Switch versión {version} no soportada"));
+        return Err(format!("unsupported Switch version {version}"));
     }
     let _save_flags = r.u32()?;
     let m = r.u16()?;
@@ -929,7 +929,7 @@ fn walk_switch_nodes(node: &Node, prefix: &str, f: &mut SwitchActionVisitor<'_>)
     }
 }
 
-/// Extrae todos los scripts de un target: acciones globales, acciones de panel y botones `Switch`.
+/// Extracts all scripts in a target: global actions, panel actions, and `Switch` buttons.
 pub fn extract_scripts(streams: &BTreeMap<String, Vec<u8>>) -> Vec<ExtractedScript> {
     let mut out = Vec::new();
     let mut push_ops = |loc: &str, ops: &[Action]| {
@@ -989,7 +989,7 @@ fn parse_panel_id_str(s: &str) -> Option<u32> {
     s.parse::<u32>().ok()
 }
 
-/// Extrae todas las referencias a `PanelID` / `PopupPanelID` presentes en acciones globales, de panel y de botones `Switch`.
+/// Extracts all `PanelID` / `PopupPanelID` references found in global actions, panel actions, and `Switch` buttons.
 pub fn collect_panel_refs(streams: &BTreeMap<String, Vec<u8>>) -> Vec<PanelIdRef> {
     let mut out = Vec::new();
     let mut push_ops = |loc: &str, from_popup: bool, ops: &[Action]| {
@@ -1056,11 +1056,11 @@ pub fn collect_panel_refs(streams: &BTreeMap<String, Vec<u8>>) -> Vec<PanelIdRef
     out
 }
 
-/// Lee el `InitialPanelID` del stream `PrimaryTarget/Document` de un target.
+/// Reads `InitialPanelID` from a target's `PrimaryTarget/Document` stream.
 ///
-/// En `PrimaryTarget/Document` (`CArchive` de MFC), el `u32` inmediatamente posterior a la 3.ª cadena
-/// `CString` (el código de modelo, índice 2) es el `InitialPanelID` del target (verificado en 6 proyectos
-/// reales de Vijeo 6.3: P1, P2 y P301).
+/// In `PrimaryTarget/Document` (MFC `CArchive`), the `u32` immediately following the 3rd `CString`
+/// (the model code, index 2) is the target's `InitialPanelID` (verified across 6 real Vijeo 6.3
+/// projects: P1, P2, and P301).
 pub fn initial_panel_id(doc: &[u8]) -> Option<u32> {
     let mut ends = Vec::new();
     let mut i = 0;
@@ -1093,10 +1093,10 @@ pub fn initial_panel_id(doc: &[u8]) -> Option<u32> {
     (id > 0 && id < 1_000_000).then_some(id)
 }
 
-/// Actualiza el `InitialPanelID` en `PrimaryTarget/Document`, devolviendo el valor anterior.
+/// Updates `InitialPanelID` in `PrimaryTarget/Document`, returning the previous value.
 pub fn set_initial_panel_id(doc: &mut [u8], new_id: u32) -> Result<u32, String> {
     if new_id == 0 || new_id >= 1_000_000 {
-        return Err(format!("InitialPanelID {new_id} fuera de rango"));
+        return Err(format!("InitialPanelID {new_id} out of range"));
     }
     let mut ends = Vec::new();
     let mut i = 0;
@@ -1124,67 +1124,67 @@ pub fn set_initial_panel_id(doc: &mut [u8], new_id: u32) -> Result<u32, String> 
             i += 3;
         }
     }
-    let at = *ends.get(2).ok_or("PrimaryTarget/Document sin cabecera de 3 CStrings")?;
-    let slot = doc.get_mut(at..at + 4).ok_or("PrimaryTarget/Document truncado en InitialPanelID")?;
+    let at = *ends.get(2).ok_or("PrimaryTarget/Document missing 3-CString header")?;
+    let slot = doc.get_mut(at..at + 4).ok_or("PrimaryTarget/Document truncated at InitialPanelID")?;
     let old = u32::from_le_bytes(slot.try_into().unwrap());
     slot.copy_from_slice(&new_id.to_le_bytes());
     Ok(old)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Edición offline de acciones globales y de panel (`ActionsManagerStream`)
+// Offline editing of global and panel actions (`ActionsManagerStream`)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Especificación de disparador para crear o actualizar una acción offline.
+/// Trigger specification for creating or updating an action offline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionTriggerSpec {
-    /// Disparador periódico (en un panel equivale a `While Open`).
+    /// Periodic trigger (on a panel, equivalent to `While Open`).
     Periodic {
-        /// Periodo en segundos (> 0).
+        /// Period in seconds (> 0).
         frequency: f32,
-        /// `"Monitored"`, `"Normal"` (por defecto) o `"Low"`.
+        /// `"Monitored"`, `"Normal"` (default), or `"Low"`.
         #[serde(default)]
         scheduling: Option<String>,
     },
-    /// Alias para acciones de panel `While Open` (se serializa como `Periodic`).
+    /// Alias for panel `While Open` actions (serialized as `Periodic`).
     WhileOpen {
-        /// Periodo en segundos (> 0).
+        /// Period in seconds (> 0).
         frequency: f32,
-        /// `"Monitored"`, `"Normal"` (por defecto) o `"Low"`.
+        /// `"Monitored"`, `"Normal"` (default), or `"Low"`.
         #[serde(default)]
         scheduling: Option<String>,
     },
-    /// Disparador programado (`Daily` o `Weekly`).
+    /// Scheduled trigger (`Daily` or `Weekly`).
     Scheduled {
-        /// `"Daily"` (por defecto) o `"Weekly"`.
+        /// `"Daily"` (default) or `"Weekly"`.
         #[serde(default)]
         schedule_kind: Option<String>,
         hour: u16,
         minute: u16,
         #[serde(default)]
         repeat_minutes: u16,
-        /// Máscara de días (bit 0 = domingo … bit 6 = sábado).
+        /// Day bitmask (bit 0 = Sunday … bit 6 = Saturday).
         #[serde(default)]
         days_mask: u8,
     },
-    /// Disparador condicional sobre una variable (`WhenTrue`, `WhenFalse`, `OnDataChange`).
+    /// Conditional trigger on a variable (`WhenTrue`, `WhenFalse`, `OnDataChange`).
     Conditional {
         variable: String,
         condition: String,
     },
-    /// Disparador por evento (`OnStartup`, `OnShutdown`, `OnLowSpace`, `WhenTouch`, `OnOpen`, `OnClose`).
+    /// Event trigger (`OnStartup`, `OnShutdown`, `OnLowSpace`, `WhenTouch`, `OnOpen`, `OnClose`).
     Event {
         event: String,
     },
-    /// Disparador por alarma de variable (`Active`, `Acknowledged`, `ReturnNormal`, `StateChange`).
+    /// Variable alarm trigger (`Active`, `Acknowledged`, `ReturnNormal`, `StateChange`).
     VariableAlarm {
         variable: String,
         condition: String,
     },
-    /// Disparador por grupo de alarmas (`OverZero`, `ReturnZero`).
+    /// Alarm group trigger (`OverZero`, `ReturnZero`).
     AlarmGroup {
-        /// Id numérico del grupo (si se omite, se resuelve por `group_name` en `TagDb`).
+        /// Numeric group ID (if omitted, resolved by `group_name` in `TagDb`).
         #[serde(default)]
         group_id: Option<u32>,
         group_name: String,
@@ -1192,11 +1192,11 @@ pub enum ActionTriggerSpec {
     },
 }
 
-/// Operación CRUD offline sobre acciones globales o de panel (`ActionsManagerStream`).
+/// Offline CRUD operation on global or panel actions (`ActionsManagerStream`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ActionEditOp {
-    /// Añade una acción global al target.
+    /// Adds a global action to the target.
     AddGlobal {
         trigger: ActionTriggerSpec,
         #[serde(default)]
@@ -1205,26 +1205,26 @@ pub enum ActionEditOp {
         description: Option<String>,
         operations: Vec<SwitchAction>,
     },
-    /// Actualiza una acción global existente por índice base 1 (`ActionInfo::index`).
-    /// Los campos `None` conservan su valor actual.
+    /// Updates an existing global action by 1-based index (`ActionInfo::index`).
+    /// `None` fields retain their current values.
     UpdateGlobal {
         index: u32,
         #[serde(default)]
         trigger: Option<ActionTriggerSpec>,
-        /// `Some(Some(var))` fija enclavamiento, `Some(None)` lo quita, `None` lo deja igual.
+        /// `Some(Some(var))` sets interlock, `Some(None)` clears it, `None` leaves it unchanged.
         #[serde(default)]
         interlock: Option<Option<String>>,
-        /// `Some(Some(txt))` fija descripción, `Some(None)` la quita, `None` la deja igual.
+        /// `Some(Some(txt))` sets description, `Some(None)` clears it, `None` leaves it unchanged.
         #[serde(default)]
         description: Option<Option<String>>,
         #[serde(default)]
         operations: Option<Vec<SwitchAction>>,
     },
-    /// Elimina una acción global existente por índice base 1.
+    /// Deletes an existing global action by 1-based index.
     DeleteGlobal {
         index: u32,
     },
-    /// Añade una acción de panel (base, maestro o ventana emergente).
+    /// Adds a panel action (base, master, or popup window).
     AddPanelAction {
         #[serde(default)]
         group: Option<String>,
@@ -1236,7 +1236,7 @@ pub enum ActionEditOp {
         description: Option<String>,
         operations: Vec<SwitchAction>,
     },
-    /// Actualiza una acción de panel existente por índice base 1.
+    /// Updates an existing panel action by 1-based index.
     UpdatePanelAction {
         #[serde(default)]
         group: Option<String>,
@@ -1251,7 +1251,7 @@ pub enum ActionEditOp {
         #[serde(default)]
         operations: Option<Vec<SwitchAction>>,
     },
-    /// Elimina una acción de panel existente por índice base 1.
+    /// Deletes an existing panel action by 1-based index.
     DeletePanelAction {
         #[serde(default)]
         group: Option<String>,
@@ -1260,7 +1260,7 @@ pub enum ActionEditOp {
     },
 }
 
-/// Resultado de [`edit_actions_offline`].
+/// Result of [`edit_actions_offline`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionEditOutcome {
     pub target: String,
@@ -1269,12 +1269,12 @@ pub struct ActionEditOutcome {
     pub global_count: usize,
 }
 
-/// Resuelve una variable (simple, de sistema o miembro de estructura `Inst.Miembro`) a
-/// `(var_id, nombre_canónico, enlace_oid)` usando `TagDb`.
+/// Resolves a variable (simple, system, or structure member `Inst.Member`) to
+/// `(var_id, canonical_name, oid_link)` using `TagDb`.
 fn resolve_var_link(db: &TagDb, name: &str) -> Result<(u32, String, String), String> {
     let want = name.trim();
     if want.is_empty() {
-        return Err("nombre de variable vacío".into());
+        return Err("empty variable name".into());
     }
     let find_any = |q: &str| db.find_var(q).or_else(|| db.vars.iter().find(|v| v.name.eq_ignore_ascii_case(q)));
     if let Some(v) = find_any(want) {
@@ -1313,10 +1313,10 @@ fn resolve_var_link(db: &TagDb, name: &str) -> Result<(u32, String, String), Str
             }
         }
     }
-    Err(format!("la variable «{want}» no existe en TagDatabase del target"))
+    Err(format!("variable «{want}» does not exist in the target's TagDatabase"))
 }
 
-/// Reescribe marcadores `{F,2:2.0,…}.{T,2:2.0,…}` (o `{F/T,2:1.…}`) en `raw` con OIDs reales de `TagDb`.
+/// Rewrites `{F,2:2.0,…}.{T,2:2.0,…}` (or `{F/T,2:1.…}`) markers in `raw` with real OIDs from `TagDb`.
 fn rewrite_raw_links(raw: &str, db: &TagDb) -> Result<String, String> {
     if raw.is_empty() || (!raw.contains("{F,") && !raw.contains("{T,")) {
         return Ok(raw.to_owned());
@@ -1381,7 +1381,7 @@ fn resolve_expr_oid(e: &mut Expr, db: &TagDb) -> Result<(), String> {
     Ok(())
 }
 
-/// Reescribe identificadores de variables en el código fuente de un script al formato enlazado `{F,…}.{T,…}`.
+/// Rewrites variable identifiers in script source code into linked `{F,…}.{T,…}` format.
 fn resolve_script_source_oids(source: &str, db: &TagDb) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len() + 32);
@@ -1510,7 +1510,7 @@ fn build_trigger(spec: &ActionTriggerSpec, db: &TagDb) -> Result<(Trigger, Optio
     match spec {
         ActionTriggerSpec::Periodic { frequency, scheduling } | ActionTriggerSpec::WhileOpen { frequency, scheduling } => {
             if !frequency.is_finite() || *frequency <= 0.0 {
-                return Err(format!("frecuencia periódica inválida: {frequency} (debe ser > 0)"));
+                return Err(format!("invalid periodic frequency: {frequency} (must be > 0)"));
             }
             let sched_in = scheduling.as_deref().unwrap_or("Normal");
             let code = scheduling_code(sched_in)?;
@@ -1518,7 +1518,7 @@ fn build_trigger(spec: &ActionTriggerSpec, db: &TagDb) -> Result<(Trigger, Optio
         }
         ActionTriggerSpec::Scheduled { schedule_kind, hour, minute, repeat_minutes, days_mask } => {
             if *hour > 23 || *minute > 59 {
-                return Err(format!("hora programada inválida: {hour:02}:{minute:02}"));
+                return Err(format!("invalid scheduled time: {hour:02}:{minute:02}"));
             }
             let kind_in = schedule_kind.as_deref().unwrap_or("Daily");
             let code = scheduled_kind_code(kind_in)?;
@@ -1563,7 +1563,7 @@ fn build_trigger(spec: &ActionTriggerSpec, db: &TagDb) -> Result<(Trigger, Optio
                         Some((&id, name)) => (id, name.clone()),
                         None => {
                             let avail: Vec<&str> = groups.map(|m| m.values().map(String::as_str).collect()).unwrap_or_default();
-                            return Err(format!("grupo de alarmas «{want}» no encontrado en TagDatabase (disponibles: {avail:?})"));
+                            return Err(format!("alarm group «{want}» not found in TagDatabase (available: {avail:?})"));
                         }
                     }
                 }
@@ -1597,7 +1597,7 @@ fn build_operations(
         match kind {
             RefKind::Base => screens::find_screen(all_screens, Some(screens::BASE), query).map(|s| s.id.to_string()),
             RefKind::Popup => screens::find_screen(all_screens, Some(screens::POPUP), query).map(|s| s.id.to_string()),
-            RefKind::Script => compiled.get(query).cloned().ok_or_else(|| "el script no se pudo compilar offline".into()),
+            RefKind::Script => compiled.get(query).cloned().ok_or_else(|| "script could not be compiled offline".into()),
         }
     };
     let mut out = Vec::with_capacity(ops.len());
@@ -1630,9 +1630,9 @@ fn compile_action_scripts(
     if unique.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let dir = frame_dir.ok_or("las acciones de tipo Script requieren `frame_dir` con ScriptEngine.dll para compilarse offline")?;
+    let dir = frame_dir.ok_or("Script actions require `frame_dir` with ScriptEngine.dll for offline compilation")?;
     if !crate::script::is_available(dir) {
-        return Err(format!("ScriptEngine.dll no está en {}", dir.display()));
+        return Err(format!("ScriptEngine.dll not found in {}", dir.display()));
     }
     let symbols = crate::script::symbols_from_tagdb(db);
     let mut objects: Vec<crate::script::ObjectSymbol> = Vec::new();
@@ -1658,7 +1658,7 @@ fn compile_action_scripts(
         if let Some(java) = res.compiled {
             out.insert(src, java);
         } else {
-            return Err(format!("el script no compila: {}", crate::script::describe(&res.errors)));
+            return Err(format!("script failed to compile: {}", crate::script::describe(&res.errors)));
         }
     }
     Ok(out)
@@ -1699,17 +1699,17 @@ fn ensure_parent_storage(cfb: &mut CompoundFile<Cursor<Vec<u8>>>, stream_path: &
     if let Some((parent, _)) = stream_path.rsplit_once('/') {
         if !parent.is_empty() && !cfb.exists(parent) {
             cfb.create_storage_all(parent)
-                .map_err(|e| format!("no se pudo crear el almacén {parent}: {e}"))?;
+                .map_err(|e| format!("failed to create storage {parent}: {e}"))?;
         }
     }
     Ok(())
 }
 
-/// Edita acciones globales y de panel (`ActionsManagerStream`) directamente en un `.SwxCF` en memoria,
-/// sin abrir Vijeo-Designer.
+/// Edits global and panel actions (`ActionsManagerStream`) directly in an in-memory `.SwxCF`,
+/// without opening Vijeo-Designer.
 ///
-/// Resuelve automáticamente enlaces OID de variables (`{F,…}.{T,…}`) contra `TagDatabase` y compila cualquier
-/// operación `SwitchAction::Script` mediante `ScriptEngine.dll` (`vijeo-script-x86.exe`) si se indica `frame_dir`.
+/// Automatically resolves variable OID links (`{F,…}.{T,…}`) against `TagDatabase` and compiles any
+/// `SwitchAction::Script` operation via `ScriptEngine.dll` (`vijeo-script-x86.exe`) when `frame_dir` is provided.
 pub fn edit_actions_offline(
     cfb: &mut CompoundFile<Cursor<Vec<u8>>>,
     target_index: usize,
@@ -1718,23 +1718,23 @@ pub fn edit_actions_offline(
     dry_run: bool,
 ) -> Result<ActionEditOutcome, String> {
     if ops.is_empty() {
-        return Err("no hay ninguna operación de acciones".into());
+        return Err("no action operations provided".into());
     }
     let targets = crate::swx::read_targets(cfb, None);
     let target_cfg = targets
         .get(target_index)
-        .ok_or_else(|| format!("target_index {target_index} fuera de rango (el proyecto tiene {} target(s))", targets.len()))?
+        .ok_or_else(|| format!("target_index {target_index} out of range (project has {} target(s))", targets.len()))?
         .clone();
     let target_name = target_cfg.name.clone();
 
-    let t_bytes = crate::swx::stream(cfb, "/Services/TagDatabase").ok_or("el .SwxCF no tiene /Services/TagDatabase")?;
-    let ns_bytes = crate::swx::stream(cfb, "/Services/NameServer").ok_or("el .SwxCF no tiene /Services/NameServer")?;
+    let t_bytes = crate::swx::stream(cfb, "/Services/TagDatabase").ok_or(".SwxCF is missing /Services/TagDatabase")?;
+    let ns_bytes = crate::swx::stream(cfb, "/Services/NameServer").ok_or(".SwxCF is missing /Services/NameServer")?;
     let mut db = TagDb::parse(t_bytes, ns_bytes).map_err(|e| e.to_string())?;
     db.select(target_index).map_err(|e| e.to_string())?;
 
     let all_screens = screens::list_screens(cfb, target_index, false);
 
-    // Recoger y compilar todos los scripts antes de mutar nada.
+    // Collect and compile all scripts before mutating anything.
     let mut script_sources = Vec::new();
     for op in ops {
         let list_opt = match op {
@@ -1751,7 +1751,7 @@ pub fn edit_actions_offline(
     let comp_dir = find_graphics_component_in_cfb(cfb, &target_cfg.storage);
     let global_path = format!("{comp_dir}/ActionsManagerStorage/ActionsManagerStream");
 
-    // Mapa stream_path -> (version, actions, dirty)
+    // Map stream_path -> (version, actions, dirty)
     let mut streams_state: BTreeMap<String, (u32, Vec<StoredAction>, bool)> = BTreeMap::new();
     let (g_ver, g_acts) = load_action_stream(cfb, &global_path)?;
     streams_state.insert(global_path.clone(), (g_ver, g_acts, false));
@@ -1765,7 +1765,7 @@ pub fn edit_actions_offline(
         match op {
             ActionEditOp::AddGlobal { trigger, interlock, description, operations } => {
                 if operations.is_empty() {
-                    warnings.push(format!("ops[{op_idx}]: acción global añadida sin operaciones"));
+                    warnings.push(format!("ops[{op_idx}]: global action added with no operations"));
                 }
                 let (trig, trig_expr) = build_trigger(trigger, &db).map_err(ctx_err)?;
                 let (il, il_expr) = build_interlock(interlock.as_deref(), &db).map_err(ctx_err)?;
@@ -1794,14 +1794,14 @@ pub fn edit_actions_offline(
                     .map_err(ctx_err)?;
                 list.push(new_action);
                 *dirty = true;
-                changes.push(format!("Añadida acción global #{new_idx} ({trig_disp})"));
+                changes.push(format!("Added global action #{new_idx} ({trig_disp})"));
             }
             ActionEditOp::UpdateGlobal { index, trigger, interlock, description, operations } => {
                 let (_, list, dirty) = streams_state.get_mut(&global_path).unwrap();
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
-                    .ok_or_else(|| ctx_err(format!("acción global #{index} no existe (hay {})", list.len())))?;
+                    .ok_or_else(|| ctx_err(format!("global action #{index} does not exist (total: {})", list.len())))?;
                 if let Some(t) = trigger {
                     let (trig, trig_expr) = build_trigger(t, &db).map_err(ctx_err)?;
                     list[pos].trigger = trig;
@@ -1825,25 +1825,25 @@ pub fn edit_actions_offline(
                 crate::validator::rules::hmi::preflight_stored_action("Actions", &list[pos], &db, &caps)
                     .map_err(ctx_err)?;
                 *dirty = true;
-                changes.push(format!("Actualizada acción global #{index} ({})", list[pos].trigger.display()));
+                changes.push(format!("Updated global action #{index} ({})", list[pos].trigger.display()));
             }
             ActionEditOp::DeleteGlobal { index } => {
                 let (_, list, dirty) = streams_state.get_mut(&global_path).unwrap();
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
-                    .ok_or_else(|| ctx_err(format!("acción global #{index} no existe (hay {})", list.len())))?;
+                    .ok_or_else(|| ctx_err(format!("global action #{index} does not exist (total: {})", list.len())))?;
                 let removed = list.remove(pos);
                 for (i, a) in list.iter_mut().enumerate() {
                     a.index = (i + 1) as u32;
                 }
                 *dirty = true;
-                changes.push(format!("Eliminada acción global #{index} ({})", removed.trigger.display()));
+                changes.push(format!("Deleted global action #{index} ({})", removed.trigger.display()));
             }
             ActionEditOp::AddPanelAction { group, panel, trigger, interlock, description, operations } => {
                 let screen = screens::find_screen(&all_screens, group.as_deref(), panel).map_err(ctx_err)?.clone();
                 if operations.is_empty() {
-                    warnings.push(format!("ops[{op_idx}]: acción añadida al panel «{}» sin operaciones", screen.path()));
+                    warnings.push(format!("ops[{op_idx}]: action added to panel «{}» with no operations", screen.path()));
                 }
                 let (trig, trig_expr) = build_trigger(trigger, &db).map_err(ctx_err)?;
                 let (il, il_expr) = build_interlock(interlock.as_deref(), &db).map_err(ctx_err)?;
@@ -1878,7 +1878,7 @@ pub fn edit_actions_offline(
                     .map_err(ctx_err)?;
                 list.push(new_action);
                 *dirty = true;
-                changes.push(format!("Añadida acción #{new_idx} ({trig_disp}) al panel «{}»", screen.path()));
+                changes.push(format!("Added action #{new_idx} ({trig_disp}) to panel «{}»", screen.path()));
             }
             ActionEditOp::UpdatePanelAction { group, panel, index, trigger, interlock, description, operations } => {
                 let screen = screens::find_screen(&all_screens, group.as_deref(), panel).map_err(ctx_err)?.clone();
@@ -1892,7 +1892,7 @@ pub fn edit_actions_offline(
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
-                    .ok_or_else(|| ctx_err(format!("acción #{index} no existe en el panel «{}» (hay {})", screen.path(), list.len())))?;
+                    .ok_or_else(|| ctx_err(format!("action #{index} does not exist on panel «{}» (total: {})", screen.path(), list.len())))?;
                 if let Some(t) = trigger {
                     let (trig, trig_expr) = build_trigger(t, &db).map_err(ctx_err)?;
                     list[pos].trigger = trig;
@@ -1916,7 +1916,7 @@ pub fn edit_actions_offline(
                 crate::validator::rules::hmi::preflight_stored_action(&screen.name, &list[pos], &db, &caps)
                     .map_err(ctx_err)?;
                 *dirty = true;
-                changes.push(format!("Actualizada acción #{index} ({}) en panel «{}»", list[pos].trigger.display(), screen.path()));
+                changes.push(format!("Updated action #{index} ({}) on panel «{}»", list[pos].trigger.display(), screen.path()));
             }
             ActionEditOp::DeletePanelAction { group, panel, index } => {
                 let screen = screens::find_screen(&all_screens, group.as_deref(), panel).map_err(ctx_err)?.clone();
@@ -1929,20 +1929,20 @@ pub fn edit_actions_offline(
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
-                    .ok_or_else(|| ctx_err(format!("acción #{index} no existe en el panel «{}» (hay {})", screen.path(), list.len())))?;
+                    .ok_or_else(|| ctx_err(format!("action #{index} does not exist on panel «{}» (total: {})", screen.path(), list.len())))?;
                 let removed = list.remove(pos);
                 for (i, a) in list.iter_mut().enumerate() {
                     a.index = (i + 1) as u32;
                 }
                 *dirty = true;
-                changes.push(format!("Eliminada acción #{index} ({}) del panel «{}»", removed.trigger.display(), screen.path()));
+                changes.push(format!("Deleted action #{index} ({}) from panel «{}»", removed.trigger.display(), screen.path()));
             }
         }
     }
 
     let global_count = streams_state.get(&global_path).map(|(_, l, _)| l.len()).unwrap_or(0);
 
-    // Serializar y verificar ida y vuelta de cada stream modificado antes de escribir en CFB.
+    // Serialize and round-trip verify each modified stream before writing to CFB.
     let mut encoded: Vec<(String, Vec<u8>)> = Vec::new();
     for (path, (version, list, dirty)) in &mut streams_state {
         if !*dirty {
@@ -1952,9 +1952,9 @@ pub fn edit_actions_offline(
             a.index = (i + 1) as u32;
         }
         let bytes = write_stream(list, *version)?;
-        let check = parse_stream(&bytes).map_err(|e| format!("verificación interna de {path}: {e}"))?;
+        let check = parse_stream(&bytes).map_err(|e| format!("internal verification of {path}: {e}"))?;
         if check.len() != list.len() {
-            return Err(format!("verificación interna de {path}: esperadas {} acciones, leídas {}", list.len(), check.len()));
+            return Err(format!("internal verification of {path}: expected {} actions, read {}", list.len(), check.len()));
         }
         encoded.push((path.clone(), bytes));
     }
@@ -1989,8 +1989,8 @@ mod tests {
         assert_eq!(strip_tag_links("{T,3:1.42.0,Member}.write(1);"), "Member.write(1);");
     }
 
-    /// Construye un `ActionsManagerStream` sintético con los 6 tipos de disparador, enclavamiento y
-    /// operaciones v6 y v7 (Script, Bit, ChangePanel, Decision), y comprueba el parseo completo.
+    /// Builds a synthetic `ActionsManagerStream` with all 6 trigger kinds, interlock, and
+    /// v6/v7 operations (Script, Bit, ChangePanel, Decision), and verifies full parsing.
     #[test]
     fn synthetic_all_trigger_kinds_and_v6_v7() {
         let mut w = Writer::new();
@@ -2101,7 +2101,7 @@ mod tests {
         assert_eq!(parsed[5].trigger.display(), "AlarmGroupCategory - OverZero, AlarmGroup1");
     }
 
-    /// Contrastado contra el `.vxml` exportado por Vijeo en los cuatro ejemplos reales.
+    /// Verified against the Vijeo-exported `.vxml` across all four real example projects.
     #[test]
     fn matches_exported_vxml_global_actions_and_initial_panel() {
         for (vdz_name, xml_name, expected_init) in [
@@ -2153,7 +2153,7 @@ mod tests {
         }
     }
 
-    /// Si existe el proyecto real SET03, comprueba las acciones de panel (`OnOpen`) y `InitialPanelID = 301`.
+    /// If the real SET03 project is present, verifies panel actions (`OnOpen`) and `InitialPanelID = 301`.
     #[test]
     fn reads_panel_actions_in_set03_if_present() {
         let p = std::path::Path::new(r"C:\Users\Operador\Documents\SET03\EZEIZA_SET3.vdz");
@@ -2170,8 +2170,8 @@ mod tests {
         assert!(with_actions.iter().any(|r| r.actions.iter().any(|a| a.trigger.contains("OnOpen"))));
     }
 
-    /// Verifica roundtrip byte a byte de `write_stream(&parse_stream(b)?, version) == b` en TODOS los
-    /// `ActionsManagerStream` (globales y de panel) del corpus real.
+    /// Verifies byte-for-byte round-trip of `write_stream(&parse_stream(b)?, version) == b` across ALL
+    /// `ActionsManagerStream` streams (global and panel) in the real corpus.
     #[test]
     fn roundtrip_all_corpus_actions_streams() {
         let corpus_paths = [
@@ -2217,8 +2217,8 @@ mod tests {
                         first_diff,
                     ));
                 }
-                // Además comprobar que `write_stream(&parsed, version)` siempre vuelve a parsear idéntico
-                // y coincide byte a byte cuando `reserved == 0` y la cola es el `0x00` estándar.
+                // Also verify that `write_stream(&parsed, version)` always re-parses identically
+                // and matches byte-for-byte when `reserved == 0` and trailing is the standard `0x00`.
                 let written_canon = write_stream(&parsed, header.version as u32).unwrap_or_else(|e| panic!("{} -> {}: {e}", p.display(), path));
                 let reparsed = parse_stream(&written_canon).unwrap_or_else(|e| panic!("{} -> {}: {e}", p.display(), path));
                 assert_eq!(reparsed, parsed, "canonical roundtrip mismatch in {} -> {}", p.display(), path);
@@ -2237,13 +2237,13 @@ mod tests {
         eprintln!("roundtrip_all_corpus_actions_streams: {files_checked} files, {streams_checked} streams, {actions_checked} actions OK");
     }
 
-    /// Verifica CRUD offline completo sobre un `.vdz` real:
-    /// - dry_run no muta el CFB
-    /// - alta de acción global con script Java compilado (`vijeo-script-x86.exe`), enclavamiento y descripción
-    /// - alta de acciones de panel (`OnOpen`, `OnClose`, `WhileOpen`)
-    /// - actualización y borrado de acciones globales y de panel
-    /// - relectura vía `global_actions`, `panel_reports`, `extract_scripts`
-    /// - validación con `vdz_validate::validate_cfb` sin introducir errores
+    /// Verifies full offline CRUD on a real `.vdz`:
+    /// - dry_run does not mutate the CFB
+    /// - adding a global action with a compiled Java script (`vijeo-script-x86.exe`), interlock, and description
+    /// - adding panel actions (`OnOpen`, `OnClose`, `WhileOpen`)
+    /// - updating and deleting global and panel actions
+    /// - re-reading via `global_actions`, `panel_reports`, `extract_scripts`
+    /// - validating with `vdz_validate::validate_cfb` without introducing errors
     #[test]
     fn offline_crud_global_and_panel_actions_with_compiled_script() {
         let vdz = std::path::PathBuf::from(EXAMPLES).join("Compact_Hardwired_M221.vdz");
@@ -2256,7 +2256,7 @@ mod tests {
         let mut cfb = crate::swx::open_vdz(&vdz).unwrap();
         let baseline_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
 
-        // Leer una variable BOOL y una entera reales de TagDb, y un panel base real.
+        // Pick a real BOOL variable, a real integer variable from TagDb, and a real base panel.
         let t_bytes = crate::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap();
         let ns_bytes = crate::swx::stream(&mut cfb, "/Services/NameServer").unwrap();
         let mut db = TagDb::parse(t_bytes, ns_bytes).unwrap();
@@ -2274,7 +2274,7 @@ mod tests {
         let initial_global_count = initial_globals.len();
         let initial_panel_count = panel_actions_raw(&streams_before, &base_panel.dir).unwrap().len();
 
-        // 1) dry_run = true: no debe modificar nada en CFB.
+        // 1) dry_run = true: must not modify anything in the CFB.
         let dry = edit_actions_offline(
             &mut cfb,
             0,
@@ -2293,7 +2293,7 @@ mod tests {
             crate::swx::all_streams(&mut cfb).into_iter().map(|(p, b)| (p.replace('\\', "/"), b)).collect();
         assert_eq!(global_actions(&streams_after_dry, "Target1").unwrap().len(), initial_global_count);
 
-        // 2) Alta de acciones globales (incluyendo Script compilado si Vijeo 6.3 está instalado) + panel OnOpen/OnClose/WhileOpen.
+        // 2) Add global actions (including compiled Script if Vijeo 6.3 is installed) + panel OnOpen/OnClose/WhileOpen.
         let mut add_ops = vec![
             ActionEditOp::AddGlobal {
                 trigger: ActionTriggerSpec::Conditional { variable: bool_var.clone(), condition: "OnDataChange".into() },
@@ -2344,7 +2344,7 @@ mod tests {
         assert_eq!(outcome.global_count, initial_global_count + expected_added_globals);
         assert!(outcome.warnings.is_empty(), "unexpected warnings: {:?}", outcome.warnings);
 
-        // 3) Releer con global_actions, panel_reports y extract_scripts.
+        // 3) Re-read via global_actions, panel_reports, and extract_scripts.
         let streams_mid: BTreeMap<String, Vec<u8>> =
             crate::swx::all_streams(&mut cfb).into_iter().map(|(p, b)| (p.replace('\\', "/"), b)).collect();
         let globals_mid = global_actions(&streams_mid, &outcome.target).unwrap();
@@ -2355,7 +2355,7 @@ mod tests {
         assert_eq!(added_cond.description.as_deref(), Some("Offline conditional bit+word"));
         assert_eq!(added_cond.kind.as_deref(), Some("Bit, Word"));
 
-        // Verificar que los OIDs reales `{T,2:1.` se escribieron en el stream crudo.
+        // Verify that real `{T,2:1.` OIDs were written into the raw stream.
         let raw_globals = global_actions_raw(&streams_mid).unwrap();
         let raw_cond = &raw_globals[initial_global_count];
         assert!(raw_cond.trigger_expr.as_ref().unwrap().raw.contains("{T,2:1."));
@@ -2378,7 +2378,7 @@ mod tests {
         assert!(rep.actions.iter().any(|a| a.trigger == "Event - OnClose" && a.description.as_deref() == Some("Panel close cleanup")));
         assert!(rep.actions.iter().any(|a| a.trigger == "Periodic - Monitored, 0.5s" && a.description.as_deref() == Some("Panel while open tick")));
 
-        // 4) Validar con vdz_validate::validate_cfb: cero errores nuevos.
+        // 4) Validate with vdz_validate::validate_cfb: zero new errors.
         let after_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
         assert_eq!(
             after_val.errors, baseline_val.errors,
@@ -2386,7 +2386,7 @@ mod tests {
             after_val.diagnostics.iter().filter(|d| d.severity == crate::vdz_validate::DiagnosticSeverity::Error).collect::<Vec<_>>()
         );
 
-        // 5) Actualizar y eliminar las acciones recién añadidas.
+        // 5) Update and delete the newly added actions.
         let added_global_idx = (initial_global_count + 1) as u32;
         let upd = edit_actions_offline(
             &mut cfb,
@@ -2428,7 +2428,7 @@ mod tests {
         assert_eq!(g_upd.interlock, None);
         assert_eq!(g_upd.description.as_deref(), Some("Updated daily schedule"));
 
-        // Borrar todo lo añadido (de atrás hacia adelante).
+        // Delete everything that was added (in reverse order).
         let mut del_ops = Vec::new();
         if frame_opt.is_some() {
             del_ops.push(ActionEditOp::DeleteGlobal { index: (initial_global_count + 2) as u32 });
@@ -2457,7 +2457,7 @@ mod tests {
         assert_eq!(global_actions(&streams_final, &outcome.target).unwrap().len(), initial_global_count);
         assert_eq!(panel_actions_raw(&streams_final, &base_panel.dir).unwrap().len(), initial_panel_count);
 
-        // 6) Casos de error: variable inexistente, frecuencia <= 0, índice fuera de rango, script sin frame_dir.
+        // 6) Error cases: nonexistent variable, frequency <= 0, index out of range, script without frame_dir.
         assert!(edit_actions_offline(
             &mut cfb,
             0,

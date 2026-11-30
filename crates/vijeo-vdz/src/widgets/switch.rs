@@ -1,6 +1,6 @@
-//! Datos de clase del Switch (botón) versión 6 de Vijeo-Designer 6.3 (Switch.dll FUN_618ad920 →
-//! FUN_6189fb20): lo que va tras la cabecera común del objeto (marca 0x1CED50DA).
-//! Gramática y correspondencia con el XML en NOTAS.md.
+//! Class data for Switch (button) version 6 in Vijeo-Designer 6.3 (Switch.dll FUN_618ad920 →
+//! FUN_6189fb20): payload following the common object header (0x1CED50DA marker).
+//! Grammar and XML mapping documented in NOTAS.md.
 
 use super::action::{self, Action, Op};
 use super::bin::{Reader, Writer, R};
@@ -8,35 +8,35 @@ use super::expr::Expr;
 use super::hmi::{ColorBlock, ImageInfo, ImageStorage, LabelStorage, LanguageFont, NativePart};
 
 pub const SWITCH_VERSION: u32 = 6;
-/// Flags de guardado del portapapeles (bit 0: incrustar bibliotecas, imágenes y parte nativa; bit 3).
+/// Clipboard save flags (bit 0: embed libraries, images, and native part; bit 3).
 pub const CLIPBOARD_SAVE_FLAGS: u32 = 9;
 
-/// Bits de la máscara u16 que sigue a los flags de guardado (nombres de los atributos del XML;
-/// los marcados «sin corpus» se deducen de Switch.dll, no hay ejemplos).
+/// Bits of the u16 mask following save_flags (XML attribute names;
+/// entries marked "no corpus" are deduced from Switch.dll without corpus examples).
 pub mod mask {
-    /// Hay `LampControl` (Mode="WithLamp").
+    /// Has `LampControl` (Mode="WithLamp").
     pub const LAMP: u16 = 1 << 0;
-    /// Hay `MonitorTag` (MonitorEnabled). Sin corpus.
+    /// Has `MonitorTag` (MonitorEnabled). No corpus.
     pub const MONITOR: u16 = 1 << 1;
-    /// `ReverseOnTouch` (sin datos). Sin corpus (siempre false).
+    /// `ReverseOnTouch` (no payload). No corpus (always false).
     pub const REVERSE_ON_TOUCH: u16 = 1 << 2;
-    /// Hay `InterlockControl` (InterlockEnabled). Sin corpus en los clips.
+    /// Has `InterlockControl` (InterlockEnabled). No corpus in clips.
     pub const INTERLOCK: u16 = 1 << 3;
-    /// Hay `VisibilityAnimation VisibilityControl`.
+    /// Has `VisibilityAnimation VisibilityControl`.
     pub const VISIBILITY: u16 = 1 << 4;
-    /// Hay `BlinkControl` + u16 `BlinkSpeed`. Sin corpus.
+    /// Has `BlinkControl` + u16 `BlinkSpeed`. No corpus.
     pub const BLINK: u16 = 1 << 5;
-    /// Botón de radio: u16 RadioGroupID, u16 RadioDelay, `RadioTag`. Sin corpus.
+    /// Radio button: u16 RadioGroupID, u16 RadioDelay, `RadioTag`. No corpus.
     pub const RADIO: u16 = 1 << 6;
-    /// RadioDelayCheck. Sin corpus.
+    /// RadioDelayCheck. No corpus.
     pub const RADIO_DELAY: u16 = 1 << 7;
     /// `BuzzerOnTouchEnabled`.
     pub const BUZZER: u16 = 1 << 8;
-    /// `HoldDelayEnabled` (el valor va siempre en `hold_delay`).
+    /// `HoldDelayEnabled` (the value is always stored in `hold_delay`).
     pub const HOLD_DELAY: u16 = 1 << 9;
 }
 
-/// Estilo del botón: con save_flags & 1 la copia de la parte nativa; si no, sólo su nombre.
+/// Switch style: when `save_flags & 1 != 0`, the full native part copy; otherwise, only its name.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Style {
     Part(NativePart),
@@ -54,7 +54,7 @@ pub struct Radio {
 pub struct Switch {
     pub version: u32,
     pub save_flags: u32,
-    /// Máscara (ver `mask`). Los bits de datos se recalculan al escribir; el resto se escribe tal cual.
+    /// Bitmask (see `mask`). Data-presence bits are recomputed on write; remaining bits are written as-is.
     pub mask: u16,
     pub lamp: Option<Expr>,
     pub monitor: Option<Expr>,
@@ -63,25 +63,25 @@ pub struct Switch {
     /// (BlinkControl, BlinkSpeed)
     pub blink: Option<(Expr, u16)>,
     pub radio: Option<Radio>,
-    /// HoldDelayValue (1 en todo el corpus; se escribe aunque el bit HOLD_DELAY esté a 0).
+    /// HoldDelayValue (1 across the corpus; written even when HOLD_DELAY bit is 0).
     pub hold_delay: u16,
-    /// SecurityGroup ("" en todo el corpus).
+    /// SecurityGroup ("" across the corpus).
     pub security_group: String,
-    /// WhenTouch, WhenRelease y WhileTouch del XML (en el flujo van WhenTouch, WhileTouch, WhenRelease).
+    /// XML WhenTouch, WhenRelease, and WhileTouch (stream order is WhenTouch, WhileTouch, WhenRelease).
     pub on_touch: Vec<Action>,
     pub on_release: Vec<Action>,
     pub while_pressed: Vec<Action>,
     pub colors: ColorBlock,
     pub labels: LabelStorage,
-    /// Imágenes por estado (vacías salvo en botones de categoría Bitmap).
+    /// Per-state images (empty except for Bitmap-category switches).
     pub images: ImageStorage,
-    /// UseOverlayOn + imagen superpuesta «On».
+    /// UseOverlayOn + "On" overlay image.
     pub use_overlay_on: u16,
     pub overlay_on: ImageInfo,
-    /// UseOverlayOff + imagen superpuesta «Off» (XML `<OverlayImage StateName="Off">`).
+    /// UseOverlayOff + "Off" overlay image (XML `<OverlayImage StateName="Off">`).
     pub use_overlay_off: u16,
     pub overlay_off: ImageInfo,
-    /// IsOverlayTrans + OverlayTransColor (por defecto 0 y 0x7B08FF).
+    /// IsOverlayTrans + OverlayTransColor (defaults to 0 and 0x7B08FF).
     pub overlay_trans: u16,
     pub overlay_trans_color: u32,
     pub style: Style,
@@ -92,13 +92,13 @@ impl Switch {
         let mut r = Reader::new(b);
         let s = Switch::parse_from(&mut r)?;
         if r.left() != 0 {
-            return Err(format!("sobran {} B en {:#x}", r.left(), r.p));
+            return Err(format!("{} trailing bytes at {:#x}", r.left(), r.p));
         }
         Ok(s)
     }
 
     pub fn parse_from(r: &mut Reader) -> R<Switch> {
-        r.expect_u32(SWITCH_VERSION, "versión del Switch")?;
+        r.expect_u32(SWITCH_VERSION, "Switch version")?;
         let save_flags = r.u32()?;
         let m = r.u16()?;
         let opt = |r: &mut Reader, bit: u16| -> R<Option<Expr>> {
@@ -121,7 +121,7 @@ impl Switch {
         let hold_delay = r.u16()?;
         let security_group = r.bstr()?;
         let on_touch = action::parse_list(r)?;
-        // Orden del flujo comprobado en Vijeo: la segunda lista es WhileTouch y la tercera WhenRelease.
+        // Stream order verified in Vijeo: second list is WhileTouch and third is WhenRelease.
         let while_pressed = action::parse_list(r)?;
         let on_release = action::parse_list(r)?;
         let colors = ColorBlock::parse(r)?;
@@ -162,7 +162,7 @@ impl Switch {
         })
     }
 
-    /// Máscara efectiva: los bits con datos salen de los campos presentes; el resto, de `mask`.
+    /// Effective mask: data-presence bits come from populated fields; the rest come from `mask`.
     pub fn effective_mask(&self) -> u16 {
         let data = mask::LAMP | mask::MONITOR | mask::INTERLOCK | mask::VISIBILITY | mask::BLINK | mask::RADIO;
         let mut m = self.mask & !data;
@@ -223,7 +223,7 @@ impl Switch {
         w.o
     }
 
-    /// Botón nuevo con los valores más comunes del corpus (ver «Botón por defecto» en NOTAS.md).
+    /// New switch using the most common corpus defaults.
     pub fn button(spec: &ButtonSpec) -> Switch {
         let label = spec.label.map(|t| {
             LabelStorage::static_text(t, spec.font.clone().unwrap_or_else(LanguageFont::modern_6x10), 1, 1, 0)
@@ -277,24 +277,24 @@ impl Switch {
     }
 }
 
-/// Parámetros de un botón nuevo (`Switch::button`).
+/// Parameters for a new switch (`Switch::button`).
 #[derive(Debug, Clone)]
 pub struct ButtonSpec<'a> {
-    /// Texto de la etiqueta (idioma 1); `None` sin etiqueta.
+    /// Label text (language 1); `None` for no label.
     pub label: Option<&'a str>,
-    /// Fuente de la etiqueta; por defecto GPFontModern6x10.
+    /// Label font; defaults to GPFontModern6x10.
     pub font: Option<LanguageFont>,
     pub on_touch: Vec<Op>,
     pub on_release: Vec<Op>,
     pub while_pressed: Vec<Op>,
-    /// Variable de la lámpara (`LampControl`), p. ej. `MyController.System.xStatManMode`.
+    /// Lamp variable (`LampControl`), e.g. `MyController.System.xStatManMode`.
     pub lamp: Option<&'a str>,
-    /// Variable de enclavamiento (`InterlockControl`).
+    /// Interlock variable (`InterlockControl`).
     pub interlock: Option<&'a str>,
-    /// Variable de visibilidad (`VisibilityControl`).
+    /// Visibility variable (`VisibilityControl`).
     pub visibility: Option<&'a str>,
     pub colors: ColorBlock,
-    /// Estilo nativo (fichero de `Vijeo-Frame\NativeStyles\Primitive`): «Square03» por defecto.
+    /// Native style (file in `Vijeo-Frame\NativeStyles\Primitive`): defaults to "Square03".
     pub style: &'a str,
     pub buzzer: bool,
 }

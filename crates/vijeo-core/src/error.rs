@@ -2,37 +2,37 @@ use serde::Serialize;
 
 use crate::Capability;
 
-/// Errores del MCP. Cada variante lleva el contexto necesario para que el modelo entienda qué falló.
+/// MCP errors. Each variant carries the context needed for the model to understand what failed.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum VijeoError {
-    #[error("Vijeo-Designer no está instalado o no se encontró una instalación utilizable: {0}")]
+    #[error("Vijeo-Designer is not installed or no usable installation was found: {0}")]
     NotInstalled(String),
-    #[error("la operación {op} superó el tiempo límite de {ms} ms; el proyecto puede haber quedado a medias: revísalo con project_info o ciérralo con discard=true")]
+    #[error("operation {op} timed out after {ms} ms; the project may be in an inconsistent state: inspect it with project_info or close it with discard=true")]
     Timeout { op: String, ms: u64 },
-    #[error("Vijeo abrió un diálogo «{title}» que el MCP no sabe responder: {text}")]
+    #[error("Vijeo opened a dialog \"{title}\" that the MCP does not know how to handle: {text}")]
     ModalDialog { title: String, text: String },
-    #[error("argumento no válido «{field}»: {reason}")]
+    #[error("invalid argument \"{field}\": {reason}")]
     InvalidArgument { field: String, reason: String },
-    #[error("la capacidad {capability} no está disponible en Vijeo-Designer {version}: {reason}")]
+    #[error("capability {capability} is not available in Vijeo-Designer {version}: {reason}")]
     Unsupported { capability: Capability, version: String, reason: String },
-    #[error("el proceso de Vijeo-Designer terminó inesperadamente durante {op}")]
+    #[error("the Vijeo-Designer process terminated unexpectedly during {op}")]
     ServerCrashed { op: String },
-    #[error("no hay ningún proyecto abierto con id {0}")]
+    #[error("no open project with id {0}")]
     ProjectNotFound(u32),
-    #[error("no existe el target «{0}» en el proyecto")]
+    #[error("target \"{0}\" does not exist in the project")]
     TargetNotFound(String),
-    #[error("límite alcanzado: {0}")]
+    #[error("limit reached: {0}")]
     Limit(String),
-    #[error("operación rechazada: {0}")]
+    #[error("operation refused: {0}")]
     Refused(String),
-    #[error("error de E/S en {path}: {message}")]
+    #[error("I/O error at {path}: {message}")]
     Io { path: String, message: String },
-    #[error("error interno: {0}")]
+    #[error("internal error: {0}")]
     Internal(String),
 }
 
 impl VijeoError {
-    /// Código estable que ve el modelo en el resultado de la herramienta.
+    /// Stable error code seen by the model in the tool result.
     pub fn code(&self) -> &'static str {
         match self {
             VijeoError::NotInstalled(_) => "not_installed",
@@ -63,7 +63,7 @@ impl VijeoError {
     }
 }
 
-/// Forma serializada de un error para el resultado de una herramienta (`is_error = true`).
+/// Serialized error representation for a tool result (`is_error = true`).
 #[derive(Debug, Clone, Serialize)]
 pub struct ErrorReport {
     pub code: &'static str,

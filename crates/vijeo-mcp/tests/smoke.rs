@@ -1,5 +1,5 @@
-//! Humo MCP: lanza el binario y habla JSON-RPC por stdio.
-//! `smoke_*` no lanzan Vijeo; `live_*` (feature `live-vijeo`) sí, sobre ficheros temporales.
+//! MCP smoke tests: spawns the binary and speaks JSON-RPC over stdio.
+//! `smoke_*` tests do not launch Vijeo; `live_*` tests (feature `live-vijeo`) do, on temporary files.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -19,7 +19,7 @@ impl Client {
     }
 
     fn start_with_args(extra_args: &[&str]) -> Self {
-        // Sin la caché de --probe-models del usuario: el catálogo sigue la regla de creabilidad.
+        // Without the user's --probe-models cache: the catalog follows the creatable rule.
         let no_cache = std::env::temp_dir().join("vijeo-mcp-smoke-no-cache");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vijeo-mcp"));
         cmd.arg("--cache-dir").arg(&no_cache);
@@ -55,15 +55,15 @@ impl Client {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         loop {
             let mut line = String::new();
-            assert!(self.stdout.read_line(&mut line).unwrap() > 0, "el servidor cerró stdout");
-            let v: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("no es JSON ({e}): {line}"));
+            assert!(self.stdout.read_line(&mut line).unwrap() > 0, "server closed stdout");
+            let v: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("not valid JSON ({e}): {line}"));
             if v["id"] == id {
                 return v;
             }
         }
     }
 
-    /// Devuelve (is_error, structuredContent o texto).
+    /// Returns (is_error, structuredContent or text).
     fn call(&mut self, tool: &str, args: Value) -> (bool, Value) {
         let r = self.request("tools/call", json!({"name": tool, "arguments": args}));
         let res = &r["result"];
@@ -76,7 +76,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // Cerrar stdin termina el servidor, que cierra sus instancias de Vijeo (Close + Exit).
+        // Closing stdin terminates the server, which closes its Vijeo instances (Close + Exit).
         let (_, w) = std::io::pipe().unwrap();
         drop(std::mem::replace(&mut self.stdin, ChildStdin::from(std::os::windows::io::OwnedHandle::from(w))));
         let t = std::time::Instant::now();
@@ -86,7 +86,7 @@ impl Drop for Client {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        eprintln!("el servidor no terminó tras cerrar stdin; se mata");
+        eprintln!("server did not exit after closing stdin; killing it");
         let _ = self.child.kill();
     }
 }
@@ -101,12 +101,12 @@ fn smoke_list_and_catalog() {
     let (err, inst) = c.call("vijeo_installations", json!({}));
     assert!(!err, "{inst}");
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: sólo se prueban las herramientas globales");
+        eprintln!("no Vijeo installation: only testing global tools");
         return;
     }
-    // Con 6.3 instalada: las capacidades no soportadas no se listan.
+    // With 6.3 installed: unsupported capabilities are not listed.
     for t in ["project_open", "target_add", "variable_lookup", "catalog_list_models"] {
-        assert!(names.contains(&t), "falta {t}");
+        assert!(names.contains(&t), "missing {t}");
     }
     assert!(names.contains(&"variables_import"));
     for removed in [
@@ -120,11 +120,11 @@ fn smoke_list_and_catalog() {
         "vdz_panel_insert",
         "vdz_variables_import",
     ] {
-        assert!(!names.contains(&removed), "herramienta duplicada {removed} debería haberse eliminado");
+        assert!(!names.contains(&removed), "duplicate tool {removed} should have been removed");
     }
     assert!(!names.iter().any(|n| n.starts_with("panel_export") || n.contains("download") || (n.contains("import") && *n != "variables_import")));
 
-    // Recursos MCP (guías de referencia).
+    // MCP resources (reference guides).
     let res_list = c.request("resources/list", json!({}));
     let res_uris: Vec<&str> = res_list["result"]["resources"].as_array().unwrap().iter().map(|r| r["uri"].as_str().unwrap()).collect();
     assert!(res_uris.contains(&"vijeo://guide/offline-tools"), "{res_list}");
@@ -134,7 +134,7 @@ fn smoke_list_and_catalog() {
 
     let (err, models) = c.call("catalog_list_models", json!({"creatable": true}));
     assert!(!err, "{models}");
-    // 29 con bloque <SoMachine> + los que sólo ofrece el asistente de New Project.
+    // 29 with <SoMachine> block + those only offered by the New Project wizard.
     assert_eq!(models["count"], 56);
 
     let (err, drivers) = c.call("catalog_list_drivers", json!({}));
@@ -144,7 +144,7 @@ fn smoke_list_and_catalog() {
     assert!(!err, "{modbus}");
     assert!(modbus["drivers"].as_array().unwrap().iter().any(|d| d["id"] == "Schneider_Modbus_TCP"), "{modbus}");
 
-    // Ficheros .vdz (vdz_copy / vdz_rename / vdz_delete). El borrado real (Papelera) no se prueba aquí para no llenarla.
+    // .vdz file tools (vdz_copy / vdz_rename / vdz_delete). Real deletion (Recycle Bin) is not tested here to avoid cluttering it.
     assert!(["vdz_copy", "vdz_rename", "vdz_delete"].iter().all(|t| names.contains(t)));
     let (err, msg) = c.call("vdz_delete", json!({"path": r"C:\no-existe-mcp\x.vdz"}));
     assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{msg}");
@@ -159,7 +159,7 @@ fn smoke_list_and_catalog() {
         let (err, r) = c.call("vdz_copy", json!({"path": example, "dest": a}));
         assert!(!err && r["name"] == "SmokeA", "{r}");
         let (err, msg) = c.call("vdz_copy", json!({"path": example, "dest": a}));
-        assert!(err && msg.as_str().unwrap().contains("ya existe"), "{msg}");
+        assert!(err && msg.as_str().unwrap().contains("already exists"), "{msg}");
         let (err, r) = c.call("vdz_copy", json!({"path": example, "dest": a, "name": "Con espacio", "overwrite": true}));
         assert!(!err && r["name"] == "Con espacio", "{r}");
         let (err, r) = c.call("vdz_rename", json!({"path": a, "dest": b}));
@@ -167,7 +167,7 @@ fn smoke_list_and_catalog() {
         let (err, r) = c.call("vdz_rename", json!({"path": b, "name": "Otro"}));
         assert!(!err && r["name"] == "Otro", "{r}");
         let (err, msg) = c.call("vdz_rename", json!({"path": b, "name": "Otro"}));
-        assert!(err && msg.as_str().unwrap().contains("ya se llama"), "{msg}");
+        assert!(err && msg.as_str().unwrap().contains("already named"), "{msg}");
         for bad in [json!({"path": example, "dest": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\x.vdz"}), json!({"path": example, "dest": dir.join("x.txt")}), json!({"path": example, "dest": dir.join("y.vdz"), "name": "a.b"})] {
             let (err, msg) = c.call("vdz_copy", bad);
             let m = msg.as_str().unwrap();
@@ -176,9 +176,9 @@ fn smoke_list_and_catalog() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Variables sin Vijeo (vdz_variable_list / vdz_variable_edit).
+    // Offline variables without Vijeo (vdz_variable_list / vdz_variable_edit).
     assert!(names.contains(&"vdz_variable_list") && names.contains(&"vdz_variable_edit"));
-    // variable_list (del XML de Vijeo) se quitó: vdz_variable_list hace lo mismo sin Vijeo, también con `project`.
+    // variable_list (from Vijeo XML) was removed: vdz_variable_list does the same without Vijeo, including with `project`.
     assert!(!names.contains(&"variable_list"));
     let (err, msg) = c.call("vdz_variable_list", json!({}));
     assert!(err && msg.as_str().unwrap().contains("project/path"), "{msg}");
@@ -200,12 +200,12 @@ fn smoke_list_and_catalog() {
             ]}),
         );
         assert!(!err && r["written"] == false && r["variables"].as_array().unwrap().len() == 2, "{r}");
-        assert!(!out.exists(), "dry_run no escribe");
+        assert!(!out.exists(), "dry_run must not write");
         for edits in [json!([]), json!([{"op": "add", "name": "Mal Nombre", "data_type": "INT"}]), json!([{"op": "add", "name": "X", "data_type": "WORD"}]), json!([{"op": "delete", "name": "MyController.Energy.reTotalEnergy"}])] {
             let (err, msg) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": edits}));
             assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{msg}");
         }
-        // Renombrar cambia también los usos (aquí sin escribir) y se niega con un nombre ya usado o con carpetas.
+        // Renaming also updates usages (dry_run here) and refuses an already-used name or folder separators.
         let (err, r) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "rename", "name": "MyController.Energy.reTotalEnergy", "new_name": "reEnergia"}]}));
         assert!(!err && r["variables"][0]["name"] == "MyController.Energy.reEnergia", "{r}");
         assert!(r["changes"][0].as_str().unwrap().contains("Panel «Energy» › DataDisplay «TotalEnergy»"), "{r}");
@@ -213,24 +213,24 @@ fn smoke_list_and_catalog() {
             let (err, msg) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "rename", "name": "MyController.Energy.reTotalEnergy", "new_name": new_name}]}));
             assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{new_name}: {msg}");
         }
-        // Mover a otra carpeta (que se crea) también cambia los usos.
+        // Moving to another folder (created automatically) also updates usages.
         let (err, r) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "move", "name": "xRTCSyncDone", "to": "Mcp.Sub"}]}));
         assert!(!err && r["variables"][0]["name"] == "Mcp.Sub.xRTCSyncDone" && r["changes"][0].as_str().unwrap().contains("Actions"), "{r}");
-        // Mover una carpeta con todo lo que contiene; un placeholder ($) que quedaría sin carpetas se niega.
+        // Moving a folder with all its contents; a placeholder ($) that would be left without folders is refused.
         let (err, r) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "move_folder", "path": "MyController.System", "to": "Mcp"}]}));
         assert!(!err && r["variables"].as_array().unwrap().iter().any(|v| v["name"] == "Mcp.System.xStatManMode"), "{r}");
         let (err, msg) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "move", "name": "MyController.System.xStatManMode", "to": ""}]}));
         assert!(err && msg.as_str().unwrap().contains("placeholder"), "{msg}");
-        // Las carpetas también; renombrar `MyController` actualiza las plantillas de las variables indirectas (`wRefComErrorCode`).
+        // Folders too; renaming `MyController` updates indirect variable templates (`wRefComErrorCode`).
         let (err, r) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "rename_folder", "path": "MyController.Energy", "new_name": "Energia"}]}));
         assert!(!err && r["variables"].as_array().unwrap().iter().any(|v| v["name"] == "MyController.Energia.reTotalEnergy"), "{r}");
         let (err, r) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "rename_folder", "path": "MyController", "new_name": "Ctl"}]}));
-        assert!(!err && r["changes"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains("plantilla(s) indirecta(s)")), "{r}");
-        // El borrado se niega diciendo dónde se usa (pantalla y objeto).
+        assert!(!err && r["changes"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains("indirect template(s)")), "{r}");
+        // Deletion is refused with details on where the variable is used (screen and object).
         let (_, msg) = c.call("vdz_variable_edit", json!({"path": modbus, "save_as": out, "dry_run": true, "edits": [{"op": "delete", "name": "MyController.Energy.reTotalEnergy"}]}));
         assert!(msg.as_str().unwrap().contains("Panel «Energy» › DataDisplay «TotalEnergy»"), "{msg}");
 
-        // Paginación y filtros de vdz_variable_list.
+        // Pagination and filters for vdz_variable_list.
         let (err, page) = c.call("vdz_variable_list", json!({"path": modbus, "limit": 5, "offset": 2}));
         assert!(!err && page["total"] == 183 && page["returned"] == 5 && page["count"] == 5 && page["truncated"] == true, "{page}");
         let (err, by_folder) = c.call("vdz_variable_list", json!({"path": modbus, "folder": "MyController.Energy", "data_type": "REAL"}));
@@ -244,7 +244,7 @@ fn smoke_list_and_catalog() {
         let (err, only_u) = c.call("vdz_cross_references", json!({"path": modbus, "only_unused": true, "limit": 3}));
         assert!(!err && only_u["references"].as_array().unwrap().is_empty() && only_u["unused"].as_array().unwrap().len() == 3 && only_u["truncated"] == true, "{only_u}");
 
-        // Nuevas herramientas offline: vdz_panel_objects, vdz_action_list, vdz_panel_report, vdz_validate, script_lint(path), variable_lookup(path).
+        // Offline tools: vdz_panel_objects, vdz_action_list, vdz_panel_report, vdz_validate, script_lint(path), variable_lookup(path).
         let (err, objs) = c.call("vdz_panel_objects", json!({"path": modbus, "panel": "Energy"}));
         assert!(!err && objs["count"].as_u64().unwrap() > 0, "{objs}");
         let (err, acts) = c.call("vdz_action_list", json!({"path": modbus}));
@@ -260,7 +260,7 @@ fn smoke_list_and_catalog() {
         let (err, lk_miss) = c.call("variable_lookup", json!({"path": modbus, "name": "NoExisteVar"}));
         assert!(!err && lk_miss["exists"] == false, "{lk_miss}");
 
-        // Ciclo de vida y edición offline de paneles unificados (dry_run).
+        // Unified offline panel lifecycle and editing (dry_run).
         let (err, pc) = c.call("panel_create", json!({"path": modbus, "name": "SmokePanel", "dry_run": true}));
         assert!(!err && pc["written"] == false && pc["name"] == "SmokePanel", "{pc}");
         let (err, pcl) = c.call("vdz_panel_clone", json!({"path": modbus, "source_panel": "Energy", "new_name": "EnergyCopy", "dry_run": true}));
@@ -278,7 +278,7 @@ fn smoke_list_and_catalog() {
         let (err, vi) = c.call("variables_import", json!({"path": modbus, "dry_run": true, "variables": [{"name": "SmokeImp.Test1", "data_type": "INT", "initial_value": "7"}]}));
         assert!(!err && vi["written"] == false && vi["added"] == 1, "{vi}");
     }
-    // panel_list (del XML de Vijeo) se quitó: vdz_panel_list hace lo mismo sin Vijeo, con carpetas, maestros y popups.
+    // panel_list (from Vijeo XML) was removed: vdz_panel_list does the same without Vijeo, with folders, masters, and popups.
     if std::path::Path::new(modbus).is_file() {
         let (err, s) = c.call("vdz_panel_list", json!({"path": modbus}));
         assert!(!err && s["count"] == 18, "{s}");
@@ -291,12 +291,12 @@ fn smoke_list_and_catalog() {
     assert!(names.contains(&"vdz_panel_list") && !names.contains(&"panel_list"));
     let (err, msg) = c.call("vdz_panel_list", json!({}));
     assert!(err && msg.as_str().unwrap().contains("project/path"), "{msg}");
-    // project_cross_references (del XML de Vijeo) se quitó: vdz_cross_references hace lo mismo sin Vijeo.
+    // project_cross_references (from Vijeo XML) was removed: vdz_cross_references does the same without Vijeo.
     assert!(names.contains(&"vdz_cross_references") && !names.contains(&"project_cross_references"));
     let (err, msg) = c.call("vdz_cross_references", json!({}));
     assert!(err && msg.as_str().unwrap().contains("project/path"), "{msg}");
 
-    // project_show_in_vijeo: los errores se detectan antes de lanzar Vijeo (ninguno de estos lo lanza).
+    // project_show_in_vijeo: errors are caught before launching Vijeo (none of these launch it).
     assert!(names.contains(&"project_show_in_vijeo"));
     for args in [json!({}), json!({"path": r"C:\no\existe.vdz", "project": 1}), json!({"path": r"C:\no-existe-mcp\x.vdz"}), json!({"path": r"C:\x.txt"})] {
         let (err, msg) = c.call("project_show_in_vijeo", args);
@@ -305,7 +305,7 @@ fn smoke_list_and_catalog() {
     let (err, msg) = c.call("project_show_in_vijeo", json!({"project": 99}));
     assert!(err && msg.as_str().unwrap().contains("[project_not_found]"), "{msg}");
 
-    // Validación del nombre antes de tocar Vijeo.
+    // Name validation before touching Vijeo.
     let (err, msg) = c.call("project_rename", json!({"project": 99, "name": "a.b"}));
     assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{msg}");
     assert!(names.contains(&"panel_create"));
@@ -318,7 +318,7 @@ fn smoke_list_and_catalog() {
     let (err, msg) = c.call("panel_create", json!({"project": 99, "target": "HMI1", "kind": "popup", "name": "Mal nombre"}));
     assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{msg}");
     let (err, _) = c.call("panel_create", json!({"project": 99, "target": "HMI1", "kind": "master"}));
-    assert!(err, "kind desconocido");
+    assert!(err, "unknown kind");
     assert!(names.contains(&"equipment_add"));
     for args in [
         json!({"project": 99, "target": "HMI1", "driver": "Modbus TCP", "name": "PLC 1"}),
@@ -336,7 +336,7 @@ fn smoke_list_and_catalog() {
     let (err, msg) = c.call("panel_rename", json!({"project": 99, "target": "HMI1", "kind": "popup", "panel": "Pop", "new_name": "Avisos"}));
     assert!(err && msg.as_str().unwrap().contains("[project_not_found]"), "{msg}");
     let (err, _) = c.call("panel_rename", json!({"project": 99, "target": "HMI1", "kind": "master", "panel": "Std", "new_name": "X"}));
-    assert!(err, "kind desconocido");
+    assert!(err, "unknown kind");
     let (err, msg) = c.call("panel_delete", json!({"project": 99, "target": "HMI1", "panel": "Start"}));
     assert!(err && msg.as_str().unwrap().contains("[project_not_found]"), "{msg}");
 
@@ -345,7 +345,7 @@ fn smoke_list_and_catalog() {
     assert_eq!(status["capabilities"]["build"]["state"], "supported");
     assert!(status["capabilities"].get("xml_import").is_none() && status["capabilities"].get("panel_object").is_none());
 
-    // Errores de validación: no lanzan Vijeo.
+    // Validation errors: do not launch Vijeo.
     let (err, msg) = c.call("project_open", json!({"path": "C:\\x\\proyecto.SwxCF"}));
     assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{msg}");
     let (err, msg) = c.call(
@@ -355,20 +355,20 @@ fn smoke_list_and_catalog() {
     assert!(err && msg.as_str().unwrap().contains("[refused]"), "{msg}");
     let (err, msg) = c.call("project_info", json!({"project": 99}));
     assert!(err && msg.as_str().unwrap().contains("[project_not_found]"), "{msg}");
-    let parsed_err: Value = serde_json::from_str(msg.as_str().unwrap()).expect("error estructurado JSON");
+    let parsed_err: Value = serde_json::from_str(msg.as_str().unwrap()).expect("structured JSON error");
     assert_eq!(parsed_err["code"], "project_not_found");
     assert!(parsed_err["hint"].as_str().is_some(), "{parsed_err}");
     let (err, msg) = c.call("variables_import", json!({"project": 99, "csv": "C:\\x\\v.csv"}));
     assert!(err && msg.as_str().unwrap().contains("[project_not_found]"), "{msg}");
 }
 
-/// Herramientas que no abren Vijeo: CSV de variables, validación XSD (System.Xml) y DataConverter.
+/// Tools that do not open Vijeo: variables CSV, XSD validation (System.Xml), and DataConverter.
 #[test]
 fn smoke_file_tools() {
     let mut c = Client::start();
     let (_, inst) = c.call("vijeo_installations", json!({}));
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: se omite");
+        eprintln!("no Vijeo installation: skipping");
         return;
     }
     let dir = std::env::temp_dir().join("vijeo-mcp-smoke-files");
@@ -386,7 +386,7 @@ fn smoke_file_tools() {
     assert!(bytes.starts_with(b"'5.1.0, Vijeo-Designer 6.3.0 CSV output\r\nType,Name,"), "{:?}", &bytes[..60]);
     assert!(bytes.windows(14).any(|w| w == b"Folder,Planta,"));
     let (err, msg) = c.call("variables_generate_csv", json!({"path": csv, "variables": vars}));
-    assert!(err && msg.as_str().unwrap().contains("ya existe"), "{msg}");
+    assert!(err && msg.as_str().unwrap().contains("already exists"), "{msg}");
     let (err, msg) = c.call("variables_generate_csv", json!({"path": dir.join("b.csv"), "variables": [{"name": "X", "data_type": "WORD"}]}));
     assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{msg}");
 
@@ -402,35 +402,35 @@ fn smoke_file_tools() {
     let input = dir.join("in");
     std::fs::create_dir_all(&input).unwrap();
     let (err, d) = c.call("data_convert", json!({"input": input.join("nada.dat"), "output": dir.join("out"), "mode": "to_csv"}));
-    assert!(err, "entrada que no existe: {d}");
-    std::fs::write(input.join("roto.dat"), b"no es un registro").unwrap();
+    assert!(err, "nonexistent input: {d}");
+    std::fs::write(input.join("roto.dat"), b"not a valid log").unwrap();
     let (err, d) = c.call("data_convert", json!({"input": input.join("roto.dat"), "output": dir.join("out"), "mode": "to_csv", "headers": true}));
-    // DataConverter termina con 0 y deja un CSV vacío: `ok` lo da por fallido por su salida.
+    // DataConverter exits with 0 and leaves an empty CSV: `ok` marks it failed based on its output.
     assert!(!err && d["ok"] == false && d["exit_code"] == 0, "{d}");
     assert!(d["errors"][0].as_str().unwrap().contains("Not a valid DAT file"), "{d}");
     let (err, msg) = c.call("data_convert", json!({"input": input, "output": dir.join("out"), "mode": "csv_to_rcp"}));
     assert!(err && msg.as_str().unwrap().contains("recipe_dir"), "{msg}");
 }
 
-/// Herramientas I/O offline: `target_config` con `scan_group_details`, `vdz_equipment_add`, `vdz_scangroup_edit` y `vdz_equipment_remove`.
+/// Offline I/O tools: `target_config` with `scan_group_details`, `vdz_equipment_add`, `vdz_scangroup_edit`, and `vdz_equipment_remove`.
 #[test]
 fn smoke_offline_io_tools() {
     let mut c = Client::start();
     let (_, inst) = c.call("vijeo_installations", json!({}));
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: se omite");
+        eprintln!("no Vijeo installation: skipping");
         return;
     }
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     for t in ["vdz_equipment_add", "vdz_equipment_remove", "vdz_scangroup_edit"] {
-        assert!(names.contains(&t), "falta {t}");
+        assert!(names.contains(&t), "missing {t}");
     }
 
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
     if !corpus.is_file() {
-        eprintln!("sin corpus McpCarpetas.vdz: se omite");
+        eprintln!("missing corpus McpCarpetas.vdz: skipping");
         return;
     }
 
@@ -440,7 +440,7 @@ fn smoke_offline_io_tools() {
     let work = dir.join("McpCarpetas_io.vdz");
     std::fs::copy(&corpus, &work).unwrap();
 
-    // 1. target_config devuelve scan_group_details poblado (y mantiene scan_groups por compatibilidad).
+    // 1. target_config returns populated scan_group_details (and keeps scan_groups for compatibility).
     let (err, cfg) = c.call("target_config", json!({"path": work}));
     assert!(!err, "{cfg}");
     let eq0 = &cfg["targets"][0]["drivers"][0]["equipment"][0];
@@ -450,7 +450,7 @@ fn smoke_offline_io_tools() {
     assert_eq!(eq0["scan_group_details"][0]["scan_rate_ms"], 250, "{eq0}");
     assert_eq!(eq0["scan_group_details"][0]["data_sharing"], 0, "{eq0}");
 
-    // 2. vdz_equipment_add (dry_run) no escribe.
+    // 2. vdz_equipment_add (dry_run) does not write.
     let (err, dry) = c.call(
         "vdz_equipment_add",
         json!({
@@ -469,7 +469,7 @@ fn smoke_offline_io_tools() {
     let (err, cfg_dry) = c.call("target_config", json!({"path": work}));
     assert!(!err && cfg_dry["targets"][0]["drivers"][0]["equipment"].as_array().unwrap().len() == 1, "{cfg_dry}");
 
-    // 3. vdz_equipment_add (escritura real) añade el equipo y su grupo de escaneo.
+    // 3. vdz_equipment_add (real write) adds the equipment and its scan group.
     let (err, added) = c.call(
         "vdz_equipment_add",
         json!({
@@ -489,11 +489,11 @@ fn smoke_offline_io_tools() {
     assert!(!err, "{cfg_added}");
     let eqs = cfg_added["targets"][0]["drivers"][0]["equipment"].as_array().unwrap();
     assert_eq!(eqs.len(), 2, "{cfg_added}");
-    let eq2 = eqs.iter().find(|e| e["name"] == "PLC_Smoke2").expect("PLC_Smoke2 en target_config");
+    let eq2 = eqs.iter().find(|e| e["name"] == "PLC_Smoke2").expect("PLC_Smoke2 in target_config");
     assert_eq!(eq2["scan_group_details"][0]["name"], "PLC_Smoke2_SG", "{eq2}");
     assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 500, "{eq2}");
 
-    // 4. vdz_scangroup_edit (renombrar + cambiar scan_rate_ms).
+    // 4. vdz_scangroup_edit (rename + change scan_rate_ms).
     let (err, edited) = c.call(
         "vdz_scangroup_edit",
         json!({
@@ -513,7 +513,7 @@ fn smoke_offline_io_tools() {
     assert_eq!(eq2["scan_group_details"][0]["name"], "PLC_Smoke2_Fast", "{eq2}");
     assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 100, "{eq2}");
 
-    // 5. vdz_equipment_remove (dry_run y escritura real).
+    // 5. vdz_equipment_remove (dry_run and real write).
     let (err, rem_dry) = c.call(
         "vdz_equipment_remove",
         json!({"path": work, "driver": "ModbusTCP", "equipment": "PLC_Smoke2", "dry_run": true}),
@@ -534,19 +534,19 @@ fn smoke_offline_io_tools() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Alarmas numéricas (analógicas) vía `vdz_variable_edit`: `add`, `set` (actualizar y quitar límite con `null`) y `delete_alarm`.
+/// Numeric (analog) alarms via `vdz_variable_edit`: `add`, `set` (update and clear a limit with `null`), and `delete_alarm`.
 #[test]
 fn smoke_numeric_alarms() {
     let mut c = Client::start();
     let (_, inst) = c.call("vijeo_installations", json!({}));
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: se omite");
+        eprintln!("no Vijeo installation: skipping");
         return;
     }
 
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
     if !corpus.is_file() {
-        eprintln!("sin corpus McpCarpetas.vdz: se omite");
+        eprintln!("missing corpus McpCarpetas.vdz: skipping");
         return;
     }
 
@@ -556,7 +556,7 @@ fn smoke_numeric_alarms() {
     let work = dir.join("McpCarpetas_num_alarm.vdz");
     std::fs::copy(&corpus, &work).unwrap();
 
-    // 1. Crear variable REAL con alarma numérica por límites.
+    // 1. Create a REAL variable with a limit-based numeric alarm.
     let (err, r) = c.call(
         "vdz_variable_edit",
         json!({
@@ -567,7 +567,7 @@ fn smoke_numeric_alarms() {
                 "data_type": "REAL",
                 "alarm": {
                     "enabled": true,
-                    "message": "Temperatura fuera de rango",
+                    "message": "Temperature out of range",
                     "alarm_type": "limit",
                     "deadband": 1.5,
                     "lo": 10.0,
@@ -586,7 +586,7 @@ fn smoke_numeric_alarms() {
     assert_eq!(v["extra"]["AlarmHiHi"], "95", "{v}");
     assert_eq!(v["extra"]["AlarmDeadband"], "1.5", "{v}");
 
-    // 2. Modificar límites (desactivar hihi con null y subir hi a 85.0).
+    // 2. Modify limits (disable hihi with null and raise hi to 85.0).
     let (err, r2) = c.call(
         "vdz_variable_edit",
         json!({
@@ -604,9 +604,9 @@ fn smoke_numeric_alarms() {
     assert!(!err && r2["written"] == true, "{r2}");
     let v2 = &r2["variables"][0];
     assert_eq!(v2["extra"]["AlarmHi"], "85", "{v2}");
-    assert!(v2["extra"].get("AlarmHiHi").is_none(), "hihi debería haberse desactivado: {v2}");
+    assert!(v2["extra"].get("AlarmHiHi").is_none(), "hihi should have been disabled: {v2}");
 
-    // 3. Borrar la alarma con delete_alarm.
+    // 3. Delete the alarm with delete_alarm.
     let (err, r3) = c.call(
         "vdz_variable_edit",
         json!({
@@ -621,19 +621,19 @@ fn smoke_numeric_alarms() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Herramientas Wave 6 offline: `vdz_panel_render`, `vdz_diff`, `vdz_doc_export`, `vdz_action_edit`, `vdz_subsystems` y `vdz_security_user_edit`.
+/// Wave 6 offline tools: `vdz_panel_render`, `vdz_diff`, `vdz_doc_export`, `vdz_action_edit`, `vdz_subsystems`, and `vdz_security_user_edit`.
 #[test]
 fn smoke_wave6_offline_tools() {
     let mut c = Client::start();
     let (_, inst) = c.call("vijeo_installations", json!({}));
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: se omite");
+        eprintln!("no Vijeo installation: skipping");
         return;
     }
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 69, "se esperaban 69 herramientas MCP, hay {}: {names:?}", names.len());
+    assert_eq!(names.len(), 69, "expected 69 MCP tools, got {}: {names:?}", names.len());
     for t in [
         "vdz_panel_render",
         "vdz_diff",
@@ -645,14 +645,14 @@ fn smoke_wave6_offline_tools() {
         "vdz_datalogging_edit",
         "vdz_batch",
     ] {
-        assert!(names.contains(&t), "falta {t}");
+        assert!(names.contains(&t), "missing {t}");
     }
 
     let dir = std::env::temp_dir().join("vijeo-mcp-smoke-wave6");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 1. vdz_panel_render + vdz_doc_export sobre Compact_Modbus SL_M221_Book.vdz
+    // 1. vdz_panel_render + vdz_doc_export on Compact_Modbus SL_M221_Book.vdz
     let modbus = r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz";
     if std::path::Path::new(modbus).is_file() {
         let (err, r) = c.call("vdz_panel_render", json!({"path": modbus, "panel": "Energy", "show_grid": true}));
@@ -666,11 +666,11 @@ fn smoke_wave6_offline_tools() {
             json!({"path": modbus, "panel": "Energy", "save_svg": svg_out, "include_svg": false}),
         );
         assert!(!err, "{r_file}");
-        assert!(r_file.get("svg").is_none(), "include_svg=false no debe devolver svg: {r_file}");
+        assert!(r_file.get("svg").is_none(), "include_svg=false must not return svg: {r_file}");
         assert_eq!(r_file["saved_path"].as_str().unwrap(), svg_out.to_string_lossy());
         assert!(std::fs::read_to_string(&svg_out).unwrap().contains("<svg"));
 
-        // Ruta protegida rechazada en save_svg y save_png.
+        // Protected path rejected for save_svg and save_png.
         let (err, msg) = c.call(
             "vdz_panel_render",
             json!({"path": modbus, "panel": "Energy", "save_svg": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\bad.svg"}),
@@ -683,7 +683,7 @@ fn smoke_wave6_offline_tools() {
         );
         assert!(err && msg.as_str().unwrap().contains("[refused]"), "{msg}");
 
-        // save_png + include_image: devuelve bloque image/png y guarda PNG válido.
+        // save_png + include_image: returns image/png block and saves a valid PNG.
         let png_out = dir.join("energy.png");
         let raw_png = c.request(
             "tools/call",
@@ -692,17 +692,17 @@ fn smoke_wave6_offline_tools() {
         let res_png = &raw_png["result"];
         assert!(!res_png["isError"].as_bool().unwrap_or(false), "{raw_png}");
         assert_eq!(res_png["structuredContent"]["png_path"].as_str().unwrap(), png_out.to_string_lossy());
-        assert!(res_png["structuredContent"].get("svg").is_none(), "save_png/include_image omite svg por defecto: {res_png}");
-        assert!(res_png["structuredContent"].get("png_base64").is_none(), "png_base64 no debe duplicarse en JSON: {res_png}");
+        assert!(res_png["structuredContent"].get("svg").is_none(), "save_png/include_image omits svg by default: {res_png}");
+        assert!(res_png["structuredContent"].get("png_base64").is_none(), "png_base64 must not be duplicated in JSON: {res_png}");
         let png_bytes = std::fs::read(&png_out).unwrap();
-        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG en disco inválido");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "invalid PNG on disk");
         let content_blocks = res_png["content"].as_array().unwrap();
-        assert_eq!(content_blocks.len(), 2, "debe devolver texto + imagen: {res_png}");
+        assert_eq!(content_blocks.len(), 2, "must return text + image: {res_png}");
         assert_eq!(content_blocks[1]["type"].as_str(), Some("image"));
         assert_eq!(content_blocks[1]["mimeType"].as_str(), Some("image/png"));
         assert!(!content_blocks[1]["data"].as_str().unwrap_or("").is_empty());
 
-        // vdz_doc_export inline y a fichero.
+        // vdz_doc_export inline and to file.
         let (err, doc) = c.call("vdz_doc_export", json!({"path": modbus, "include_scripts": true, "include_xrefs": true}));
         assert!(!err, "{doc}");
         assert!(doc["variable_count"].as_u64().unwrap() > 100 && doc["screen_count"].as_u64().unwrap() > 0, "{doc}");
@@ -711,15 +711,15 @@ fn smoke_wave6_offline_tools() {
         let md_out = dir.join("modbus_docs.md");
         let (err, doc_file) = c.call("vdz_doc_export", json!({"path": modbus, "save_to": md_out}));
         assert!(!err, "{doc_file}");
-        assert!(doc_file.get("markdown").is_none(), "con save_to no debe volcar markdown por defecto: {doc_file}");
+        assert!(doc_file.get("markdown").is_none(), "save_to must not dump markdown inline by default: {doc_file}");
         assert!(std::fs::read_to_string(&md_out).unwrap().starts_with('#'));
 
-        // vdz_diff idéntico consigo mismo.
+        // vdz_diff identical against itself.
         let (err, same) = c.call("vdz_diff", json!({"path_a": modbus, "path_b": modbus}));
         assert!(!err && same["identical"] == true, "{same}");
     }
 
-    // 2. vdz_action_edit, vdz_diff con cambios y vdz_security_user_edit sobre copia de McpCarpetas.vdz
+    // 2. vdz_action_edit, vdz_diff with changes, and vdz_security_user_edit on a copy of McpCarpetas.vdz
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
     if corpus.is_file() {
         let base_copy = dir.join("McpCarpetas_base.vdz");
@@ -727,7 +727,7 @@ fn smoke_wave6_offline_tools() {
         std::fs::copy(&corpus, &base_copy).unwrap();
         std::fs::copy(&corpus, &work).unwrap();
 
-        // vdz_action_edit (dry_run + escritura real con script compilado + delete).
+        // vdz_action_edit (dry_run + real write with compiled script + delete).
         let (err, act_dry) = c.call(
             "vdz_action_edit",
             json!({
@@ -759,11 +759,11 @@ fn smoke_wave6_offline_tools() {
         let (err, acts) = c.call("vdz_action_list", json!({"path": work}));
         assert!(!err && acts["count"].as_u64().unwrap() >= 1, "{acts}");
 
-        // vdz_diff detecta la acción añadida frente a la copia original.
+        // vdz_diff detects the added action against the original copy.
         let (err, diff) = c.call("vdz_diff", json!({"path_a": base_copy, "path_b": work}));
         assert!(!err && diff["identical"] == false && diff["summary"]["actions_added"].as_u64().unwrap() >= 1, "{diff}");
 
-        // Eliminar la acción añadida.
+        // Delete the added action.
         let added_idx = acts["actions"].as_array().unwrap().last().unwrap()["index"].as_u64().unwrap();
         let (err, act_del) = c.call(
             "vdz_action_edit",
@@ -771,7 +771,7 @@ fn smoke_wave6_offline_tools() {
         );
         assert!(!err && act_del["written"] == true, "{act_del}");
 
-        // vdz_security_user_edit: dry_run, add, set, lectura con vdz_subsystems, remove.
+        // vdz_security_user_edit: dry_run, add, set, read with vdz_subsystems, remove.
         let (err, sec_dry) = c.call(
             "vdz_security_user_edit",
             json!({
@@ -813,7 +813,7 @@ fn smoke_wave6_offline_tools() {
         assert!(!sec_rem["users"].as_array().unwrap().iter().any(|u| u["name"] == "OperSmoke"), "{sec_rem}");
     }
 
-    // 3. vdz_subsystems sobre cosas.SwxCF (si existe en el corpus local).
+    // 3. vdz_subsystems on cosas.SwxCF (if present in the local corpus).
     let cosas = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/cosas/cosas.SwxCF");
     if cosas.is_file() {
         let (err, all) = c.call("vdz_subsystems", json!({"path": cosas, "section": "all"}));
@@ -829,7 +829,7 @@ fn smoke_wave6_offline_tools() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Empaqueta un `.SwxCF` suelto en un `.vdz` (ZIP sin compresión) para probar herramientas offline de escritura.
+/// Packs a standalone `.SwxCF` into an uncompressed `.vdz` (ZIP) to test offline write tools.
 fn pack_swx_as_vdz(swx_path: &std::path::Path, vdz_path: &std::path::Path) {
     let data = std::fs::read(swx_path).unwrap();
     let entry_name = swx_path.file_name().unwrap().to_string_lossy();
@@ -901,18 +901,18 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Modo `--offline-only`: oculta todas las herramientas que requieren Vijeo-Frame UI.
+/// `--offline-only` mode: hides all tools that require the Vijeo-Frame UI.
 #[test]
 fn smoke_offline_only_mode() {
     let mut c = Client::start_with_args(&["--offline-only"]);
     let (_, inst) = c.call("vijeo_installations", json!({}));
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: se omite");
+        eprintln!("no Vijeo installation: skipping");
         return;
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 52, "con --offline-only se esperaban 52 herramientas, hay {}: {names:?}", names.len());
+    assert_eq!(names.len(), 52, "expected 52 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",
@@ -932,7 +932,7 @@ fn smoke_offline_only_mode() {
         "target_delete",
         "equipment_add",
     ] {
-        assert!(!names.contains(&hidden), "--offline-only no debe exponer {hidden}");
+        assert!(!names.contains(&hidden), "--offline-only must not expose {hidden}");
     }
     for kept in [
         "vdz_batch",
@@ -951,17 +951,17 @@ fn smoke_offline_only_mode() {
         "panel_insert",
         "variables_import",
     ] {
-        assert!(names.contains(&kept), "--offline-only debe conservar {kept}");
+        assert!(names.contains(&kept), "--offline-only must keep {kept}");
     }
 }
 
-/// Nuevas herramientas de validación/diagnóstico offline en `--offline-only`, `target_config_set` con `validate: true`,
-/// y subcomando CI headless `vijeo-mcp check <path.vdz> [--format vijeo|json|sarif] [--fail-on-warnings]`.
+/// Offline validation/diagnostics tools in `--offline-only`, `target_config_set` with `validate: true`,
+/// and headless CI subcommand `vijeo-mcp check <path.vdz> [--format vijeo|json|sarif] [--fail-on-warnings]`.
 #[test]
 fn smoke_validator_agent_tools_and_check_cli() {
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
     if !corpus.is_file() {
-        eprintln!("sin corpus McpCarpetas.vdz: se omite");
+        eprintln!("missing corpus McpCarpetas.vdz: skipping");
         return;
     }
 
@@ -971,7 +971,7 @@ fn smoke_validator_agent_tools_and_check_cli() {
     let work = dir.join("McpCarpetas_val.vdz");
     std::fs::copy(&corpus, &work).unwrap();
 
-    // 1. Todas las 6 herramientas nuevas funcionan en --offline-only.
+    // 1. All 6 new tools work in --offline-only.
     let mut c = Client::start_with_args(&["--offline-only"]);
     let (err, diff_same) = c.call("project_validate_diff", json!({"before_path": corpus, "after_path": work}));
     assert!(!err && diff_same["regression"] == false && diff_same["added"].as_array().unwrap().is_empty(), "{diff_same}");
@@ -999,7 +999,7 @@ fn smoke_validator_agent_tools_and_check_cli() {
         assert!(!err && ren["valid_new_name"] == true && ren["collision"] == false, "{ren}");
     }
 
-    // 2. target_config_set, vdz_variable_edit y panel_insert con validate: true devuelven validation_diff.
+    // 2. target_config_set, vdz_variable_edit, and panel_insert with validate: true return validation_diff.
     let (err, cfg_set) = c.call(
         "target_config_set",
         json!({
@@ -1036,14 +1036,14 @@ fn smoke_validator_agent_tools_and_check_cli() {
     assert_eq!(p_ins["validation_diff"]["regression"], false, "{p_ins}");
     drop(c);
 
-    // 2b. project_build con preflight: true sobre McpCarpetas.vdz falla rápido offline sin lanzar Vijeo-Frame.
+    // 2b. project_build with preflight: true on McpCarpetas.vdz fails fast offline without launching Vijeo-Frame.
     let mut c_full = Client::start();
     let (_, inst) = c_full.call("vijeo_installations", json!({}));
     if !inst["installations"].as_array().unwrap().is_empty() {
         let t0 = std::time::Instant::now();
         let (err, pre_build) = c_full.call("project_build", json!({"path": corpus, "preflight": true}));
         assert!(!err && pre_build["errors"] == 2, "{pre_build}");
-        assert!(t0.elapsed().as_secs() < 5, "preflight tardó demasiado: {:?}", t0.elapsed());
+        assert!(t0.elapsed().as_secs() < 5, "preflight took too long: {:?}", t0.elapsed());
         assert!(
             pre_build["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap_or("").contains("preflight")),
             "{pre_build}"
@@ -1051,25 +1051,25 @@ fn smoke_validator_agent_tools_and_check_cli() {
     }
     drop(c_full);
 
-    // 3. CLI headless: `vijeo-mcp check` (vijeo, json, sarif y código 2 en error CLI/IO).
+    // 3. Headless CLI: `vijeo-mcp check` (vijeo, json, sarif, and exit code 2 on CLI/IO error).
     let bin = env!("CARGO_BIN_EXE_vijeo-mcp");
 
     let out_vijeo = Command::new(bin).args(["check"]).arg(&corpus).output().unwrap();
     let stdout_vijeo = String::from_utf8_lossy(&out_vijeo.stdout);
     assert!(
         out_vijeo.status.code() == Some(0) || out_vijeo.status.code() == Some(1),
-        "código inesperado: {:?}\nstderr: {}",
+        "unexpected exit code: {:?}\nstderr: {}",
         out_vijeo.status.code(),
         String::from_utf8_lossy(&out_vijeo.stderr)
     );
     assert!(stdout_vijeo.contains("Validating Services"), "{stdout_vijeo}");
 
     let out_json = Command::new(bin).args(["check"]).arg(&corpus).args(["--format", "json"]).output().unwrap();
-    let parsed_json: Value = serde_json::from_slice(&out_json.stdout).expect("JSON válido de check --format json");
+    let parsed_json: Value = serde_json::from_slice(&out_json.stdout).expect("valid JSON from check --format json");
     assert!(parsed_json["errors"].is_i64() && parsed_json["warnings"].is_i64(), "{parsed_json}");
 
     let out_sarif = Command::new(bin).args(["check"]).arg(&corpus).args(["--format", "sarif"]).output().unwrap();
-    let sarif: Value = serde_json::from_slice(&out_sarif.stdout).expect("SARIF válido de check --format sarif");
+    let sarif: Value = serde_json::from_slice(&out_sarif.stdout).expect("valid SARIF from check --format sarif");
     assert_eq!(sarif["version"], "2.1.0", "{sarif}");
     assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "vijeo-mcp", "{sarif}");
     assert!(sarif["runs"][0]["results"].is_array(), "{sarif}");
@@ -1083,14 +1083,14 @@ fn smoke_validator_agent_tools_and_check_cli() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Lote transaccional multi-paso `vdz_batch` (variables + panel_create + panel_insert + actions + validate_after)
-/// más `vdz_recipes_edit` y `vdz_datalogging_edit` sobre `cosas.SwxCF` empaquetado como `.vdz`.
+/// Multi-step transactional batch `vdz_batch` (variables + panel_create + panel_insert + actions + validate_after)
+/// plus `vdz_recipes_edit` and `vdz_datalogging_edit` on `cosas.SwxCF` packed as `.vdz`.
 #[test]
 fn smoke_vdz_batch_and_subsystems_crud() {
     let mut c = Client::start();
     let (_, inst) = c.call("vijeo_installations", json!({}));
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: se omite");
+        eprintln!("no Vijeo installation: skipping");
         return;
     }
 
@@ -1098,7 +1098,7 @@ fn smoke_vdz_batch_and_subsystems_crud() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 1. Multi-step atomic vdz_batch sobre McpCarpetas.vdz
+    // 1. Multi-step atomic vdz_batch on McpCarpetas.vdz
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
     if corpus.is_file() {
         let work = dir.join("McpCarpetas_batch.vdz");
@@ -1142,13 +1142,13 @@ fn smoke_vdz_batch_and_subsystems_crud() {
                 ]
             }),
         );
-        assert!(!err, "vdz_batch falló: {res}");
+        assert!(!err, "vdz_batch failed: {res}");
         assert_eq!(res["written"], true, "{res}");
         assert_eq!(res["steps_executed"], 4, "{res}");
         assert_eq!(res["step_summaries"].as_array().unwrap().len(), 4, "{res}");
         assert!(res["validation"].is_object(), "{res}");
 
-        // Verificar que todos los cambios persistieron en el único escrito.
+        // Verify all changes persisted in the single write.
         let (err, vars) = c.call("vdz_variable_list", json!({"path": work, "folder": "BatchTest"}));
         assert!(!err && vars["count"] == 2, "{vars}");
         let (err, objs) = c.call("vdz_panel_objects", json!({"path": work, "panel": "BatchPanel"}));
@@ -1156,7 +1156,7 @@ fn smoke_vdz_batch_and_subsystems_crud() {
         let (err, acts) = c.call("vdz_action_list", json!({"path": work}));
         assert!(!err && acts["actions"].as_array().unwrap().iter().any(|a| a["description"] == "BatchGlobalAct"), "{acts}");
 
-        // Rollback atómico: si falla el paso 2, el paso 1 no se escribe en disco.
+        // Atomic rollback: if step 2 fails, step 1 is not written to disk.
         let (err, fail_res) = c.call(
             "vdz_batch",
             json!({
@@ -1167,12 +1167,12 @@ fn smoke_vdz_batch_and_subsystems_crud() {
                 ]
             }),
         );
-        assert!(err, "debería haber fallado el paso 2: {fail_res}");
+        assert!(err, "step 2 should have failed: {fail_res}");
         let (err, lk) = c.call("variable_lookup", json!({"path": work, "name": "BatchTest.ShouldNotExist"}));
-        assert!(!err && lk["exists"] == false, "el rollback no debió escribir BatchTest.ShouldNotExist: {lk}");
+        assert!(!err && lk["exists"] == false, "rollback must not write BatchTest.ShouldNotExist: {lk}");
     }
 
-    // 2. vdz_recipes_edit y vdz_datalogging_edit (y pasos batch) sobre cosas.SwxCF empaquetado como .vdz
+    // 2. vdz_recipes_edit and vdz_datalogging_edit (and batch steps) on cosas.SwxCF packed as .vdz
     let cosas = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/cosas/cosas.SwxCF");
     if cosas.is_file() {
         let cosas_vdz = dir.join("cosas.vdz");
@@ -1220,7 +1220,7 @@ fn smoke_vdz_batch_and_subsystems_crud() {
         assert!(!err && dl_add["written"] == true, "{dl_add}");
         assert!(dl_add["data_logging"]["groups"].as_array().unwrap().iter().any(|g| g["name"] == "LogSmoke"), "{dl_add}");
 
-        // También vía vdz_batch (recipes + data_logging en un solo paso atómico).
+        // Also via vdz_batch (recipes + data_logging in a single atomic step).
         let (err, b_sub) = c.call(
             "vdz_batch",
             json!({
@@ -1237,21 +1237,21 @@ fn smoke_vdz_batch_and_subsystems_crud() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Pruebas v1.1.0: `vdz_equipment_add` + variable externa en el nuevo scan group, `VariableEdit::Clone`,
-/// `vdz_panel_clone` (base con `panel_id`/`master_panel_id`, popup y master), `target_config_set` `initial_panel_id`
-/// y `PanelEditOp::RemapPanelIds`.
+/// v1.1.0 tests: `vdz_equipment_add` + external variable in the new scan group, `VariableEdit::Clone`,
+/// `vdz_panel_clone` (base with `panel_id`/`master_panel_id`, popup, and master), `target_config_set` `initial_panel_id`,
+/// and `PanelEditOp::RemapPanelIds`.
 #[test]
 fn smoke_v110_features() {
     let mut c = Client::start();
     let (_, inst) = c.call("vijeo_installations", json!({}));
     if inst["installations"].as_array().unwrap().is_empty() {
-        eprintln!("sin Vijeo: se omite");
+        eprintln!("no Vijeo installation: skipping");
         return;
     }
 
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
     if !corpus.is_file() {
-        eprintln!("sin corpus McpCarpetas.vdz: se omite");
+        eprintln!("missing corpus McpCarpetas.vdz: skipping");
         return;
     }
 
@@ -1265,7 +1265,7 @@ fn smoke_v110_features() {
     assert!(!err, "{base_val}");
     let baseline_errors = base_val["errors"].as_u64().unwrap();
 
-    // 1. vdz_equipment_add registra el scan group en TagDatabase y permite crear variables External de inmediato.
+    // 1. vdz_equipment_add registers the scan group in TagDatabase and allows creating External variables immediately.
     let (err, eq) = c.call(
         "vdz_equipment_add",
         json!({
@@ -1297,7 +1297,7 @@ fn smoke_v110_features() {
     assert_eq!(v_add["variables"][0]["source"], "External", "{v_add}");
     assert_eq!(v_add["variables"][0]["address"], "%MW100", "{v_add}");
 
-    // 2. VariableEdit::Clone + VariableEdit::AddAlarmGroup (crear grupo y asignar variable con alarma en el mismo lote).
+    // 2. VariableEdit::Clone + VariableEdit::AddAlarmGroup (create group and assign alarm variable in the same batch).
     let (err, v_clone) = c.call(
         "vdz_variable_edit",
         json!({
@@ -1308,7 +1308,7 @@ fn smoke_v110_features() {
                     "source": "V110.Speed",
                     "name": "V110.SpeedCopy",
                     "scan_group": "PLC_V110_SG",
-                    "description": "Clonada v1.1.0"
+                    "description": "Cloned v1.1.0"
                 },
                 {
                     "op": "add_alarm_group",
@@ -1320,7 +1320,7 @@ fn smoke_v110_features() {
                     "data_type": "BOOL",
                     "alarm": {
                         "enabled": true,
-                        "message": "Fallo v1.1.0",
+                        "message": "Fault v1.1.0",
                         "group": "V110Alarms"
                     }
                 }
@@ -1330,12 +1330,12 @@ fn smoke_v110_features() {
     assert!(!err && v_clone["written"] == true, "{v_clone}");
     let v_copy = v_clone["variables"].as_array().unwrap().iter().find(|v| v["name"] == "V110.SpeedCopy").expect("V110.SpeedCopy");
     assert_eq!(v_copy["address"], "%MW100", "{v_copy}");
-    assert_eq!(v_copy["description"], "Clonada v1.1.0", "{v_copy}");
+    assert_eq!(v_copy["description"], "Cloned v1.1.0", "{v_copy}");
     let v_fault = v_clone["variables"].as_array().unwrap().iter().find(|v| v["name"] == "V110.Fault").expect("V110.Fault");
     assert_eq!(v_fault["extra"]["AlarmGroup"], "V110Alarms", "{v_fault}");
-    assert_eq!(v_fault["extra"]["AlarmMessage"], "Fallo v1.1.0", "{v_fault}");
+    assert_eq!(v_fault["extra"]["AlarmMessage"], "Fault v1.1.0", "{v_fault}");
 
-    // 3. vdz_panel_clone: master, base con panel_id + master_panel_id, y popup.
+    // 3. vdz_panel_clone: master, base with panel_id + master_panel_id, and popup.
     let (err, cl_master) = c.call(
         "vdz_panel_clone",
         json!({
@@ -1380,7 +1380,7 @@ fn smoke_v110_features() {
     assert!(panels.iter().any(|p| p["name"] == "EnergyV110" && p["number"] == 500), "{plist}");
     assert!(panels.iter().any(|p| p["name"] == "PopupV110" && p["number"] == 10099), "{plist}");
 
-    // 4. target_config_set con props.initial_panel_id.
+    // 4. target_config_set with props.initial_panel_id.
     let (err, cfg) = c.call(
         "target_config_set",
         json!({
@@ -1398,7 +1398,7 @@ fn smoke_v110_features() {
         "{cfg}"
     );
 
-    // 5. PanelEditOp::RemapPanelIds sobre EnergyV110 (inserta un Switch con ChangePanel P1 + OpenPopup 10001 y remapea ambos).
+    // 5. PanelEditOp::RemapPanelIds on EnergyV110 (inserts a Switch with ChangePanel P1 + OpenPopup 10001 and remaps both).
     let (err, ins) = c.call(
         "panel_insert",
         json!({
@@ -1436,53 +1436,53 @@ fn smoke_v110_features() {
     );
     assert!(!err && remap["written"] == true, "{remap}");
     let ch0 = remap["changes"][0].as_str().unwrap();
-    assert!(ch0.contains("remap_panel_ids: 2 acción(es) en 1 botón(es)"), "{remap}");
+    assert!(ch0.contains("remap_panel_ids: 2 action(s) in 1 switch(es)"), "{remap}");
 
-    // Validación offline tras todas las mutaciones: cero errores nuevos respecto a la línea base.
+    // Offline validation after all mutations: zero new errors compared to baseline.
     let (err, val) = c.call("vdz_validate", json!({"path": work, "include_scripts": false}));
     assert!(!err && val["errors"].as_u64() == Some(baseline_errors), "{val}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Prompts MCP: `prompts/list` devuelve los 5 prompts y `prompts/get` funciona y rechaza desconocidos.
+/// MCP prompts: `prompts/list` returns all 5 prompts and `prompts/get` works and rejects unknown names.
 #[test]
 fn smoke_prompts() {
     let mut c = Client::start();
 
     let list = c.request("prompts/list", json!({}));
-    let prompts = list["result"]["prompts"].as_array().unwrap_or_else(|| panic!("sin prompts: {list}"));
+    let prompts = list["result"]["prompts"].as_array().unwrap_or_else(|| panic!("no prompts: {list}"));
     let names: Vec<&str> = prompts.iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
         vec![
-            "auditar_proyecto",
-            "crear_pantalla_hmi",
-            "clonar_equipo_y_variables",
-            "documentar_proyecto",
-            "revisar_alarmas",
+            "audit_project",
+            "create_hmi_screen",
+            "clone_equipment_and_variables",
+            "document_project",
+            "review_alarms",
         ],
         "{list}"
     );
 
     let audit = c.request(
         "prompts/get",
-        json!({"name": "auditar_proyecto", "arguments": {"path": "C:\\tmp\\demo.vdz", "target": "HMI1"}}),
+        json!({"name": "audit_project", "arguments": {"path": "C:\\tmp\\demo.vdz", "target": "HMI1"}}),
     );
     let audit_text = audit["result"]["messages"][0]["content"]["text"].as_str().unwrap_or_else(|| panic!("{audit}"));
     assert!(audit_text.contains("vdz_validate") && audit_text.contains("vdz_cross_references") && audit_text.contains("script_lint") && audit_text.contains("vdz_subsystems") && audit_text.contains("HMI1"), "{audit}");
 
     let screen = c.request(
         "prompts/get",
-        json!({"name": "crear_pantalla_hmi", "arguments": {"path": "C:\\tmp\\demo.vdz", "panel_name": "Bombas"}}),
+        json!({"name": "create_hmi_screen", "arguments": {"path": "C:\\tmp\\demo.vdz", "panel_name": "Pumps"}}),
     );
     let screen_text = screen["result"]["messages"][0]["content"]["text"].as_str().unwrap_or_else(|| panic!("{screen}"));
-    assert!(screen_text.contains("vdz_batch") && screen_text.contains("vdz_panel_render") && screen_text.contains("Bombas"), "{screen}");
+    assert!(screen_text.contains("vdz_batch") && screen_text.contains("vdz_panel_render") && screen_text.contains("Pumps"), "{screen}");
 
     let clone = c.request(
         "prompts/get",
         json!({
-            "name": "clonar_equipo_y_variables",
+            "name": "clone_equipment_and_variables",
             "arguments": {"path": "C:\\tmp\\demo.vdz", "source_equipment": "PLC1", "new_equipment": "PLC2", "new_ip": "10.0.0.2"}
         }),
     );
@@ -1491,34 +1491,34 @@ fn smoke_prompts() {
 
     let doc = c.request(
         "prompts/get",
-        json!({"name": "documentar_proyecto", "arguments": {"path": "C:\\tmp\\demo.vdz"}}),
+        json!({"name": "document_project", "arguments": {"path": "C:\\tmp\\demo.vdz"}}),
     );
     let doc_text = doc["result"]["messages"][0]["content"]["text"].as_str().unwrap_or_else(|| panic!("{doc}"));
     assert!(doc_text.contains("vdz_doc_export") && doc_text.contains("vdz_subsystems"), "{doc}");
 
     let alarms = c.request(
         "prompts/get",
-        json!({"name": "revisar_alarmas", "arguments": {"path": "C:\\tmp\\demo.vdz"}}),
+        json!({"name": "review_alarms", "arguments": {"path": "C:\\tmp\\demo.vdz"}}),
     );
     let alarms_text = alarms["result"]["messages"][0]["content"]["text"].as_str().unwrap_or_else(|| panic!("{alarms}"));
     assert!(alarms_text.contains("vdz_variable_list") && alarms_text.contains("has_alarm: true") && alarms_text.contains("vdz_cross_references"), "{alarms}");
 
-    // Prompt desconocido -> error JSON-RPC.
-    let unknown = c.request("prompts/get", json!({"name": "prompt_inexistente"}));
-    assert!(!unknown["error"].is_null(), "debería rechazar prompt desconocido: {unknown}");
+    // Unknown prompt -> JSON-RPC error.
+    let unknown = c.request("prompts/get", json!({"name": "nonexistent_prompt"}));
+    assert!(!unknown["error"].is_null(), "should reject unknown prompt: {unknown}");
 
-    // Falta argumento obligatorio -> error JSON-RPC.
-    let missing = c.request("prompts/get", json!({"name": "auditar_proyecto", "arguments": {}}));
-    assert!(!missing["error"].is_null(), "debería rechazar argumento obligatorio ausente: {missing}");
+    // Missing required argument -> JSON-RPC error.
+    let missing = c.request("prompts/get", json!({"name": "audit_project", "arguments": {}}));
+    assert!(!missing["error"].is_null(), "should reject missing required argument: {missing}");
 }
 
-/// Perfil `--profile compact`, alias de parámetros, filtrado/paginación en lecturas grandes y `recovery_hint` en `invalid_argument`.
+/// `--profile compact`, parameter aliases, filtering/pagination on large reads, and `recovery_hint` on `invalid_argument`.
 #[test]
 fn smoke_compact_profile_and_ux() {
     let mut c = Client::start_with_args(&["--profile", "compact"]);
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 19, "se esperaban 19 herramientas en --profile compact: {names:?}");
+    assert_eq!(names.len(), 19, "expected 19 tools in --profile compact: {names:?}");
     for expected in [
         "vdz_overview",
         "vdz_batch",
@@ -1530,22 +1530,22 @@ fn smoke_compact_profile_and_ux() {
         "vdz_action_list",
         "vdz_diff",
     ] {
-        assert!(names.contains(&expected), "falta {expected} en --profile compact");
+        assert!(names.contains(&expected), "missing {expected} in --profile compact");
     }
     for hidden in ["project_open", "project_build", "panel_create", "vdz_delete"] {
-        assert!(!names.contains(&hidden), "{hidden} no debe aparecer en --profile compact");
+        assert!(!names.contains(&hidden), "{hidden} must not appear in --profile compact");
     }
 
-    // recovery_hint en invalid_argument.
+    // recovery_hint on invalid_argument.
     let (err, msg) = c.call("vdz_panel_list", json!({}));
     assert!(err, "{msg}");
-    let parsed: Value = serde_json::from_str(msg.as_str().unwrap()).expect("JSON de error");
+    let parsed: Value = serde_json::from_str(msg.as_str().unwrap()).expect("error JSON");
     assert_eq!(parsed["code"], "invalid_argument");
-    assert!(parsed["hint"].as_str().is_some(), "debería incluir hint: {parsed}");
+    assert!(parsed["hint"].as_str().is_some(), "should include hint: {parsed}");
 
     let modbus = r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz";
     if std::path::Path::new(modbus).is_file() {
-        // vdz_overview en una sola llamada con alias `vdz_path`.
+        // vdz_overview in a single call using alias `vdz_path`.
         let (err, ov) = c.call("vdz_overview", json!({"vdz_path": modbus}));
         assert!(
             !err
@@ -1555,7 +1555,7 @@ fn smoke_compact_profile_and_ux() {
             "{ov}"
         );
 
-        // Alias `vdz_path` + `panel_name` + filtros `kind`/`text` y paginación `limit`/`offset` en vdz_panel_objects.
+        // Alias `vdz_path` + `panel_name` + `kind`/`text` filters and `limit`/`offset` pagination in vdz_panel_objects.
         let (err, paged) = c.call(
             "vdz_panel_objects",
             json!({"vdz_path": modbus, "panel_name": "Energy", "limit": 2, "offset": 0}),
@@ -1568,11 +1568,11 @@ fn smoke_compact_profile_and_ux() {
         );
         assert!(!err && filtered["count"].as_u64().unwrap() >= 1, "{filtered}");
 
-        // Paginación en vdz_action_list con alias `file`.
+        // Pagination in vdz_action_list with alias `file`.
         let (err, acts) = c.call("vdz_action_list", json!({"file": modbus, "limit": 1, "offset": 0}));
         assert!(!err && acts["total"].is_u64() && acts["actions"].as_array().unwrap().len() <= 1, "{acts}");
 
-        // summary_only en vdz_diff.
+        // summary_only in vdz_diff.
         let (err, diff) = c.call("vdz_diff", json!({"path_a": modbus, "path_b": modbus, "summary_only": true}));
         assert!(!err && diff["identical"] == true, "{diff}");
     }

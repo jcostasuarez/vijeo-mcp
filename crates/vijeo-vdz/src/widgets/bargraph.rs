@@ -1,20 +1,20 @@
-//! Gráfico de barras (`BarGraph.dll`, versión 3, XML `<BarGraph>`): muestra una variable analógica como
-//! barra proporcional entre un rango mínimo y máximo (`Expr`), con dirección, divisiones de escala, zonas de
-//! alarma, etiquetas (`LabelStorage`), tabla de colores (`ColorBlock`) y estilo nativo (`BarGraph_0001`…).
+//! Bar graph (`BarGraph.dll`, version 3, XML `<BarGraph>`): displays an analog variable as a
+//! proportional bar between a min and max range (`Expr`), with growth direction, scale divisions, alarm
+//! zones, labels (`LabelStorage`), color table (`ColorBlock`), and native style (`BarGraph_0001`, ...).
 //!
-//! Verificado byte a byte contra `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
+//! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
 #![allow(dead_code)]
 
 use super::bin::{Reader, Writer, R};
 use super::expr::Expr;
 use super::hmi::{ColorBlock, LabelStorage};
 
-/// GUID de clase de BarGraph (`BarGraph.dll`).
+/// Class GUID for BarGraph (`BarGraph.dll`).
 pub const GUID_BAR_GRAPH: &str = "{1231AE6C-E4DB-415C-B71B-086B3BC2788B}";
 
 const END_MARK: u32 = 0x1CED_50DA;
 
-/// Columnas de color observadas en la tabla `ColorBlock` de `BarGraph` / `Meter` (fila 1 = Normal).
+/// Color columns observed in the `ColorBlock` table of `BarGraph` / `Meter` (row 1 = Normal).
 pub mod bar_col {
     pub const PLATE_COLOR: u32 = 0x100;
     pub const SCALE_COLOR: u32 = 0x101;
@@ -25,7 +25,7 @@ pub mod bar_col {
     pub const BAR_COLOR: u32 = 0x107;
 }
 
-/// Dirección / orientación de crecimiento de la barra.
+/// Bar growth direction / orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarDirection {
     Left,
@@ -67,56 +67,56 @@ impl BarDirection {
     }
 }
 
-/// Datos de clase de un `BarGraph` (`BarGraph.dll`, versión 3).
+/// Class data for a `BarGraph` (`BarGraph.dll`, version 3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarGraph {
     pub version: u32,
-    /// Banderas de guardado (0 en `.SwxCF`, bit 0 = bibliotecas/textos incrustados en portapapeles).
+    /// Save flags (0 in `.SwxCF`, bit 0 = embedded libraries/texts in clipboard).
     pub save_flags: u8,
-    /// Banderas de configuración/estilo en cabecera (`0xEC` en el corpus).
+    /// Header configuration/style flags (`0xEC` in the corpus).
     pub style_flags: u8,
     pub reserved_hdr: u16,
-    /// Expresión de la variable analógica mostrada.
+    /// Expression for the displayed analog variable.
     pub variable: Expr,
-    /// Expresión del valor mínimo del rango (por defecto `"0"`).
+    /// Expression for the minimum range value (default `"0"`).
     pub min_expr: Expr,
-    /// Expresión del valor máximo del rango (por defecto `"100"`).
+    /// Expression for the maximum range value (default `"100"`).
     pub max_expr: Expr,
-    /// Dirección de crecimiento de la barra (`BarDirection`: 2 = Up en vertical).
+    /// Bar growth direction (`BarDirection`: 2 = Up for vertical).
     pub direction: u16,
-    /// Tipo / estilo de barra (3 en el corpus).
+    /// Bar type / style (3 in the corpus).
     pub bar_style: u16,
     pub display_mode: u16,
-    /// Divisiones principales de la escala (10 por defecto).
+    /// Major scale divisions (default 10).
     pub major_divisions: u16,
-    /// Porcentaje de anchura de barra (70 por defecto).
+    /// Bar width percentage (default 70).
     pub bar_width_pct: u16,
-    /// Divisiones secundarias / subdivisiones.
+    /// Minor divisions / subdivisions.
     pub minor_divisions: u16,
     pub scale_flags: u8,
-    /// Modo de zonas de alarma / color.
+    /// Alarm / color zone mode.
     pub alarm_mode: u16,
-    /// Umbral inferior porcentual (50 por defecto).
+    /// Lower alarm threshold percentage (default 50).
     pub alarm_low: u16,
     pub alarm_low_flag: u16,
-    /// Umbral superior porcentual (50 por defecto).
+    /// Upper alarm threshold percentage (default 50).
     pub alarm_high: u16,
     pub alarm_high_flag: u16,
-    /// Bloque intermedio de configuración de escala/imagen (18 bytes; incluye clave transparente `0x007B08FF`).
+    /// Intermediate scale/image configuration block (18 bytes; includes transparent key `0x007B08FF`).
     pub scale_extra: [u8; 18],
-    /// Almacén de etiquetas de la escala (`CLabelStorage`).
+    /// Scale label storage (`CLabelStorage`).
     pub labels: LabelStorage,
-    /// Parámetros de escala/tick tras `LabelStorage` (10 bytes).
+    /// Scale/tick parameters after `LabelStorage` (10 bytes).
     pub post_label: [u8; 10],
-    /// Expresión auxiliar de paso/habilitación (por defecto `"1"`).
+    /// Auxiliary step/enable expression (default `"1"`).
     pub scale_expr: Expr,
-    /// Cadena auxiliar previa al bloque de colores.
+    /// Auxiliary string preceding the color block.
     pub aux_bstr: String,
-    /// Tabla de colores de placa, marco, barra y bandas de alarma (`CColorLibrary`, 7 filas).
+    /// Color table for plate, frame, bar, and alarm bands (`CColorLibrary`, 7 rows).
     pub colors: ColorBlock,
-    /// Grupo de seguridad (`SecurityGroup`).
+    /// Security group (`SecurityGroup`).
     pub security_group: String,
-    /// Nombre del estilo nativo (p. ej. `"BarGraph_0001"`).
+    /// Native style name (e.g., `"BarGraph_0001"`).
     pub style_name: String,
 }
 
@@ -142,7 +142,7 @@ impl BarGraph {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version != 3 {
-            return Err(format!("BarGraph: versión {version} no soportada (se esperaba 3)"));
+            return Err(format!("BarGraph: unsupported version {version} (expected 3)"));
         }
         let save_flags = r.u8()?;
         let style_flags = r.u8()?;
@@ -172,7 +172,7 @@ impl BarGraph {
         let style_name = r.bstr()?;
         r.expect_u32(END_MARK, "BarGraph END_MARK")?;
         if r.left() != 0 {
-            return Err(format!("BarGraph: sobran {} bytes en {:#x}", r.left(), r.p));
+            return Err(format!("BarGraph: {} trailing bytes at {:#x}", r.left(), r.p));
         }
         Ok(BarGraph {
             version,
@@ -238,17 +238,17 @@ impl BarGraph {
         w.o
     }
 
-    /// Dirección tipada de crecimiento de la barra.
+    /// Typed bar growth direction.
     pub fn bar_direction(&self) -> BarDirection {
         BarDirection::from_u16(self.direction)
     }
 
-    /// Nombre limpio de la variable principal del gráfico de barras (si está enlazada).
+    /// Clean name of the bar graph's primary variable (if bound).
     pub fn variable_name(&self) -> Option<String> {
         expr_var_name(&self.variable)
     }
 
-    /// Todas las variables referenciadas en las expresiones del widget (`variable`, `min_expr`, `max_expr`, `scale_expr`).
+    /// All variables referenced in the widget's expressions (`variable`, `min_expr`, `max_expr`, `scale_expr`).
     pub fn variables(&self) -> Vec<String> {
         let mut out = Vec::new();
         for e in [&self.variable, &self.min_expr, &self.max_expr, &self.scale_expr] {
@@ -261,7 +261,7 @@ impl BarGraph {
         out
     }
 
-    /// Valor mínimo de la escala (texto de `min_expr`).
+    /// Minimum scale value (text of `min_expr`).
     pub fn min_text(&self) -> &str {
         if !self.min_expr.raw.is_empty() {
             &self.min_expr.raw
@@ -270,7 +270,7 @@ impl BarGraph {
         }
     }
 
-    /// Valor máximo de la escala (texto de `max_expr`).
+    /// Maximum scale value (text of `max_expr`).
     pub fn max_text(&self) -> &str {
         if !self.max_expr.raw.is_empty() {
             &self.max_expr.raw
@@ -279,7 +279,7 @@ impl BarGraph {
         }
     }
 
-    /// Color de la fila Normal (`row == 1`) para una columna (`bar_col::*`).
+    /// Color of the Normal row (`row == 1`) for a column (`bar_col::*`).
     pub fn normal_color(&self, col: u32) -> Option<u32> {
         self.colors.library.as_ref()?.row(1)?.color(col)
     }

@@ -1,5 +1,5 @@
-﻿# Localiza cadenas (ASCII o UTF-16LE) en un PE de 32 bits y devuelve su VA.
-# Uso: find_string_va.ps1 -File <pe> -Text <cadena> [-Unicode]
+﻿# Locates strings (ASCII or UTF-16LE) in a 32-bit PE and returns their VA.
+# Usage: find_string_va.ps1 -File <pe> -Text <string> [-Unicode]
 param([string]$File, [string[]]$Text, [switch]$Unicode)
 $b = [IO.File]::ReadAllBytes($File)
 $peOff = [BitConverter]::ToInt32($b, 0x3C)
@@ -20,7 +20,7 @@ function ToVA([int]$off) {
 }
 foreach ($t in $Text) {
   $enc = if ($Unicode) { [Text.Encoding]::Unicode } else { [Text.Encoding]::ASCII }
-  # Coincidencia exacta terminada en NUL
+  # Exact NUL-terminated match
   $pat = $enc.GetBytes($t) + $(if ($Unicode) { @(0, 0) } else { @(0) })
   $first = $pat[0]
   for ($i = [Array]::IndexOf($b, $first); $i -ge 0 -and $i -lt $b.Length - $pat.Length; $i = [Array]::IndexOf($b, $first, $i + 1)) {

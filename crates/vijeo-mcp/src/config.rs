@@ -1,4 +1,4 @@
-//! Línea de comandos del servidor.
+//! Server command-line interface.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -6,45 +6,45 @@ use std::time::Duration;
 use vijeo_core::BackendConfig;
 
 pub const USAGE: &str = "\
-vijeo-mcp: servidor MCP (stdio) para Vijeo-Designer
+vijeo-mcp: MCP server (stdio) for Vijeo-Designer
 
-Opciones:
-  --vijeo-version <x.y>     Fuerza la instalación de esa versión (p.ej. 6.3)
-  --max-instances <n>       Proyectos abiertos a la vez, uno por proceso de Vijeo (3)
-  --start-timeout <s>       Espera máxima al arrancar Vijeo (30)
-  --call-timeout <s>        Tiempo límite de una operación: guardar, exportar, un asistente (60)
-  --build-timeout <s>       Tiempo límite de compilación e informes (600)
-  --dialog-grace <ms>       Tiempo que se tolera un MessageBox antes de abortar (1500)
-  --protect <dir>           Carpeta donde nunca se abre ni se guarda (repetible)
-  --cache-dir <dir>         Caché de --probe-models (%LOCALAPPDATA%\\vijeo-mcp)
-  --log-file <ruta>         Log a fichero en vez de a stderr
-  --profile <perfil>        Perfil de herramientas MCP: `full` (por defecto), `offline` (sin UI
-                            Vijeo-Frame) o `compact` (~16 herramientas principales offline)
-  --offline-only            Alias de `--profile offline` (oculta herramientas que requieren UI)
-  --probe-models            No arranca el servidor: crea y borra en Vijeo un target de cada modelo,
-                            guarda qué modelos se pueden crear y sale (unos 15 s por modelo)
-  --probe-only <texto>      Con --probe-models, sólo los modelos cuyo código, nombre o pantalla
-                            contienen el texto (lo ya probado de los demás se conserva)
-  --doctor                  No arranca el servidor: ejecuta un diagnóstico del entorno (instalación,
-                            compilador 32-bit, catálogos, caché, registro y temporales) y sale
-  --bench <ruta.vdz>        No arranca el servidor: ejecuta un benchmark offline frío vs caliente
-                            sobre un .vdz (o .SwxCF) y muestra latencias
-  --json                    Con --doctor o --bench, imprime la salida en formato JSON
-  -V, --version             Muestra la versión y sale
-  -h, --help                Esta ayuda
+Options:
+  --vijeo-version <x.y>     Force using a specific Vijeo-Designer version (e.g. 6.3)
+  --max-instances <n>       Maximum simultaneously open projects, one per Vijeo process (3)
+  --start-timeout <s>       Maximum wait time when starting Vijeo (30)
+  --call-timeout <s>        Timeout for a single operation: save, export, wizard (60)
+  --build-timeout <s>       Timeout for builds and reports (600)
+  --dialog-grace <ms>       Grace period for a MessageBox before aborting (1500)
+  --protect <dir>           Directory where opening or saving is never allowed (repeatable)
+  --cache-dir <dir>         Cache directory for --probe-models (%LOCALAPPDATA%\\vijeo-mcp)
+  --log-file <path>         Write logs to a file instead of stderr
+  --profile <profile>       MCP tool profile: `full` (default), `offline` (no Vijeo-Frame UI),
+                            or `compact` (~16 core offline tools)
+  --offline-only            Alias for `--profile offline` (hides tools requiring UI)
+  --probe-models            Do not start the server: create and delete a target for each model in
+                            Vijeo, cache which models are creatable, and exit (~15 s per model)
+  --probe-only <text>       With --probe-models, only probe models whose code, name, or display
+                            contains the given text (existing results for others are preserved)
+  --doctor                  Do not start the server: run environment diagnostics (installation,
+                            32-bit script compiler, catalogs, cache, registry, temp dirs) and exit
+  --bench <path.vdz>        Do not start the server: run a cold vs. warm offline benchmark
+                            on a .vdz (or .SwxCF) file and display latencies
+  --json                    With --doctor or --bench, print output in JSON format
+  -V, --version             Show version and exit
+  -h, --help                Show this help message
 
-Log: variable RUST_LOG (por defecto info). Como servidor nunca escribe en stdout; con --doctor,
---bench o --probe-models escribe ahí el resultado y el progreso/log en stderr.";
+Logging: RUST_LOG env var (default: info). As a server, stdout is never written to; with --doctor,
+--bench, or --probe-models, results are written to stdout and progress/logs to stderr.";
 
-/// Perfil de herramientas expuestas por el servidor MCP.
+/// Profile of tools exposed by the MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolProfile {
-    /// Todas las herramientas soportadas por el backend.
+    /// All tools supported by the backend.
     #[default]
     Full,
-    /// Oculta herramientas que requieren `Vijeo-Frame.exe` UI (equivalente a `--offline-only`).
+    /// Hides tools that require `Vijeo-Frame.exe` UI (equivalent to `--offline-only`).
     Offline,
-    /// Expone sólo el conjunto compacto de ~16 herramientas principales offline.
+    /// Exposes only the compact set of ~16 core offline tools.
     Compact,
 }
 
@@ -54,11 +54,11 @@ impl ToolProfile {
             "full" => Ok(Self::Full),
             "offline" => Ok(Self::Offline),
             "compact" => Ok(Self::Compact),
-            other => Err(format!("--profile: valor desconocido «{other}» (usa full, offline o compact)")),
+            other => Err(format!("--profile: unknown value '{other}' (use full, offline, or compact)")),
         }
     }
 
-    /// Devuelve `true` si el perfil deshabilita operaciones online con Vijeo-Frame UI.
+    /// Returns `true` if the profile disables online operations using the Vijeo-Frame UI.
     pub fn is_offline_only(self) -> bool {
         matches!(self, Self::Offline | Self::Compact)
     }
@@ -83,8 +83,8 @@ impl Config {
         let mut cfg = Config::default();
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
-            let mut val = |name: &str| it.next().ok_or_else(|| format!("falta el valor de {name}"));
-            let num = |name: &str, v: String| v.parse::<u64>().map_err(|_| format!("{name}: «{v}» no es un número"));
+            let mut val = |name: &str| it.next().ok_or_else(|| format!("missing value for {name}"));
+            let num = |name: &str, v: String| v.parse::<u64>().map_err(|_| format!("{name}: '{v}' is not a number"));
             match a.as_str() {
                 "-h" | "--help" => return Ok(None),
                 "-V" | "--version" => cfg.version = true,
@@ -104,18 +104,18 @@ impl Config {
                 "--doctor" => cfg.doctor = true,
                 "--bench" => cfg.bench = Some(PathBuf::from(val(&a)?)),
                 "--json" => cfg.json = true,
-                other => return Err(format!("opción desconocida: {other}")),
+                other => return Err(format!("unknown option: {other}")),
             }
         }
         if cfg.probe_only.is_some() && !cfg.probe_models {
-            return Err("--probe-only sólo vale con --probe-models".into());
+            return Err("--probe-only is only valid with --probe-models".into());
         }
         let modes = usize::from(cfg.probe_models) + usize::from(cfg.doctor) + usize::from(cfg.bench.is_some());
         if modes > 1 {
-            return Err("--doctor, --bench y --probe-models son mutuamente excluyentes".into());
+            return Err("--doctor, --bench, and --probe-models are mutually exclusive".into());
         }
         if cfg.json && !cfg.doctor && cfg.bench.is_none() {
-            return Err("--json sólo vale con --doctor o --bench".into());
+            return Err("--json is only valid with --doctor or --bench".into());
         }
         Ok(Some(cfg))
     }
@@ -143,7 +143,7 @@ mod tests {
         let c = parse("--probe-models --probe-only HMIG3U --cache-dir C:\\c").unwrap().unwrap();
         assert!(c.probe_models && c.probe_only.as_deref() == Some("HMIG3U"));
         assert_eq!(c.backend.cache_dir, Some(PathBuf::from("C:\\c")));
-        assert!(parse("--probe-only X").is_err(), "sin --probe-models");
+        assert!(parse("--probe-only X").is_err(), "without --probe-models");
         let c = parse("--offline-only").unwrap().unwrap();
         assert_eq!(c.profile, ToolProfile::Offline);
         assert!(c.profile.is_offline_only());
@@ -178,11 +178,11 @@ mod tests {
         assert_eq!(c.bench, Some(PathBuf::from("demo.vdz")));
         assert!(c.json);
 
-        assert!(parse("--bench").is_err(), "falta ruta de --bench");
-        assert!(parse("--json").is_err(), "--json sin --doctor/--bench");
-        assert!(parse("--doctor --bench demo.vdz").is_err(), "modos mutuamente excluyentes");
-        assert!(parse("--doctor --probe-models").is_err(), "modos mutuamente excluyentes");
-        assert!(parse("--bench demo.vdz --probe-models").is_err(), "modos mutuamente excluyentes");
+        assert!(parse("--bench").is_err(), "missing --bench path");
+        assert!(parse("--json").is_err(), "--json without --doctor/--bench");
+        assert!(parse("--doctor --bench demo.vdz").is_err(), "mutually exclusive modes");
+        assert!(parse("--doctor --probe-models").is_err(), "mutually exclusive modes");
+        assert!(parse("--bench demo.vdz --probe-models").is_err(), "mutually exclusive modes");
     }
 
     #[test]

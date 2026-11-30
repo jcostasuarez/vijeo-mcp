@@ -1,8 +1,8 @@
-//! `DataConverter.exe` (ayuda §20.5.3.2-3): recetas `.rcp` y registros `.dat` a CSV/TXT y CSV a `.rcp`.
+//! `DataConverter.exe` (help §20.5.3.2-3): converts `.rcp` recipes and `.dat` logs to CSV/TXT, and CSV to `.rcp`.
 //!
-//! Es un ejecutable de consola: devuelve 0 si todo fue bien y escribe en la salida estándar (con `-v`, el
-//! progreso). Los nombres de salida son los de los ficheros de entrada; lo que escribió se sabe comparando
-//! la carpeta de salida antes y después.
+//! Console executable: returns 0 on success and writes to stdout (with `-v`, progress).
+//! Output filenames match the input files; what was written is determined by comparing the
+//! output directory before and after.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -14,7 +14,7 @@ use vijeo_core::{DataConvertMode, DataConvertRequest, DataConvertResult, DataDat
 
 pub const EXE: &str = "DataConverter.exe";
 
-/// Argumentos de DataConverter para `req` (las rutas, ya validadas).
+/// DataConverter arguments for `req` (paths already validated).
 pub fn arguments(req: &DataConvertRequest) -> VijeoResult<Vec<String>> {
     let mut a = vec!["-i".to_owned(), req.input.to_string_lossy().into_owned(), "-o".to_owned(), req.output.to_string_lossy().into_owned()];
     match req.mode {
@@ -26,19 +26,19 @@ pub fn arguments(req: &DataConvertRequest) -> VijeoResult<Vec<String>> {
     }
     if let Some(rp) = &req.recipe_dir {
         if !matches!(req.mode, DataConvertMode::CsvToRcp | DataConvertMode::RuntimeCsvToRcp) {
-            return Err(VijeoError::invalid("recipe_dir", "sólo en csv_to_rcp y runtime_csv_to_rcp"));
+            return Err(VijeoError::invalid("recipe_dir", "only valid for csv_to_rcp and runtime_csv_to_rcp"));
         }
         a.push("-rp".into());
         a.push(rp.to_string_lossy().into_owned());
     } else if req.mode == DataConvertMode::CsvToRcp {
-        return Err(VijeoError::invalid("recipe_dir", "csv_to_rcp valida el CSV contra las recetas .rcp descargadas del HMI: indica su carpeta"));
+        return Err(VijeoError::invalid("recipe_dir", "csv_to_rcp validates the CSV against the .rcp recipes downloaded from the HMI: specify their folder"));
     }
     if req.subfolders {
         a.push("-s".into());
     }
     if req.keep_structure {
         if !req.subfolders {
-            return Err(VijeoError::invalid("keep_structure", "sólo tiene sentido con subfolders"));
+            return Err(VijeoError::invalid("keep_structure", "only makes sense with subfolders"));
         }
         a.push("-b".into());
     }
@@ -67,7 +67,7 @@ pub fn arguments(req: &DataConvertRequest) -> VijeoResult<Vec<String>> {
             let mut chars = d.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) if c != '|' && !c.is_whitespace() && c != '"' => c.to_string(),
-                _ => return Err(VijeoError::invalid("delimiter", "un solo carácter (no `|`, comillas ni espacio) o `tab`")),
+                _ => return Err(VijeoError::invalid("delimiter", "must be a single character (not `|`, quotes, or whitespace) or `tab`")),
             }
         };
         a.push(format!("-d{c}"));
@@ -76,7 +76,7 @@ pub fn arguments(req: &DataConvertRequest) -> VijeoResult<Vec<String>> {
     Ok(a)
 }
 
-/// Fecha de cada fichero bajo `dir`.
+/// Modification timestamp of every file under `dir`.
 fn listing(dir: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -94,7 +94,7 @@ fn listing(dir: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
     out
 }
 
-/// Lanza DataConverter con `args` y espera hasta `timeout`. El proceso queda atado al MCP.
+/// Launches DataConverter with `args` and waits up to `timeout`. The process is tied to the MCP job.
 pub fn run(exe: &Path, req: &DataConvertRequest, timeout: Duration) -> VijeoResult<DataConvertResult> {
     let args = arguments(req)?;
     let before = listing(&req.output);
@@ -106,7 +106,7 @@ pub fn run(exe: &Path, req: &DataConvertRequest, timeout: Duration) -> VijeoResu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar {}: {e}", exe.display())))?;
+        .map_err(|e| VijeoError::Internal(format!("failed to launch {}: {e}", exe.display())))?;
     vijeo_ui::process::tie_child(&child);
     let mut out = child.stdout.take().expect("stdout");
     let mut err = child.stderr.take().expect("stderr");
@@ -137,7 +137,7 @@ pub fn run(exe: &Path, req: &DataConvertRequest, timeout: Duration) -> VijeoResu
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             let _ = wait_t.join();
-            return Err(VijeoError::Internal("DataConverter: espera interrumpida inesperadamente".into()));
+            return Err(VijeoError::Internal("DataConverter: wait unexpectedly interrupted".into()));
         }
     };
     let mut log: Vec<String> = Vec::new();
@@ -150,8 +150,8 @@ pub fn run(exe: &Path, req: &DataConvertRequest, timeout: Duration) -> VijeoResu
     Ok(DataConvertResult { ok: status.success() && errors.is_empty(), exit_code: status.code(), errors, output_files, log, duration_ms: t0.elapsed().as_millis() as u64 })
 }
 
-/// Línea de la salida de DataConverter que avisa de un fallo. Con una entrada no válida termina con 0 igual
-/// (`<fichero>:  Not a valid DAT file`, verificado); el resto de textos son de su propia ayuda.
+/// Line from DataConverter output that signals a failure. On invalid input it still exits with 0
+/// (`<file>:  Not a valid DAT file`, verified); the remaining patterns come from its own help.
 fn is_error_line(l: &str) -> bool {
     let l = l.to_ascii_lowercase();
     ["not a valid", "not found", "error", "failed", "invalid", "cannot", "unable"].iter().any(|k| l.contains(k))
@@ -176,7 +176,7 @@ mod tests {
         r.delimiter = Some("tab".into());
         assert_eq!(arguments(&r).unwrap(), ["-i", r"C:\in", "-o", r"C:\out dir", "-s", "-b", "-cw", "-ch", "-ct4", "-dt", "-v"]);
         let mut r = req(DataConvertMode::CsvToRcp);
-        assert!(arguments(&r).is_err(), "csv_to_rcp sin recipe_dir");
+        assert!(arguments(&r).is_err(), "csv_to_rcp without recipe_dir");
         r.recipe_dir = Some(r"C:\rcp".into());
         assert_eq!(arguments(&r).unwrap(), ["-i", r"C:\in", "-o", r"C:\out dir", "-ccr", "-rp", r"C:\rcp", "-v"]);
         let mut r = req(DataConvertMode::ToCsv);
@@ -186,10 +186,10 @@ mod tests {
         assert!(arguments(&r).unwrap().contains(&"-d;".to_owned()));
         let mut r = req(DataConvertMode::RcpToSimpleCsv);
         r.recipe_dir = Some(r"C:\rcp".into());
-        assert!(arguments(&r).is_err(), "recipe_dir fuera de las conversiones a .rcp");
+        assert!(arguments(&r).is_err(), "recipe_dir outside .rcp conversions");
         let mut r = req(DataConvertMode::ToCsv);
         r.keep_structure = true;
-        assert!(arguments(&r).is_err(), "keep_structure sin subfolders");
+        assert!(arguments(&r).is_err(), "keep_structure without subfolders");
     }
 
     #[test]

@@ -1,17 +1,17 @@
-// Prototipo: lee, edita y genera el portapapeles de objetos de Vijeo-Designer 6.3
-// (63INDE_VIJEO_ObjectClipboard). Formato en docs/vijeo-designer-6.3-api-inventory.md §13.2.
+// Prototype: reads, edits, and generates the Vijeo-Designer 6.3 object clipboard
+// (63INDE_VIJEO_ObjectClipboard). Format documented in docs/vijeo-designer-6.3-api-inventory.md §13.2.
 //
-//   vdobj dump <fichero>                 árbol de objetos (clase, nombre, rectángulo, tamaños)
-//   vdobj scan <fichero>...              una línea por fichero (ok/!!, objetos, clases)
-//   vdobj roundtrip <fichero>...         reconstruye sin cambios y compara byte a byte
-//   vdobj build <salida.cfb> <fichero>:<objeto|*> [op...] [<fichero>:<objeto> [op...]]...
-//       op: sel=NOMBRE (las siguientes ops van a ese objeto, también dentro de grupos)
-//           rename=NUEVO  text=VIEJO=>NUEVO  subst=VIEJO=>NUEVO  move=dx,dy  at=x,y  rect=l,t,r,b
-//           tags=<fichero> (DetachedTagSet)  anchor=x,y
+//   vdobj dump <file>                    object tree (class, name, rectangle, sizes)
+//   vdobj scan <file>...                 one line per file (ok/!!, objects, classes)
+//   vdobj roundtrip <file>...            rebuilds without changes and compares byte-for-byte
+//   vdobj build <out.cfb> <file>:<object|*> [op...] [<file>:<object> [op...]]...
+//       op: sel=NAME (subsequent ops target that object, including inside groups)
+//           rename=NEW  text=OLD=>NEW  subst=OLD=>NEW  move=dx,dy  at=x,y  rect=l,t,r,b
+//           tags=<file> (DetachedTagSet)  anchor=x,y
 //
-// <fichero>: compound file del portapapeles (volcado con tools/clip_ole_dump.ps1), una pieza de la
-// Toolchest (TCParts.tcp/PartNNN, extraída del compound file) o el stream ObjectData suelto.
-// Opcional: un CSV stream,real,name,dll con la tabla completa de GUID (sin él, tabla fija de classes.rs).
+// <file>: clipboard compound file (dumped with tools/clip_ole_dump.ps1), a Toolchest part
+// (TCParts.tcp/PartNNN, extracted from the compound file), or the standalone ObjectData stream.
+// Optional: a CSV (stream,real,name,dll) with the full GUID table (otherwise uses the static table in classes.rs).
 mod classes;
 
 use std::collections::HashMap;
@@ -46,7 +46,7 @@ pub struct Obj {
     pub flags: u8,
     pub ext: (usize, usize),
     pub base_end: usize,
-    /// Fin conocido del objeto (hijos de grupo: por el tamaño; nivel superior: siguiente cabecera).
+    /// Known end of the object (group children: from size; top-level: next header).
     pub end: usize,
     pub group: Option<Group>,
 }
@@ -54,14 +54,14 @@ pub struct Obj {
 #[derive(Debug, Clone)]
 pub struct Group {
     pub version: u32,
-    pub children: Vec<(usize, Obj)>, // (offset del campo tamaño, hijo)
-    pub list_end: usize,             // tras el terminador 0
+    pub children: Vec<(usize, Obj)>, // (offset of size field, child)
+    pub list_end: usize,             // after the 0 terminator
 }
 
 pub struct Ctx {
-    /// GUID admitidos al buscar objetos de nivel superior (vacío: cualquiera con cabecera válida).
+    /// Allowed GUIDs when scanning for top-level objects (empty: any valid header).
     pub classes: HashMap<String, (String, String)>,
-    /// Nombres para mostrar.
+    /// Display names.
     pub names: HashMap<String, (String, String)>,
 }
 
@@ -73,7 +73,7 @@ impl Ctx {
         self.names.get(&guid_str(g)).map(|(n, d)| format!("{n} [{d}]")).unwrap_or_else(|| "?".into())
     }
 
-    /// Cabecera común (BaseGraphicalObject::Save) en `o` (donde empieza el GUID).
+    /// Common header (BaseGraphicalObject::Save) at `o` (where the GUID starts).
     pub fn header(&self, b: &[u8], o: usize) -> Option<Obj> {
         let g = b.get(o..o + 16)?;
         if *b.get(o + 16)? != 3 {
@@ -103,14 +103,14 @@ impl Ctx {
         let flags = *b.get(p)?;
         p += 1;
         let ext_start = p;
-        // Sin extensión la marca va justo detrás; con extensión se busca la marca.
+        // Without an extension the marker immediately follows; with an extension scan for the marker.
         let mark = if flags & 1 == 0 {
             if rd_u32(b, p)? != END_MARK {
                 return None;
             }
             p
         } else {
-            // Extensión (IPersistStream): empieza por u32 3 y es corta; termina en la marca.
+            // Extension (IPersistStream): starts with u32 3 and is short; ends at the marker.
             if rd_u32(b, p)? != 3 {
                 return None;
             }
@@ -139,7 +139,7 @@ impl Ctx {
         })
     }
 
-    /// ¿Hay en `p` una lista de hijos de grupo (versión u32 + [tamaño, 16 bytes, GUID...])?
+    /// Checks whether `p` starts a group child list (u32 version + [size, 16 bytes, GUID...]).
     fn group_at(&self, b: &[u8], p: usize, limit: usize, depth: usize) -> Option<Group> {
         let version = rd_u32(b, p)?;
         if version == 0 || version > 32 {
@@ -177,7 +177,7 @@ impl Ctx {
         o.group = self.group_at(b, o.base_end, limit, depth);
     }
 
-    /// Siguiente cabecera de objeto a partir de `from` (búsqueda de un GUID conocido + cabecera válida).
+    /// Next object header starting from `from` (scans for a known GUID + valid header).
     fn next_header(&self, b: &[u8], from: usize) -> Option<usize> {
         let mut o = from;
         while o + 16 < b.len() {
@@ -209,17 +209,17 @@ impl Ctx {
     }
 }
 
-// ---------------------------------------------------------------- árbol editable
+// ---------------------------------------------------------------- editable tree
 
-/// Objeto serializado (GUID + datos). Los grupos se separan en cabecera, hijos y cola para
-/// poder recalcular los tamaños de los hijos al editar.
+/// Serialized object (GUID + payload). Groups are split into head, children, and tail so
+/// child sizes can be recalculated after editing.
 #[derive(Clone, Debug)]
 pub enum Node {
     Leaf(Vec<u8>),
     Group { head: Vec<u8>, children: Vec<([u8; 16], Node)>, tail: Vec<u8> },
 }
 
-const OFF_RECT: usize = 16 + 1 + 4; // GUID, versión, id
+const OFF_RECT: usize = 16 + 1 + 4; // GUID, version, id
 const OFF_NAME: usize = OFF_RECT + 8;
 
 impl Node {
@@ -297,7 +297,7 @@ impl Node {
         }
         h.splice(OFF_NAME..OFF_NAME + 4 + n, enc);
     }
-    /// Desplaza el rectángulo del objeto y de todos sus hijos.
+    /// Shifts the object's rectangle and all of its children.
     pub fn shift(&mut self, dx: i16, dy: i16) {
         let r = self.rect();
         self.set_rect([r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]);
@@ -320,8 +320,8 @@ impl Node {
         }
         None
     }
-    /// Sustituye un texto en los datos propios del objeto (no en los hijos). Formatos:
-    /// u32 bytes (con NUL) + UTF-16 + NUL, y CString de MFC (FF FE FF len8 + UTF-16, sin NUL).
+    /// Replaces text in the object's own data (not in children). Formats:
+    /// u32 byte length (including NUL) + UTF-16 + NUL, and MFC CString (FF FE FF len8 + UTF-16, no NUL).
     pub fn replace_text(&mut self, old: &str, new: &str) -> usize {
         let start = OFF_NAME + 4 + rd_u32(self.own(), OFF_NAME).unwrap() as usize;
         let mut count = replace_in(self.own_mut(), start, old, new);
@@ -333,8 +333,8 @@ impl Node {
 }
 
 impl Node {
-    /// Sustituye una subcadena dentro de las cadenas del objeto (no en los hijos), corrigiendo la
-    /// longitud de cada cadena. Devuelve (cadenas cambiadas, apariciones fuera de una cadena conocida).
+    /// Replaces a substring inside the object's strings (not in children), updating each
+    /// string's length. Returns (strings modified, occurrences outside known string formats).
     pub fn subst(&mut self, old: &str, new: &str) -> (usize, usize) {
         let start = OFF_NAME + 4 + rd_u32(self.own(), OFF_NAME).unwrap() as usize;
         let mut r = subst_in(self.own_mut(), start, old, new);
@@ -359,12 +359,12 @@ fn subst_in(v: &mut Vec<u8>, from: usize, old: &str, new: &str) -> (usize, usize
             i += 1;
             continue;
         }
-        // Principio de la cadena: retroceder mientras haya caracteres no nulos.
+        // Start of string: walk backwards while characters are non-null.
         let mut s = i;
         while s >= from + 2 && u16_at(v, s - 2) >= 0x0A && s - 2 >= 4 {
             s -= 2;
         }
-        // ¿u32 bytes (con NUL) + UTF-16 + NUL? Probar cada inicio posible desde `s` hasta `i`.
+        // u32 byte length (with NUL) + UTF-16 + NUL? Try each candidate start from `s` to `i`.
         let mut handled = false;
         let mut cand = s;
         while cand <= i {
@@ -387,7 +387,7 @@ fn subst_in(v: &mut Vec<u8>, from: usize, old: &str, new: &str) -> (usize, usize
                         break;
                     }
                 }
-                // CString de MFC: FF FE FF + longitud (caracteres, 1 byte) + UTF-16 sin NUL.
+                // MFC CString: FF FE FF + length (chars, 1 byte) + UTF-16 without NUL.
                 if v[cand - 4..cand - 1] == [0xFF, 0xFE, 0xFF] {
                     let n = v[cand - 1] as usize;
                     let end = cand + 2 * n;
@@ -395,7 +395,7 @@ fn subst_in(v: &mut Vec<u8>, from: usize, old: &str, new: &str) -> (usize, usize
                         let text: Vec<u16> = v[cand..end].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                         let s_new = String::from_utf16_lossy(&text).replace(old, new);
                         let enc = utf16(&s_new);
-                        assert!(enc.len() / 2 < 255, "CString demasiado larga");
+                        assert!(enc.len() / 2 < 255, "CString too long");
                         let mut rep = vec![0xFF, 0xFE, 0xFF, (enc.len() / 2) as u8];
                         rep.extend_from_slice(&enc);
                         v.splice(cand - 4..end, rep.iter().cloned());
@@ -423,7 +423,7 @@ fn utf16(s: &str) -> Vec<u8> {
 fn replace_in(v: &mut Vec<u8>, from: usize, old: &str, new: &str) -> usize {
     let (o16, n16) = (utf16(old), utf16(new));
     let mut count = 0;
-    // u32 longitud en bytes con NUL
+    // u32 byte length including NUL
     let mut pat = ((o16.len() + 2) as u32).to_le_bytes().to_vec();
     pat.extend_from_slice(&o16);
     pat.extend_from_slice(&[0, 0]);
@@ -431,7 +431,7 @@ fn replace_in(v: &mut Vec<u8>, from: usize, old: &str, new: &str) -> usize {
     rep.extend_from_slice(&n16);
     rep.extend_from_slice(&[0, 0]);
     count += splice_all(v, from, &pat, &rep);
-    // CString de MFC (longitud < 255)
+    // MFC CString (length < 255)
     if o16.len() / 2 < 255 && n16.len() / 2 < 255 {
         let mut pat = vec![0xFF, 0xFE, 0xFF, (o16.len() / 2) as u8];
         pat.extend_from_slice(&o16);
@@ -474,7 +474,7 @@ const EMPTY_TAGS: [u8; 45] = [
     0, 0xda, 0x50, 0xed, 0x1c, 0, 0, 0, 0, 0xda, 0x50, 0xed, 0x1c, 0,
 ];
 
-/// build <out> [tags=<fichero>] [anchor=x,y] <fichero>:<objeto|*> [rename=N] [text=VIEJO=>NUEVO] [move=dx,dy] [at=x,y] ...
+/// build <out> [tags=<file>] [anchor=x,y] <file>:<object|*> [rename=N] [text=OLD=>NEW] [move=dx,dy] [at=x,y] ...
 fn build(ctx: &Ctx, args: &[String]) {
     let out = &args[0];
     let mut nodes: Vec<Node> = Vec::new();
@@ -494,7 +494,7 @@ fn build(ctx: &Ctx, args: &[String]) {
                 hits += 1;
             }
         }
-        assert!(hits > 0, "ningún objeto para {target:?}");
+        assert!(hits > 0, "no object matched {target:?}");
     }
     for a in &args[1..] {
         if a.ends_with(".csv") {
@@ -506,26 +506,26 @@ fn build(ctx: &Ctx, args: &[String]) {
             let p: Vec<i32> = v.split(',').map(|s| s.parse().unwrap()).collect();
             anchor = Some((p[0], p[1]));
         } else if let Some(v) = a.strip_prefix("sel=") {
-            // Las operaciones siguientes se aplican a este objeto (buscado también dentro de grupos).
+            // Subsequent operations apply to this object (also searched inside groups).
             target = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("rename=") {
             each(&mut nodes, &last, &target, |n| n.rename(v));
-            // La selección sigue al objeto renombrado.
+            // Keep selection on the renamed object.
             if target.is_some() {
                 target = Some(v.to_string());
             }
         } else if let Some(v) = a.strip_prefix("text=") {
-            let (o, n) = v.split_once("=>").expect("text=VIEJO=>NUEVO");
+            let (o, n) = v.split_once("=>").expect("text=OLD=>NEW");
             let (o, n) = (o.replace("\\n", "\n"), n.replace("\\n", "\n"));
             each(&mut nodes, &last, &target, |x| {
                 let k = x.replace_text(&o, &n);
-                eprintln!("text: {} sustituciones en {}", k, x.name());
+                eprintln!("text: {} replacements in {}", k, x.name());
             });
         } else if let Some(v) = a.strip_prefix("subst=") {
-            let (o, n) = v.split_once("=>").expect("subst=VIEJO=>NUEVO");
+            let (o, n) = v.split_once("=>").expect("subst=OLD=>NEW");
             each(&mut nodes, &last, &target, |x| {
                 let (k, orphan) = x.subst(o, n);
-                eprintln!("subst: {k} cadenas cambiadas en {} ({orphan} apariciones fuera de cadenas conocidas)", x.name());
+                eprintln!("subst: {k} strings modified in {} ({orphan} occurrences outside known strings)", x.name());
             });
         } else if let Some(v) = a.strip_prefix("move=") {
             let p: Vec<i16> = v.split(',').map(|s| s.parse().unwrap()).collect();
@@ -537,7 +537,7 @@ fn build(ctx: &Ctx, args: &[String]) {
                 n.shift(p[0] - r[0], p[1] - r[1]);
             });
         } else if let Some(v) = a.strip_prefix("rect=") {
-            // Sólo el rectángulo propio (no los hijos): para probar si la clase guarda más geometría.
+            // Only the object's own rectangle (not children): for testing whether the class stores extra geometry.
             let p: Vec<i16> = v.split(',').map(|s| s.parse().unwrap()).collect();
             each(&mut nodes, &last, &target, |n| n.set_rect([p[0], p[1], p[2], p[3]]));
         } else if let Some((file, name)) = a.rsplit_once(':').filter(|(f, _)| f.len() > 1) {
@@ -555,12 +555,12 @@ fn build(ctx: &Ctx, args: &[String]) {
                     nodes.push(n);
                 }
             } else {
-                let found = tops.iter_mut().find_map(|t| t.find_mut(name)).unwrap_or_else(|| panic!("no está {name} en {file}"));
+                let found = tops.iter_mut().find_map(|t| t.find_mut(name)).unwrap_or_else(|| panic!("{name} not found in {file}"));
                 last.push(nodes.len());
                 nodes.push(found.clone());
             }
         } else {
-            panic!("argumento no reconocido: {a}");
+            panic!("unrecognized argument: {a}");
         }
     }
     let (ax, ay) = anchor.unwrap_or_else(|| {
@@ -575,13 +575,13 @@ fn build(ctx: &Ctx, args: &[String]) {
         od.extend_from_slice(&n.bytes());
         eprintln!("+ {} {:?} ", n.name(), n.rect());
     }
-    // Comprobación: el resultado tiene que volver a leerse igual.
+    // Sanity check: the result must parse back identically.
     let (_, _, back) = ctx.parse_top(&od);
-    assert_eq!(back.len(), nodes.len(), "relectura: número de objetos");
-    assert_eq!(back.last().map(|o| o.end), Some(od.len()), "relectura: fin");
+    assert_eq!(back.len(), nodes.len(), "re-parse: object count");
+    assert_eq!(back.last().map(|o| o.end), Some(od.len()), "re-parse: end offset");
     let tags = tags.unwrap_or_else(|| EMPTY_TAGS.to_vec());
     write_cfb(out, &od, &tags);
-    eprintln!("{out}: ObjectData {} B, ancla ({ax}, {ay}), {} objetos, DetachedTagSet {} B", od.len(), nodes.len(), tags.len());
+    eprintln!("{out}: ObjectData {} B, anchor ({ax}, {ay}), {} objects, DetachedTagSet {} B", od.len(), nodes.len(), tags.len());
 }
 
 fn print(o: &Obj, depth: usize, b: &[u8]) {
@@ -600,7 +600,7 @@ fn print(o: &Obj, depth: usize, b: &[u8]) {
         o.class
     );
     if let Some(g) = &o.group {
-        println!("{ind}  [grupo v{} {} hijos, lista hasta {:#x}, resto {} B]", g.version, g.children.len(), g.list_end, o.end.saturating_sub(g.list_end));
+        println!("{ind}  [group v{} {} children, list until {:#x}, tail {} B]", g.version, g.children.len(), g.list_end, o.end.saturating_sub(g.list_end));
         for (_, c) in &g.children {
             print(c, depth + 1, b);
         }
@@ -622,15 +622,15 @@ fn load_map(path: &str) -> HashMap<String, (String, String)> {
 }
 
 fn read_input(path: &str) -> (Vec<u8>, Option<Vec<u8>>) {
-    let mut raw = std::fs::read(path).expect("no se puede leer");
-    // Las partes de la Toolchest (TCParts.tcp/PartNNN) llevan 8 bytes delante del compound file.
+    let mut raw = std::fs::read(path).expect("failed to read input file");
+    // Toolchest parts (TCParts.tcp/PartNNN) have an 8-byte prefix before the compound file.
     if raw.get(8..12) == Some(&[0xD0, 0xCF, 0x11, 0xE0]) {
         raw.drain(..8);
     }
     if raw.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
         let mut c = cfb::CompoundFile::open(std::io::Cursor::new(raw)).expect("cfb");
         let mut od = Vec::new();
-        c.open_stream("/ObjectData/ObjectData").expect("sin ObjectData").read_to_end(&mut od).unwrap();
+        c.open_stream("/ObjectData/ObjectData").expect("missing ObjectData").read_to_end(&mut od).unwrap();
         let mut dts = Vec::new();
         let dt = c.open_stream("/DetachedTagSet").ok().map(|mut s| {
             s.read_to_end(&mut dts).unwrap();
@@ -645,11 +645,11 @@ fn read_input(path: &str) -> (Vec<u8>, Option<Vec<u8>>) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
-        eprintln!("uso: vdobj dump <fichero> [guidmap.csv]");
+        eprintln!("usage: vdobj dump <file> [guidmap.csv]");
         std::process::exit(2);
     }
-    // Con un CSV (stream,real,name,dll) se usa esa tabla completa; sin él, la tabla fija de clases
-    // gráficas y la búsqueda de objetos de nivel superior sólo por el patrón de la cabecera.
+    // With a CSV (stream,real,name,dll) use that complete table; otherwise use the static graphic
+    // class table and scan for top-level objects by header pattern only.
     let map = match a.iter().find(|s| s.ends_with(".csv")) {
         Some(s) => load_map(s),
         None => classes::CLASSES.iter().map(|(g, n, d)| (g.to_string(), (n.to_string(), d.to_string()))).collect(),
@@ -660,18 +660,18 @@ fn main() {
         "dump" => {
             let (b, dt) = read_input(&a[2]);
             let (x, y, objs) = ctx.parse_top(&b);
-            println!("ObjectData {} B, ancla ({x}, {y}), {} objetos de nivel superior, DetachedTagSet {:?} B", b.len(), objs.len(), dt.map(|d| d.len()));
+            println!("ObjectData {} B, anchor ({x}, {y}), {} top-level objects, DetachedTagSet {:?} B", b.len(), objs.len(), dt.map(|d| d.len()));
             for o in &objs {
                 print(o, 0, &b);
             }
             let last = objs.last().map(|o| o.end).unwrap_or(8);
             if last != b.len() {
-                println!("!! fin del último objeto {last:#x} != tamaño {:#x}", b.len());
+                println!("!! end of last object {last:#x} != size {:#x}", b.len());
             }
         }
         "build" => build(&ctx, &a[2..]),
         "roundtrip" => {
-            // Lee, reconstruye con el árbol y compara byte a byte (sin cambios tiene que salir igual).
+            // Read, rebuild from the tree, and compare byte-for-byte (without edits it must match).
             for f in &a[2..] {
                 if f.ends_with(".csv") {
                     continue;
@@ -682,11 +682,11 @@ fn main() {
                 for o in &objs {
                     od.extend_from_slice(&Node::from_obj(o, &b).bytes());
                 }
-                println!("{}\t{f}", if od == b { "igual" } else { "DISTINTO" });
+                println!("{}\t{f}", if od == b { "match" } else { "DIFF" });
             }
         }
         "scan" => {
-            // Una línea por fichero: ok/!!, objetos de nivel superior y clases (recursivo).
+            // One line per file: ok/!!, top-level objects, and classes (recursive).
             fn walk(o: &Obj, acc: &mut Vec<String>) {
                 acc.push(o.class.split(" [").next().unwrap_or("?").replace(" Class", ""));
                 if let Some(g) = &o.group {
@@ -711,6 +711,6 @@ fn main() {
                 println!("{st}\t{f}\t{}B\t({x},{y})\t{}\t{}\t{}", b.len(), objs.len(), names.join("|"), cls.join(","));
             }
         }
-        _ => eprintln!("orden desconocida"),
+        _ => eprintln!("unknown command"),
     }
 }

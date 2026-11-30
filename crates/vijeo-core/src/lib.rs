@@ -1,7 +1,7 @@
-//! Núcleo independiente de versión del MCP de Vijeo-Designer: tipos de dominio, capacidades,
-//! errores y los traits que implementa cada backend (uno por versión de Vijeo).
+//! Version-independent core of the Vijeo-Designer MCP: domain types, capabilities,
+//! errors, and the traits implemented by each backend (one per Vijeo version).
 //!
-//! La capa MCP sólo conoce este crate; todo lo específico de una versión vive en su backend.
+//! The MCP layer only knows about this crate; everything version-specific lives in its backend.
 
 mod backend;
 mod capability;

@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ModelRef {
     pub internal_name: String,
-    /// Nombre comercial.
+    /// Commercial name.
     pub name: String,
     pub display: Option<String>,
 }
 
-/// Familia de HMI (`Targets.xml`).
+/// HMI family (`Targets.xml`).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct FamilyInfo {
     pub internal_name: String,
@@ -20,58 +20,58 @@ pub struct FamilyInfo {
     pub model_count: usize,
 }
 
-/// Modelo de HMI del catálogo (`Models_*.xml`).
+/// HMI model from the catalog (`Models_*.xml`).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ModelInfo {
-    /// Código interno que usa COM (`Model_HMIS5T`).
+    /// Internal code used by COM (`Model_HMIS5T`).
     pub internal_name: String,
-    /// Nombre comercial (`HMIS5T(HMIS65/S85)`).
+    /// Commercial name (`HMIS5T(HMIS65/S85)`).
     pub name: String,
-    /// Valor canónico para crear el target con la pantalla por defecto.
+    /// Canonical value to create the target with the default display unit.
     pub hmi_type: String,
     pub family: String,
     pub family_name: Option<String>,
-    /// Pantallas posibles en los modelos modulares (HMIGTU…).
+    /// Available display units for modular models (HMIGTU…).
     pub display_units: Vec<String>,
     pub default_display: Option<String>,
     pub screen_width: Option<u32>,
     pub screen_height: Option<u32>,
     pub target_os: Option<String>,
     pub download_types: Vec<String>,
-    /// Tiene bloque `<SoMachine>` (se puede usar en proyectos de Machine Expert).
+    /// Has a `<SoMachine>` block (usable in Machine Expert projects).
     pub somachine: bool,
-    /// Tiene una segunda Ethernet (ETH2) aparte de la de descarga (`DualEthernetSupported`: HMIG2U, HMIG3U, HMIG3X).
+    /// Has a second Ethernet port (ETH2) in addition to the download port (`DualEthernetSupported`: HMIG2U, HMIG3U, HMIG3X).
     pub dual_ethernet: bool,
-    /// Máscara de licencia que exige el modelo.
+    /// License mask required by the model.
     pub required_key: u64,
-    /// Se puede crear con el asistente de Vijeo: lo que dio `--probe-models` (`probe`) o, si no se probó,
-    /// la regla (familia activa y licencia estándar).
+    /// Whether it can be created via the Vijeo wizard: result from `--probe-models` (`probe`) or, if not probed,
+    /// the heuristic (active family and standard license).
     pub creatable: bool,
-    /// Resultado de `--probe-models` para este modelo, si se probó.
+    /// Result of `--probe-models` for this model, if probed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeOutcome>,
 }
 
-/// Resultado de crear en vivo un target de un modelo (`vijeo-mcp --probe-models`).
+/// Result of live-creating a target for a model (`vijeo-mcp --probe-models`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeOutcome {
-    /// Vijeo creó el target con ese modelo y esa pantalla.
+    /// Vijeo created the target with that model and display unit.
     Created,
-    /// El asistente no lo ofrece, Vijeo crea otro modelo o lo rechaza con un aviso.
+    /// The wizard does not offer it, Vijeo creates a different model, or rejects it with a warning.
     Rejected,
-    /// La prueba falló por otra causa (tiempo, caída de Vijeo): no dice nada del modelo.
+    /// The probe failed for another reason (timeout, Vijeo crash): inconclusive about the model.
     Failed,
 }
 
-/// Prueba en vivo de un modelo.
+/// Live probe of a model.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ModelProbe {
     pub internal_name: String,
-    /// Lo que se pidió al asistente (pantalla por defecto en los modulares).
+    /// Value requested from the wizard (default display unit for modular models).
     pub hmi_type: String,
     pub outcome: ProbeOutcome,
-    /// Motivo del rechazo o del fallo.
+    /// Reason for rejection or failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub duration_ms: u64,
@@ -79,69 +79,69 @@ pub struct ModelProbe {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ModelProbeReport {
-    /// Fichero de caché donde quedó el resultado (lo lee el MCP al arrancar).
+    /// Cache file where the result was stored (loaded by the MCP on startup).
     pub cache: PathBuf,
     pub probed: Vec<ModelProbe>,
-    /// Modelos que no se probaron, con el motivo (familia desactivada: el asistente no la ofrece).
+    /// Models that were skipped, with reason (disabled family: not offered by the wizard).
     pub skipped: Vec<String>,
     pub duration_ms: u64,
 }
 
-/// Cómo pide el usuario un modelo de HMI.
+/// How the user specifies an HMI model.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ModelSelector {
-    /// Código interno (`Model_HMIS5T`), nombre comercial (`HMIGTO5310`) o `hmi_type` completo
-    /// (`Model_HMIG3U:HMIDT351 (800x480)`). Sin distinguir mayúsculas.
+    /// Internal code (`Model_HMIS5T`), commercial name (`HMIGTO5310`), or full `hmi_type`
+    /// (`Model_HMIG3U:HMIDT351 (800x480)`). Case-insensitive.
     pub model: String,
-    /// Pantalla para modelos modulares (HMIGTU/GTUX): nombre exacto o su prefijo (`HMIDT351`).
+    /// Display unit for modular models (HMIGTU/GTUX): exact name or prefix (`HMIDT351`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
 }
 
-/// Resultado de resolver un [`ModelSelector`] contra el catálogo.
+/// Result of resolving a [`ModelSelector`] against the catalog.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ResolvedModel {
     pub model: ModelInfo,
-    /// Valor exacto a pasar a `NewTarget`.
+    /// Exact value to pass to `NewTarget`.
     pub hmi_type: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ModelFilter {
-    /// Familia (nombre interno o comercial, sin distinguir mayúsculas).
+    /// Family (internal or commercial name, case-insensitive).
     #[serde(default)]
     pub family: Option<String>,
-    /// Sólo modelos que se pueden crear.
+    /// Only creatable models.
     #[serde(default)]
     pub creatable: Option<bool>,
-    /// Texto a buscar en código, nombre comercial o pantallas.
+    /// Text to search across internal code, commercial name, or display units.
     #[serde(default)]
     pub text: Option<String>,
 }
 
-/// Driver de comunicación instalado (`HMI IO\<id>_PDL.dll`).
+/// Installed communication driver (`HMI IO\<id>_PDL.dll`).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DriverInfo {
-    /// Nombre del fichero sin `_PDL.dll` (`Schneider_Modbus_TCP`).
+    /// Filename without `_PDL.dll` (`Schneider_Modbus_TCP`).
     pub id: String,
     pub file: String,
-    /// Fabricante, deducido del prefijo del fichero.
+    /// Manufacturer inferred from the filename prefix.
     pub manufacturer: String,
-    /// Protocolo, deducido del resto del nombre (`Modbus TCP`).
+    /// Protocol inferred from the remainder of the filename (`Modbus TCP`).
     pub protocol: String,
-    /// `ethernet` / `serial` / `usb` / `fieldbus`, si el nombre lo indica.
+    /// `ethernet` / `serial` / `usb` / `fieldbus`, if indicated by the name.
     pub transport: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct DriverFilter {
-    /// Fabricante (subcadena, sin distinguir mayúsculas).
+    /// Manufacturer (case-insensitive substring).
     #[serde(default)]
     pub manufacturer: Option<String>,
     /// ethernet / serial / usb / fieldbus.
     #[serde(default)]
     pub transport: Option<String>,
-    /// Texto a buscar en id, fabricante o protocolo.
+    /// Text to search across id, manufacturer, or protocol.
     #[serde(default)]
     pub text: Option<String>,
 }

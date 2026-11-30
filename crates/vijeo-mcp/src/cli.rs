@@ -1,4 +1,4 @@
-//! Comandos CLI independientes del servidor MCP: `--doctor` y `--bench <ruta.vdz>`.
+//! Standalone CLI commands independent of the MCP server: `--doctor` and `--bench <path.vdz>`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,10 +6,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Serialize;
-use vijeo_backend_vd63::{probe, script, toolchest, Vd63Backend};
 use vijeo_core::{
-    Backend, BackendRegistry, ConfigOps, ModelFilter, PanelRenderOptions, ReportOps, ToolchestFilter, ValidateOptions, Version,
+    Backend, BackendRegistry, ModelFilter, PanelRenderOptions, ToolchestFilter, ValidateOptions, Version,
 };
+use vijeo_vdz::{probe, script};
 
 use crate::config::Config;
 
@@ -159,10 +159,10 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
 
     let Some(sel) = sel else {
         let err = if installations.is_empty() {
-            "no se encontró ninguna instalación de Vijeo-Designer".to_owned()
+            "no Vijeo-Designer installation found".to_owned()
         } else {
             let found: Vec<String> = installations.iter().map(|i| i.product_version.to_string()).collect();
-            format!("ningún backend soporta las versiones instaladas ({})", found.join(", "))
+            format!("no backend supports the installed versions ({})", found.join(", "))
         };
         let report = DoctorReport {
             version: VERSION.to_owned(),
@@ -176,7 +176,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                 self_test_ok: false,
                 cold_ms: None,
                 warm_ms: None,
-                error: Some("sin instalación de Vijeo-Designer".into()),
+                error: Some("no Vijeo-Designer installation".into()),
             },
             target_info: TargetInfoCheck {
                 status: "fail",
@@ -188,7 +188,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                 cache_status: "none",
                 probe_cache_present: false,
                 load_ms: None,
-                error: Some("sin instalación".into()),
+                error: Some("no installation".into()),
             },
             toolchest: ToolchestCheck {
                 status: "fail",
@@ -197,7 +197,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                 cache_file: None,
                 cache_status: "none",
                 load_ms: None,
-                error: Some("sin instalación".into()),
+                error: Some("no installation".into()),
             },
             auxiliary: AuxiliaryCheck {
                 public_xsd: false,
@@ -257,7 +257,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
             self_test_ok: false,
             cold_ms: None,
             warm_ms: None,
-            error: Some(format!("no se encontró ScriptEngine.dll en {}", inst.frame_dir.display())),
+            error: Some(format!("ScriptEngine.dll not found in {}", inst.frame_dir.display())),
         }
     } else {
         let mode = if bridge.is_some() { "native_x86" } else { "powershell_fallback" };
@@ -293,7 +293,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                     self_test_ok: warm_ok,
                     cold_ms: Some(cold_ms),
                     warm_ms: Some(warm_ms),
-                    error: if warm_ok { None } else { Some("falló la compilación en caliente".into()) },
+                    error: if warm_ok { None } else { Some("warm compilation failed".into()) },
                 }
             }
             Ok(res) => {
@@ -302,7 +302,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                     .and_then(|v| v.first())
                     .and_then(|c| c.errors.first())
                     .map(|e| format!("error {}: {}", e.code, e.message))
-                    .unwrap_or_else(|| "el compilador no generó salida".into());
+                    .unwrap_or_else(|| "compiler produced no output".into());
                 ScriptCompilerCheck {
                     status: "fail",
                     script_engine_dll: true,
@@ -356,7 +356,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                 cache_status,
                 probe_cache_present,
                 load_ms: Some(load_ms),
-                error: if all.is_empty() { Some("el catálogo no devolvió modelos".into()) } else { None },
+                error: if all.is_empty() { Some("catalog returned no models".into()) } else { None },
             }
         } else {
             TargetInfoCheck {
@@ -369,7 +369,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                 cache_status: "none",
                 probe_cache_present,
                 load_ms: None,
-                error: Some("TargetInfo no disponible en el backend".into()),
+                error: Some("TargetInfo unavailable in backend".into()),
             }
         }
     } else {
@@ -383,14 +383,14 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
             cache_status: "none",
             probe_cache_present,
             load_ms: None,
-            error: Some("backend no inicializado".into()),
+            error: Some("backend not initialized".into()),
         }
     };
 
     // 4. Toolchest + cache
     let tc_cache = cache_dir.as_deref().map(|d| probe::toolchest_cache_file(d, &inst));
     let tc_existed_before = tc_cache.as_deref().is_some_and(Path::is_file);
-    let toolchest_check = if !toolchest::root(&inst.frame_dir).is_dir() {
+    let toolchest_check = if !inst.frame_dir.join("Toolchest").is_dir() {
         ToolchestCheck {
             status: "warn",
             libraries: 0,
@@ -398,7 +398,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
             cache_file: tc_cache,
             cache_status: "none",
             load_ms: None,
-            error: Some("carpeta Toolchest no encontrada".into()),
+            error: Some("Toolchest directory not found".into()),
         }
     } else if let Some(b) = &backend {
         if let Some(panels) = b.panels() {
@@ -442,7 +442,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
                 cache_file: tc_cache,
                 cache_status: "none",
                 load_ms: None,
-                error: Some("Toolchest no disponible en el backend".into()),
+                error: Some("Toolchest unavailable in backend".into()),
             }
         }
     } else {
@@ -453,7 +453,7 @@ pub fn run_doctor(cfg: &Config, registry: &BackendRegistry) -> ExitCode {
             cache_file: tc_cache,
             cache_status: "none",
             load_ms: None,
-            error: Some("backend no inicializado".into()),
+            error: Some("backend not initialized".into()),
         }
     };
 
@@ -506,7 +506,7 @@ fn print_doctor(r: &DoctorReport, as_json: bool) {
         println!("{}", serde_json::to_string_pretty(r).unwrap_or_default());
         return;
     }
-    println!("vijeo-mcp v{} -- diagnóstico del entorno", r.version);
+    println!("vijeo-mcp v{} -- environment diagnostics", r.version);
     println!("{}", "-".repeat(78));
 
     // Installation
@@ -514,7 +514,7 @@ fn print_doctor(r: &DoctorReport, as_json: bool) {
         (Some(v), Some(dir)) => println!(
             "{} {:<18} Vijeo-Designer {} ({}, {}) — {}",
             badge(r.installation.status),
-            "Instalación",
+            "Installation",
             v,
             r.installation.backend.as_deref().unwrap_or("?"),
             r.installation.support.as_deref().unwrap_or("?"),
@@ -523,8 +523,8 @@ fn print_doctor(r: &DoctorReport, as_json: bool) {
         _ => println!(
             "{} {:<18} {}",
             badge(r.installation.status),
-            "Instalación",
-            r.installation.error.as_deref().unwrap_or("no encontrada")
+            "Installation",
+            r.installation.error.as_deref().unwrap_or("not found")
         ),
     }
 
@@ -532,7 +532,7 @@ fn print_doctor(r: &DoctorReport, as_json: bool) {
     let script_detail = if r.script_compiler.self_test_ok {
         let via = match (&r.script_compiler.bridge_path, r.script_compiler.mode) {
             (Some(p), "native_x86") => format!("vijeo-script-x86.exe ({})", p.display()),
-            _ => "PowerShell 32-bit fallback (vijeo-script-x86.exe no encontrado)".to_owned(),
+            _ => "PowerShell 32-bit fallback (vijeo-script-x86.exe not found)".to_owned(),
         };
         format!(
             "{via} | self-test cold {:.1} ms, warm {:.2} ms",
@@ -540,15 +540,15 @@ fn print_doctor(r: &DoctorReport, as_json: bool) {
             r.script_compiler.warm_ms.unwrap_or(0.0)
         )
     } else {
-        r.script_compiler.error.clone().unwrap_or_else(|| "no disponible".into())
+        r.script_compiler.error.clone().unwrap_or_else(|| "unavailable".into())
     };
     println!("{} {:<18} {}", badge(r.script_compiler.status), "ScriptEngine", script_detail);
 
     // TargetInfo
     let ti_detail = if r.target_info.models_total > 0 {
-        let probe_s = if r.target_info.probe_cache_present { ", probe-cache: sí" } else { "" };
+        let probe_s = if r.target_info.probe_cache_present { ", probe-cache: yes" } else { "" };
         format!(
-            "{} modelos ({} creables, {} familias) | caché: {} ({:.1} ms{})",
+            "{} models ({} creatable, {} families) | cache: {} ({:.1} ms{})",
             r.target_info.models_total,
             r.target_info.models_creatable,
             r.target_info.families,
@@ -557,64 +557,64 @@ fn print_doctor(r: &DoctorReport, as_json: bool) {
             probe_s
         )
     } else {
-        r.target_info.error.clone().unwrap_or_else(|| "no disponible".into())
+        r.target_info.error.clone().unwrap_or_else(|| "unavailable".into())
     };
     println!("{} {:<18} {}", badge(r.target_info.status), "TargetInfo", ti_detail);
     if let Some(dir) = &r.target_info.cache_dir {
-        println!("       {:<18} caché dir: {}", "", dir.display());
+        println!("       {:<18} cache dir: {}", "", dir.display());
     }
 
     // Toolchest
     let tc_detail = if r.toolchest.error.is_none() {
         format!(
-            "{} bibliotecas, {} piezas | caché: {} ({:.1} ms)",
+            "{} libraries, {} parts | cache: {} ({:.1} ms)",
             r.toolchest.libraries,
             r.toolchest.parts,
             r.toolchest.cache_status,
             r.toolchest.load_ms.unwrap_or(0.0)
         )
     } else {
-        r.toolchest.error.clone().unwrap_or_else(|| "no disponible".into())
+        r.toolchest.error.clone().unwrap_or_else(|| "unavailable".into())
     };
     println!("{} {:<18} {}", badge(r.toolchest.status), "Toolchest", tc_detail);
 
     // Auxiliary
-    let xsd_s = if r.auxiliary.public_xsd { "OK" } else { "ausente" };
-    let dc_s = if r.auxiliary.data_converter { "OK" } else { "ausente" };
+    let xsd_s = if r.auxiliary.public_xsd { "OK" } else { "missing" };
+    let dc_s = if r.auxiliary.data_converter { "OK" } else { "missing" };
     let xml_reg_s = match r.auxiliary.supports_xml_import_export {
-        Some(true) => "1 (habilitado)",
-        Some(false) => "0 (deshabilitado)",
-        None => "no configurado",
+        Some(true) => "1 (enabled)",
+        Some(false) => "0 (disabled)",
+        None => "not configured",
     };
     let aux_status = if r.auxiliary.public_xsd && r.auxiliary.data_converter { "ok" } else { "warn" };
     println!(
         "{} {:<18} public.xsd: {xsd_s} | DataConverter.exe: {dc_s} | SupportsXMLImportExport: {xml_reg_s}",
         badge(aux_status),
-        "Auxiliares"
+        "Auxiliary"
     );
 
     // Workspace
     let ws_detail = format!(
-        "activos: {}, huérfanos MCP_TMP_*: {}, huérfanos M5DTemPHolder*: {}",
+        "active: {}, orphan MCP_TMP_*: {}, orphan M5DTemPHolder*: {}",
         r.workspace.active_mcp_tmp.len(),
         r.workspace.orphan_mcp_tmp.len(),
         r.workspace.orphan_m5d_temp.len()
     );
     println!("{} {:<18} {}", badge(r.workspace.status), "Vijeo-Manager", ws_detail);
     if !r.workspace.orphan_mcp_tmp.is_empty() {
-        println!("       {:<18} huérfanos: {}", "", r.workspace.orphan_mcp_tmp.join(", "));
+        println!("       {:<18} orphans: {}", "", r.workspace.orphan_mcp_tmp.join(", "));
     }
 
     println!("{}", "-".repeat(78));
     if r.healthy {
-        println!("Estado general: SALUDABLE");
+        println!("Overall status: HEALTHY");
     } else {
-        println!("Estado general: ERRORES CRÍTICOS DETECTADOS");
+        println!("Overall status: CRITICAL ERRORS DETECTED");
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// --bench <ruta.vdz>
+// --bench <path.vdz>
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -655,16 +655,16 @@ fn resolve_abs(path: &Path) -> Result<PathBuf, String> {
         std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?.join(path)
     };
     if !abs.is_file() {
-        return Err(format!("el fichero no existe: {}", abs.display()));
+        return Err(format!("file does not exist: {}", abs.display()));
     }
     Ok(abs)
 }
 
 fn wrap_swxcf_as_temp_vdz(swx: &Path) -> Result<(PathBuf, TempVdzGuard), String> {
-    let bytes = std::fs::read(swx).map_err(|e| format!("leer {}: {e}", swx.display()))?;
+    let bytes = std::fs::read(swx).map_err(|e| format!("read {}: {e}", swx.display()))?;
     let stem = swx.file_stem().and_then(|s| s.to_str()).unwrap_or("BenchProject");
     let tmp = std::env::temp_dir().join(format!("vijeo-mcp-bench-{}.vdz", std::process::id()));
-    let file = std::fs::File::create(&tmp).map_err(|e| format!("crear {}: {e}", tmp.display()))?;
+    let file = std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
     let mut zw = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zw.start_file(format!("{stem}.SwxCF"), opts).map_err(|e| format!("zip start_file: {e}"))?;
@@ -674,13 +674,13 @@ fn wrap_swxcf_as_temp_vdz(swx: &Path) -> Result<(PathBuf, TempVdzGuard), String>
 }
 
 fn measure_pair<T, E: std::fmt::Display>(
-    backend: &Vd63Backend,
+    backend: &dyn Backend,
     tool: &'static str,
     reset_extra: impl Fn(),
     mut op: impl FnMut() -> Result<T, E>,
     summarize: impl Fn(&T) -> String,
 ) -> (BenchEntry, Option<T>) {
-    backend.clear_swx_cache();
+    backend.clear_caches();
     reset_extra();
     let t0 = Instant::now();
     let cold_res = op();
@@ -731,71 +731,84 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
     } else if abs_input.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdz")) {
         (abs_input.clone(), TempVdzGuard(None))
     } else {
-        eprintln!("--bench: se esperaba un fichero .vdz o .SwxCF: {}", abs_input.display());
+        eprintln!("--bench: expected a .vdz or .SwxCF file: {}", abs_input.display());
         return ExitCode::FAILURE;
     };
 
     let installations = vijeo_ui::discover_installations();
-    let Some(sel) = registry.select(&installations, cfg.vijeo_version.as_deref()) else {
-        eprintln!("--bench: no se encontró ninguna instalación compatible de Vijeo-Designer");
-        return ExitCode::FAILURE;
+    let backend = match registry.select(&installations, cfg.vijeo_version.as_deref()) {
+        Some(sel) => match sel.factory.create(&sel.installation, sel.support, &cfg.backend) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("--bench: failed to initialize backend '{}': {e}", sel.factory.id());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => match registry.create_offline(cfg.vijeo_version.as_deref(), &cfg.backend) {
+            Some((_, Ok(b))) => b,
+            Some((id, Err(e))) => {
+                eprintln!("--bench: failed to initialize offline backend '{id}': {e}");
+                return ExitCode::FAILURE;
+            }
+            None => {
+                eprintln!("--bench: no compatible Vijeo-Designer installation or offline backend found");
+                return ExitCode::FAILURE;
+            }
+        },
     };
-    let backend = match Vd63Backend::new(&sel.installation, sel.support, &cfg.backend) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("--bench: no se pudo inicializar el backend: {e}");
-            return ExitCode::FAILURE;
-        }
+    let Some(cfg_ops) = backend.config() else {
+        eprintln!("--bench: selected backend '{}' does not support offline config operations", backend.info().id);
+        return ExitCode::FAILURE;
     };
 
     let mut benchmarks = Vec::with_capacity(6);
 
     // 1. vdz_variable_list
     let (entry, _) = measure_pair(
-        &backend,
+        backend.as_ref(),
         "vdz_variable_list",
         || {},
-        || backend.file_variables(&vdz_path, None, false, false),
+        || cfg_ops.file_variables(&vdz_path, None, false, false),
         |vars| format!("{} variables", vars.len()),
     );
     benchmarks.push(entry);
 
     // 2. vdz_panel_list
     let (entry, screens_opt) = measure_pair(
-        &backend,
+        backend.as_ref(),
         "vdz_panel_list",
         || {},
-        || backend.file_screens(&vdz_path, None),
-        |screens| format!("{} paneles", screens.len()),
+        || cfg_ops.file_screens(&vdz_path, None),
+        |screens| format!("{} panels", screens.len()),
     );
     benchmarks.push(entry);
 
     // 3. vdz_cross_references
     let (entry, _) = measure_pair(
-        &backend,
+        backend.as_ref(),
         "vdz_cross_references",
         || {},
-        || backend.file_usage(&vdz_path, None, false),
+        || cfg_ops.file_usage(&vdz_path, None, false),
         |u| {
             let used = u.references.iter().filter(|r| !r.references.is_empty()).count();
             let unused = u.references.len().saturating_sub(used);
-            format!("{used} usadas, {unused} sin usar, {} rotas", u.broken.len())
+            format!("{used} used, {unused} unused, {} broken", u.broken.len())
         },
     );
     benchmarks.push(entry);
 
-    // 4. vdz_validate (sin scripts para medir puro análisis estático; script_lint se mide aparte)
+    // 4. vdz_validate (without scripts to measure pure static analysis; script_lint is measured separately)
     let val_opts = ValidateOptions { target: None, include_unused: true, include_scripts: false };
     let (entry, _) = measure_pair(
-        &backend,
+        backend.as_ref(),
         "vdz_validate",
         || {},
-        || backend.validate_vdz(&vdz_path, &val_opts),
+        || cfg_ops.validate_vdz(&vdz_path, &val_opts),
         |r| format!("{} err, {} warn", r.errors, r.warnings),
     );
     benchmarks.push(entry);
 
-    // 5. vdz_panel_render (primer panel base, o el primer panel disponible)
+    // 5. vdz_panel_render (first base panel, or first available panel)
     let first_screen = screens_opt.as_ref().and_then(|list| {
         list.iter()
             .find(|s| s.group.eq_ignore_ascii_case("Base Panels"))
@@ -826,10 +839,10 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
             include_image: false,
         };
         let (entry, _) = measure_pair(
-            &backend,
+            backend.as_ref(),
             "vdz_panel_render",
             || {},
-            || backend.render_file_panel(&vdz_path, &opts),
+            || cfg_ops.render_file_panel(&vdz_path, &opts),
             |r| format!("{} ({}x{}, {} objs, {} B)", r.panel, r.width, r.height, r.object_count, r.svg_bytes),
         );
         benchmarks.push(entry);
@@ -839,23 +852,25 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
             cold_ms: 0.0,
             warm_ms: 0.0,
             speedup: 0.0,
-            summary: "sin paneles en el proyecto".into(),
+            summary: "no panels in project".into(),
             error: None,
         });
     }
 
-    // 6. script_lint (reinicia worker antes de la corrida fría para medir arranque real de vijeo-script-x86.exe)
-    let (entry, _) = measure_pair(
-        &backend,
-        "script_lint",
-        script::shutdown_worker,
-        || backend.lint_file_scripts(&vdz_path, None, None),
-        |lints| {
-            let compiled = lints.iter().filter(|l| l.compiles == Some(true)).count();
-            format!("{} scripts ({} ok)", lints.len(), compiled)
-        },
-    );
-    benchmarks.push(entry);
+    // 6. script_lint (restart worker before cold run to measure real startup of vijeo-script-x86.exe)
+    if let Some(report_ops) = backend.reports() {
+        let (entry, _) = measure_pair(
+            backend.as_ref(),
+            "script_lint",
+            script::shutdown_worker,
+            || report_ops.lint_file_scripts(&vdz_path, None, None),
+            |lints| {
+                let compiled = lints.iter().filter(|l| l.compiles == Some(true)).count();
+                format!("{} scripts ({} ok)", lints.len(), compiled)
+            },
+        );
+        benchmarks.push(entry);
+    }
 
     let total_cold_ms = round2(benchmarks.iter().map(|b| b.cold_ms).sum());
     let total_warm_ms = round2(benchmarks.iter().map(|b| b.warm_ms).sum());
@@ -879,14 +894,14 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     } else {
         println!(
-            "vijeo-mcp v{} -- benchmark offline ({}, {:.1} KB, scripts: {})",
+            "vijeo-mcp v{} -- offline benchmark ({}, {:.1} KB, scripts: {})",
             report.version,
             report.input.display(),
             report.size_bytes as f64 / 1024.0,
             report.script_bridge
         );
         println!("{}", "-".repeat(86));
-        println!("{:<22} {:>10} {:>10} {:>9}   Resultado", "Herramienta", "Frío (ms)", "Cal. (ms)", "Mejora");
+        println!("{:<22} {:>10} {:>10} {:>9}   Result", "Tool", "Cold (ms)", "Warm (ms)", "Speedup");
         println!("{}", "-".repeat(86));
         for b in &report.benchmarks {
             if let Some(err) = &b.error {

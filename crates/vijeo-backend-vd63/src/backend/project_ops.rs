@@ -1,4 +1,4 @@
-//! Operaciones de ciclo de vida de proyectos, targets, compilación y catálogo en `Vd63Backend`.
+//! Project lifecycle, target management, build, and catalog operations for `Vd63Backend`.
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -14,20 +14,20 @@ use super::panel_ui::panel_path;
 use super::{build_result, check_vdz_input, select_target, temp_dir, Instance, Vd63Backend};
 
 impl Vd63Backend {
-    /// Prueba un modelo: crea un proyecto con él si no hay ninguno (`project`), o le añade un target y lo
-    /// borra. Tras un error que no sea del modelo, el proyecto se descarta: puede haber quedado a medias.
+    /// Probes a model: creates a project with it if none is open (`project`), or adds a target and
+    /// deletes it. On a non-model error, the project is discarded as it may be left in a partial state.
     fn probe_one(&self, project: &mut Option<Arc<Instance>>, m: &ModelInfo) -> ModelProbe {
         const PROJECT: &str = "MCP_PROBE";
         const BASE: &str = "Base";
-        const TRIAL: &str = "Prueba";
+        const TRIAL: &str = "Trial";
         let resolved = ResolvedModel { model: m.clone(), hmi_type: m.hmi_type.clone() };
         let t0 = Instant::now();
         let r = match project.clone() {
             None => self.launch_new(PROJECT, BASE, &resolved).map(|inst| *project = Some(inst)),
             Some(inst) => self.add_resolved(&inst, TRIAL, &resolved).map(|_| {
-                // Si no se puede borrar, el modelo sí se creó: sólo se descarta el proyecto.
-                if let Err(e) = inst.with_ui("borrar el target de prueba", |u| u.delete_target(TRIAL)) {
-                    tracing::warn!(model = %m.internal_name, "no se pudo borrar el target de prueba: {e}");
+                // If it cannot be deleted, the model was still created: just discard the project.
+                if let Err(e) = inst.with_ui("delete trial target", |u| u.delete_target(TRIAL)) {
+                    tracing::warn!(model = %m.internal_name, "failed to delete trial target: {e}");
                     self.discard(&inst);
                     *project = None;
                 }
@@ -36,7 +36,7 @@ impl Vd63Backend {
         };
         let (outcome, detail) = match r {
             Ok(()) => (ProbeOutcome::Created, None),
-            // Vijeo no ofrece el modelo, crea otro o lo rechaza con un aviso.
+            // Vijeo does not offer the model, creates another one, or rejects it with a warning.
             Err(e @ (VijeoError::InvalidArgument { .. } | VijeoError::ModalDialog { .. })) => {
                 if matches!(e, VijeoError::ModalDialog { .. }) {
                     self.drop_probe_project(project);
@@ -64,10 +64,10 @@ impl Vd63Backend {
             select_target(self.targets_of(&inst)?, Some(t))?;
         }
         let t0 = Instant::now();
-        report_progress(1, 2, "Compilando en Vijeo-Designer...");
-        // Build All: los mensajes de un target se separan por su sección en la salida.
+        report_progress(1, 2, "Building in Vijeo-Designer...");
+        // Build All: per-target messages are separated by their section in the output.
         let lines = inst.with_ui("Build All", |u| u.build())?;
-        report_progress(2, 2, "Compilación terminada");
+        report_progress(2, 2, "Build complete");
         Ok(build_result(&lines, target, t0.elapsed().as_millis() as u64, Vec::new()))
     }
 }
@@ -80,15 +80,15 @@ impl ProjectOps for Vd63Backend {
         validate::name("target.name", target)?;
         let dest = validate::vdz_path("save_as", save_as, &self.protected)?;
         if dest.exists() && !overwrite {
-            return Err(VijeoError::invalid("save_as", format!("{} ya existe (usa overwrite=true para reemplazarlo)", dest.display())));
+            return Err(VijeoError::invalid("save_as", format!("{} already exists (use overwrite=true to replace it)", dest.display())));
         }
         if !dest.parent().is_some_and(Path::is_dir) {
-            return Err(VijeoError::invalid("save_as", "la carpeta de destino no existe"));
+            return Err(VijeoError::invalid("save_as", "destination directory does not exist"));
         }
         let resolved = self.catalog_ref()?.resolve(model)?;
-        report_progress(1, 3, "Creando proyecto en Vijeo-Designer...");
+        report_progress(1, 3, "Creating project in Vijeo-Designer...");
         let inst = self.launch_new(name, target, &resolved)?;
-        report_progress(2, 3, "Empaquetando .vdz...");
+        report_progress(2, 3, "Packaging .vdz...");
         let finish = (|| {
             inst.with_ui("project_save", |u| u.package(&dest, name))?;
             self.swx_cache.invalidate(&dest);
@@ -99,11 +99,11 @@ impl ProjectOps for Vd63Backend {
             self.discard(&inst);
             return Err(e);
         }
-        report_progress(3, 3, "Proyecto creado");
+        report_progress(3, 3, "Project created");
         let mut info = self.info_of(&inst)?;
         info.notes = saved_notes(&dest, name);
         info.notes.push(
-            "queda abierto en el MCP (copia de trabajo temporal Vijeo-Manager\\MCP_TMP_*, que en la lista de Vijeo sale con ese nombre y se borra con project_close)".into(),
+            "remains open in the MCP (temporary working copy Vijeo-Manager\\MCP_TMP_*, which appears under that name in Vijeo's list and is deleted on project_close)".into(),
         );
         Ok(info)
     }
@@ -112,16 +112,16 @@ impl ProjectOps for Vd63Backend {
         self.require(Capability::ProjectLifecycle)?;
         let path = validate::vdz_path("path", vdz, &self.protected)?;
         if !path.is_file() {
-            return Err(VijeoError::invalid("path", format!("{} no existe", path.display())));
+            return Err(VijeoError::invalid("path", format!("{} does not exist", path.display())));
         }
         let name = swx::project_name(&path)?;
-        report_progress(1, 3, "Abriendo proyecto en Vijeo-Designer...");
-        let (frame, ws, src) = (self.inst.frame_dir.clone(), self.workspace.clone(), path.clone());
-        let inst = self.launch(Some(path), name, |work, temp, t| UiProject::open(&frame, &ws, &src, work, temp, t))?;
-        report_progress(2, 3, "Leyendo targets del proyecto...");
+        report_progress(1, 3, "Opening project in Vijeo-Designer...");
+        let (frame, ws, src, ui_profile) = (self.inst.frame_dir.clone(), self.workspace.clone(), path.clone(), &self.profile.ui);
+        let inst = self.launch(Some(path), name, |work, temp, t| UiProject::open(&frame, &ws, &src, work, temp, t, ui_profile))?;
+        report_progress(2, 3, "Reading project targets...");
         let mut info = self.info_of(&inst)?;
         info.notes = inst.with_ui("project_open", |u| Ok(u.notes().to_vec()))?;
-        report_progress(3, 3, "Proyecto abierto");
+        report_progress(3, 3, "Project opened");
         Ok(info)
     }
 
@@ -134,21 +134,21 @@ impl ProjectOps for Vd63Backend {
                 let d = validate::vdz_path("save_as", t, &self.protected)?;
                 let same = current.as_deref().is_some_and(|c| c.to_string_lossy().eq_ignore_ascii_case(&d.to_string_lossy()));
                 if d.exists() && !same && !overwrite {
-                    return Err(VijeoError::invalid("save_as", format!("{} ya existe (usa overwrite=true para reemplazarlo)", d.display())));
+                    return Err(VijeoError::invalid("save_as", format!("{} already exists (use overwrite=true to replace it)", d.display())));
                 }
                 d
             }
-            None => current.ok_or_else(|| VijeoError::invalid("save_as", "el proyecto no tiene ruta todavía: indica save_as"))?,
+            None => current.ok_or_else(|| VijeoError::invalid("save_as", "project has no path yet: specify save_as"))?,
         };
-        // Revalida por si la ruta actual vino de otra configuración.
+        // Re-validate in case the current path came from another configuration.
         validate::vdz_path("save_as", &dest, &self.protected)?;
         if !dest.parent().is_some_and(Path::is_dir) {
-            return Err(VijeoError::invalid("save_as", format!("la carpeta de {} no existe", dest.display())));
+            return Err(VijeoError::invalid("save_as", format!("parent directory of {} does not exist", dest.display())));
         }
         let name = inst.name();
-        report_progress(1, 2, "Guardando y empaquetando .vdz...");
+        report_progress(1, 2, "Saving and packaging .vdz...");
         inst.with_ui("project_save", |u| {
-            // Lo que el usuario haya cambiado a mano en la ventana de Vijeo también se guarda.
+            // Anything the user edited manually in the Vijeo window is also saved.
             u.save()?;
             u.package(&dest, &name)
         })?;
@@ -160,15 +160,15 @@ impl ProjectOps for Vd63Backend {
         inst.unsaved.store(false, Ordering::SeqCst);
         let mut info = self.info_of(&inst)?;
         info.notes = notes;
-        report_progress(2, 2, "Proyecto guardado");
+        report_progress(2, 2, "Project saved");
         Ok(info)
     }
 
     fn close(&self, p: ProjectId, discard: bool) -> VijeoResult<()> {
         let inst = self.get(p)?;
-        // Sólo cuenta lo que cambió el MCP: lo editado a mano en la ventana de Vijeo no se detecta.
+        // Only tracks changes made through the MCP: manual edits in the Vijeo window are not detected.
         if !discard && inst.unsaved.load(Ordering::SeqCst) {
-            return Err(VijeoError::Refused("el proyecto tiene cambios sin guardar: guárdalo con project_save o ciérralo con discard=true".into()));
+            return Err(VijeoError::Refused("the project has unsaved changes: save it with project_save or close with discard=true".into()));
         }
         self.discard(&inst);
         Ok(())
@@ -193,7 +193,7 @@ impl ProjectOps for Vd63Backend {
         self.require(Capability::ProjectLifecycle)?;
         validate::name("name", name)?;
         let inst = self.get(p)?;
-        // El nombre sólo existe en el .vdz (la entrada .SwxCF): se aplica al guardar.
+        // The project name only exists inside the .vdz (the .SwxCF entry): applied on save.
         if inst.name() != name {
             *inst.name.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
             inst.mark_unsaved();
@@ -208,38 +208,38 @@ impl ProjectOps for Vd63Backend {
             (Some(p), None) => ("path", p.to_path_buf()),
             (None, Some(id)) => {
                 let inst = self.get(id)?;
-                let p = inst.path().ok_or_else(|| VijeoError::invalid("project", "el proyecto no tiene .vdz todavía: guárdalo con project_save"))?;
+                let p = inst.path().ok_or_else(|| VijeoError::invalid("project", "project has no .vdz yet: save it with project_save"))?;
                 if inst.unsaved.load(Ordering::SeqCst) {
-                    notes.push("el proyecto tiene cambios del MCP sin guardar, que no están en el .vdz (project_save antes para verlos)".to_owned());
+                    notes.push("the project has unsaved MCP changes that are not in the .vdz (call project_save first to see them)".to_owned());
                 }
                 ("project", p)
             }
-            _ => return Err(VijeoError::invalid("path", "indica path (un .vdz) o project (un proyecto abierto), uno de los dos")),
+            _ => return Err(VijeoError::invalid("path", "specify either path (a .vdz) or project (an open project), not both")),
         };
         let vdz = validate::vdz_path(field, &vdz, &self.protected)?;
         if !vdz.is_file() {
-            return Err(VijeoError::invalid(field, format!("{} no existe", vdz.display())));
+            return Err(VijeoError::invalid(field, format!("{} does not exist", vdz.display())));
         }
         let name = swx::project_name(&vdz)?;
         if self.workspace.join(&name).exists() {
             return Err(VijeoError::Refused(format!(
-                "Vijeo ya tiene un proyecto «{name}» en su lista (Vijeo-Manager): al importar éste preguntaría si reemplazarlo. \
-                 Ábrelo desde Vijeo si es el mismo, o cambia el nombre (project_open + project_rename + project_save) y vuelve a intentarlo"
+                "Vijeo already has a project \"{name}\" in its list (Vijeo-Manager): importing this one would prompt to replace it. \
+                 Open it from Vijeo if it is the same project, or rename it (project_open + project_rename + project_save) and try again"
             )));
         }
         let exe = self.inst.frame_dir.join("Vijeo-Frame.exe");
         let pid = vijeo_ui::process::launch_detached(&exe, &[std::ffi::OsStr::new("/Import"), vdz.as_os_str()])?;
-        notes.insert(0, format!("Vijeo importa el proyecto a su lista de proyectos como «{name}» y lo abre en una ventana nueva, que es del usuario: el MCP no la controla ni la cierra"));
-        notes.push("lo que se cambie y guarde en esa ventana queda en la lista de Vijeo (Vijeo-Manager), no en el .vdz".to_owned());
+        notes.insert(0, format!("Vijeo imports the project into its project list as \"{name}\" and opens it in a new window owned by the user: the MCP does not control or close it"));
+        notes.push("changes saved in that window stay in Vijeo's project list (Vijeo-Manager), not in the .vdz".to_owned());
         Ok(ShownProject { path: vdz, name, pid, notes })
     }
 }
 
-/// Notas de un proyecto recién guardado en un `.vdz`: dónde está y que Vijeo no lo lista hasta abrirlo.
+/// Notes for a newly saved `.vdz` project: where it lives and that Vijeo does not list it until opened.
 fn saved_notes(dest: &Path, name: &str) -> Vec<String> {
     vec![format!(
-        "el proyecto «{name}» está en {}: Vijeo no lo muestra en su lista de proyectos (Vijeo-Manager) hasta abrir ese .vdz; \
-         project_show_in_vijeo lo abre en Vijeo para el usuario",
+        "project \"{name}\" is saved at {}: Vijeo does not show it in its project list (Vijeo-Manager) until that .vdz is opened; \
+         project_show_in_vijeo opens it in Vijeo for the user",
         dest.display()
     )]
 }
@@ -279,12 +279,12 @@ impl TargetOps for Vd63Backend {
             return Ok(self.target_info(&old));
         }
         if targets.iter().any(|x| x.name != old.name && x.name.eq_ignore_ascii_case(new_name)) {
-            return Err(VijeoError::invalid("new_name", format!("ya existe un target «{new_name}»")));
+            return Err(VijeoError::invalid("new_name", format!("a target named \"{new_name}\" already exists")));
         }
         let got = inst.with_ui("Rename Target", |u| u.rename_target(&old.name, new_name))?;
         self.swx_cache.invalidate(&inst.swx_path);
         if got != new_name {
-            return Err(VijeoError::invalid("new_name", format!("Vijeo dejó el nombre «{got}» en vez de «{new_name}»")));
+            return Err(VijeoError::invalid("new_name", format!("Vijeo kept the name \"{got}\" instead of \"{new_name}\"")));
         }
         inst.mark_unsaved();
         let t = select_target(self.targets_of(&inst)?, Some(new_name))?.remove(0);
@@ -295,7 +295,7 @@ impl TargetOps for Vd63Backend {
         self.require(Capability::PanelOpen)?;
         let (inst, t, found) = self.resolve_panel(p, target, panel, "panel")?;
         let path = panel_path(&found);
-        inst.with_ui("abrir el panel", |u| u.open_panel(&t, &path))?;
+        inst.with_ui("open panel", |u| u.open_panel(&t, &path))?;
         Ok(found)
     }
 
@@ -311,10 +311,10 @@ impl TargetOps for Vd63Backend {
         if let Some(n) = name {
             let (_, existing) = self.swx_screens_of_target(&inst, &t)?;
             if let Some(s) = existing.iter().find(|s| s.popup == popup && s.name.eq_ignore_ascii_case(n)) {
-                return Err(VijeoError::invalid("name", format!("ya hay {} con ese nombre: {}", kind_label(kind), screen_path(kind, &s.path))));
+                return Err(VijeoError::invalid("name", format!("{} with that name already exists: {}", kind_label(kind), screen_path(kind, &s.path))));
             }
         }
-        let (panel_id, got) = inst.with_ui("crear el panel", |u| u.new_panel(&t, name, popup))?;
+        let (panel_id, got) = inst.with_ui("create panel", |u| u.new_panel(&t, name, popup))?;
         self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         Ok(CreatedPanel { path: screen_path(kind, &got), name: got, panel_id })
@@ -331,26 +331,26 @@ impl TargetOps for Vd63Backend {
         }
         let driver = req.driver.trim();
         if driver.is_empty() {
-            return Err(VijeoError::invalid("driver", "no puede estar vacío"));
+            return Err(VijeoError::invalid("driver", "cannot be empty"));
         }
         let ip = match opt(&req.ip_address) {
-            Some(s) => Some(s.parse::<std::net::Ipv4Addr>().map_err(|_| VijeoError::invalid("ip_address", format!("«{s}» no es una IPv4")))?.octets()),
+            Some(s) => Some(s.parse::<std::net::Ipv4Addr>().map_err(|_| VijeoError::invalid("ip_address", format!("\"{s}\" is not a valid IPv4 address")))?.octets()),
             None => None,
         };
         let inst = self.get(req.project)?;
         let t = select_target(self.targets_of(&inst)?, Some(&req.target))?.remove(0);
         if let Some(n) = &name {
             if let Some(d) = t.drivers.iter().find(|d| d.equipment.iter().any(|e| e.name.eq_ignore_ascii_case(n))) {
-                return Err(VijeoError::invalid("name", format!("ya hay un equipo «{n}» (driver «{}»)", d.name)));
+                return Err(VijeoError::invalid("name", format!("equipment \"{n}\" already exists (driver \"{}\")", d.name)));
             }
         }
         let existing = t.drivers.iter().find(|d| d.name.eq_ignore_ascii_case(driver)).map(|d| d.name.clone());
         if let (Some(e), Some(_)) = (&existing, &driver_name) {
-            return Err(VijeoError::invalid("driver_name", format!("«{e}» ya existe: driver_name sólo sirve al crear un driver")));
+            return Err(VijeoError::invalid("driver_name", format!("\"{e}\" already exists: driver_name only applies when creating a new driver")));
         }
         if let Some(n) = &driver_name {
             if t.drivers.iter().any(|d| d.name.eq_ignore_ascii_case(n)) {
-                return Err(VijeoError::invalid("driver_name", format!("ya hay un driver «{n}»")));
+                return Err(VijeoError::invalid("driver_name", format!("driver \"{n}\" already exists")));
             }
         }
         let spec = NewEquipment {
@@ -363,16 +363,16 @@ impl TargetOps for Vd63Backend {
             ip,
             unit_id: req.unit_id,
         };
-        let (drv, eq) = inst.with_ui("añadir el equipo", |u| u.add_equipment(&t.name, &spec))?;
+        let (drv, eq) = inst.with_ui("add equipment", |u| u.add_equipment(&t.name, &spec))?;
         self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let after = select_target(self.targets_of(&inst)?, Some(&t.name))?.remove(0);
-        let config = after.drivers.into_iter().find(|d| d.name.eq_ignore_ascii_case(&drv)).ok_or_else(|| VijeoError::Internal(format!("el driver «{drv}» no aparece en la configuración del proyecto")))?;
+        let config = after.drivers.into_iter().find(|d| d.name.eq_ignore_ascii_case(&drv)).ok_or_else(|| VijeoError::Internal(format!("driver \"{drv}\" does not appear in project configuration")))?;
         let mut notes = Vec::new();
         if existing.is_none() {
-            notes.push("el driver nuevo quedó con su configuración por defecto (puerto serie, velocidad…): cámbiala en Vijeo si hace falta".into());
+            notes.push("the new driver was created with its default settings (serial port, baud rate, etc.): change them in Vijeo if needed".into());
         }
-        notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+        notes.push("the project has unsaved changes not yet in the .vdz: call project_save to keep them".into());
         Ok(EquipmentAddResult { target: t.name, created_driver: existing.is_none(), equipment: eq, driver: config, notes })
     }
 
@@ -385,12 +385,12 @@ impl TargetOps for Vd63Backend {
         let (_, screens) = self.swx_screens_of_target(&inst, &t)?;
         let s = find_screen(&screens, kind, panel)?;
         if s.name == new {
-            return Err(VijeoError::invalid("new_name", format!("«{}» ya se llama así", screen_path(kind, &s.path))));
+            return Err(VijeoError::invalid("new_name", format!("\"{}\" already has that name", screen_path(kind, &s.path))));
         }
         if let Some(o) = screens.iter().find(|o| o.popup == s.popup && o.path != s.path && o.name.eq_ignore_ascii_case(new)) {
-            return Err(VijeoError::invalid("new_name", format!("ya hay {} con ese nombre: {}", kind_label(kind), screen_path(kind, &o.path))));
+            return Err(VijeoError::invalid("new_name", format!("{} with that name already exists: {}", kind_label(kind), screen_path(kind, &o.path))));
         }
-        let got = inst.with_ui("renombrar la pantalla", |u| u.rename_screen(&t, s.popup, &s.path, new))?;
+        let got = inst.with_ui("rename screen", |u| u.rename_screen(&t, s.popup, &s.path, new))?;
         self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let path = match s.path.rsplit_once('\\') {
@@ -398,8 +398,8 @@ impl TargetOps for Vd63Backend {
             None => got.clone(),
         };
         let notes = vec![
-            "las acciones que abren la pantalla (cambiar de panel, abrir/cerrar el popup, panel inicial) guardan su id, que no cambia: siguen valiendo".into(),
-            "el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into(),
+            "actions that open the screen (change panel, open/close popup, initial panel) store its ID, which does not change, so they remain valid".into(),
+            "the project has unsaved changes not yet in the .vdz: call project_save to keep them".into(),
         ];
         Ok(RenamedPanel { target: t, kind, old_path: screen_path(kind, &s.path), path: screen_path(kind, &path), name: got, id: s.number, notes })
     }
@@ -412,7 +412,7 @@ impl TargetOps for Vd63Backend {
         let s = find_screen(&screens, kind, panel)?;
         let path = screen_path(kind, &s.path);
         if !s.popup && screens.iter().filter(|o| !o.popup).count() == 1 {
-            return Err(VijeoError::invalid("panel", format!("«{path}» es el único panel base del target")));
+            return Err(VijeoError::invalid("panel", format!("\"{path}\" is the only base panel in the target")));
         }
         let ids: Vec<u32> = s.panel_ids.iter().filter_map(|id| id.strip_prefix('P').and_then(|n| n.parse::<u32>().ok())).collect();
         let refs = {
@@ -423,26 +423,26 @@ impl TargetOps for Vd63Backend {
             return Err(VijeoError::invalid(
                 "panel",
                 format!(
-                    "«{path}» se usa en {} sitio(s): {}. Cambia esas referencias antes, o borra con force: true y quedarán sin destino (project_build da el error 2010 «invalid selection» en cada una)",
+                    "\"{path}\" is referenced in {} place(s): {}. Update those references first, or delete with force: true to leave them dangling (project_build reports error 2010 \"invalid selection\" for each)",
                     refs.len(),
                     refs.join("; ")
                 ),
             ));
         }
-        inst.with_ui("borrar la pantalla", |u| u.delete_screen(&t, s.popup, &s.path))?;
+        inst.with_ui("delete screen", |u| u.delete_screen(&t, s.popup, &s.path))?;
         self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let mut notes = Vec::new();
         if !refs.is_empty() {
-            notes.push("quedaron referencias sin destino (dangling_references): cámbialas con panel_edit; project_build da el error 2010 «invalid selection» en cada una".into());
+            notes.push("dangling references remain (dangling_references): update them with panel_edit; project_build reports error 2010 \"invalid selection\" for each".into());
         }
-        notes.push("los scripts que cambian de pantalla escribiendo un número (_CurPanelID…) no se comprueban".into());
-        notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+        notes.push("scripts that switch screens by writing a panel number (_CurPanelID…) are not checked".into());
+        notes.push("the project has unsaved changes not yet in the .vdz: call project_save to keep them".into());
         Ok(DeletedPanel { target: t, kind, path, dangling_references: refs, notes })
     }
 }
 
-/// Ruta de una pantalla como la muestran las herramientas: `BP:\Carpeta\Panel` o, en los popups, `Carpeta\Ventana`.
+/// Screen path as displayed by tools: `BP:\Folder\Panel` or, for popups, `Folder\Window`.
 pub(super) fn screen_path(kind: PanelKind, path: &str) -> String {
     match kind {
         PanelKind::Base => format!("BP:\\{path}"),
@@ -452,13 +452,13 @@ pub(super) fn screen_path(kind: PanelKind, path: &str) -> String {
 
 fn kind_label(kind: PanelKind) -> &'static str {
     match kind {
-        PanelKind::Base => "un panel base",
-        PanelKind::Popup => "una ventana emergente",
+        PanelKind::Base => "a base panel",
+        PanelKind::Popup => "a popup window",
     }
 }
 
-/// Pantalla del tipo `kind` por su ruta (`BP:\Carpeta\Panel`, `Carpeta\Panel`; en los popups, `Carpeta\Ventana`)
-/// o por su nombre si no hay otra igual.
+/// Finds a screen of `kind` by its path (`BP:\Folder\Panel`, `Folder\Panel`; for popups, `Folder\Window`)
+/// or by its name if unique.
 pub(super) fn find_screen(screens: &[vxml::Screen], kind: PanelKind, want: &str) -> VijeoResult<vxml::Screen> {
     let popup = kind == PanelKind::Popup;
     let mut w = want.trim();
@@ -473,12 +473,12 @@ pub(super) fn find_screen(screens: &[vxml::Screen], kind: PanelKind, want: &str)
     let by_name: Vec<&&vxml::Screen> = all.iter().filter(|s| s.name.eq_ignore_ascii_case(w)).collect();
     match by_name.as_slice() {
         [s] => Ok((**s).clone()),
-        [] if all.is_empty() => Err(VijeoError::invalid("panel", format!("«{want}» no es {}: el target no tiene ninguna", kind_label(kind)))),
+        [] if all.is_empty() => Err(VijeoError::invalid("panel", format!("\"{want}\" is not {}: the target has none", kind_label(kind)))),
         [] => Err(VijeoError::invalid(
             "panel",
-            format!("«{want}» no es {} (hay: {})", kind_label(kind), all.iter().map(|s| screen_path(kind, &s.path)).collect::<Vec<_>>().join(", ")),
+            format!("\"{want}\" is not {} (available: {})", kind_label(kind), all.iter().map(|s| screen_path(kind, &s.path)).collect::<Vec<_>>().join(", ")),
         )),
-        many => Err(VijeoError::invalid("panel", format!("«{want}» es ambiguo, usa la ruta: {}", many.iter().map(|s| screen_path(kind, &s.path)).collect::<Vec<_>>().join(", ")))),
+        many => Err(VijeoError::invalid("panel", format!("\"{want}\" is ambiguous, specify the full path: {}", many.iter().map(|s| screen_path(kind, &s.path)).collect::<Vec<_>>().join(", ")))),
     }
 }
 
@@ -493,22 +493,22 @@ impl BuildOps for Vd63Backend {
 
     fn build_file(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<BuildResult> {
         self.require(Capability::Build)?;
-        // Se compila una copia: el original sólo se lee y puede estar en cualquier carpeta.
+        // Builds a copy: the original is read-only and may live in any directory.
         check_vdz_input("path", vdz)?;
         if let Some(t) = target {
             select_target(swx::read_targets(&mut self.swx_cache.open_vdz(vdz)?, None), Some(t))?;
         }
         let name = self.temp_name()?;
-        let _slot = self.reserve("compilar un .vdz")?;
+        let _slot = self.reserve("building a .vdz")?;
         let _one_at_a_time = self.launching.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
-        report_progress(1, 2, "Abriendo copia y compilando en Vijeo-Designer...");
+        report_progress(1, 2, "Opening copy and building in Vijeo-Designer...");
         let b = temp_dir("build").and_then(|work| {
-            let r = ui_project::build_copy(&self.inst.frame_dir, &self.workspace, vdz, &work, &name, self.timeouts());
+            let r = ui_project::build_copy(&self.inst.frame_dir, &self.workspace, vdz, &work, &name, self.timeouts(), &self.profile.ui);
             let _ = std::fs::remove_dir_all(&work);
             r
         })?;
-        report_progress(2, 2, "Compilación terminada");
+        report_progress(2, 2, "Build complete");
         Ok(build_result(&b.lines, target, t0.elapsed().as_millis() as u64, b.notes))
     }
 
@@ -541,27 +541,27 @@ impl CatalogOps for Vd63Backend {
 
     fn probe_models(&self, filter: &ModelFilter, progress: &mut dyn FnMut(&ModelProbe)) -> VijeoResult<ModelProbeReport> {
         self.require(Capability::TargetManage)?;
-        let cache = self.probe_cache.clone().ok_or_else(|| VijeoError::invalid("cache_dir", "no hay carpeta de caché (%LOCALAPPDATA% no está definida): usa --cache-dir"))?;
+        let cache = self.probe_cache.clone().ok_or_else(|| VijeoError::invalid("cache_dir", "no cache directory (%LOCALAPPDATA% is not set): pass --cache-dir"))?;
         let t0 = Instant::now();
-        // `creatable` no cuenta: se prueban también los que la regla descarta por licencia.
+        // `creatable` is ignored: models excluded by the license rule are also probed.
         let models = self.catalog_ref()?.filter(&ModelFilter { creatable: None, ..filter.clone() });
-        // El asistente sólo ofrece las familias activas en Targets.dat (las únicas con nombre de familia).
+        // The wizard only offers active families in Targets.dat (the only ones with a family name).
         let (todo, inactive): (Vec<ModelInfo>, Vec<ModelInfo>) = models.into_iter().partition(|m| m.family_name.is_some());
-        let skipped = inactive.iter().map(|m| format!("{}: su familia está desactivada en Targets.dat", m.internal_name)).collect();
+        let skipped = inactive.iter().map(|m| format!("{}: its family is disabled in Targets.dat", m.internal_name)).collect();
         let mut project = None;
         let mut probed = Vec::new();
         for m in &todo {
             let mut p = self.probe_one(&mut project, m);
             if p.outcome == ProbeOutcome::Failed {
-                // Un fallo no dice nada del modelo: otra vez, ya con un proyecto nuevo.
-                tracing::warn!(model = %m.internal_name, "la prueba falló ({}): se repite", p.detail.as_deref().unwrap_or(""));
+                // A failure says nothing about the model: retry with a fresh project.
+                tracing::warn!(model = %m.internal_name, "probe failed ({}): retrying", p.detail.as_deref().unwrap_or(""));
                 p = self.probe_one(&mut project, m);
             }
             progress(&p);
             probed.push(p);
-            // Lo que va saliendo queda guardado aunque la prueba no termine.
+            // Persist progress incrementally so partial runs are not lost.
             if let Err(e) = probe::store(&cache, &self.inst, &probed) {
-                tracing::warn!("no se pudo guardar la caché de --probe-models: {e}");
+                tracing::warn!("failed to save --probe-models cache: {e}");
             }
         }
         self.drop_probe_project(&mut project);

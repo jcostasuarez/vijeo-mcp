@@ -1,20 +1,20 @@
-﻿# Compila scripts de acción de Vijeo con su propio compilador (ScriptEngine.dll, COM 32 bits, en proceso).
-# Lo lanza script.rs con el PowerShell de 32 bits (SysWOW64).
+﻿# Compiles Vijeo action scripts using its own compiler (ScriptEngine.dll, 32-bit COM, in-process).
+# Launched by script.rs using 32-bit PowerShell (SysWOW64).
 #
-# Modos:
-# - Servidor persistente (por defecto, sin VIJEO_MCP_SCRIPT_IN):
-#     Emite {"ready":true} en stdout y atiende peticiones NDJSON por stdin:
-#       {"batches":[{"symbols":[[nombre,tipo],...],"objects":[[nombre,tipoObj],...],"scripts":[fuente,...]}]}
-#     Responde una línea JSON por petición:
+# Modes:
+# - Persistent server (default, without VIJEO_MCP_SCRIPT_IN):
+#     Emits {"ready":true} on stdout and serves NDJSON requests on stdin:
+#       {"batches":[{"symbols":[[name,type],...],"objects":[[name,objType],...],"scripts":[source,...]}]}
+#     Replies with one JSON line per request:
 #       {"ok":true,"batches":[[{"compiled":"...","errors":[...],"warnings":[...]}]]}
-#     Sale limpiamente cuando se cierra stdin.
-# - Un solo uso (si VIJEO_MCP_SCRIPT_IN apunta a un JSON): escribe el array JSON de resultados y sale.
+#     Exits cleanly when stdin is closed.
+# - One-shot (if VIJEO_MCP_SCRIPT_IN points to a JSON file): writes the JSON array of results and exits.
 #
-# Variables de entorno:
-#   VIJEO_MCP_MATH_XML    MathMethodDefine.xml de la instalación (métodos de Math)
-#   VIJEO_MCP_BRIDGE_DLL  ruta de caché para la DLL C# compilada (evita lanzar csc.exe en cada arranque)
-#   VIJEO_MCP_SCRIPT_IN   (opcional) modo un solo uso con fichero JSON
-#   VIJEO_MCP_SCRIPT_LOG  (opcional) fichero de depuración de consultas al validador
+# Environment variables:
+#   VIJEO_MCP_MATH_XML    Installation's MathMethodDefine.xml (Math methods)
+#   VIJEO_MCP_BRIDGE_DLL  Cache path for the compiled C# DLL (avoids spawning csc.exe on every startup)
+#   VIJEO_MCP_SCRIPT_IN   (optional) one-shot mode with a JSON file
+#   VIJEO_MCP_SCRIPT_LOG  (optional) debug log file for validator queries
 $ErrorActionPreference = 'Stop'
 $cs = @'
 using System;
@@ -54,8 +54,8 @@ public interface IObjectMethodValidate {
   [PreserveSig] int IsTagType([MarshalAs(UnmanagedType.BStr)] string t);
 }
 
-// Interfaz interna (no está en la typelib): ScriptEngine la pide al validador antes de registrar cada variable
-// local declarada y sólo la registra si Ext28 devuelve distinto de 0. Mismo orden que IObjectMethodValidate + 3 ranuras.
+// Internal interface (not in the typelib): ScriptEngine queries it on the validator before registering each
+// declared local variable and only registers it if Ext28 returns non-zero. Same order as IObjectMethodValidate + 3 slots.
 [ComVisible(true), Guid("b134325e-cc50-4974-a437-2b41c0c04a7c"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IObjectMethodValidate2 {
   [PreserveSig] int Initialize(IntPtr a, IntPtr b, IntPtr c, IntPtr d);
@@ -118,9 +118,9 @@ public class Validator : IObjectMethodValidate, IObjectMethodValidate2 {
   public Dictionary<string, string> Tags = new Dictionary<string, string>();
   public HashSet<string> Folders = new HashSet<string>();
   public Dictionary<string, string> Objects = new Dictionary<string, string>(BaseObjects);
-  // tipo -> método -> firmas
+  // type -> method -> signatures
   public Dictionary<string, Dictionary<string, List<string>>> Sigs;
-  // tipo -> campo -> tipo de campo
+  // type -> field -> field type
   public Dictionary<string, Dictionary<string, string>> Fields;
 
   static readonly Dictionary<string, string> BaseObjects = new Dictionary<string, string> {
@@ -141,7 +141,7 @@ public class Validator : IObjectMethodValidate, IObjectMethodValidate2 {
     { "System", "LSystem" }
   };
 
-  // VIJEO_MCP_SCRIPT_LOG=<fichero>: anota cada consulta del motor (para depurar qué pregunta).
+  // VIJEO_MCP_SCRIPT_LOG=<file>: logs every engine query (for debugging what it asks).
   static readonly string LogPath = Environment.GetEnvironmentVariable("VIJEO_MCP_SCRIPT_LOG");
   public static int L(int hr, string what) { if (!string.IsNullOrEmpty(LogPath)) File.AppendAllText(LogPath, what + " -> " + hr + "\r\n"); return hr; }
   static void Str(IntPtr p, string s) { if (p != IntPtr.Zero) Marshal.WriteIntPtr(p, Marshal.StringToBSTR(s)); }
@@ -152,8 +152,8 @@ public class Validator : IObjectMethodValidate, IObjectMethodValidate2 {
     Fields = fields;
   }
 
-  // Tipos como los da el IsTag de Vijeo (cadenas globales de ScriptEngine): LTag.BOOL, LTag.INTEGER, LTag.REAL,
-  // LTag.STRING, LBaseTag (estructura) y LFolder.
+  // Types as returned by Vijeo's IsTag (ScriptEngine global strings): LTag.BOOL, LTag.INTEGER, LTag.REAL,
+  // LTag.STRING, LBaseTag (structure), and LFolder.
   public void AddTag(string name, string type) {
     Tags[name] = type == "BaseTag" ? "LBaseTag" : "LTag." + type;
     for (int i = name.IndexOf('.'); i > 0; i = name.IndexOf('.', i + 1)) Folders.Add(name.Substring(0, i));
@@ -237,7 +237,7 @@ public class Validator : IObjectMethodValidate, IObjectMethodValidate2 {
 }
 
 public static class Compiler {
-  // Firmas de la tabla interna de ScriptEngine (FUN_61720bec), con comas como las pide GetFuncSignature:
+  // Signatures from ScriptEngine's internal table (FUN_61720bec), comma-separated as required by GetFuncSignature:
   // I int, J long, F float, D double, Z boolean, C char, S short, B byte, LString String, V void.
   static readonly string[] TagMethods = {
     "write=(I)V", "write=(F)V", "write=(LString)V", "getIntValue=()I", "getFloatValue=()F", "getStringValue=()LString",
@@ -360,8 +360,8 @@ public static class Compiler {
     "arraycopy=(LObject,I,LObject,I,I)V", "arraycopy=(I[,I,I[,I,I)V",
     "arraycopy=(B[,I,B[,I,I)V", "arraycopy=(F[,I,F[,I,I)V", "arraycopy=(LString[,I,LString[,I,I)V" };
 
-  // String y StringBuffer de Java: la tabla interna de ScriptEngine sólo trae los nombres (con firma «()V»); las
-  // firmas son las de java.lang (C char).
+  // Java String and StringBuffer: ScriptEngine's internal table only lists names (with signature "()V");
+  // signatures follow java.lang (C = char).
   static readonly string[] StringMethods = {
     "String=()V", "String=(LString)V", "length=()I", "charAt=(I)C",
     "indexOf=(I)I", "indexOf=(LString)I", "indexOf=(I,I)I", "indexOf=(LString,I)I",
@@ -492,7 +492,7 @@ public static class Compiler {
     object scriptsObj;
     if (!batch.TryGetValue("scripts", out scriptsObj) || !(scriptsObj is ArrayList)) return results;
     foreach (object o in (ArrayList)scriptsObj) {
-      // Vijeo compila la fuente con un salto de línea más al final (comprobado con el corpus).
+      // Vijeo compiles source with an extra trailing newline (verified against the corpus).
       string src = ((string)o).Replace("\r\n", "\n").Replace("\n", "\r\n") + "\r\n";
       Validator.L(0, "=== " + src.Replace("\r\n", "\\n"));
       var sink = new Sink(); int cookie; cp.Advise(sink, out cookie);
@@ -516,7 +516,7 @@ public static class Compiler {
     cpc.FindConnectionPoint(ref iid, out cp);
   }
 
-  // Modo un solo uso (retrocompatible con VIJEO_MCP_SCRIPT_IN).
+  // One-shot mode (backwards-compatible with VIJEO_MCP_SCRIPT_IN).
   public static string Run(string inputPath, string mathXml) {
     var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     var input = js.Deserialize<Dictionary<string, object>>(File.ReadAllText(inputPath));
@@ -528,7 +528,7 @@ public static class Compiler {
     return js.Serialize(CompileOneBatch(engine, cp, sigs, fields, input));
   }
 
-  // Modo servidor persistente NDJSON por stdin/stdout.
+  // Persistent NDJSON server mode over stdin/stdout.
   public static void Serve(string mathXml) {
     Console.InputEncoding = new UTF8Encoding(false);
     Console.OutputEncoding = new UTF8Encoding(false);

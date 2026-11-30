@@ -1,40 +1,40 @@
-//! Arco (`Arc`, versión 3, XML `<Arc>`): arco elíptico definido por el rectángulo de la cabecera común,
-//! ángulos de inicio y fin en radianes, color/ancho/estilo de línea, parpadeo y degradado de línea.
+//! Arc (`Arc`, version 3, XML `<Arc>`): elliptical arc defined by the common header bounding rect,
+//! start and end angles in radians, line color/width/style, blink, and line gradient.
 //!
-//! Verificado byte a byte contra `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
+//! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
 #![allow(dead_code)]
 
 use super::bin::{Reader, Writer, R};
 use super::shapes::{Blink, Color, Gradient};
 
-/// GUID de clase de Arc.
+/// Class GUID for Arc.
 pub const GUID_ARC: &str = "{94122865-3DE8-4419-9FC8-FDBFC6AD2092}";
 
-/// Datos de clase de un `Arc` (versión 1..=3).
+/// Class data for an `Arc` (version 1..=3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Arc {
     pub version: u32,
-    /// Color de la línea (COLORREF `0x00BBGGRR`).
+    /// Line color (COLORREF `0x00BBGGRR`).
     pub line_color: Color,
-    /// Color de fondo del patrón de línea.
+    /// Background color of the line pattern.
     pub back_color: Color,
     pub line_blink: Blink,
     pub back_blink: Blink,
-    /// Ancho de línea en píxeles.
+    /// Line width in pixels.
     pub line_width: f64,
-    /// Estilo de línea (0 = continua…).
+    /// Line style (0 = solid, ...).
     pub line_style: u32,
-    /// Ángulo de inicio en radianes.
+    /// Start angle in radians.
     pub start_angle: f64,
-    /// Ángulo final en radianes.
+    /// End angle in radians.
     pub end_angle: f64,
-    /// Bandera de transparencia de fondo.
+    /// Background transparency flag.
     pub back_trans: u32,
-    /// Bandera de transparencia / dirección de línea (`0xFFFF_FFFF` observado en v3).
+    /// Line transparency / direction flag (`0xFFFF_FFFF` observed in v3).
     pub line_trans: u32,
     pub reserved1: u32,
     pub reserved2: u32,
-    /// Degradado de la línea (presente en versión ≥ 2).
+    /// Line gradient (present in version >= 2).
     pub line_gradient: Option<Gradient>,
 }
 
@@ -43,7 +43,7 @@ impl Arc {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version == 0 || version > 3 {
-            return Err(format!("Arc: versión {version} no soportada"));
+            return Err(format!("Arc: unsupported version {version}"));
         }
         let line_color = Color(r.u32()?);
         let back_color = Color(r.u32()?);
@@ -59,7 +59,7 @@ impl Arc {
         let reserved2 = r.u32()?;
         let line_gradient = if version >= 2 { Some(Gradient::parse(&mut r)?) } else { None };
         if r.left() != 0 {
-            return Err(format!("Arc: sobran {} bytes en {:#x}", r.left(), r.p));
+            return Err(format!("Arc: {} trailing bytes at {:#x}", r.left(), r.p));
         }
         Ok(Arc {
             version,
@@ -100,22 +100,22 @@ impl Arc {
         w.o
     }
 
-    /// Ángulo de inicio en grados.
+    /// Start angle in degrees.
     pub fn start_angle_deg(&self) -> f64 {
         self.start_angle.to_degrees()
     }
 
-    /// Ángulo final en grados.
+    /// End angle in degrees.
     pub fn end_angle_deg(&self) -> f64 {
         self.end_angle.to_degrees()
     }
 
-    /// Barrido angular (`end_angle - start_angle`) en grados.
+    /// Angular sweep (`end_angle - start_angle`) in degrees.
     pub fn sweep_angle_deg(&self) -> f64 {
         (self.end_angle - self.start_angle).to_degrees()
     }
 
-    /// Arco por defecto (línea blanca de 1 px, 0°..180°).
+    /// Default arc (1 px white line, 0°..180°).
     pub fn default_arc() -> Arc {
         Arc {
             version: 3,

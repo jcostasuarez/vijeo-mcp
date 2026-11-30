@@ -1,9 +1,9 @@
-//! Control de Vijeo-Designer desde fuera, como lo haría un usuario y sin la API COM.
+//! External automation of Vijeo-Designer, mimicking a user without the COM API.
 //!
-//! - [`ui::UiInstance`]: un `Vijeo-Frame.exe` lanzado como ejecutable, manejado con comandos de menú,
-//!   diálogos ([`dialog`]), el árbol del Navigator ([`tree`]) y la Feedback Zone ([`feedback`]).
-//! - [`process`]: localizar, vigilar y terminar procesos de Vijeo.
-//! - [`discover_installations`]: instalaciones de Vijeo-Designer según el registro.
+//! - [`ui::UiInstance`]: a `Vijeo-Frame.exe` launched as a standalone executable, driven via menu
+//!   commands, dialogs ([`dialog`]), the Navigator tree ([`tree`]), and the Feedback Zone ([`feedback`]).
+//! - [`process`]: locate, monitor, and terminate Vijeo processes.
+//! - [`discover_installations`]: Vijeo-Designer installations from the Windows registry.
 
 pub mod clipboard;
 pub mod dialog;

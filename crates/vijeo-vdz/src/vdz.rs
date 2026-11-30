@@ -1,6 +1,7 @@
-//! El `.vdz` es un ZIP con `<nombre>.SwxCF`, `DataFilesBackup/` y `SymbolTables/`. El nombre del proyecto
-//! es sólo el de la entrada `.SwxCF`: el MCP abre copias con un nombre temporal ([`TEMP_PREFIX`]), que
-//! Vijeo desempaqueta en `Vijeo-Manager\<temporal>`, y al guardar empaqueta esa carpeta con el nombre final.
+//! A `.vdz` file is a ZIP archive containing `<name>.SwxCF`, `DataFilesBackup/`, and `SymbolTables/`.
+//! The project name is determined solely by the `.SwxCF` entry name: the MCP opens copies under a
+//! temporary name ([`TEMP_PREFIX`]), which Vijeo unpacks into `Vijeo-Manager\<temp>`, and when saving
+//! re-packages that folder under the final name.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -8,22 +9,22 @@ use std::time::Duration;
 
 use vijeo_core::{VijeoError, VijeoResult};
 
-/// Prefijo de los proyectos temporales del MCP en el workspace; sólo se borran carpetas así.
+/// Prefix for MCP temporary projects in the workspace; only folders with this prefix are deleted.
 pub const TEMP_PREFIX: &str = "MCP_TMP_";
 
-/// Nombre de proyecto temporal único (válido para el asistente New Project: ASCII, sin puntos).
+/// Unique temporary project name (valid for the New Project wizard: ASCII, no dots).
 pub fn temp_project_name() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
     format!("{TEMP_PREFIX}{}_{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst))
 }
 
-/// Empaqueta la carpeta de un proyecto (`Vijeo-Manager\<stored>`) como `.vdz`: `<stored>.SwxCF` como
-/// `<name>.SwxCF` (el nombre del proyecto), `DataFilesBackup/` y `SymbolTables/`.
+/// Packages a project folder (`Vijeo-Manager\<stored>`) as a `.vdz`: `<stored>.SwxCF` as
+/// `<name>.SwxCF` (the project name), `DataFilesBackup/`, and `SymbolTables/`.
 pub fn package_vdz(project_dir: &Path, stored: &str, name: &str, dest: &Path) -> VijeoResult<()> {
     use zip::write::SimpleFileOptions;
     let swx = project_dir.join(format!("{stored}.SwxCF"));
     if !swx.is_file() {
-        return Err(VijeoError::Internal(format!("Vijeo no guardó {}", swx.display())));
+        return Err(VijeoError::Internal(format!("Vijeo did not save {}", swx.display())));
     }
     let file = std::fs::File::create(dest).map_err(|e| VijeoError::io(dest, e))?;
     let mut zw = zip::ZipWriter::new(file);
@@ -40,8 +41,8 @@ pub fn package_vdz(project_dir: &Path, stored: &str, name: &str, dest: &Path) ->
     Ok(())
 }
 
-/// Copia `src` en `dest` con el proyecto llamado `name`. El nombre del proyecto es sólo el de la entrada
-/// `<nombre>.SwxCF` del ZIP; las entradas se copian sin recomprimir.
+/// Copies `src` to `dest` renaming the project to `name`. The project name is solely the
+/// `<name>.SwxCF` entry in the ZIP; entries are copied without recompressing.
 pub fn copy_with_project_name(src: &Path, dest: &Path, name: &str) -> VijeoResult<()> {
     fn zerr(p: &Path) -> impl Fn(zip::result::ZipError) -> VijeoError + '_ {
         move |e| VijeoError::io(p, e)
@@ -50,7 +51,7 @@ pub fn copy_with_project_name(src: &Path, dest: &Path, name: &str) -> VijeoResul
     let is_swx = |n: &str| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf");
     let found = za.file_names().filter(|n| is_swx(n)).count();
     if found != 1 {
-        return Err(VijeoError::invalid("path", format!("{} no parece un proyecto de Vijeo: tiene {found} ficheros .SwxCF en la raíz del ZIP", src.display())));
+        return Err(VijeoError::invalid("path", format!("{} does not look like a Vijeo project: found {found} .SwxCF files in the ZIP root", src.display())));
     }
     let mut zw = zip::ZipWriter::new(std::fs::File::create(dest).map_err(|e| VijeoError::io(dest, e))?);
     for i in 0..za.len() {
@@ -66,8 +67,8 @@ pub fn copy_with_project_name(src: &Path, dest: &Path, name: &str) -> VijeoResul
     Ok(())
 }
 
-/// Copia `src` en `dest` con otro contenido para su `.SwxCF` (mismo nombre de entrada); las demás entradas
-/// se copian sin recomprimir.
+/// Copies `src` to `dest` with new contents for its `.SwxCF` (same entry name); all other entries
+/// are copied without recompressing.
 pub fn replace_swx(src: &Path, dest: &Path, swx: &[u8]) -> VijeoResult<()> {
     use std::io::Write;
     fn zerr(p: &Path) -> impl Fn(zip::result::ZipError) -> VijeoError + '_ {
@@ -91,7 +92,7 @@ pub fn replace_swx(src: &Path, dest: &Path, swx: &[u8]) -> VijeoResult<()> {
         }
     }
     if !replaced {
-        return Err(VijeoError::io(src, "el .vdz no contiene ningún .SwxCF"));
+        return Err(VijeoError::io(src, "the .vdz does not contain any .SwxCF file"));
     }
     zw.finish().map_err(zerr(dest))?;
     Ok(())
@@ -114,11 +115,11 @@ fn add_tree(zw: &mut zip::ZipWriter<std::fs::File>, dir: &Path, prefix: &str, op
     Ok(())
 }
 
-/// Borra la carpeta temporal del workspace. Sólo acepta `<workspace>\MCP_TMP_*`; reintenta un rato porque
-/// Vijeo puede tardar en soltar los ficheros al salir.
+/// Removes a temporary project folder from the workspace. Only accepts `<workspace>\MCP_TMP_*`; retries
+/// for a bit because Vijeo may take a moment to release file handles on exit.
 pub fn remove_temp_project(workspace: &Path, name: &str) -> VijeoResult<()> {
     if !name.starts_with(TEMP_PREFIX) || name.contains(['\\', '/', '.']) {
-        return Err(VijeoError::Internal(format!("se rechazó borrar «{name}» del workspace: no es un proyecto temporal del MCP")));
+        return Err(VijeoError::Internal(format!("refused to delete '{name}' from workspace: not an MCP temporary project")));
     }
     let dir = workspace.join(name);
     let mut last = None;
@@ -135,24 +136,24 @@ pub fn remove_temp_project(workspace: &Path, name: &str) -> VijeoResult<()> {
 
 type Cfb = cfb::CompoundFile<std::io::Cursor<Vec<u8>>>;
 
-/// Lee únicamente los bytes de `<proyecto>.SwxCF` de un `.vdz`.
+/// Reads only the bytes of `<project>.SwxCF` from a `.vdz` archive.
 #[allow(dead_code)]
 pub fn read_swx_bytes(vdz: &Path) -> VijeoResult<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(vdz).map_err(|e| VijeoError::io(vdz, e))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| VijeoError::io(vdz, format!("no es un .vdz válido: {e}")))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| VijeoError::io(vdz, format!("not a valid .vdz file: {e}")))?;
     let name = zip
         .file_names()
         .find(|n| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf"))
         .map(str::to_owned)
-        .ok_or_else(|| VijeoError::io(vdz, "el .vdz no contiene ningún .SwxCF"))?;
+        .ok_or_else(|| VijeoError::io(vdz, "the .vdz does not contain any .SwxCF file"))?;
     let mut buf = Vec::new();
     zip.by_name(&name).and_then(|mut f| f.read_to_end(&mut buf).map_err(Into::into)).map_err(|e| VijeoError::io(vdz, e))?;
     Ok(buf)
 }
 
-/// Lee sólo los streams bajo el almacén `prefix` (p.ej. `/Targets/Target 1`) cuyas rutas normalizadas con `/`
-/// cumplan `predicate`. Evita recorrer y leer los demás almacenes del `.SwxCF`.
+/// Reads only the streams under storage `prefix` (e.g., `/Targets/Target 1`) whose `/`-normalized paths
+/// match `predicate`. Avoids walking and reading unrelated storages in the `.SwxCF`.
 pub fn streams_under_matching<F>(cfb: &mut Cfb, prefix: &str, predicate: F) -> Vec<(String, Vec<u8>)>
 where
     F: Fn(&str) -> bool,
@@ -166,13 +167,13 @@ where
     paths.into_iter().filter_map(|p| crate::swx::stream(cfb, &p).map(|b| (p, b))).collect()
 }
 
-/// Lee todos los streams bajo `prefix` (rutas normalizadas con `/`).
+/// Reads all streams under `prefix` (`/`-normalized paths).
 pub fn streams_under(cfb: &mut Cfb, prefix: &str) -> Vec<(String, Vec<u8>)> {
     streams_under_matching(cfb, prefix, |_| true)
 }
 
-/// Lee sólo los streams del target `target_index` (más los compartidos de raíz, excluyendo el resto de targets)
-/// cuyas rutas normalizadas con `/` cumplan `predicate`.
+/// Reads only streams belonging to `target_index` (plus shared root streams, excluding other targets)
+/// whose `/`-normalized paths match `predicate`.
 #[allow(dead_code)]
 pub fn target_streams_matching<F>(cfb: &mut Cfb, target_index: usize, predicate: F) -> Vec<(String, Vec<u8>)>
 where
@@ -193,9 +194,9 @@ where
     paths.into_iter().filter_map(|p| crate::swx::stream(cfb, &p).map(|b| (p, b))).collect()
 }
 
-/// Streams de metadatos y objetos de pantallas de un target (`WindowList`, `FolderList`, `WindowEditorProperties`,
-/// `WindowObject`, `PopupWindows`, `PageListProperties` y opcionalmente `GraphicalObject`). Omite imágenes,
-/// miniaturas JPEG, tablas de símbolos y los demás targets.
+/// Screen metadata and object streams for a target (`WindowList`, `FolderList`, `WindowEditorProperties`,
+/// `WindowObject`, `PopupWindows`, `PageListProperties`, and optionally `GraphicalObject`). Skips images,
+/// JPEG thumbnails, symbol tables, and other targets.
 pub fn target_screen_streams(cfb: &mut Cfb, target_index: usize, include_graphical: bool) -> Vec<(String, Vec<u8>)> {
     let Some(storage) = crate::swx::target_storages(cfb).into_iter().nth(target_index) else { return Vec::new() };
     let base = format!("/Targets/{storage}");
@@ -259,7 +260,7 @@ mod tests {
         z.by_name("MCP_TMP_B1.SwxCF").unwrap().read_to_string(&mut s).unwrap();
         assert_eq!(s, "cfb");
 
-        // Sin .SwxCF en la raíz no es un proyecto.
+        // Without a .SwxCF in the root it is not a valid project.
         write(&src, &[("sub/x.SwxCF", b"cfb")]);
         assert!(copy_with_project_name(&src, &dest, "MCP_TMP_B1").is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -274,7 +275,7 @@ mod tests {
         let src = dir.join("proj.vdz");
         let dst = dir.join("proj_out.vdz");
 
-        // Construir un CFB sintético con 2 targets y streams de pantallas + basura grande.
+        // Build a synthetic CFB with 2 targets, screen streams, and large dummy data.
         let mut cfb = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
         for st in [
             "/Targets",
@@ -311,12 +312,12 @@ mod tests {
             zw.finish().unwrap();
         }
 
-        // read_swx_bytes + replace_swx (Deflate nivel 1)
+        // read_swx_bytes + replace_swx (Deflate level 1)
         assert_eq!(read_swx_bytes(&src).unwrap(), swx_bytes);
         replace_swx(&src, &dst, &swx_bytes).unwrap();
         assert_eq!(read_swx_bytes(&dst).unwrap(), swx_bytes);
 
-        // Lectores selectivos
+        // Selective readers
         let mut reopened = cfb::CompoundFile::open(Cursor::new(swx_bytes)).unwrap();
         let meta_only = target_screen_streams(&mut reopened, 0, false);
         let meta_paths: Vec<&str> = meta_only.iter().map(|(p, _)| p.as_str()).collect();

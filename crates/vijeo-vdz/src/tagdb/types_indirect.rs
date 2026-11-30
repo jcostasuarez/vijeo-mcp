@@ -1,4 +1,4 @@
-//! Tipos de datos estructurados (`4003`), instancias de estructura (`4005`) y variables indirectas (`0x5F`/`0x60`).
+//! Structured data types (`4003`), structure instances (`4005`), and indirect variables (`0x5F`/`0x60`).
 
 use std::collections::BTreeMap;
 
@@ -8,32 +8,32 @@ use super::edit::{Settings, CREATABLE_TYPES};
 use super::props::{encode_props, get, initial, set, set_text, Prop};
 use super::{class_header, prop, put_u32, splice, u32_at, utf16_bytes, DataType, TagDb, Var, CLS_TYPE, CLS_VAR, MARK};
 
-/// Especificación de un miembro al crear un tipo de datos estructurado (`4003`).
+/// Member specification when creating a structured data type (`4003`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberSpec {
     pub name: String,
     pub data_type: String,
-    /// Bytes de un miembro `STRING` (por defecto 20).
+    /// Byte length of a `STRING` member (default 20).
     #[serde(default)]
     pub string_bytes: Option<u32>,
 }
 
 impl TagDb {
-    /// Crea un tipo de datos estructurado (`4003`, clase 5, verificado contra `TEWdgtVal`/`TEWdgtConf` de 6.3).
-    /// Devuelve la clave (`key`) asignada al tipo.
+    /// Creates a structured data type (`4003`, class 5, verified against `TEWdgtVal`/`TEWdgtConf` in 6.3).
+    /// Returns the assigned type key (`key`).
     pub fn add_data_type(&mut self, name: &str, members: &[MemberSpec]) -> Result<u32, String> {
         let name = name.trim();
         if name.is_empty() || name.len() >= 64 || name.contains('.') {
-            return Err(format!("nombre de tipo de datos no válido: «{name}»"));
+            return Err(format!("invalid data type name: '{name}'"));
         }
         if members.is_empty() || members.len() >= 1024 {
-            return Err("un tipo de datos estructurado necesita entre 1 y 1023 miembros".into());
+            return Err("a structured data type requires between 1 and 1023 members".into());
         }
         if self.types.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
-            return Err(format!("ya existe el tipo de datos «{name}»"));
+            return Err(format!("data type '{name}' already exists"));
         }
         if self.types_count_at == 0 || self.types_end == 0 || self.next_type_key_at == 0 {
-            return Err("no se localizó la tabla de tipos (4002/4003) en TagDatabase".into());
+            return Err("type table (4002/4003) not found in TagDatabase".into());
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut encoded_members = Vec::new();
@@ -42,12 +42,12 @@ impl TagDb {
         for (idx0, m) in members.iter().enumerate() {
             let mname = m.name.trim();
             if mname.is_empty() || mname.contains('.') {
-                return Err(format!("nombre de miembro no válido: «{mname}»"));
+                return Err(format!("invalid member name: '{mname}'"));
             }
             if !seen.insert(mname.to_ascii_lowercase()) {
-                return Err(format!("miembro duplicado «{mname}» en el tipo «{name}»"));
+                return Err(format!("duplicate member '{mname}' in type '{name}'"));
             }
-            // En registros 4003, BOOL es 1 (en variables 4005 BOOL omite prop::TYPE).
+            // In 4003 records, BOOL is 1 (in 4005 variables, BOOL omits prop::TYPE).
             let code = match m.data_type.trim().to_ascii_uppercase().as_str() {
                 "BOOL" => 1u32,
                 "REAL" => 2,
@@ -57,18 +57,18 @@ impl TagDb {
                 "UINT" => 9,
                 "DINT" => 10,
                 "UDINT" => 11,
-                other => return Err(format!("tipo de miembro «{other}» no admitido en UDT (BOOL/INT/UINT/DINT/UDINT/Integer/REAL/STRING)")),
+                other => return Err(format!("unsupported UDT member type '{other}' (BOOL/INT/UINT/DINT/UDINT/Integer/REAL/STRING)")),
             };
             let idx = (idx0 as u32) + 1;
             let mut mprops = Vec::new();
             if code == 3 {
                 let bytes = m.string_bytes.unwrap_or(20);
                 if !(1..=1024).contains(&bytes) {
-                    return Err(format!("string_bytes de «{mname}» fuera de rango (1..=1024)"));
+                    return Err(format!("string_bytes for '{mname}' out of range (1..=1024)"));
                 }
                 mprops.push(Prop::u32_value(prop::BYTES, 3, bytes));
             } else if m.string_bytes.is_some() {
-                return Err(format!("string_bytes en «{mname}» sólo vale para STRING"));
+                return Err(format!("string_bytes on '{mname}' is only valid for STRING"));
             }
             encoded_members.extend(idx.to_le_bytes());
             encoded_members.extend((mname.encode_utf16().count() as u32).to_le_bytes());
@@ -81,14 +81,14 @@ impl TagDb {
                 parsed_member_props.insert(idx, mprops);
             }
         }
-        let key = u32_at(&self.b, self.next_type_key_at).ok_or("siguiente clave de tipo no legible")?;
+        let key = u32_at(&self.b, self.next_type_key_at).ok_or("next type key is unreadable")?;
         let count = members.len() as u32;
         let mut rec = Vec::new();
         rec.extend(class_header(CLS_TYPE));
         rec.extend(5u32.to_le_bytes()); // kind = 5 (StructureType)
         rec.extend((name.encode_utf16().count() as u32).to_le_bytes());
         rec.extend(utf16_bytes(name));
-        rec.extend([0u8; 9]); // flag 0 (UDT nombrado) + 8 bytes 0
+        rec.extend([0u8; 9]); // flag 0 (named UDT) + 8 zero bytes
         rec.extend(key.to_le_bytes());
         rec.extend((count + 1).to_le_bytes()); // next_member_index
         rec.extend(count.to_le_bytes());
@@ -111,9 +111,9 @@ impl TagDb {
         Ok(key)
     }
 
-    /// Crea una instancia de un tipo de datos estructurado existente (`4005` con un hijo `4005` por miembro).
-    /// `s` fija `source`, `scan_group`, `description` y `logging_group` de la instancia; `member_settings` fija
-    /// `address`, `description`, `initial_value` o `string_bytes` por nombre de miembro.
+    /// Creates an instance of an existing structured data type (`4005` with one child `4005` per member).
+    /// `s` sets `source`, `scan_group`, `description`, and `logging_group` on the instance; `member_settings` sets
+    /// `address`, `description`, `initial_value`, or `string_bytes` by member name.
     pub fn add_structure_variable(
         &mut self,
         name: &str,
@@ -127,13 +127,13 @@ impl TagDb {
             .iter()
             .find(|t| !t.members.is_empty() && t.name.eq_ignore_ascii_case(type_name.trim()))
             .cloned()
-            .ok_or_else(|| format!("no existe el tipo estructurado «{}»", type_name.trim()))?;
+            .ok_or_else(|| format!("structured type '{}' does not exist", type_name.trim()))?;
         if self.find_var(name).is_some() || self.find_folder(name).is_some() {
-            return Err(format!("ya existe «{name}»"));
+            return Err(format!("'{name}' already exists"));
         }
         for mk in member_settings.keys() {
             if !udt.members.iter().any(|m| m.1.eq_ignore_ascii_case(mk.trim())) {
-                return Err(format!("el tipo «{}» no tiene el miembro «{mk}»", udt.name));
+                return Err(format!("type '{}' has no member '{mk}'", udt.name));
             }
         }
         let (folder_path, short) = match name.rsplit_once('.') {
@@ -149,12 +149,12 @@ impl TagDb {
         };
         let node = self.container_of(folder)?;
         if self.taken(node, short) {
-            return Err(format!("ya existe «{name}»"));
+            return Err(format!("'{name}' already exists"));
         }
         let external = match s.source.as_deref().map(str::trim) {
             Some(x) if x.eq_ignore_ascii_case("External") => true,
             Some(x) if x.eq_ignore_ascii_case("Internal") => false,
-            Some(x) => return Err(format!("source «{x}»: Internal o External")),
+            Some(x) => return Err(format!("invalid source '{x}': must be Internal or External")),
             None => s.scan_group.is_some(),
         };
         let name_id = self.new_name_id();
@@ -175,8 +175,8 @@ impl TagDb {
                 let scan = self.groups.get("scan").cloned().unwrap_or_default();
                 match scan.len() {
                     1 => set(&mut props, Prop::u32_value(prop::SCAN_GROUP, 0x14, *scan.keys().next().unwrap())),
-                    0 => return Err("el proyecto no tiene grupos de escaneo".into()),
-                    _ => return Err(format!("indica scan_group (hay: {})", scan.values().cloned().collect::<Vec<_>>().join(", "))),
+                    0 => return Err("project has no scan groups".into()),
+                    _ => return Err(format!("specify scan_group (available: {})", scan.values().cloned().collect::<Vec<_>>().join(", "))),
                 }
             }
             set(&mut props, Prop::u32_value(prop::EXTERNAL, 7, 1));
@@ -188,7 +188,7 @@ impl TagDb {
             }
         }
 
-        // Construir hijos (un 4005 por miembro del UDT).
+        // Build children (one 4005 record per UDT member).
         let mut children_bytes = Vec::new();
         for &(midx, ref mname, mcode) in &udt.members {
             let mty = self.data_type_name(Some(mcode));
@@ -204,14 +204,14 @@ impl TagDb {
                 if let Some(iv) = ms.initial_value.as_deref().map(str::trim) {
                     if !iv.is_empty() {
                         if external {
-                            return Err(format!("initial_value en «{name}.{mname}» es sólo de variables Internal"));
+                            return Err(format!("initial_value on '{name}.{mname}' is only valid for Internal variables"));
                         }
                         set(&mut mprops, initial(&mty, iv)?);
                     }
                 }
                 if let Some(nb) = ms.string_bytes {
                     if mty != "STRING" {
-                        return Err(format!("string_bytes en «{name}.{mname}» es sólo de STRING"));
+                        return Err(format!("string_bytes on '{name}.{mname}' is only valid for STRING"));
                     }
                     set(&mut mprops, Prop::u32_value(prop::BYTES, 3, nb));
                 }
@@ -222,7 +222,7 @@ impl TagDb {
             children_bytes.extend(midx.to_le_bytes());
             children_bytes.extend(class_header(CLS_VAR));
             children_bytes.extend(encode_props(&mprops));
-            children_bytes.extend([0u8; 8]); // sin dinámicas, sin hijos
+            children_bytes.extend([0u8; 8]); // no dynamics, no children
             children_bytes.extend(MARK);
         }
 
@@ -268,11 +268,11 @@ impl TagDb {
         self.reindex()
     }
 
-    // ---------- variables indirectas (0x5F / 0x60 + bloque ndyn=3 CExpression) ----------
+    // ---------- indirect variables (0x5F / 0x60 + ndyn=3 CExpression block) ----------
 
-    /// Construye la referencia `{F,2:1.<fid>,Carpeta}.{T,2:1.<vid>,Var}` de una variable del target activo.
+    /// Builds the `{F,2:1.<fid>,Folder}.{T,2:1.<vid>,Var}` reference for a variable in the active target.
     pub fn tag_link(&self, name: &str) -> Result<(u32, String, String), String> {
-        let v = self.find_var(name.trim()).ok_or_else(|| format!("no hay ninguna variable «{}»", name.trim()))?;
+        let v = self.find_var(name.trim()).ok_or_else(|| format!("variable '{}' not found", name.trim()))?;
         let parent = get(&v.props, prop::PARENT).and_then(Prop::int).unwrap_or(0);
         let leaf = v.name.rsplit('.').next().unwrap_or(&v.name);
         let mut parts: Vec<String> = self.ancestors(parent).into_iter().map(|(fid, fnm)| format!("{{F,2:1.{fid},{fnm}}}")).collect();
@@ -280,8 +280,8 @@ impl TagDb {
         Ok((v.id, v.name.clone(), parts.join(".")))
     }
 
-    /// Crea una variable indirecta (`prop::INDIRECT = 1`, `prop::INDIRECT_ADDRESS = template`, y el bloque `ndyn = 3`
-    /// de `CExpression` verificado byte a byte contra `wRefComErrorCode`/`dwOperErrorCode` de `Compact_Modbus SL_M221_Book.vdz`).
+    /// Creates an indirect variable (`prop::INDIRECT = 1`, `prop::INDIRECT_ADDRESS = template`, and the `ndyn = 3`
+    /// `CExpression` block verified byte-for-byte against `wRefComErrorCode`/`dwOperErrorCode` in `Compact_Modbus SL_M221_Book.vdz`).
     pub fn add_indirect_variable(
         &mut self,
         name: &str,
@@ -293,16 +293,16 @@ impl TagDb {
         let name = name.trim();
         let template = template.trim();
         if !template.contains("%s") {
-            return Err("la plantilla indirecta debe contener «%s» (p. ej. Carpeta.%s.Variable)".into());
+            return Err("indirect template must contain '%s' (e.g., Folder.%s.Variable)".into());
         }
         let (_, param_full, param_raw) = self.tag_link(param_var)?;
         let (ty_name, code) = CREATABLE_TYPES
             .iter()
             .find(|(t, _)| t.eq_ignore_ascii_case(data_type.trim()))
             .copied()
-            .ok_or_else(|| format!("tipo «{data_type}» no admitido (hay: {})", CREATABLE_TYPES.map(|t| t.0).join(", ")))?;
+            .ok_or_else(|| format!("unsupported type '{data_type}' (available: {})", CREATABLE_TYPES.map(|t| t.0).join(", ")))?;
         if self.find_var(name).is_some() || self.find_folder(name).is_some() {
-            return Err(format!("ya existe «{name}»"));
+            return Err(format!("'{name}' already exists"));
         }
         let (folder_path, short) = match name.rsplit_once('.') {
             Some((p, sh)) => (Some(p), sh),
@@ -317,7 +317,7 @@ impl TagDb {
         };
         let node = self.container_of(folder)?;
         if self.taken(node, short) {
-            return Err(format!("ya existe «{name}»"));
+            return Err(format!("'{name}' already exists"));
         }
         let mut props = self.template(code, false);
         let name_id = self.new_name_id();
@@ -379,16 +379,16 @@ impl TagDb {
         self.reindex()
     }
 
-    /// Actualiza la plantilla (`prop::INDIRECT_ADDRESS` `0x60`, tipo `0x17`) de una variable indirecta existente,
-    /// conservando su bloque dinámico `ndyn`.
+    /// Updates the template (`prop::INDIRECT_ADDRESS` `0x60`, type `0x17`) of an existing indirect variable,
+    /// preserving its dynamic `ndyn` block.
     pub fn set_indirect_template(&mut self, name: &str, template: &str) -> Result<(), String> {
         let template = template.trim();
         if !template.contains("%s") {
-            return Err("la plantilla indirecta debe contener «%s»".into());
+            return Err("indirect template must contain '%s'".into());
         }
-        let v = self.find_var(name.trim()).cloned().ok_or_else(|| format!("no hay ninguna variable «{}»", name.trim()))?;
+        let v = self.find_var(name.trim()).cloned().ok_or_else(|| format!("variable '{}' not found", name.trim()))?;
         if get(&v.props, prop::INDIRECT).is_none() {
-            return Err(format!("«{}» no es una variable indirecta", v.name));
+            return Err(format!("'{}' is not an indirect variable", v.name));
         }
         let mut props = v.props.clone();
         set(&mut props, indirect_template_prop(template));
@@ -396,8 +396,8 @@ impl TagDb {
         self.reindex()
     }
 
-    /// Reescribe de forma segura las plantillas (`0x60`) de las variables indirectas cuya parte fija apunta a `old_path`
-    /// (al renombrar o mover una carpeta o variable). Devuelve `(variable_indirecta, plantilla_vieja, plantilla_nueva)`.
+    /// Safely rewrites the templates (`0x60`) of indirect variables whose fixed portion points to `old_path`
+    /// (when renaming or moving a folder or variable). Returns `(indirect_var, old_template, new_template)`.
     pub fn rewrite_indirect_templates(&mut self, old_path: &str, new_path: &str, is_folder: bool) -> Result<Vec<(String, String, String)>, String> {
         let old_path = old_path.trim().trim_matches('.');
         let new_path = new_path.trim().trim_matches('.');
@@ -408,13 +408,13 @@ impl TagDb {
             let updated = if is_folder {
                 let prefix = format!("{old_lower}.");
                 if tmpl.to_ascii_lowercase().starts_with(&prefix) {
-                    let rest = &tmpl[old_path.len()..]; // empieza por '.'
+                    let rest = &tmpl[old_path.len()..]; // starts with '.'
                     Some(if new_path.is_empty() { rest.trim_start_matches('.').to_owned() } else { format!("{new_path}{rest}") })
                 } else {
                     None
                 }
             } else {
-                // Para una variable hoja: `Carpeta.%s.Viejo` → `Carpeta.%s.Nuevo` si coincide la hoja tras el último '.'.
+                // For a leaf variable: `Folder.%s.Old` -> `Folder.%s.New` if the leaf after the last '.' matches.
                 let old_leaf = old_path.rsplit('.').next().unwrap_or(old_path);
                 let new_leaf = new_path.rsplit('.').next().unwrap_or(new_path);
                 let old_dir = old_path.rsplit_once('.').map(|(d, _)| d);
@@ -443,7 +443,7 @@ impl TagDb {
         let mut out = Vec::with_capacity(edits.len());
         self.batch(|db| {
             for (vid, vname, old_t, new_t) in edits {
-                let mut props = db.vars.iter().find(|v| v.id == vid).ok_or("variable indirecta desaparecida")?.props.clone();
+                let mut props = db.vars.iter().find(|v| v.id == vid).ok_or("indirect variable disappeared")?.props.clone();
                 set(&mut props, indirect_template_prop(&new_t));
                 db.replace_var_props(vid, props)?;
                 out.push((vname, old_t, new_t));
@@ -454,14 +454,14 @@ impl TagDb {
     }
 }
 
-/// Propiedad `0x60` (`INDIRECT_ADDRESS`, tipo `0x17`): `u32 chars | UTF-16`.
+/// Property `0x60` (`INDIRECT_ADDRESS`, type `0x17`): `u32 chars | UTF-16`.
 fn indirect_template_prop(template: &str) -> Prop {
     let mut raw = (template.encode_utf16().count() as u32).to_le_bytes().to_vec();
     raw.extend(utf16_bytes(template));
     Prop { id: prop::INDIRECT_ADDRESS, ty: 0x17, raw }
 }
 
-/// Bloque `ndyn = 3` de una variable indirecta (idéntico byte a byte al de `wRefComErrorCode`/`dwOperErrorCode` en 6.3).
+/// `ndyn = 3` block for an indirect variable (byte-for-byte identical to `wRefComErrorCode`/`dwOperErrorCode` in 6.3).
 pub(super) fn build_indirect_dyn(param_raw: &str, param_full: &str) -> Vec<u8> {
     use crate::widgets::bin::Writer;
     use crate::widgets::expr::Expr;
@@ -510,6 +510,6 @@ pub(super) fn build_indirect_dyn(param_raw: &str, param_full: &str) -> Vec<u8> {
     empty_expr.write(&mut w);
     w.u32(0x57);
     empty_expr.write(&mut w);
-    w.u32(0); // cierre del bloque ndyn antes de n_children(0) + MARK (verificado en wRefComErrorCode y dwOperErrorCode)
+    w.u32(0); // end of ndyn block before n_children(0) + MARK (verified in wRefComErrorCode and dwOperErrorCode)
     w.o
 }

@@ -1,28 +1,28 @@
-//! Smart objects (piezas «inteligentes» de la Toolchest: fecha, hora, login, gráficos…): un grupo
-//! (`GroupObject`, BaseGroup.dll) con el bit 0 de las flags de su cola a 1, más la animación SmartObject
-//! (SmartObj.ocx, ranura 9) en la extensión de la cabecera común. Gramática en `docs/objetos/smartobject.md`.
+//! Smart objects ("smart" Toolchest parts: date, time, login, charts, ...): a group
+//! (`GroupObject`, BaseGroup.dll) with bit 0 of its tail flags set to 1, plus the SmartObject animation
+//! (`SmartObj.ocx`, slot 9) in the common header extension. Grammar in `docs/objetos/smartobject.md`.
 //!
-//! Cola del grupo (lo que va tras la lista de hijos y su `u32 0`), según la versión `v` del grupo:
+//! Group tail (following the children list and its `u32 0`), by group version `v`:
 //! ```text
 //! v == 1        u32
-//! v > 2         u32 so_flags (las flags de guardado, 9; 0 si no es smart object)
-//!               si so_flags & 1: CSOItem (la definición entera, con su código Java)
-//! v >= 4        u32 n + n × propiedad de la instancia (los valores: variables, colores, combos…)
-//! 5 <= v <= 7   u8 hay XML (sólo se lee 0)
-//! v > 5         [v > 8: u32 flags2 (9)] u32 x, u32 n + n × (BSTR clave, [flags2 & 1: BSTR valor])
+//! v > 2         u32 so_flags (save flags, 9; 0 if not a smart object)
+//!               if so_flags & 1: CSOItem (the full definition, including its Java code)
+//! v >= 4        u32 n + n × instance property (values: variables, colors, combos, ...)
+//! 5 <= v <= 7   u8 has XML (only 0 is supported)
+//! v > 5         [v > 8: u32 flags2 (9)] u32 x, u32 n + n × (BSTR key, [flags2 & 1: BSTR value])
 //! ```
-//! Un grupo normal v9 lleva `0, 0, 9, 0, 0` (20 bytes).
+//! A plain v9 group has `0, 0, 9, 0, 0` (20 bytes).
 //!
-//! - `CSOItem::Save` (HMIManagers, v10): u32 versión, u32 VersionNumber, 9 BSTR (declaraciones y código Java
-//!   con marcadores `$$Propiedad$$`), u32 n + n × u32, u32 n + n × (BSTR id + `CPlaceholder`), tamaños mínimo
-//!   y máximo, descripción, versión de la pieza («6.1.1.225»), clase base («CgpSmartObject»)…
-//! - `CPlaceholder::Save` (v9, en un `CArchive`): la definición de una propiedad: tipo, límites, nombres en 8
-//!   idiomas, conexiones y elementos de los combos.
-//! - Propiedad de la instancia (BaseGroup `FUN_606e646a`, v5): u32 5, u32 flags, u32 categoría, u32 tipo,
-//!   BSTR id y el valor según el tipo (variables: BSTR + `CExpression` en BSTR).
+//! - `CSOItem::Save` (HMIManagers, v10): u32 version, u32 VersionNumber, 9 BSTRs (declarations and Java code
+//!   with `$$Property$$` markers), u32 n + n × u32, u32 n + n × (BSTR id + `CPlaceholder`), min and max sizes,
+//!   description, part version ("6.1.1.225"), base class ("CgpSmartObject"), ...
+//! - `CPlaceholder::Save` (v9, in a `CArchive`): property definition: type, limits, names in 8 languages,
+//!   connections, and combo items.
+//! - Instance property (BaseGroup `FUN_606e646a`, v5): u32 5, u32 flags, u32 category, u32 type,
+//!   BSTR id, and value by type (variables: BSTR + `CExpression`).
 //!
-//! Los hijos son objetos normales (el dibujo inicial); las propiedades no se sustituyen en ellos sino en el
-//! código Java de la pieza, que el runtime ejecuta.
+//! Children are normal objects (initial drawing); properties are not substituted into them directly,
+//! but into the part's Java code executed by the runtime.
 
 use super::bin::{Reader, Writer, R};
 use super::expr::{raw_ref, Expr};
@@ -34,10 +34,10 @@ pub const PLACEHOLDER_VERSION: u32 = 9;
 pub const PROP_VERSION: u32 = 5;
 
 // ---------------------------------------------------------------------------------------------------------------
-// CArchive: cuentas y CStringArray
+// CArchive: counts and CStringArray
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `CArchive::ReadCount`: u16, o 0xFFFF + u32.
+/// `CArchive::ReadCount`: u16, or 0xFFFF + u32.
 fn read_count(r: &mut Reader) -> R<usize> {
     let n = r.u16()?;
     Ok(if n == 0xFFFF { r.u32()? as usize } else { n as usize })
@@ -56,7 +56,7 @@ fn read_strings(r: &mut Reader) -> R<Vec<String>> {
     let at = r.p;
     let n = read_count(r)?;
     if n > 4096 {
-        return Err(format!("CStringArray de {n} cadenas en {at:#x}"));
+        return Err(format!("CStringArray with {n} strings at {at:#x}"));
     }
     (0..n).map(|_| r.cstring()).collect()
 }
@@ -68,7 +68,7 @@ fn write_strings(w: &mut Writer, v: &[String]) {
     }
 }
 
-/// BSTR que puede ser nulo (`u32 0`, distinto de la cadena vacía `u32 2 + NUL`).
+/// Nullable BSTR (`u32 0`, distinct from the empty string `u32 2 + NUL`).
 fn bstr_or_null(r: &mut Reader) -> R<Option<String>> {
     if r.b.get(r.p..r.p + 4) == Some(&[0u8, 0, 0, 0][..]) {
         r.p += 4;
@@ -81,12 +81,12 @@ fn f32_of(r: &mut Reader) -> R<f32> {
     Ok(f32::from_bits(r.u32()?))
 }
 
-/// Lista de u32 precedida de su número (u32).
+/// Length-prefixed (u32) list of u32 values.
 fn read_u32s(r: &mut Reader, what: &str) -> R<Vec<u32>> {
     let at = r.p;
     let n = r.u32()? as usize;
     if n > r.left() / 4 {
-        return Err(format!("{what}: {n} elementos en {at:#x}"));
+        return Err(format!("{what}: {n} elements at {at:#x}"));
     }
     (0..n).map(|_| r.u32()).collect()
 }
@@ -99,10 +99,10 @@ fn write_u32s(w: &mut Writer, v: &[u32]) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Tipos de propiedad
+// Property types
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Tipo de una propiedad (`CPlaceholder::GetXMLName`, `PH_*Type`).
+/// Property type (`CPlaceholder::GetXMLName`, `PH_*Type`).
 pub fn type_name(t: u32) -> &'static str {
     match t {
         1 => "bool",
@@ -141,21 +141,21 @@ fn is_int(t: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Definición: CPlaceholder y CSOItem
+// Definition: CPlaceholder and CSOItem
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Límites de una propiedad numérica o de texto.
+/// Limits for a numeric or string property.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Limits {
     None,
     Int(i32, i32),
     Float(f32, f32),
     Double(f64, f64),
-    /// Cadena: longitud máxima.
+    /// String: maximum length.
     MaxLen(u32),
 }
 
-/// `CComboItem::Save`: u32 1, u32 valor, CStringArray (etiqueta en cada idioma), u32 n + n × u32.
+/// `CComboItem::Save`: u32 1, u32 value, CStringArray (label in each language), u32 n + n × u32.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComboItem {
     pub value: u32,
@@ -170,20 +170,20 @@ pub struct Connection {
     pub value: u32,
 }
 
-/// Definición de una propiedad (`CPlaceholder::Save`, v9).
+/// Property definition (`CPlaceholder::Save`, v9).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placeholder {
-    /// Tipo (`type_name`).
+    /// Type (`type_name`).
     pub ptype: u32,
     pub f8: u32,
     pub fc: u32,
     pub f10: u32,
-    /// Variables: tipos que acepta (1 LoggingGroup, 2 Integer, 4 Float, 8 Boolean, 0x10 String, 0x20 …).
+    /// Variables: accepted kinds (1 LoggingGroup, 2 Integer, 4 Float, 8 Boolean, 0x10 String, 0x20 ...).
     pub tag_kinds: Option<u32>,
     pub limits: Limits,
-    /// Nombre visible en cada idioma (8: inglés, francés, alemán, italiano, español, portugués, chino…).
+    /// Display name in each language (8: English, French, German, Italian, Spanish, Portuguese, Chinese, ...).
     pub names: Vec<String>,
-    /// Segundo CStringArray (descripciones o valores por idioma).
+    /// Second CStringArray (descriptions or per-language values).
     pub texts: Vec<String>,
     pub connections: Vec<Connection>,
     pub combo: Vec<ComboItem>,
@@ -213,7 +213,7 @@ impl Placeholder {
         let at = r.p;
         let n = r.u32()?;
         if n > 1024 {
-            return Err(format!("{n} elementos de combo en {at:#x}"));
+            return Err(format!("{n} combo items at {at:#x}"));
         }
         let mut combo = Vec::new();
         for _ in 0..n {
@@ -267,18 +267,18 @@ impl Placeholder {
         }
     }
 
-    /// Nombre visible en inglés (o el primero que haya).
+    /// Display name in English (or the first non-empty one).
     pub fn label(&self) -> Option<&str> {
         self.names.iter().find(|s| !s.is_empty()).map(String::as_str)
     }
 }
 
-/// Definición del smart object (`CSOItem::Save`, v10). Se lee entera para llegar a las propiedades de la
-/// instancia, que van detrás sin tamaño.
+/// Smart object definition (`CSOItem::Save`, v10). Parsed in full to reach the instance properties
+/// that immediately follow without a length prefix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoItem {
     pub version_number: u32,
-    /// Las 9 cadenas del código (declaraciones, eventos y dibujo), en el orden en que se guardan.
+    /// The 9 code strings (declarations, events, and drawing), in serialized order.
     pub code: Vec<String>,
     pub ints: Vec<u32>,
     pub placeholders: Vec<(String, Placeholder)>,
@@ -286,11 +286,11 @@ pub struct SoItem {
     pub min_height: u32,
     pub component_objects_not_needed: u32,
     pub description: String,
-    /// Versión de la pieza («6.1.1.225»).
+    /// Part version ("6.1.1.225").
     pub item_version: String,
     pub f40: u32,
     pub f50: u32,
-    /// Clase Java base («CgpSmartObject»).
+    /// Base Java class ("CgpSmartObject").
     pub base_class: String,
     pub only_bitmap_objects_needed: u32,
     pub max_width: u32,
@@ -306,12 +306,12 @@ impl SoItem {
         let at = r.p;
         let n = r.u32()?;
         if n > 1024 {
-            return Err(format!("{n} propiedades en la definición ({at:#x})"));
+            return Err(format!("{n} properties in definition ({at:#x})"));
         }
         let mut placeholders = Vec::new();
         for _ in 0..n {
             let id = r.bstr()?;
-            let p = Placeholder::parse(r).map_err(|e| format!("propiedad «{id}» de la definición: {e}"))?;
+            let p = Placeholder::parse(r).map_err(|e| format!("definition property '{id}': {e}"))?;
             placeholders.push((id, p));
         }
         Ok(SoItem {
@@ -364,32 +364,32 @@ impl SoItem {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Propiedades de la instancia
+// Instance properties
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Valor de una propiedad de la instancia, según su tipo.
+/// Value of an instance property, according to its type.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum PropValue {
-    /// Texto o fuente (`text`, `font`): id de cadena y, con flags & 1, la lista de textos/fuentes por idioma.
+    /// Text or font (`text`, `font`): string ID and, when `flags & 1 != 0`, the per-language text/font list.
     Texts { string_id: u32, texts: Option<LanguageDataList> },
     /// COLORREF 0x00BBGGRR.
     Color(u32),
-    /// `parent`: sin datos.
+    /// `parent`: no payload.
     Empty,
-    /// `alarm_group`: id y, con flags & 1, el nombre (`None` dentro: BSTR nulo, el de las piezas sin configurar).
+    /// `alarm_group`: id and, when `flags & 1 != 0`, the name (inner `None` = null BSTR for unconfigured parts).
     AlarmGroup { id: u32, name: Option<Option<String>> },
-    /// Variable: BSTR (vacío en el corpus) y la referencia.
+    /// Variable: BSTR (empty in the corpus) and the expression reference.
     Tag { value: String, expr: Expr },
-    /// El resto (combo, números, cadenas, booleanos…) como texto.
+    /// Everything else (combo, numbers, strings, booleans, ...) as text.
     Text(String),
 }
 
-/// Propiedad de la instancia (BaseGroup, versión 5).
+/// Instance property (BaseGroup, version 5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prop {
     pub flags: u32,
-    /// Categoría (la del XML: 1 Item, 2 Boolean, 3 Color, 4 Combo, 5 Tag, 6 Text, 7 Font…).
+    /// Category (from XML: 1 Item, 2 Boolean, 3 Color, 4 Combo, 5 Tag, 6 Text, 7 Font, ...).
     pub category: u32,
     pub ptype: u32,
     pub id: String,
@@ -398,7 +398,7 @@ pub struct Prop {
 
 impl Prop {
     pub fn parse(r: &mut Reader) -> R<Prop> {
-        r.expect_u32(PROP_VERSION, "propiedad del smart object")?;
+        r.expect_u32(PROP_VERSION, "smart object property")?;
         let flags = r.u32()?;
         let category = r.u32()?;
         let ptype = r.u32()?;
@@ -452,7 +452,7 @@ impl Prop {
         }
     }
 
-    /// Variable de una propiedad de tipo variable (`Carpeta.Var`), sin los `$` de los marcadores.
+    /// Variable name of a variable-type property (`Folder.Var`), without `$` markers.
     pub fn variable(&self) -> Option<String> {
         match &self.value {
             PropValue::Tag { expr, .. } => {
@@ -464,9 +464,9 @@ impl Prop {
     }
 }
 
-/// Referencia de una propiedad de tipo variable a `path`, con los atributos que guarda Vijeo en las 36
-/// propiedades configuradas de los ejemplos: compilada `TagDB.X`, `l24` 1, `l28` 2, `l2c` 2 (una variable),
-/// `l30` 1. Los ids van a 0: Vijeo vuelve a enlazar por nombre al pegar.
+/// Variable-type property reference to `path`, with the attributes Vijeo writes across all 36
+/// configured properties in the samples: compiled `TagDB.X`, `l24` 1, `l28` 2, `l2c` 2 (one variable),
+/// `l30` 1. IDs are 0: Vijeo re-links by name on paste.
 pub fn tag_expr(path: &str) -> Expr {
     let tag = format!("TagDB.{path}");
     Expr {
@@ -484,8 +484,8 @@ pub fn tag_expr(path: &str) -> Expr {
     }
 }
 
-/// Propiedad de variable vacía, como las de los ejemplos y de la Toolchest sin configurar (`kind` -1,
-/// `l2c` y `l30` 0x20).
+/// Empty variable property, as seen in samples and unconfigured Toolchest parts (`kind` -1,
+/// `l2c` and `l30` 0x20).
 pub fn empty_tag_expr() -> Expr {
     Expr {
         raw: String::new(),
@@ -503,13 +503,13 @@ pub fn empty_tag_expr() -> Expr {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Cola completa
+// Full tail
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Cola de un grupo que es un smart object (o un grupo normal).
+/// Tail of a group that is a smart object (or a plain group).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tail {
-    /// Versión del grupo (la que va antes de los hijos).
+    /// Group version (stored before the children).
     pub version: u32,
     pub v1: Option<u32>,
     pub so_flags: u32,
@@ -525,7 +525,7 @@ impl Tail {
         let mut r = Reader::new(b);
         let v = version;
         if matches!(v, 2 | 3) {
-            return Err(format!("grupo de versión {v}: cola no soportada"));
+            return Err(format!("group version {v}: tail not supported"));
         }
         let v1 = if v == 1 { Some(r.u32()?) } else { None };
         let so_flags = if v > 2 { r.u32()? } else { 0 };
@@ -535,16 +535,16 @@ impl Tail {
             let at = r.p;
             let n = r.u32()?;
             if n > 1024 {
-                return Err(format!("{n} propiedades en {at:#x}"));
+                return Err(format!("{n} properties at {at:#x}"));
             }
             for i in 0..n {
-                props.push(Prop::parse(&mut r).map_err(|e| format!("propiedad {i}: {e}"))?);
+                props.push(Prop::parse(&mut r).map_err(|e| format!("property {i}: {e}"))?);
             }
         }
         if (5..=7).contains(&v) {
             let at = r.p;
             if r.u8()? != 0 {
-                return Err(format!("grupo v{v} con XML incrustado en {at:#x}: no soportado"));
+                return Err(format!("group v{v} with embedded XML at {at:#x}: not supported"));
             }
         }
         let (mut flags2, mut x, mut map) = (None, None, Vec::new());
@@ -555,7 +555,7 @@ impl Tail {
             let at = r.p;
             let n = r.u32()?;
             if n > 4096 {
-                return Err(format!("{n} pares en {at:#x}"));
+                return Err(format!("{n} pairs at {at:#x}"));
             }
             for _ in 0..n {
                 let k = r.bstr()?;
@@ -563,7 +563,7 @@ impl Tail {
             }
         }
         if r.left() != 0 {
-            return Err(format!("sobran {} B al final de la cola del grupo ({:#x})", r.left(), r.p));
+            return Err(format!("{} trailing bytes at end of group tail ({:#x})", r.left(), r.p));
         }
         Ok(Tail { version, v1, so_flags, item, props, flags2, x, map })
     }
@@ -611,23 +611,23 @@ impl Tail {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Sobre los nodos
+// Operations on nodes
 // ---------------------------------------------------------------------------------------------------------------
 
 fn group_version(n: &Node) -> Option<u32> {
     n.class_data().get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-/// Cola de un grupo que es un smart object; `None` si el nodo no lo es.
+/// Tail of a group that is a smart object; `None` if the node is not one.
 pub fn read(n: &Node) -> Option<R<Tail>> {
     let Node::Group { tail, .. } = n else { return None };
     if n.kind() != "SmartObject" {
         return None;
     }
-    Some(group_version(n).ok_or_else(|| "grupo sin versión".to_string()).and_then(|v| Tail::parse(v, tail)))
+    Some(group_version(n).ok_or_else(|| "group has no version".to_string()).and_then(|v| Tail::parse(v, tail)))
 }
 
-/// Id de la pieza (`SOItemID` de la animación SmartObject).
+/// Part ID (`SOItemID` from the SmartObject animation).
 pub fn item_id(n: &Node) -> Option<String> {
     let anims = super::anim::parse_ext(n.extension()?).ok()?;
     anims.into_iter().find_map(|a| match a {
@@ -636,27 +636,27 @@ pub fn item_id(n: &Node) -> Option<String> {
     })
 }
 
-/// Sustituye la cola de un smart object.
+/// Replaces the tail of a smart object.
 pub fn write(n: &mut Node, t: &Tail) -> R<()> {
     match n {
         Node::Group { tail, .. } => {
             *tail = t.write();
             Ok(())
         }
-        Node::Leaf(_) => Err("no es un grupo".into()),
+        Node::Leaf(_) => Err("not a group".into()),
     }
 }
 
-/// Lo que se pide para una propiedad.
+/// Requested value for a property.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PropInput {
-    /// Variable (`Carpeta.Var`), o vacía para quitarla.
+    /// Variable (`Folder.Var`), or empty to clear it.
     Variable(String),
     /// Color `RRGGBB`.
     Color(String),
-    /// Combo: índice o etiqueta (en cualquier idioma).
+    /// Combo: index or label (in any language).
     Combo(String),
-    /// Número, cadena o booleano.
+    /// Number, string, or boolean.
     Value(String),
 }
 
@@ -664,7 +664,7 @@ pub enum PropInput {
 fn colorref(s: &str) -> R<u32> {
     let h = s.trim().trim_start_matches('#');
     if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("color «{s}» no válido: usa RRGGBB"));
+        return Err(format!("invalid color '{s}': use RRGGBB"));
     }
     let v = u32::from_str_radix(h, 16).unwrap();
     Ok(((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF))
@@ -675,8 +675,8 @@ pub fn rgb(c: u32) -> String {
     format!("{:02X}{:02X}{:02X}", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
 }
 
-/// Cambia las propiedades `sets` (por id, sin distinguir mayúsculas) de la cola. Devuelve una línea por cambio.
-/// Comprueba el tipo de cada una y, en combos y números, los valores que admite la definición.
+/// Updates `sets` properties (by id, case-insensitive) in the tail. Returns one line per change.
+/// Validates each property's type and, for combos and numbers, the values allowed by the definition.
 pub fn set_props(t: &mut Tail, sets: &[(String, PropInput)]) -> R<Vec<String>> {
     let mut out = Vec::new();
     for (name, input) in sets {
@@ -685,16 +685,16 @@ pub fn set_props(t: &mut Tail, sets: &[(String, PropInput)]) -> R<Vec<String>> {
             .props
             .iter()
             .position(|p| p.id.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("el smart object no tiene la propiedad «{name}» (tiene: {})", ids.join(", ")))?;
+            .ok_or_else(|| format!("smart object does not have property '{name}' (available: {})", ids.join(", ")))?;
         let def = t.item.as_ref().and_then(|it| it.placeholder(&t.props[i].id)).cloned();
         let p = &mut t.props[i];
         let kind = type_name(p.ptype);
-        let bad = |what: &str| format!("«{}» es de tipo {kind}: {what}", p.id);
+        let bad = |what: &str| format!("'{}' is of type {kind}: {what}", p.id);
         match (input, &mut p.value) {
             (PropInput::Variable(v), PropValue::Tag { expr, .. }) => {
                 let v = v.trim();
                 *expr = if v.is_empty() { empty_tag_expr() } else { tag_expr(v) };
-                out.push(format!("{} = {}", p.id, if v.is_empty() { "(sin variable)" } else { v }));
+                out.push(format!("{} = {}", p.id, if v.is_empty() { "(no variable)" } else { v }));
             }
             (PropInput::Color(c), PropValue::Color(old)) => {
                 *old = colorref(c)?;
@@ -703,13 +703,13 @@ pub fn set_props(t: &mut Tail, sets: &[(String, PropInput)]) -> R<Vec<String>> {
             (PropInput::Combo(s) | PropInput::Value(s), PropValue::Text(old)) => {
                 let s = s.trim();
                 let combo = def.as_ref().map(|d| d.combo.as_slice()).unwrap_or(&[]);
-                // El valor de un combo es el `value` de la opción (el ComboIndex del XML), no su posición.
+                // A combo's value is the option's `value` (XML ComboIndex), not its list position.
                 let new = if !combo.is_empty() {
                     let by_value = s.parse::<u32>().ok().and_then(|v| combo.iter().find(|c| c.value == v));
                     let by_label = || combo.iter().find(|c| c.labels.iter().any(|l| l.trim_matches('"').eq_ignore_ascii_case(s.trim_matches('"'))));
                     match by_value.or_else(by_label) {
                         Some(c) => c.value.to_string(),
-                        None => return Err(bad(&format!("«{s}» no es una opción ({})", combo_options(combo).join(", ")))),
+                        None => return Err(bad(&format!("'{s}' is not a valid option ({})", combo_options(combo).join(", ")))),
                     }
                 } else {
                     check_value(p.ptype, s, def.as_ref().map(|d| &d.limits)).map_err(|e| bad(&e))?
@@ -717,47 +717,47 @@ pub fn set_props(t: &mut Tail, sets: &[(String, PropInput)]) -> R<Vec<String>> {
                 *old = new.clone();
                 out.push(format!("{} = {new}", p.id));
             }
-            (_, PropValue::Tag { .. }) => return Err(bad("indica una variable")),
-            (_, PropValue::Color(_)) => return Err(bad("indica un color RRGGBB")),
-            (_, PropValue::Text(_)) => return Err(bad("indica un valor")),
-            _ => return Err(bad("no se puede cambiar (todavía)")),
+            (_, PropValue::Tag { .. }) => return Err(bad("expected a variable")),
+            (_, PropValue::Color(_)) => return Err(bad("expected an RRGGBB color")),
+            (_, PropValue::Text(_)) => return Err(bad("expected a value")),
+            _ => return Err(bad("cannot be modified (yet)")),
         }
     }
     Ok(out)
 }
 
-/// Opciones de un combo: `valor «etiqueta»`.
+/// Combo options formatted as `value 'label'`.
 pub fn combo_options(combo: &[ComboItem]) -> Vec<String> {
-    combo.iter().map(|c| format!("{} «{}»", c.value, c.labels.first().map(String::as_str).unwrap_or("").trim_matches('"'))).collect()
+    combo.iter().map(|c| format!("{} '{}'", c.value, c.labels.first().map(String::as_str).unwrap_or("").trim_matches('"'))).collect()
 }
 
-/// Valor de una propiedad numérica, booleana o de cadena, normalizado como lo guarda Vijeo (en la Toolchest:
-/// booleanos `true`/`false`, `char` de un carácter, números en texto).
+/// Validates and normalizes a numeric, boolean, or string property value as Vijeo stores it (in the Toolchest:
+/// booleans `true`/`false`, single-character `char`, numbers as text).
 fn check_value(ptype: u32, s: &str, limits: Option<&Limits>) -> Result<String, String> {
     match ptype {
         1 => match s.to_lowercase().as_str() {
             "1" | "true" | "sí" | "si" | "yes" => Ok("true".into()),
             "0" | "false" | "no" => Ok("false".into()),
-            _ => Err(format!("«{s}» no es un booleano")),
+            _ => Err(format!("'{s}' is not a boolean")),
         },
         3 => {
             if s.chars().count() == 1 {
                 Ok(s.to_string())
             } else {
-                Err(format!("«{s}» no es un carácter"))
+                Err(format!("'{s}' is not a single character"))
             }
         }
         t if is_int(t) || t == 6 => {
-            let v: i64 = s.parse().map_err(|_| format!("«{s}» no es un entero"))?;
+            let v: i64 = s.parse().map_err(|_| format!("'{s}' is not an integer"))?;
             if let Some(Limits::Int(a, b)) = limits {
                 if a < b && (v < *a as i64 || v > *b as i64) {
-                    return Err(format!("{v} fuera de [{a}, {b}]"));
+                    return Err(format!("{v} out of range [{a}, {b}]"));
                 }
             }
             Ok(v.to_string())
         }
         7 | 8 => {
-            let v: f64 = s.parse().map_err(|_| format!("«{s}» no es un número"))?;
+            let v: f64 = s.parse().map_err(|_| format!("'{s}' is not a number"))?;
             let range = match limits {
                 Some(Limits::Float(a, b)) => Some((*a as f64, *b as f64)),
                 Some(Limits::Double(a, b)) => Some((*a, *b)),
@@ -765,7 +765,7 @@ fn check_value(ptype: u32, s: &str, limits: Option<&Limits>) -> Result<String, S
             };
             if let Some((a, b)) = range {
                 if a < b && (v < a || v > b) {
-                    return Err(format!("{v} fuera de [{a}, {b}]"));
+                    return Err(format!("{v} out of range [{a}, {b}]"));
                 }
             }
             Ok(s.to_string())
@@ -773,19 +773,19 @@ fn check_value(ptype: u32, s: &str, limits: Option<&Limits>) -> Result<String, S
         9 => {
             if let Some(Limits::MaxLen(n)) = limits {
                 if *n > 0 && s.chars().count() > *n as usize {
-                    return Err(format!("más de {n} caracteres"));
+                    return Err(format!("exceeds maximum length of {n} characters"));
                 }
             }
             Ok(s.to_string())
         }
-        _ => Err("no se puede cambiar (todavía)".into()),
+        _ => Err("cannot be modified (yet)".into()),
     }
 }
 
-/// (id, tipo, nombre visible, valor, opciones del combo).
+/// `(id, kind, display_name, value, combo_options)`.
 pub type PropDesc = (String, String, Option<String>, String, Vec<String>);
 
-/// Descripción de cada propiedad para mostrarla.
+/// Describes each property for display.
 pub fn describe(t: &Tail) -> Vec<PropDesc> {
     t.props
         .iter()
@@ -825,7 +825,7 @@ pub(crate) mod tests {
             names: vec!["Nombre".into(), String::new()],
             texts: vec![String::new(), String::new()],
             connections: vec![],
-            // Valores con huecos, como DateFormat (0, 2, 4…): el valor no es la posición.
+            // Values with gaps, like DateFormat (0, 2, 4, ...): the value is not the index.
             combo: combo.iter().enumerate().map(|(i, l)| ComboItem { value: 2 * i as u32, labels: vec![l.to_string()], extra: vec![] }).collect(),
         }
     }
@@ -876,7 +876,7 @@ pub(crate) mod tests {
             let b = t.write();
             assert_eq!(Tail::parse(v, &b).unwrap(), t, "v{v}");
         }
-        // Grupo normal v9: 20 bytes.
+        // Plain v9 group: 20 bytes.
         let plain = [0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let t = Tail::parse(9, &plain).unwrap();
         assert!(t.item.is_none() && t.props.is_empty());
@@ -898,7 +898,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(ch, ["DayVariable = Carpeta.iDia", "Format = 2", "Color = FF8000"]);
         assert_eq!(set_props(&mut t, &[("Format".into(), PropInput::Combo("4".into()))]).unwrap(), ["Format = 4"]);
-        assert!(set_props(&mut t, &[("Format".into(), PropInput::Combo("1".into()))]).is_err(), "1 no es un valor del combo");
+        assert!(set_props(&mut t, &[("Format".into(), PropInput::Combo("1".into()))]).is_err(), "1 is not a valid combo value");
         set_props(&mut t, &[("Format".into(), PropInput::Combo("2".into()))]).unwrap();
         let back = Tail::parse(9, &t.write()).unwrap();
         assert_eq!(back.prop("DayVariable").unwrap().variable().as_deref(), Some("Carpeta.iDia"));
@@ -908,14 +908,14 @@ pub(crate) mod tests {
         assert_eq!(back.prop("Color").unwrap().value, PropValue::Color(0x0080FF));
         let d = describe(&back);
         assert_eq!(d[1].1, "combo");
-        assert_eq!(d[1].4, ["0 «mm/dd/yy»", "2 «dd/mm/yy»", "4 «yy/mm/dd»"]);
+        assert_eq!(d[1].4, ["0 'mm/dd/yy'", "2 'dd/mm/yy'", "4 'yy/mm/dd'"]);
         assert_eq!(d[1].3, "2");
         assert_eq!(d[2].3, "FF8000");
-        // Errores: tipo equivocado, opción que no existe, propiedad que no existe.
+        // Errors: wrong type, non-existent option, non-existent property.
         assert!(set_props(&mut t, &[("Color".into(), PropInput::Variable("X".into()))]).is_err());
-        assert!(set_props(&mut t, &[("Format".into(), PropInput::Combo("yy".into()))]).unwrap_err().contains("no es una opción"));
-        assert!(set_props(&mut t, &[("Nada".into(), PropInput::Value("1".into()))]).unwrap_err().contains("no tiene"));
-        // Quitar la variable.
+        assert!(set_props(&mut t, &[("Format".into(), PropInput::Combo("yy".into()))]).unwrap_err().contains("is not a valid option"));
+        assert!(set_props(&mut t, &[("Nada".into(), PropInput::Value("1".into()))]).unwrap_err().contains("does not have property"));
+        // Clear the variable.
         set_props(&mut t, &[("DayVariable".into(), PropInput::Variable(String::new()))]).unwrap();
         assert_eq!(t.prop("DayVariable").unwrap().variable(), None);
     }

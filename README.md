@@ -1,57 +1,57 @@
 # vijeo-mcp
 
 [![Release](https://img.shields.io/github/v/release/jcostasuarez/vijeo-mcp?label=release)](https://github.com/jcostasuarez/vijeo-mcp/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](#requisitos)
-[![Language](https://img.shields.io/badge/Rust-100%25%20native-DEA584)](#arquitectura-y-compilación)
-[![MCP](https://img.shields.io/badge/MCP-62%20tools%20%7C%2045%20offline%20%7C%2017%20compact-2ea44f)](#catálogo-de-herramientas)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](#requirements)
+[![Language](https://img.shields.io/badge/Rust-100%25%20native-DEA584)](#architecture-and-building)
+[![MCP](https://img.shields.io/badge/MCP-62%20tools%20%7C%2045%20offline%20%7C%2017%20compact-2ea44f)](#tool-catalog)
 
-Servidor **Model Context Protocol (MCP)** por `stdio`, escrito en Rust puro (`rmcp` 3.12), para inspeccionar, validar, renderizar, editar y compilar proyectos de **Vijeo-Designer 6.3** desde cualquier agente de IA.
+A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`rmcp` 3.12), to inspect, validate, render, edit, and build **Vijeo-Designer 6.3** projects from any AI agent.
 
-### Qué ofrece
+### What It Offers
 
-- **Offline-first en milisegundos (incluso sin Vijeo instalado)**: lee, valida y edita archivos `.vdz` / `.SwxCF` directamente en memoria (variables, alarmas BOOL y numéricas, UDTs, indirectas, pantallas base/popup/maestro, widgets incluyendo `TrendGraph`, acciones, scripts, comunicaciones, seguridad, recetas y data logging) **sin abrir `Vijeo-Frame.exe` ni tocar el portapapeles**; si Vijeo-Designer no está instalado, arranca automáticamente en modo offline puro.
-- **Compilación de scripts en `< 1 ms`**: incluye el puente COM nativo de 32 bits `vijeo-script-x86.exe` contra `ScriptEngine.dll` (sin PowerShell ni C#/.NET).
-- **Transacciones atómicas (`vdz_batch`)**: encadena múltiples ediciones sobre un mismo `.SwxCF` en memoria, valida con `vdz_validate` y escribe el `.vdz` una sola vez (rollback limpio ante cualquier error).
-- **Previsualización visual SVG/PNG, Resumen ejecutivo, Diff y Documentación**: inspecciona un proyecto en 1 llamada (`vdz_overview`), renderiza paneles a SVG en `< 10 ms` y a **PNG** con vista previa multimodal (`include_image: true` / `save_png`) detectando solapamientos (`vdz_panel_render`), compara dos `.vdz` (`vdz_diff`) y exporta documentación técnica en Markdown (`vdz_doc_export`).
-- **Automatización online cuando hace falta**: pilota `Vijeo-Frame.exe` (sin API COM) para `Build All`, proyectos/targets nuevos, piezas de la Toolchest y exportación `.vxml`.
+- **Offline-first in milliseconds (even without Vijeo installed)**: reads, validates, and edits `.vdz` / `.SwxCF` files directly in memory (variables, BOOL and numeric alarms, UDTs, indirects, base/popup/master panels, widgets including `TrendGraph`, actions, scripts, communications, security, recipes, and data logging) **without opening `Vijeo-Frame.exe` or touching the clipboard**; if Vijeo-Designer is not installed, it automatically starts in pure offline mode.
+- **Script compilation in `< 1 ms`**: includes the native 32-bit COM bridge `vijeo-script-x86.exe` against `ScriptEngine.dll` (no PowerShell or C#/.NET).
+- **Atomic transactions (`vdz_batch`)**: chains multiple edits on the same `.SwxCF` in memory, validates with `vdz_validate`, and writes the `.vdz` once (clean rollback on any error).
+- **Visual SVG/PNG preview, Executive Overview, Diff, and Documentation**: inspects a project in 1 call (`vdz_overview`), renders panels to SVG in `< 10 ms` and to **PNG** with multimodal preview (`include_image: true` / `save_png`) detecting overlaps (`vdz_panel_render`), compares two `.vdz` files (`vdz_diff`), and exports technical documentation in Markdown (`vdz_doc_export`).
+- **Online automation when needed**: drives `Vijeo-Frame.exe` (without a COM API) for `Build All`, new projects/targets, Toolchest parts, and `.vxml` export.
 
 ---
 
-## Inicio rápido
+## Quick Start
 
-### 1. Descargar el release
+### 1. Download the Release
 
-Descargá **`vijeo-mcp-1.1.0.zip`** desde [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) y descomprimilo en una carpeta fija (por ejemplo `C:\tools\vijeo-mcp\`).
+Download **`vijeo-mcp-1.3.0.zip`** from [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract it to a fixed directory (for example `C:\tools\vijeo-mcp\`).
 
-El paquete contiene:
-- `vijeo-mcp.exe` (servidor MCP x64, CRT estático — no requiere redistribuible de VC++).
-- `vijeo-script-x86.exe` (puente COM nativo x86 para `ScriptEngine.dll`, debe quedar junto a `vijeo-mcp.exe`).
+The package contains:
+- `vijeo-mcp.exe` (x64 MCP server, static CRT — no VC++ redistributable required).
+- `vijeo-script-x86.exe` (native x86 COM bridge for `ScriptEngine.dll`; must remain next to `vijeo-mcp.exe`).
 - `README.md`.
 
-### 2. Verificar el entorno
+### 2. Verify the Environment
 
 ```powershell
 C:\tools\vijeo-mcp\vijeo-mcp.exe --doctor
 ```
 
-Comprueba la instalación de Vijeo-Designer 6.3, `vijeo-script-x86.exe` (self-test en frío y caliente), catálogos `TargetInfo`/`Toolchest`, `public.xsd`, `DataConverter.exe` y carpetas temporales.
+Checks the Vijeo-Designer 6.3 installation, `vijeo-script-x86.exe` (cold and warm self-test), `TargetInfo`/`Toolchest` catalogs, `public.xsd`, `DataConverter.exe`, and temporary directories.
 
-### 3. Registrar en tu cliente MCP
+### 3. Register in Your MCP Client
 
 **Claude Code:**
 
 ```bash
-# Modo completo (62 herramientas: offline + automatización de Vijeo-Frame)
+# Full mode (62 tools: offline + Vijeo-Frame automation)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe
 
-# Modo sólo offline (45 herramientas, menor consumo de tokens de esquema)
+# Offline-only mode (45 tools, lower schema token consumption)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile offline
 
-# Modo compacto (17 herramientas esenciales: vdz_overview, vdz_batch, vdz_validate, vdz_panel_render, lecturas...)
+# Compact mode (17 essential tools: vdz_overview, vdz_batch, vdz_validate, vdz_panel_render, reads...)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile compact
 ```
 
-**Cliente MCP genérico (`.mcp.json` / Cursor / Antigravity / Claude Desktop):**
+**Generic MCP Client (`.mcp.json` / Cursor / Antigravity / Claude Desktop):**
 
 ```json
 {
@@ -64,40 +64,40 @@ claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile compact
 }
 ```
 
-> Agregá `"--profile", "offline"` (o `"--offline-only"`) si sólo vas a trabajar sobre archivos `.vdz` sin abrir Vijeo-Frame, o `"--profile", "compact"` para exponer únicamente las 17 herramientas troncales.
+> Add `"--profile", "offline"` (or `"--offline-only"`) if you only work on `.vdz` files without opening Vijeo-Frame, or `"--profile", "compact"` to expose only the 17 core tools.
 
 ---
 
-## Ejemplos rápidos
+## Quick Examples
 
-### Diagnóstico y benchmark CLI
+### CLI Diagnostics and Benchmark
 
 ```powershell
-# Diagnóstico del entorno (admite --json)
+# Environment diagnostics (supports --json)
 vijeo-mcp.exe --doctor
 
-# Benchmark offline reproducible (frío vs. caliente de SwxCache y ScriptEngine)
-vijeo-mcp.exe --bench C:\proyectos\MiPlanta.vdz
+# Reproducible offline benchmark (cold vs. warm SwxCache and ScriptEngine)
+vijeo-mcp.exe --bench C:\projects\MyPlant.vdz
 ```
 
-Ejemplo de salida de `--doctor`:
+Example `--doctor` output:
 
 ```text
-[OK] Instalacion   Vijeo-Designer 6.3.0.103 (vd63, exact)
+[OK] Installation  Vijeo-Designer 6.3.0.103 (vd63, exact)
 [OK] ScriptEngine  vijeo-script-x86.exe | self-test cold 35.2 ms, warm 0.29 ms
-[OK] TargetInfo    59 modelos (56 creables, 15 familias) | cache: hit (8.3 ms)
-[OK] Toolchest     139 bibliotecas, 4481 piezas | cache: hit
-[OK] Auxiliares    public.xsd: OK | DataConverter.exe: OK
+[OK] TargetInfo    59 models (56 creatable, 15 families) | cache: hit (8.3 ms)
+[OK] Toolchest     139 libraries, 4481 parts | cache: hit
+[OK] Helpers       public.xsd: OK | DataConverter.exe: OK
 ```
 
-### Lote transaccional con `vdz_batch`
+### Transactional Batch with `vdz_batch`
 
-En una sola llamada podés crear variables con alarma numérica, crear una pantalla, insertar un `BarGraph` y validar todo antes de escribir el `.vdz`:
+In a single call you can create variables with numeric alarms, create a panel, insert a `BarGraph`, and validate everything before writing the `.vdz`:
 
 ```json
 {
-  "path": "C:\\proyectos\\Planta.vdz",
-  "save_as": "C:\\proyectos\\Planta_v2.vdz",
+  "path": "C:\\projects\\Plant.vdz",
+  "save_as": "C:\\projects\\Plant_v2.vdz",
   "validate_after": true,
   "steps": [
     {
@@ -105,7 +105,7 @@ En una sola llamada podés crear variables con alarma numérica, crear una panta
       "operations": [
         {
           "op": "add",
-          "name": "NivelTanque",
+          "name": "TankLevel",
           "data_type": "REAL",
           "settings": {
             "alarm": { "enabled": true, "lolo": 5.0, "lo": 15.0, "hi": 85.0, "hihi": 95.0, "deadband": 1.0, "group": "AlarmGroup1" }
@@ -113,12 +113,12 @@ En una sola llamada podés crear variables con alarma numérica, crear una panta
         }
       ]
     },
-    { "step": "panel_create", "name": "Tanques" },
+    { "step": "panel_create", "name": "Tanks" },
     {
       "step": "panel_insert",
-      "panel": "Tanques",
+      "panel": "Tanks",
       "items": [
-        { "kind": "bar_graph", "name": "BG_Nivel", "x": 40, "y": 40, "width": 60, "height": 220, "variable": "NivelTanque", "min": 0, "max": 100 }
+        { "kind": "bar_graph", "name": "BG_Level", "x": 40, "y": 40, "width": 60, "height": 220, "variable": "TankLevel", "min": 0, "max": 100 }
       ]
     }
   ]
@@ -127,143 +127,151 @@ En una sola llamada podés crear variables con alarma numérica, crear una panta
 
 ---
 
-## Opciones de línea de comandos
+## Command-Line Options
 
-| Opción | Descripción |
+| Option | Description |
 |---|---|
-| `--profile <full\|offline\|compact>` | Perfil de herramientas expuestas: `full` (**62**), `offline` (**45**) o `compact` (**17** esenciales) |
-| `--offline-only` | Alias compatible de `--profile offline` (oculta las 17 herramientas de UI online) |
-| `-V`, `--version` | Muestra la versión de `vijeo-mcp` y sale |
-| `--doctor [--json]` | Diagnóstico del entorno sin arrancar el servidor (exit `0` si está saludable) |
-| `--bench <ruta.vdz> [--json]` | Benchmark offline (frío vs. caliente) sobre un `.vdz` o `.SwxCF` |
-| `--probe-models` / `--probe-only <texto>` | Prueba en Vijeo qué modelos permite crear la licencia instalada y cachea el resultado en `%LOCALAPPDATA%\vijeo-mcp` |
-| `--vijeo-version 6.3` | Fija la versión de Vijeo-Designer a utilizar |
-| `--max-instances 3` | Máximo de instancias simultáneas de `Vijeo-Frame.exe` |
-| `--start-timeout 30` | Timeout base de arranque (mínimo 180 s al abrir/crear proyectos por migración de versión) |
-| `--call-timeout 60` / `--build-timeout 600` | Timeouts de operaciones UI y compilación / exportación XML |
-| `--dialog-grace 1500` | Margen (ms) antes de fallar ante un diálogo desconocido |
-| `--protect <dir>` | Carpeta adicional protegida contra escritura (repetible) |
-| `--cache-dir <dir>` / `--log-file <ruta>` | Directorio de caché y archivo de log (nivel con `RUST_LOG`) |
+| `--profile <full\|offline\|compact>` | Exposed tool profile: `full` (**62**), `offline` (**45**), or `compact` (**17** essential tools) |
+| `--offline-only` | Compatibility alias for `--profile offline` (hides the 17 online UI tools) |
+| `-V`, `--version` | Prints the `vijeo-mcp` version and exits |
+| `--doctor [--json]` | Environment diagnostics without starting the server (exit `0` if healthy) |
+| `--bench <path.vdz> [--json]` | Offline benchmark (cold vs. warm) on a `.vdz` or `.SwxCF` |
+| `--probe-models` / `--probe-only <text>` | Probes Vijeo for which models the installed license can create and caches the result in `%LOCALAPPDATA%\vijeo-mcp` |
+| `--vijeo-version 6.3` | Pins the Vijeo-Designer version to use |
+| `--max-instances 3` | Maximum simultaneous `Vijeo-Frame.exe` instances |
+| `--start-timeout 30` | Base startup timeout (minimum 180 s when opening/creating projects due to version migration) |
+| `--call-timeout 60` / `--build-timeout 600` | Timeouts for UI operations and build / XML export |
+| `--dialog-grace 1500` | Grace period (ms) before failing on an unknown dialog |
+| `--protect <dir>` | Additional write-protected directory (repeatable) |
+| `--cache-dir <dir>` / `--log-file <path>` | Cache directory and log file (level set via `RUST_LOG`) |
 
 ---
 
-## Requisitos
+## Requirements
 
-- **Windows** (x64). Para herramientas offline sobre `.vdz`/`.SwxCF` (`vdz_*`, `target_config*`, `panel_*` con `path`, etc.), **no es obligatorio tener Vijeo-Designer instalado**: si no se detecta instalación, el servidor arranca automáticamente en modo offline puro.
-- **Vijeo-Designer 6.3** (`6.3.0.103` verificado, con `TargetInfo`, `HMI IO` y `ScriptEngine.dll`) y sesión de escritorio únicamente para compilación de scripts con `ScriptEngine.dll`, catálogos de la instalación y herramientas online que abren `Vijeo-Frame.exe`.
-- Sólo para `project_export_xml`: clave de registro `HKLM\SOFTWARE\WOW6432Node\Schneider Electric\Vijeo-Designer63\Vijeo-Frame\Options\SupportsXMLImportExport = 1` (DWORD). Ninguna herramienta offline (`vdz_*`, `script_lint`, `variable_lookup`) requiere esa clave ni `Export Project`.
+- **Windows** (x64). For offline tools on `.vdz`/`.SwxCF` (`vdz_*`, `target_config*`, `panel_*` with `path`, etc.), **Vijeo-Designer does not need to be installed**: if no installation is detected, the server automatically starts in pure offline mode.
+- **Vijeo-Designer 6.3** (`6.3.0.103` verified, with `TargetInfo`, `HMI IO`, and `ScriptEngine.dll`) and an interactive desktop session only for script compilation with `ScriptEngine.dll`, installation catalogs, and online tools that launch `Vijeo-Frame.exe`.
+- Only for `project_export_xml`: registry key `HKLM\SOFTWARE\WOW6432Node\Schneider Electric\Vijeo-Designer63\Vijeo-Frame\Options\SupportsXMLImportExport = 1` (DWORD). No offline tool (`vdz_*`, `script_lint`, `variable_lookup`) requires this key or `Export Project`.
 
 ---
 
-## Catálogo de herramientas
+## Tool Catalog
 
-> **62 herramientas** en modo completo (`--profile full`) · **45 herramientas** con `--profile offline` / `--offline-only` · **17 herramientas** con `--profile compact` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`auditar_proyecto`, `crear_pantalla_hmi`, `clonar_equipo_y_variables`, `documentar_proyecto`, `revisar_alarmas`).
+> **62 tools** in full mode (`--profile full`) · **45 tools** with `--profile offline` / `--offline-only` · **17 tools** with `--profile compact` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
 >
-> Las herramientas unificadas aceptan **`path`** (offline sobre `.vdz`, preferido) o **`project`** (proyecto abierto en Vijeo-Frame; en lecturas pasá `sync_from_ui: true` sólo si editaste a mano en la ventana de Vijeo).
+> Unified tools accept **`path`** (offline on `.vdz`, preferred) or **`project`** (open project in Vijeo-Frame; on reads pass `sync_from_ui: true` only if you edited manually in the Vijeo window).
 
-### Resumen ejecutivo, lotes, validación, diff y documentación
+### Executive Overview, Batching, Validation, Diff, and Documentation
 
-| Herramienta | Modo | Qué hace |
+| Tool | Mode | What It Does |
 |---|---|---|
-| `vdz_overview` | `path` / `project` | Resumen ejecutivo del proyecto en 1 llamada: target/modelo/resolución/red ETH1-ETH2, totales de variables, equipos, paneles, acciones y subsistemas |
-| `vdz_batch` | Offline | Transacción atómica multi-paso (16 tipos de operación) en memoria con `validate_after` y rollback automático |
-| `vdz_validate` | `path` / `project` | Validador estático pre-build en `< 1 s`: enlaces rotos (`4310`), smart objects vacíos (`4336`), `PanelID` colgantes (`2010`), red/ETH2 (`1125`/`1126`/`1331`), reglas de variables (`1110`/`2003`) y scripts |
-| `vdz_diff` | Offline | Comparación semántica entre dos `.vdz`/`.SwxCF` (targets, I/O, variables, alarmas, pantallas, objetos, acciones y scripts; `summary_only: true` para resumen rápido) |
-| `vdz_doc_export` | `path` / `project` | Genera documentación técnica completa en Markdown (comunicaciones, variables, alarmas, pantallas, acciones y referencias cruzadas), con `save_to` opcional |
+| `vdz_overview` | `path` / `project` | One-call project executive summary: target/model/resolution/ETH1-ETH2 network, variable, equipment, panel, action, and subsystem counts |
+| `vdz_batch` | Offline | Atomic multi-step in-memory transaction (16 operation types) with `validate_after` and automatic rollback |
+| `vdz_validate` | `path` / `project` | Pre-build static validator in `< 1 s`: broken links (`4310`), empty smart objects (`4336`), dangling `PanelID`s (`2010`), network/ETH2 (`1125`/`1126`/`1331`), variable rules (`1110`/`2003`), and scripts |
+| `vdz_diff` | Offline | Semantic comparison between two `.vdz`/`.SwxCF` files (targets, I/O, variables, alarms, panels, objects, actions, and scripts; `summary_only: true` for a quick summary) |
+| `vdz_doc_export` | `path` / `project` | Generates complete technical documentation in Markdown (communications, variables, alarms, panels, actions, and cross-references), with optional `save_to` |
 
-### Variables, alarmas y referencias cruzadas
+### Variables, Alarms, and Cross-References
 
-| Herramienta | Modo | Qué hace |
+| Tool | Mode | What It Does |
 |---|---|---|
-| `vdz_variable_list` | `path` / `project` | Lista variables con filtros (`folder`, `data_type`, `has_alarm`, `include_system`, `include_elements`) y paginación (`limit`/`offset`) |
-| `variable_lookup` | `path` / `project` | Consulta existencia, tipo y dirección de una variable sin exportar `.vxml` |
-| `vdz_variable_edit` | Offline | CRUD en lote: variables (`add`, `set`, `clone`, `delete`, `rename`, `move`), carpetas, UDTs (`add_data_type`), estructuras (`add_structure_variable`), indirectas (`add_indirect`, `set_indirect_template`), grupos de alarmas (`add_alarm_group`, `rename_alarm_group`), alarmas BOOL y **numéricas** (`lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `retentive`, `sharing`, `input_range` y `data_scaling` |
-| `variables_import` | `path` / `project` | Importación masiva desde CSV (`csv`, `csv_text`) o lista `variables` (offline directo a `.vdz` u online vía Vijeo) |
-| `variables_generate_csv` | Offline / `project` | Genera un CSV en formato Export/Import de Vijeo validando palabras reservadas |
-| `vdz_cross_references` | `path` / `project` | Mapa de usos por variable, variables sin usar (`only_unused`) y enlaces rotos (`only_broken`), con paginación |
+| `vdz_variable_list` | `path` / `project` | Lists variables with filters (`folder`, `data_type`, `has_alarm`, `include_system`, `include_elements`) and pagination (`limit`/`offset`) |
+| `variable_lookup` | `path` / `project` | Checks existence, type, and address of a variable without exporting `.vxml` |
+| `vdz_variable_edit` | Offline | Batch CRUD: variables (`add`, `set`, `clone`, `delete`, `rename`, `move`), folders, UDTs (`add_data_type`), structures (`add_structure_variable`), indirects (`add_indirect`, `set_indirect_template`), alarm groups (`add_alarm_group`, `rename_alarm_group`), BOOL and **numeric** alarms (`lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `retentive`, `sharing`, `input_range`, and `data_scaling` |
+| `variables_import` | `path` / `project` | Bulk import from CSV (`csv`, `csv_text`) or a `variables` list (offline directly into `.vdz` or online via Vijeo) |
+| `variables_generate_csv` | Offline / `project` | Generates a Vijeo Export/Import format CSV while validating reserved words |
+| `vdz_cross_references` | `path` / `project` | Usage map per variable, unused variables (`only_unused`), and broken links (`only_broken`), with pagination |
 
-### Pantallas, widgets y render SVG/PNG
+### Panels, Widgets, and SVG/PNG Rendering
 
-| Herramienta | Modo | Qué hace |
+| Tool | Mode | What It Does |
 |---|---|---|
-| `vdz_panel_list` | `path` / `project` | Lista paneles base (con carpetas `BP:\Carpeta\Panel`), maestros y popups con `PanelID`/`WindowID` y cantidad de objetos |
-| `vdz_panel_objects` | `path` / `project` | Inspecciona objetos de paneles **base, popup o maestro** directo del `.SwxCF` (incluidos `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph` y `SmartObject`), con filtros `kind`/`text` y paginación `limit`/`offset` |
-| `vdz_panel_render` | `path` / `project` | Renderiza cualquier panel a **SVG 1.1** en `< 10 ms` y a **PNG** (`save_png` o `include_image: true` como `ContentBlock::image` para inspección visual multimodal), detectando objetos fuera de límites o solapados (`layout_issues`), con `save_svg` opcional |
-| `panel_create`, `panel_rename`, `panel_delete` | `path` / `project` | Crea, renombra o borra paneles (offline sobre `.vdz` o vía Navigator en Vijeo-Frame) |
-| `vdz_panel_clone`, `vdz_panel_folder_create` | Offline | Clona paneles base, maestros o ventanas emergentes (`group`, `panel_id`, `master_panel_id`, `empty: true` en base) o crea carpetas anidadas de paneles |
-| `panel_edit`, `panel_insert` | `path` / `project` | Edita (`remap_panel_ids`, `set_master_panel` para enlazar/desenlazar paneles maestros offline, textos, colores, acciones, animaciones, smart objects) e inserta objetos (botones con scripts, lámparas, displays, textos, formas, `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, **`TrendGraph`**, **`AlarmSummary`**). Con `path` opera directo sobre `.SwxCF`; con `project` usa portapapeles OLE (necesario para piezas de `toolchest`). Soporta `return_objects` y `defer_save` |
+| `vdz_panel_list` | `path` / `project` | Lists base panels (with `BP:\Folder\Panel` folders), master panels, and popups with `PanelID`/`WindowID` and object count |
+| `vdz_panel_objects` | `path` / `project` | Inspects objects on **base, popup, or master** panels directly from `.SwxCF` (including `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`, and `SmartObject`), with `kind`/`text` filters and `limit`/`offset` pagination |
+| `vdz_panel_render` | `path` / `project` | Renders any panel to **SVG 1.1** in `< 10 ms` and to **PNG** (`save_png` or `include_image: true` as `ContentBlock::image` for multimodal visual inspection), detecting out-of-bounds or overlapping objects (`layout_issues`), with optional `save_svg` |
+| `panel_create`, `panel_rename`, `panel_delete` | `path` / `project` | Creates, renames, or deletes panels (offline on `.vdz` or via Navigator in Vijeo-Frame) |
+| `vdz_panel_clone`, `vdz_panel_folder_create` | Offline | Clones base, master, or popup panels (`group`, `panel_id`, `master_panel_id`, `empty: true` for base) or creates nested panel folders |
+| `panel_edit`, `panel_insert` | `path` / `project` | Edits (`remap_panel_ids`, `set_master_panel` to link/unlink master panels offline, texts, colors, actions, animations, smart objects) and inserts objects (buttons with scripts, lamps, displays, text, shapes, `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, **`TrendGraph`**, **`AlarmSummary`**). With `path` operates directly on `.SwxCF`; with `project` uses the OLE clipboard (required for `toolchest` parts). Supports `return_objects` and `defer_save` |
 
-### Acciones y scripts
+### Actions and Scripts
 
-| Herramienta | Modo | Qué hace |
+| Tool | Mode | What It Does |
 |---|---|---|
-| `vdz_action_list`, `vdz_panel_report` | `path` / `project` | Lee acciones globales y acciones de panel directo de `ActionsManagerStream` (`vdz_action_list` admite paginación `limit`/`offset`) |
-| `vdz_action_edit` | Offline | Crea, actualiza o borra acciones globales y de panel (`OnOpen`, `OnClose`, `WhileOpen`, periódicas, condicionales, etc.) resolviendo OIDs y compilando scripts vía `vijeo-script-x86.exe` |
-| `script_lint` | `path` / `project` / texto | Linter Rust + compilación real contra `ScriptEngine.dll` (soporta `Sys`, `Sound`, `LPopupWindow`, `LAlarmGroup`, `LAlarm`, `LRecipe`, `TextFile`, `LPanel`, etc.) |
+| `vdz_action_list`, `vdz_panel_report` | `path` / `project` | Reads global and panel actions directly from `ActionsManagerStream` (`vdz_action_list` supports `limit`/`offset` pagination) |
+| `vdz_action_edit` | Offline | Creates, updates, or deletes global and panel actions (`OnOpen`, `OnClose`, `WhileOpen`, periodic, conditional, etc.), resolving OIDs and compiling scripts via `vijeo-script-x86.exe` |
+| `script_lint` | `path` / `project` / text | Rust linter + real compilation against `ScriptEngine.dll` (supports `Sys`, `Sound`, `LPopupWindow`, `LAlarmGroup`, `LAlarm`, `LRecipe`, `TextFile`, `LPanel`, etc.) |
 
-### Comunicaciones, I/O y subsistemas
+### Communications, I/O, and Subsystems
 
-| Herramienta | Modo | Qué hace |
+| Tool | Mode | What It Does |
 |---|---|---|
-| `target_config` | `path` / `project` | Descarga (ETH1/ETH2), drivers, equipos y `scan_group_details` (`scan_rate_ms`, `data_sharing`) |
-| `target_config_set` | Offline | Edita ETH1/ETH2, `DriverConfig`, equipos Modbus TCP/serie (`ProtocolConfig`) y propiedades/renombrado/`initial_panel_id` de target |
-| `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` | Offline | Alta/baja de equipos Modbus TCP bajo drivers existentes (con registro automático del grupo de escaneo en `TagDatabase`) y edición/renombrado de grupos de escaneo |
-| `vdz_subsystems` | `path` / `project` | Lee seguridad (grupos, usuarios, política), recetas y registro de datos (`section`: `all`/`security`/`recipes`/`data_logging`) |
-| `vdz_security_user_edit` | Offline | Alta, edición y baja de usuarios y grupos (`add_group`, `remove_group`, inicialización automática en proyectos sin BD de usuarios) con hashes compatibles con Vijeo 6.3 |
-| `vdz_recipes_edit` | Offline | Alta, edición y baja de recetas, renombrado y creación de nuevos grupos de recetas con ingredientes (`add_group`, incluso desde cero) |
-| `vdz_datalogging_edit` | Offline | Alta, edición y baja de grupos y horarios de registro de datos |
+| `target_config` | `path` / `project` | Download settings (ETH1/ETH2), drivers, equipment, and `scan_group_details` (`scan_rate_ms`, `data_sharing`) |
+| `target_config_set` | Offline | Edits ETH1/ETH2, `DriverConfig`, Modbus TCP/serial equipment (`ProtocolConfig`), and target properties/renaming/`initial_panel_id` |
+| `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` | Offline | Adds/removes Modbus TCP equipment under existing drivers (with automatic scan group registration in `TagDatabase`) and edits/renames scan groups |
+| `vdz_subsystems` | `path` / `project` | Reads security (groups, users, policy), recipes, and data logging (`section`: `all`/`security`/`recipes`/`data_logging`) |
+| `vdz_security_user_edit` | Offline | Adds, edits, and deletes users and groups (`add_group`, `remove_group`, automatic initialization in projects without a user DB) with Vijeo 6.3-compatible hashes |
+| `vdz_recipes_edit` | Offline | Adds, edits, and deletes recipes, renames groups, and creates new recipe groups with ingredients (`add_group`, even from scratch) |
+| `vdz_datalogging_edit` | Offline | Adds, edits, and deletes data logging groups and schedules |
 
-### Estado, catálogos y utilidades
+### Status, Catalogs, and Utilities
 
-| Herramienta | Qué hace |
+| Tool | What It Does |
 |---|---|
-| `vijeo_installations`, `vijeo_status` | Instalaciones detectadas, capacidades, instancias abiertas y carpetas temporales huérfanas |
-| `catalog_list_models`, `catalog_list_families`, `catalog_list_drivers` | Catálogo de HMIs y drivers instalados (carga diferida con caché en disco) |
-| `toolchest_list` | Bibliotecas y búsqueda indexada en caché de piezas de la Toolchest |
-| `vdz_copy`, `vdz_rename`, `vdz_delete` | Copia, renombra o envía `.vdz` a la Papelera sin abrir Vijeo |
-| `xml_validate`, `data_convert` | Valida `.vxml` contra `public.xsd` (worker persistente) y convierte `.rcp`/`.dat` ↔ CSV con `DataConverter.exe` |
+| `vijeo_installations`, `vijeo_status` | Detected installations, capabilities, open instances, and orphaned temporary folders |
+| `catalog_list_models`, `catalog_list_families`, `catalog_list_drivers` | Installed HMI and driver catalogs (lazy-loaded with disk cache) |
+| `toolchest_list` | Libraries and cached indexed search of Toolchest parts |
+| `vdz_copy`, `vdz_rename`, `vdz_delete` | Copies, renames, or sends `.vdz` files to the Recycle Bin without opening Vijeo |
+| `xml_validate`, `data_convert` | Validates `.vxml` against `public.xsd` (persistent worker) and converts `.rcp`/`.dat` ↔ CSV with `DataConverter.exe` |
 
 <details>
-<summary><strong>Herramientas online de Vijeo-Frame (17 tools — ocultas con <code>--offline-only</code>)</strong></summary>
+<summary><strong>Online Vijeo-Frame tools (17 tools — hidden with <code>--offline-only</code>)</strong></summary>
 
-| Herramienta | Qué hace |
+| Tool | What It Does |
 |---|---|
-| `project_new`, `project_open`, `project_info`, `project_save`, `project_close`, `project_rename`, `project_show_in_vijeo` | Ciclo de vida completo de proyectos abiertos en instancias visibles de `Vijeo-Frame.exe` (sobre copias temporales) |
-| `target_list`, `target_add`, `target_rename`, `target_delete` | Gestión de targets en un proyecto abierto |
-| `project_build`, `target_build`, `project_messages` | `Build All` con diagnóstico estructurado de la Feedback Zone (`include_output: true` para log crudo). Acepta `project` o `path` |
-| `project_export_xml` | Exporta `<proyecto>.vxml` e imágenes (requiere `SupportsXMLImportExport=1`) |
-| `project_goto` | Abre un panel base en la ventana de Vijeo-Frame |
-| `equipment_add` | Añade equipos/drivers (Modbus TCP/RTU, XWAY, Siemens, Rockwell…) mediante el asistente New Driver |
+| `project_new`, `project_open`, `project_info`, `project_save`, `project_close`, `project_rename`, `project_show_in_vijeo` | Full lifecycle for open projects in visible `Vijeo-Frame.exe` instances (on temporary copies) |
+| `target_list`, `target_add`, `target_rename`, `target_delete` | Target management in an open project |
+| `project_build`, `target_build`, `project_messages` | `Build All` with structured Feedback Zone diagnostics (`include_output: true` for raw log). Accepts `project` or `path` |
+| `project_export_xml` | Exports `<project>.vxml` and images (requires `SupportsXMLImportExport=1`) |
+| `project_goto` | Opens a base panel in the Vijeo-Frame window |
+| `equipment_add` | Adds equipment/drivers (Modbus TCP/RTU, XWAY, Siemens, Rockwell…) via the New Driver wizard |
 
 </details>
 
 ---
 
-## Rendimiento, protocolo MCP y seguridad
+## Performance, MCP Protocol, and Safety
 
-- **Cachés y baja latencia**: carga diferida con caché en disco (`%LOCALAPPDATA%\vijeo-mcp`) para `TargetInfo` y `Toolchest`; caché en memoria `SwxCache` por `(ruta, mtime, tamaño)` para `.vdz`/`.SwxCF`; puente nativo `vijeo-script-x86.exe` en `< 1 ms` caliente y worker XSD persistente en `~10 ms`.
-- **Protocolo MCP completo**: `notifications/progress` en operaciones largas cuando el cliente envía `progressToken`, cancelación cooperativa, errores estructurados `{code, message, hint}` con sugerencias *"¿quisiste decir...?"*, paginación/filtros, 3 MCP Resources y 5 MCP Prompts.
-- **Protección de proyectos reales**: nunca abre ni guarda dentro de `Vijeo-Manager` (salvo sus propias carpetas temporales `MCP_TMP_<pid>_<n>`), la carpeta de instalación ni rutas `--protect`. No existen herramientas de descarga a HMI.
-- **Escritura atómica con verificación**: todas las mutaciones offline (`vdz_batch`, `target_config_set`, `vdz_equipment_*`, `vdz_scangroup_edit`, `vdz_variable_edit`, `variables_import`, `panel_*`, `vdz_action_edit`, `vdz_security_user_edit`, `vdz_recipes_edit`, `vdz_datalogging_edit`) escriben a un temporal único `<destino>.mcp-tmp-<pid>-<n>`, verifican el roundtrip completo antes de renombrar atómicamente y rechazan destinos abiertos con `project_open`.
-- **Cierre limpio**: al cerrarse `stdin` o recibir `Ctrl+C`, cierra todas las instancias de Vijeo sin guardar y finaliza los workers hijos sin dejar procesos huérfanos.
+- **Caching and low latency**: lazy loading with disk cache (`%LOCALAPPDATA%\vijeo-mcp`) for `TargetInfo` and `Toolchest`; in-memory `SwxCache` keyed by `(path, mtime, size)` for `.vdz`/`.SwxCF`; native `vijeo-script-x86.exe` bridge in `< 1 ms` warm and persistent XSD worker in `~10 ms`.
+- **Full MCP protocol**: `notifications/progress` on long operations when the client sends `progressToken`, cooperative cancellation, structured `{code, message, hint}` errors with *"Did you mean...?"* suggestions, pagination/filters, 3 MCP Resources, and 5 MCP Prompts.
+- **Protection of real projects**: never opens or saves inside `Vijeo-Manager` (except its own temporary folders `MCP_TMP_<pid>_<n>`), the installation directory, or `--protect` paths. There are no HMI download tools.
+- **Atomic writes with verification**: all offline mutations (`vdz_batch`, `target_config_set`, `vdz_equipment_*`, `vdz_scangroup_edit`, `vdz_variable_edit`, `variables_import`, `panel_*`, `vdz_action_edit`, `vdz_security_user_edit`, `vdz_recipes_edit`, `vdz_datalogging_edit`) write to a unique temp file `<dest>.mcp-tmp-<pid>-<n>`, verify the full roundtrip before atomically renaming, and reject destinations currently open via `project_open`.
+- **Clean shutdown**: on `stdin` EOF or `Ctrl+C`, closes all Vijeo instances without saving and terminates child workers with no orphan processes left behind.
 
 ---
 
-## Arquitectura y compilación
+## Architecture and Building
 
-El workspace está dividido en 7 crates Rust:
+The workspace is split into 7 Rust crates:
 
-- `crates/vijeo-core` — modelos de dominio, capacidades, errores, sugerencias y traits del backend.
-- `crates/vijeo-dat` — lector/escritor de catálogos `.dat`.
-- `crates/vijeo-vdz` — motor binario offline puro `.vdz`/`.SwxCF` (variables, pantallas, widgets, acciones, subsistemas, validación, render SVG/PNG, diff y docs; cero dependencias de Win32/`vijeo-ui`).
-- `crates/vijeo-ui` — automatización Win32/OLE, portapapeles STA persistente y gestión de procesos.
-- `crates/vijeo-backend-vd63` — driver de Vijeo-Designer 6.3, automatización UI, caché/orquestación y fallback offline.
-- `crates/vijeo-script-x86` — puente COM nativo 32 bits (`i686-pc-windows-msvc`) para `ScriptEngine.dll`.
-- `crates/vijeo-mcp` — servidor MCP (`rmcp` 3.12), CLI (`--profile`, `--doctor`, `--bench`, `--version`), MCP Resources y MCP Prompts.
+- `crates/vijeo-core` — domain models, capabilities, errors, suggestions, and backend traits.
+- `crates/vijeo-dat` — `.dat` catalog reader/writer.
+- `crates/vijeo-vdz` — pure offline `.vdz`/`.SwxCF` binary engine (variables, panels, widgets, actions, subsystems, validation, SVG/PNG rendering, diff, and docs; zero Win32/`vijeo-ui` dependencies).
+- `crates/vijeo-ui` — Win32/OLE automation, persistent STA clipboard, and process management.
+- `crates/vijeo-backend-vd63` — Vijeo-Designer 6.x driver (verified for 6.3, parameterized via `Vd6xProfile`/`UiProfile` and `Vd6xFactory` for future 6.2/6.4 profiles), UI automation, caching/orchestration, and offline fallback.
+- `crates/vijeo-script-x86` — native 32-bit COM bridge (`i686-pc-windows-msvc`) that loads `ScriptEngine.dll` directly from the selected installation's `Vijeo-Frame` directory (`DllGetClassObject`, with `CoCreateInstance` fallback).
+- `crates/vijeo-mcp` — MCP server (`rmcp` 3.12), CLI (`--profile`, `--doctor`, `--bench`, `--version`, `check`), MCP Resources, and MCP Prompts (decoupled from concrete backends except in `main.rs::registry()`).
 
-### Compilar desde fuente
+### Adding Support for Another Vijeo-Designer 6.x Version (6.2 / 6.4+)
 
-Requiere toolchain Rust MSVC con los targets `x86_64-pc-windows-msvc` e `i686-pc-windows-msvc`:
+The workspace is structured so adding an exact backend for Vijeo-Designer `6.2` or `6.4` requires minimal changes:
+
+1. **Installation discovery & side-by-side scripts**: `vijeo-ui::discover_installations()` discovers all `Vijeo-Designer*\<NN.NN>` registry entries automatically, and `vijeo-script-x86` loads `<frame_dir>\ScriptEngine.dll` directly via `VIJEO_MCP_FRAME_DIR` so side-by-side installations do not collide on global COM registration.
+2. **Backend & UI profile**: define a new `Vd6xProfile` / `UiProfile` (overriding only the `Main.ENU` command/dialog IDs or wizard model names that differ from `VD63_PROFILE` using struct update syntax `..VD63_PROFILE`), wrap it in `Vd6xFactory::new(&VD62_PROFILE)` (or a dedicated crate), and register it in `crates/vijeo-mcp/src/main.rs::registry()`. Until an exact profile is registered, `6.2` and `6.4+` installations match as `Support::Compatible` with unverified UI/write capabilities safely gated.
+3. **Binary `.SwxCF` format deltas**: use `vijeo_vdz::format::inspect_swx_format` (decodes root `/Version` `created_version`/`saved_version` and `/Services/TagDatabase` header, also surfaced in `vdz_overview`) and compare any changed stream/widget class versions against `vijeo_vdz::format::VD63_SCHEMA`.
+
+### Building from Source
+
+Requires the Rust MSVC toolchain with the `x86_64-pc-windows-msvc` and `i686-pc-windows-msvc` targets:
 
 ```bash
 rustup target add i686-pc-windows-msvc
@@ -271,21 +279,21 @@ cargo build --release -p vijeo-mcp
 cargo build --release --target i686-pc-windows-msvc -p vijeo-script-x86
 ```
 
-### Pruebas
+### Tests
 
 ```bash
-# Suite offline (unitarias, integración y smoke tests del servidor MCP)
+# Offline suite (unit, integration, and MCP server smoke tests)
 cargo test --workspace
 
-# Suite contra Vijeo-Designer 6.3 real (abre ventanas visibles sobre copias en %TEMP%)
+# Live Vijeo-Designer 6.3 suite (opens visible windows on copies in %TEMP%)
 cargo test --workspace --features vijeo-backend-vd63/live-vijeo,vijeo-mcp/live-vijeo -- --test-threads=1
 ```
 
 ### Releases
 
 ```powershell
-.\scripts\release.ps1                 # pruebas + build x64/x86 + dist\vijeo-mcp-<versión>.zip + .sha256
-.\scripts\release.ps1 -Publish        # crea el release v<versión>; release.yml adjunta los assets en CI
+.\scripts\release.ps1                 # tests + x64/x86 build + dist\vijeo-mcp-<version>.zip + .sha256
+.\scripts\release.ps1 -Publish        # creates release v<version>; release.yml attaches assets in CI
 ```
 
-Ver historial de cambios completo en [CHANGELOG.md](CHANGELOG.md).
+See the full change history in [CHANGELOG.md](CHANGELOG.md).

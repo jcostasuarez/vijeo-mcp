@@ -1,24 +1,24 @@
-//! Revisión estática de scripts de Vijeo (Java, ayuda de scripts §18.3-18.4), sin compilar.
+//! Static analysis of Vijeo scripts (Java, script help §18.3-18.4), without compiling.
 //!
-//! Lo que comprueba es lo que la ayuda da como errores habituales o lo que el validador de Vijeo rechaza:
-//! - sintaxis básica: comillas y comentarios sin cerrar, paréntesis, corchetes y llaves desparejados;
-//! - llamadas `Var.metodo()` sobre variables que no existen en el target (o con otras mayúsculas: los scripts
-//!   distinguen mayúsculas), con la variable más parecida como sugerencia;
-//! - métodos que no son de las variables de Vijeo, `X`/`XW` fuera de los enteros, métodos de `Sys` desconocidos;
-//! - una variable de Vijeo usada directamente en una expresión (sin `getIntValue()`…) o como nombre de una
-//!   variable local;
-//! - `float x = 0.5;` sin `(float)` y decimales escritos como `.5`.
+//! Checks for common mistakes documented in the help and issues rejected by Vijeo's validator:
+//! - basic syntax: unclosed quotes and comments, mismatched parentheses, brackets, and braces;
+//! - `Var.method()` calls on variables that do not exist in the target (or with wrong casing: scripts are
+//!   case-sensitive), suggesting the closest matching variable;
+//! - methods not belonging to Vijeo variables, `X`/`XW` on non-integer types, unknown `Sys` methods;
+//! - using a Vijeo variable directly in an expression (without `getIntValue()`, etc.) or shadowing it with a
+//!   local variable;
+//! - `float x = 0.5;` without `(float)` and leading-dot decimals like `.5`.
 //!
-//! Los objetos del proyecto que no son variables (equipos, grupos de alarmas, ventanas emergentes…) se
-//! reconocen por su nombre y no se revisan como variables; los que llevan tipo de script (`LPopupWindow`,
-//! `LAlarmGroup`, `LRecipe`, `LPanel`, `LProtocol`, `LVideo`) se pasan al compilador de Vijeo.
+//! Non-variable project objects (equipment, alarm groups, popup windows, etc.) are recognized by name and
+//! skipped as variables; those with a script type (`LPopupWindow`, `LAlarmGroup`, `LRecipe`, `LPanel`,
+//! `LProtocol`, `LVideo`) are passed to the Vijeo compiler.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use vijeo_core::{MessageSeverity, ScriptIssue};
 
-/// Métodos de las variables (ayuda §18.9.1.6 + tabla de ScriptEngine).
+/// Variable methods (help §18.9.1.6 + ScriptEngine table).
 pub const VARIABLE_METHODS: [&str; 22] = [
     "ack",
     "add",
@@ -44,7 +44,7 @@ pub const VARIABLE_METHODS: [&str; 22] = [
     "XW",
 ];
 
-/// Métodos de `Sys` (ayuda §18.9.1, System Methods + tabla de ScriptEngine).
+/// `Sys` methods (help §18.9.1, System Methods + ScriptEngine table).
 const SYS_METHODS: [&str; 27] = [
     "beep",
     "clearAllDataLoggingInMemory",
@@ -75,7 +75,7 @@ const SYS_METHODS: [&str; 27] = [
     "vibrationOn",
 ];
 
-/// Constantes de `Sys` (`CgpSystemConst` / `MathMethodDefine.xml`). Además se aceptan `Sys.INFO_*`.
+/// `Sys` constants (`CgpSystemConst` / `MathMethodDefine.xml`). `Sys.INFO_*` constants are also accepted.
 const SYS_FIELDS: [&str; 32] = [
     "HMI",
     "PROEVIEW",
@@ -113,7 +113,7 @@ const SYS_FIELDS: [&str; 32] = [
 
 const INTEGER_TYPES: [&str; 5] = ["INT", "UINT", "DINT", "UDINT", "Integer"];
 
-/// Clases de Java y objetos globales del runtime que no son variables.
+/// Java classes and runtime global objects that are not variables.
 const GLOBALS: [&str; 18] = [
     "Math",
     "Sys",
@@ -142,18 +142,18 @@ const KEYWORDS: [&str; 30] = [
     "finally", "throw", "instanceof", "final", "static", "void", "class", "public", "private", "import", "package", "integer",
 ];
 
-/// Lo que se sabe del target para revisar sus scripts.
+/// Known target symbols used to lint its scripts.
 #[derive(Debug, Default, Clone)]
 pub struct Context {
-    /// Nombre completo (`Carpeta.Var`, `Estructura.Miembro`) → tipo.
+    /// Full name (`Folder.Var`, `Struct.Member`) → data type.
     vars: BTreeMap<String, String>,
-    /// En minúsculas → nombre real.
+    /// Lowercase name → canonical name.
     lower: BTreeMap<String, String>,
-    /// Carpetas de variables, en minúsculas.
+    /// Variable folders, lowercased.
     folders: BTreeSet<String>,
-    /// Otros nombres del target (paneles, objetos, equipos, grupos de alarmas…), en minúsculas.
+    /// Other target names (panels, objects, equipment, alarm groups, etc.), lowercased.
     objects: BTreeSet<String>,
-    /// Objetos del target con tipo de ScriptEngine (`nombre` → `LPopupWindow`, `LAlarmGroup`, `LRecipe`…).
+    /// Target objects with a ScriptEngine type (`name` → `LPopupWindow`, `LAlarmGroup`, `LRecipe`, etc.).
     typed_objects: BTreeMap<String, String>,
 }
 
@@ -171,20 +171,20 @@ impl Context {
         self.objects.insert(name.to_lowercase());
     }
 
-    /// Registra un objeto del target con su tipo en `ScriptEngine.dll` (`LPopupWindow`, `LAlarmGroup`, `LAlarm`,
-    /// `LRecipe`, `LPanel`, `LProtocol`, `LVideo`), para que el compilador pueda comprobar sus llamadas.
+    /// Registers a target object with its `ScriptEngine.dll` type (`LPopupWindow`, `LAlarmGroup`, `LAlarm`,
+    /// `LRecipe`, `LPanel`, `LProtocol`, `LVideo`) so the compiler can validate calls on it.
     pub fn add_typed_object(&mut self, name: &str, script_type: &str) {
         self.objects.insert(name.to_lowercase());
         self.typed_objects.insert(name.to_owned(), script_type.to_owned());
     }
 
-    /// Lista de objetos tipados del contexto lista para pasar a `script::compile_with_objects` / `compile_batch`.
+    /// Returns the context's typed objects ready to pass to `script::compile_with_objects` / `compile_batch`.
     pub fn compiler_objects(&self) -> Vec<crate::script::ObjectSymbol> {
         self.typed_objects.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
-    /// Construye un contexto de revisión directamente desde `TagDb` (sin exportar `.vxml`):
-    /// incluye variables (simples, de sistema y miembros de estructura) y los grupos de alarmas (`LAlarmGroup`).
+    /// Builds a lint context directly from `TagDb` (without exporting `.vxml`):
+    /// includes variables (simple, system, and structure members) and alarm groups (`LAlarmGroup`).
     pub fn from_tagdb(db: &crate::tagdb::TagDb) -> Self {
         let mut ctx = Self::default();
         for v in &db.vars {
@@ -225,7 +225,7 @@ impl Context {
         self.typed_objects.contains_key(name) || self.typed_objects.keys().any(|k| k.eq_ignore_ascii_case(name))
     }
 
-    /// La variable con el nombre más parecido (distancia de edición pequeña), para sugerirla.
+    /// Variable with the closest name (small edit distance), used for suggestions.
     fn closest(&self, name: &str) -> Option<&str> {
         let want = name.to_lowercase();
         let limit = (want.chars().count() / 3).clamp(1, 3);
@@ -292,7 +292,7 @@ impl Out {
     }
 }
 
-/// Tokens del script, sin comentarios. Los errores léxicos (comillas, comentario sin cerrar) van a `out`.
+/// Tokenizes the script, stripping comments. Lexical errors (unclosed quotes or comments) are pushed to `out`.
 fn lex(src: &str, out: &mut Out) -> Vec<Tok> {
     let chars: Vec<char> = src.chars().collect();
     let mut toks = Vec::new();
@@ -332,7 +332,7 @@ fn lex(src: &str, out: &mut Out) -> Vec<Tok> {
                 advance(&mut i, &mut line, &mut col, d);
             }
             if !closed {
-                out.push(MessageSeverity::Error, l0, c0, "comentario /* sin cerrar");
+                out.push(MessageSeverity::Error, l0, c0, "unclosed /* comment");
             }
         } else if c == '"' || c == '\'' {
             advance(&mut i, &mut line, &mut col, c);
@@ -354,7 +354,16 @@ fn lex(src: &str, out: &mut Out) -> Vec<Tok> {
                 }
             }
             if !closed {
-                out.push(MessageSeverity::Error, l0, c0, if c == '"' { "cadena sin cerrar (falta la comilla doble final en la misma línea)" } else { "carácter sin cerrar (falta la comilla simple)" });
+                out.push(
+                    MessageSeverity::Error,
+                    l0,
+                    c0,
+                    if c == '"' {
+                        "unclosed string literal (missing closing double quote on the same line)"
+                    } else {
+                        "unclosed character literal (missing closing single quote)"
+                    },
+                );
             }
             toks.push(Tok { kind: Kind::Str, text, line: l0, col: c0 });
         } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|n| n.is_ascii_digit())) {
@@ -401,11 +410,11 @@ fn check_brackets(toks: &[Tok], out: &mut Out) {
                 match stack.pop() {
                     Some(o) if o.is(open) => {}
                     Some(o) => {
-                        out.error(t, format!("«{c}» no cierra el «{}» de la línea {}", o.text, o.line));
+                        out.error(t, format!("«{c}» does not close «{}» from line {}", o.text, o.line));
                         return;
                     }
                     None => {
-                        out.error(t, format!("«{c}» sin su «{open}»"));
+                        out.error(t, format!("«{c}» has no matching «{open}»"));
                         return;
                     }
                 }
@@ -414,18 +423,18 @@ fn check_brackets(toks: &[Tok], out: &mut Out) {
         }
     }
     if let Some(o) = stack.last() {
-        out.error(o, format!("«{}» sin cerrar", o.text));
+        out.error(o, format!("unclosed «{}»", o.text));
     }
 }
 
-/// Un nombre con puntos (`Carpeta.Var[3].metodo`): sus partes, sin índices, y el token siguiente.
+/// A dotted name (`Folder.Var[3].method`): its identifier parts (without indices) and the following token.
 struct Chain<'a> {
     parts: Vec<&'a Tok>,
     next: Option<&'a Tok>,
     end: usize,
 }
 
-/// Salta un `[ … ]` que empieza en `i` y devuelve el índice siguiente.
+/// Skips a `[ … ]` index expression starting at `i` and returns the next token index.
 fn skip_index(toks: &[Tok], mut i: usize) -> usize {
     let mut depth = 0;
     while i < toks.len() {
@@ -464,13 +473,13 @@ fn join(parts: &[&Tok]) -> String {
     parts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(".")
 }
 
-/// Variables locales declaradas (`int a, b = 0;`, `String s;`, `for (int i = 0; …)`).
+/// Declared local variables (`int a, b = 0;`, `String s;`, `for (int i = 0; …)`).
 fn locals(toks: &[Tok], ctx: &Context, out: &mut Out) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let is_type = |t: &Tok| t.ident().is_some_and(|s| PRIMITIVES.contains(&s) || matches!(s, "String" | "StringBuffer" | "Object" | "integer"));
     let declare = |t: &Tok, found: &mut BTreeSet<String>, out: &mut Out| {
         if ctx.vars.contains_key(&t.text) {
-            out.error(t, format!("una variable local no puede llamarse como la variable de Vijeo «{}»", t.text));
+            out.error(t, format!("a local variable cannot have the same name as Vijeo variable «{}»", t.text));
         }
         found.insert(t.text.clone());
     };
@@ -487,7 +496,7 @@ fn locals(toks: &[Tok], ctx: &Context, out: &mut Out) -> BTreeSet<String> {
         let after_ok = toks.get(j + 1).is_some_and(|t| t.is('=') || t.is(';') || t.is(',') || t.is('[') || t.is(')'));
         if is_type(&toks[i]) && named && after_ok {
             declare(&toks[j], &mut found, out);
-            // Más nombres separados por comas hasta el `;`, fuera de paréntesis.
+            // Additional comma-separated names up to `;`, outside parentheses.
             let mut depth = 0i32;
             let mut k = j + 1;
             while k < toks.len() && !(depth == 0 && toks[k].is(';')) {
@@ -512,37 +521,37 @@ fn locals(toks: &[Tok], ctx: &Context, out: &mut Out) -> BTreeSet<String> {
     found
 }
 
-/// `float x = 0.5;`: en los scripts los decimales son double y hace falta `(float)`.
+/// `float x = 0.5;`: in scripts, decimal literals are `double` and require a `(float)` cast.
 fn check_float_literals(toks: &[Tok], out: &mut Out) {
     for w in toks.windows(4) {
         if w[0].ident() == Some("float") && w[1].kind == Kind::Ident && w[2].is('=') && w[3].kind == Kind::Number {
             let n = w[3].text.to_ascii_lowercase();
             if (n.contains('.') || n.contains('e')) && !n.ends_with('f') {
-                out.error(&w[3], format!("{} es double: escribe (float){} o {}f", w[3].text, w[3].text, w[3].text));
+                out.error(&w[3], format!("{} is a double literal: write (float){} or {}f", w[3].text, w[3].text, w[3].text));
             }
         }
     }
     for t in toks {
         if t.kind == Kind::Number && t.text.starts_with('.') {
-            out.warning(t, format!("escribe 0{} (Vijeo no acepta decimales que empiezan por punto)", t.text));
+            out.warning(t, format!("write 0{} (Vijeo does not accept decimals starting with a dot)", t.text));
         }
     }
 }
 
-/// Clases del runtime que el compilador del MCP (`script.rs`) todavía no describe al motor.
+/// Runtime classes that the MCP compiler (`script.rs`) does not yet describe to the engine.
 const NOT_COMPILABLE: [&str; 2] = ["Object", "Thread"];
 
-/// Resultado del compilador de Vijeo para un script, para `script_lint`.
+/// Vijeo compiler result for a script, used by `script_lint`.
 pub struct CompilerCheck {
-    /// `Some(true)` compila; `Some(false)` no compila; `None` no se pudo comprobar.
+    /// `Some(true)` compiles; `Some(false)` fails to compile; `None` could not be checked.
     pub compiles: Option<bool>,
-    /// Por qué no se comprobó, si es el caso.
+    /// Reason why compilation was skipped or unavailable, if applicable.
     pub note: Option<String>,
-    /// Errores y warnings del compilador que la revisión propia no da ya en esa línea.
+    /// Compiler errors and warnings not already reported on that line by the static linter.
     pub issues: Vec<ScriptIssue>,
 }
 
-/// Resultado completo de revisar un script offline (reglas propias en Rust + compilador si está disponible).
+/// Full result of linting a script offline (pure-Rust static rules + compiler if available).
 #[derive(Debug, Clone)]
 pub struct LintOutcome {
     pub compiles: Option<bool>,
@@ -550,12 +559,12 @@ pub struct LintOutcome {
     pub issues: Vec<ScriptIssue>,
 }
 
-/// Junta el resultado del compilador (`compiled`) con la revisión propia (`own`) de un script.
+/// Merges the compiler output (`compiled`) with the static linter output (`own`) for a script.
 ///
-/// - Si el script usa nombres que el compilador del MCP no conoce (objetos del proyecto sin tipo conocido,
-///   clases no descritas), el resultado no es fiable: no se da ningún error suyo.
-/// - Si no, de cada línea se da el primer error del compilador (los siguientes suelen ser cascada: «Foo», «Foo.write»,
-///   «write»…), salvo que la revisión propia ya tenga un error en esa línea, y todos sus warnings.
+/// - If the script references names unknown to the MCP compiler (project objects without a known type or
+///   undescribed classes), the compiler result is unreliable and none of its errors are emitted.
+/// - Otherwise, emits the first compiler error per line (subsequent ones are usually cascades: «Foo»,
+///   «Foo.write», «write»…), unless the static linter already reported an error on that line, plus all warnings.
 pub fn merge_compiler(own: &[ScriptIssue], compiled: &crate::script::Compiled, ctx: &Context) -> CompilerCheck {
     let unknown: BTreeSet<String> = compiled.errors.iter().filter(|m| m.code == 8020 || m.code == 8016).filter_map(|m| quoted(&m.message)).filter(|n| !compilable(n, ctx)).collect();
     if !unknown.is_empty() {
@@ -563,7 +572,7 @@ pub fn merge_compiler(own: &[ScriptIssue], compiled: &crate::script::Compiled, c
         return CompilerCheck {
             compiles: None,
             note: Some(format!(
-                "no se compiló: usa {}, que el compilador del MCP todavía no conoce (objetos del proyecto sin tipo descrito); revisado sólo con las reglas propias",
+                "not compiled: uses {}, which the MCP compiler does not yet know about (project objects without a declared type); checked with static rules only",
                 names.join(", ")
             )),
             issues: Vec::new(),
@@ -578,10 +587,10 @@ pub fn merge_compiler(own: &[ScriptIssue], compiled: &crate::script::Compiled, c
         if own_error_lines.contains(&m.line) || !lines.insert(m.line) {
             continue;
         }
-        issues.push(ScriptIssue { severity: MessageSeverity::Error, line: m.line, column: m.column, message: format!("{} (compilador de Vijeo, {})", m.message, m.code) });
+        issues.push(ScriptIssue { severity: MessageSeverity::Error, line: m.line, column: m.column, message: format!("{} (Vijeo compiler, {})", m.message, m.code) });
     }
     for m in &compiled.warnings {
-        let i = ScriptIssue { severity: MessageSeverity::Warning, line: m.line, column: m.column, message: format!("{} (compilador de Vijeo, {})", m.message, m.code) };
+        let i = ScriptIssue { severity: MessageSeverity::Warning, line: m.line, column: m.column, message: format!("{} (Vijeo compiler, {})", m.message, m.code) };
         if !issues.contains(&i) {
             issues.push(i);
         }
@@ -590,9 +599,9 @@ pub fn merge_compiler(own: &[ScriptIssue], compiled: &crate::script::Compiled, c
     CompilerCheck { compiles: Some(compiles), note: None, issues }
 }
 
-/// Revisa una lista de scripts en modo offline: siempre ejecuta `lint::lint` (Rust puro) y, si `frame_dir` tiene
-/// `ScriptEngine.dll`, los compila en una sola llamada al worker persistente (pasando `symbols` y los objetos tipados
-/// de `ctx`). Si `frame_dir` es `None` o no tiene `ScriptEngine.dll`, funciona en modo Rust puro sin fallar.
+/// Lints a list of scripts offline: always runs `lint::lint` (pure Rust) and, if `frame_dir` contains
+/// `ScriptEngine.dll`, compiles them in a single call to the persistent worker (passing `symbols` and the typed
+/// objects from `ctx`). If `frame_dir` is `None` or lacks `ScriptEngine.dll`, falls back to pure-Rust mode without failing.
 pub fn lint_scripts_offline(
     scripts: &[String],
     ctx: &Context,
@@ -622,15 +631,15 @@ pub fn lint_scripts_offline(
                     issues.sort_by_key(|x| (x.line, x.column));
                     (check.compiles, check.note)
                 }
-                Some(Err(e)) => (None, Some(format!("no se pudo usar el compilador de Vijeo: {e}"))),
-                None => (None, Some("revisado sólo con las reglas estáticas en Rust (sin ScriptEngine.dll)".to_owned())),
+                Some(Err(e)) => (None, Some(format!("could not run the Vijeo compiler: {e}"))),
+                None => (None, Some("checked with pure Rust static rules only (without ScriptEngine.dll)".to_owned())),
             };
             LintOutcome { compiles, compiler_note, issues }
         })
         .collect()
 }
 
-/// Versión para un solo script de [`lint_scripts_offline`].
+/// Single-script convenience wrapper around [`lint_scripts_offline`].
 pub fn lint_script_offline(
     src: &str,
     ctx: &Context,
@@ -645,15 +654,15 @@ pub fn lint_script_offline(
     })
 }
 
-/// Lo que va entre comillas en un mensaje del compilador (`Undeclared method "write"`).
+/// Extracts the quoted identifier from a compiler message (`Undeclared method "write"`).
 fn quoted(msg: &str) -> Option<String> {
     let a = msg.find('"')?;
     let b = msg[a + 1..].find('"')?;
     Some(msg[a + 1..a + 1 + b].to_owned())
 }
 
-/// Si un nombre que el compilador no encontró es un error de verdad: no lo es si es (o empieza por) un objeto del
-/// proyecto que no está descrito con tipo al compilador o una clase no descrita.
+/// Whether a name rejected by the compiler is a real error: it is not if it is (or starts with) a project
+/// object not declared with a type to the compiler, or an undescribed runtime class.
 fn compilable(name: &str, ctx: &Context) -> bool {
     let root = name.split('.').next().unwrap_or(name);
     if NOT_COMPILABLE.contains(&root) {
@@ -671,7 +680,7 @@ fn compilable(name: &str, ctx: &Context) -> bool {
     is_var || !ctx.objects.contains(&lower)
 }
 
-/// Revisa un script. Las posiciones son del propio texto (línea y columna desde 1).
+/// Lints a script. Positions refer to `src` (1-based line and column).
 pub fn lint(src: &str, ctx: &Context) -> Vec<ScriptIssue> {
     let mut out = Out(Vec::new());
     let toks = lex(src, &mut out);
@@ -689,20 +698,20 @@ pub fn lint(src: &str, ctx: &Context) -> Vec<ScriptIssue> {
         let c = chain_at(&toks, i);
         i = c.end.max(i + 1);
         let first = c.parts[0].text.as_str();
-        // Declaración (`String s`) o variable local: no es una variable de Vijeo.
+        // Declaration (`String s`) or local variable: not a Vijeo variable.
         if locals.contains(first) || c.next.is_some_and(|n| n.kind == Kind::Ident) {
             continue;
         }
         let call = c.next.is_some_and(|n| n.is('('));
         if call && c.parts.len() == 1 {
-            continue; // función suelta o constructor
+            continue; // standalone function call or constructor
         }
         let (receiver, method) = if call { (&c.parts[..c.parts.len() - 1], Some(*c.parts.last().unwrap())) } else { (&c.parts[..], None) };
         let name = join(receiver);
         if GLOBALS.contains(&first) {
             if first == "Sys" && receiver.len() == 1 {
                 if let Some(m) = method.filter(|m| !SYS_METHODS.contains(&m.text.as_str())) {
-                    out.warning(m, format!("Sys.{} no es un método de Sys de la ayuda de Vijeo", m.text));
+                    out.warning(m, format!("Sys.{} is not a documented Vijeo Sys method", m.text));
                 }
             }
             continue;
@@ -710,18 +719,18 @@ pub fn lint(src: &str, ctx: &Context) -> Vec<ScriptIssue> {
         if let Some(ty) = ctx.vars.get(&name) {
             match method {
                 Some(m) => check_method(m, &name, ty, &mut out),
-                None => out.error(c.parts[0], format!("la variable de Vijeo «{name}» no se puede usar directamente en una expresión: usa {name}.getIntValue(), getFloatValue() o getStringValue()")),
+                None => out.error(c.parts[0], format!("Vijeo variable «{name}» cannot be used directly in an expression: use {name}.getIntValue(), getFloatValue(), or getStringValue()")),
             }
             continue;
         }
         if let Some(real) = ctx.lower.get(&name.to_lowercase()) {
-            out.error(c.parts[0], format!("«{name}»: los scripts distinguen mayúsculas, la variable se llama «{real}»"));
+            out.error(c.parts[0], format!("«{name}»: scripts are case-sensitive; the variable is named «{real}»"));
             continue;
         }
-        // Un prefijo que es variable: `Var.metodo.algo` o miembro que no existe de una estructura.
+        // A prefix that is a variable: `Var.method.something` or a non-existent structure member.
         if let Some(k) = (1..receiver.len()).rev().find(|&k| ctx.vars.contains_key(&join(&receiver[..k]))) {
             let var = join(&receiver[..k]);
-            out.error(receiver[k], format!("«{}» no es un miembro de la variable «{var}»", receiver[k].text));
+            out.error(receiver[k], format!("«{}» is not a member of variable «{var}»", receiver[k].text));
             continue;
         }
         let looks_like_variable = method.is_some_and(|m| VARIABLE_METHODS.iter().any(|v| v.eq_ignore_ascii_case(&m.text)));
@@ -731,8 +740,8 @@ pub fn lint(src: &str, ctx: &Context) -> Vec<ScriptIssue> {
             continue;
         }
         if looks_like_variable || in_folder {
-            let hint = ctx.closest(&name).map(|s| format!(" ¿Quisiste decir «{s}»?")).unwrap_or_default();
-            out.error(c.parts[0], format!("«{name}» no es una variable del target ni una variable local del script.{hint}"));
+            let hint = ctx.closest(&name).map(|s| format!(" Did you mean «{s}»?")).unwrap_or_default();
+            out.error(c.parts[0], format!("«{name}» is neither a target variable nor a local script variable.{hint}"));
         }
     }
     out.0.sort_by_key(|i| (i.line, i.column));
@@ -743,17 +752,17 @@ fn check_method(m: &Tok, var: &str, ty: &str, out: &mut Out) {
     let name = m.text.as_str();
     if !VARIABLE_METHODS.contains(&name) {
         match VARIABLE_METHODS.iter().find(|v| v.eq_ignore_ascii_case(name)) {
-            Some(real) => out.error(m, format!("«{name}»: los scripts distinguen mayúsculas, el método es «{real}»")),
-            None => out.error(m, format!("«{name}» no es un método de las variables de Vijeo ({})", VARIABLE_METHODS.join(", "))),
+            Some(real) => out.error(m, format!("«{name}»: scripts are case-sensitive; the method is «{real}»")),
+            None => out.error(m, format!("«{name}» is not a Vijeo variable method ({})", VARIABLE_METHODS.join(", "))),
         }
         return;
     }
     let block = ty.to_ascii_lowercase().starts_with("block");
     if matches!(name, "X" | "XW") && !INTEGER_TYPES.contains(&ty) && !block {
-        out.warning(m, format!("{name}() es para bits de variables enteras y «{var}» es {ty}"));
+        out.warning(m, format!("{name}() is for bits of integer variables, but «{var}» is {ty}"));
     }
     if matches!(name, "getIntValues" | "getFloatValues" | "getSize" | "sendData") && !block && !ty.is_empty() {
-        out.warning(m, format!("{name}() es de las variables de bloque y «{var}» es {ty}"));
+        out.warning(m, format!("{name}() is for block variables, but «{var}» is {ty}"));
     }
 }
 
@@ -778,7 +787,7 @@ mod tests {
     #[test]
     fn clean_script_has_no_issues() {
         let src = r#"//-------------------------------------
-// Description: "comillas" en comentario
+// Description: "quotes" in comment
 int x = 0, y;
 float f = (float)0.5;
 String s = "Ctl.Bad.write(1)";
@@ -801,33 +810,33 @@ HMI_Local_SET.XW(3, true);
     fn finds_unknown_and_miscased_variables() {
         let m = msgs("HMI_Local_SEt.write(1);\nCtl.Secs.getIntValue();\nCtl.Run.getintvalue();\nMotor.write(1);");
         assert_eq!(m.len(), 4, "{m:?}");
-        assert!(m[0].starts_with("1:1 ") && m[0].contains("se llama «HMI_Local_SET»"), "{}", m[0]);
-        assert!(m[1].starts_with("2:1 ") && m[1].contains("¿Quisiste decir «Ctl.Sec»?"), "{}", m[1]);
-        assert!(m[2].starts_with("3:9 ") && m[2].contains("el método es «getIntValue»"), "{}", m[2]);
-        assert!(m[3].contains("«Motor» no es una variable"), "{}", m[3]);
+        assert!(m[0].starts_with("1:1 ") && m[0].contains("is named «HMI_Local_SET»"), "{}", m[0]);
+        assert!(m[1].starts_with("2:1 ") && m[1].contains("Did you mean «Ctl.Sec»?"), "{}", m[1]);
+        assert!(m[2].starts_with("3:9 ") && m[2].contains("the method is «getIntValue»"), "{}", m[2]);
+        assert!(m[3].contains("«Motor» is neither a target variable"), "{}", m[3]);
     }
 
     #[test]
     fn finds_direct_use_and_bad_members() {
         let m = msgs("int a = 0;\nif (HMI_Local_SET == 1) { a = 1; }\nAuth.Password.getStringValue();\nTemp.X(1);");
         assert_eq!(m.len(), 3, "{m:?}");
-        assert!(m[0].starts_with("2:5 ") && m[0].contains("no se puede usar directamente"));
-        assert!(m[1].starts_with("3:6 ") && m[1].contains("no es un miembro de la variable «Auth»"));
-        assert!(m[2].starts_with("4:6 ") && m[2].contains("bits de variables enteras"));
+        assert!(m[0].starts_with("2:5 ") && m[0].contains("cannot be used directly"));
+        assert!(m[1].starts_with("3:6 ") && m[1].contains("is not a member of variable «Auth»"));
+        assert!(m[2].starts_with("4:6 ") && m[2].contains("bits of integer variables"));
     }
 
     #[test]
     fn finds_syntax_problems() {
-        assert!(msgs("if (a { b(); }")[0].contains("«(» sin cerrar"));
-        assert!(msgs("x = (a]; ")[0].contains("no cierra"));
-        assert!(msgs("String s = \"abc;\nint b;")[0].contains("cadena sin cerrar"));
-        assert!(msgs("/* hola")[0].contains("comentario /* sin cerrar"));
-        assert!(msgs("int a = 0; }")[0].contains("sin su «{»"));
+        assert!(msgs("if (a { b(); }")[0].contains("unclosed «(»"));
+        assert!(msgs("x = (a]; ")[0].contains("does not close"));
+        assert!(msgs("String s = \"abc;\nint b;")[0].contains("unclosed string literal"));
+        assert!(msgs("/* hello")[0].contains("unclosed /* comment"));
+        assert!(msgs("int a = 0; }")[0].contains("no matching «{»"));
         let m = msgs("float f = 0.5;\ndouble d = .25;");
         assert!(m[0].contains("(float)0.5"), "{m:?}");
-        assert!(m[1].contains("escribe 0.25"), "{m:?}");
-        assert!(msgs("Sys.reboot();")[0].contains("no es un método de Sys"));
-        assert!(msgs("int Temp = 0;")[0].contains("no puede llamarse como la variable"));
+        assert!(m[1].contains("write 0.25"), "{m:?}");
+        assert!(msgs("Sys.reboot();")[0].contains("not a documented Vijeo Sys method"));
+        assert!(msgs("int Temp = 0;")[0].contains("cannot have the same name as Vijeo variable"));
     }
 
     #[test]

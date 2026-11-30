@@ -1,4 +1,4 @@
-//! Conversión de objetos nuevos a formato en disco .SwxCF, edición de textos en LangTable y SmartObjects offline.
+//! Conversion of new objects to on-disk `.SwxCF` format, text editing in `LangTable`, and offline SmartObjects.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +19,7 @@ use super::links::{resolve_expr_oid, resolve_node_links, resolve_var_link};
 use super::Cfb;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Conversión de objetos nuevos (portapapeles save_flags=9) a formato en disco (.SwxCF save_flags=0)
+// Conversion of new objects (clipboard save_flags=9) to on-disk format (.SwxCF save_flags=0)
 // ---------------------------------------------------------------------------------------------------------------
 
 fn convert_labels_to_disk(labels: &mut LabelStorage, lang: &mut LangTable) -> Result<(), String> {
@@ -59,13 +59,13 @@ fn convert_image_to_disk(img: &mut ImageInfo) -> Result<(), String> {
             Ok(())
         }
         ImageInfo::Embedded { name, .. } => {
-            Err(format!("la imagen incrustada «{name}» requiere registro en BitmapManager (usa panel_insert en Vijeo)"))
+            Err(format!("embedded image '{name}' requires registration in BitmapManager (use panel_insert in Vijeo)"))
         }
     }
 }
 
-/// Convierte un nodo creado por `build::new_object` (formato portapapeles `save_flags = 9`) al formato en disco
-/// `.SwxCF` (`save_flags = 0`, textos en `LangTable`, `ImageInfo::Managed`, `Style::Name`, `Input.extra`, OIDs reales).
+/// Converts a node created by `build::new_object` (clipboard format `save_flags = 9`) to on-disk `.SwxCF` format
+/// (`save_flags = 0`, texts in `LangTable`, `ImageInfo::Managed`, `Style::Name`, `Input.extra`, real OIDs).
 pub(super) fn convert_new_node_to_disk(node: &mut Node, db: &TagDb, lang: &mut LangTable) -> Result<(), String> {
     match node.kind().as_str() {
         "Text" => {
@@ -156,7 +156,7 @@ pub(super) fn convert_new_node_to_disk(node: &mut Node, db: &TagDb, lang: &mut L
             } else {
                 let names: Vec<&str> = groups.iter().map(|(_, n)| n.as_str()).collect();
                 let hint = vijeo_core::format_suggestions(&a.alarm_group_name, &names);
-                return Err(format!("el grupo de alarmas «{}» no existe en el target{hint}", a.alarm_group_name));
+                return Err(format!("alarm group '{}' does not exist in target{hint}", a.alarm_group_name));
             }
             for lbl in a.labels_mut() {
                 if let Some(list) = lbl.texts.take() {
@@ -175,13 +175,13 @@ pub(super) fn convert_new_node_to_disk(node: &mut Node, db: &TagDb, lang: &mut L
             node.set_class_data(&a.write())?;
         }
         "Rectangle" | "Circle" | "Line" | "Arc" | "Polyline" | "Polygon" | "TrendGraph" => {}
-        other => return Err(format!("creación offline no soportada para el tipo «{other}»")),
+        other => return Err(format!("offline creation is not supported for type '{other}'")),
     }
     resolve_node_links(node, db)
 }
 
-/// Duplica los `string_id` de un nodo copiado desde otro panel del mismo target para que el objeto nuevo tenga
-/// sus propias entradas en `LangTable` y no comparta IDs con el original.
+/// Duplicates `string_id`s of a node copied from another panel in the same target so the new object gets
+/// its own entries in `LangTable` and does not share IDs with the original.
 pub(super) fn clone_node_lang_strings(node: &mut Node, lang: &mut LangTable) -> Result<(), String> {
     let mut clone_id = |id: &mut u32| -> Result<(), String> {
         if *id != u32::MAX && lang.has(*id) {
@@ -292,10 +292,10 @@ pub(super) fn clone_node_lang_strings(node: &mut Node, lang: &mut LangTable) -> 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Lectura/edición de textos de nodos en disco vía LangTable (`SetText` / `Replace`)
+// Reading/editing text of on-disk nodes via LangTable (`SetText` / `Replace`)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Recoge los `string_id` del propio nodo (sin entrar en hijos).
+/// Collects the `string_id`s of the node itself (without descending into children).
 pub(super) fn own_string_ids(n: &Node) -> Vec<u32> {
     let mut ids = Vec::new();
     let mut push = |id: u32| {
@@ -311,7 +311,7 @@ pub(super) fn own_string_ids(n: &Node) -> Vec<u32> {
                     push(t.string_id);
                 }
             } else if data.len() >= 50 && data.get(..4) == Some(&10u32.to_le_bytes()[..]) {
-                // Text v10 (proyectos 6.1/6.2): string_id está en el mismo offset 0x2E.
+                // Text v10 (6.1/6.2 projects): string_id is at the same offset 0x2E.
                 let id = u32::from_le_bytes(data[46..50].try_into().unwrap());
                 push(id);
             }
@@ -418,7 +418,7 @@ pub(super) fn set_text_offline(n: &mut Node, lang: &mut LangTable, old: &str, ne
 
 pub(super) fn replace_offline(n: &mut Node, lang: &mut LangTable, db: &TagDb, old: &str, new: &str) -> Result<usize, String> {
     if old.is_empty() {
-        return Err("el texto a sustituir está vacío".into());
+        return Err("text to replace is empty".into());
     }
     let mut hits = 0;
     let mut ids = Vec::new();
@@ -440,7 +440,7 @@ pub(super) fn replace_offline(n: &mut Node, lang: &mut LangTable, db: &TagDb, ol
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// SmartObject offline (so_flags = 0 en disco + definiciones en SOManagerData)
+// Offline SmartObject (so_flags = 0 on disk + definitions in SOManagerData)
 // ---------------------------------------------------------------------------------------------------------------
 
 pub(super) fn load_so_items(cfb: &mut Cfb, comp_dir: &str) -> BTreeMap<String, smartobj::SoItem> {
@@ -473,19 +473,19 @@ pub(super) fn set_properties_offline(
     so_items: &BTreeMap<String, smartobj::SoItem>,
 ) -> Result<Vec<String>, String> {
     if props.is_empty() {
-        return Err("no hay ninguna propiedad".into());
+        return Err("no properties specified".into());
     }
     let item_key = smartobj::item_id(n);
     let kind = n.kind();
     let group_ver = n.class_data().get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let name_owned = n.name();
     let Node::Group { tail, .. } = n else {
-        return Err(format!("«{name_owned}» no es un smart object: no tiene propiedades"));
+        return Err(format!("'{name_owned}' is not a smart object: it has no properties"));
     };
     if kind != "SmartObject" && item_key.is_none() {
-        return Err(format!("«{name_owned}» no es un smart object: no tiene propiedades"));
+        return Err(format!("'{name_owned}' is not a smart object: it has no properties"));
     }
-    let v = group_ver.ok_or("grupo sin versión")?;
+    let v = group_ver.ok_or("group has no version")?;
     let mut t = smartobj::Tail::parse(v, tail)?;
     let had_embedded_item = t.item.is_some();
     if !had_embedded_item {
@@ -500,7 +500,7 @@ pub(super) fn set_properties_offline(
             .props
             .iter()
             .find(|p| p.id.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("«{}» no tiene la propiedad «{name}» (tiene: {})", n.name(), ids.join(", ")))?;
+            .ok_or_else(|| format!("'{}' does not have property '{name}' (available: {})", n.name(), ids.join(", ")))?;
         let input = match &p.value {
             PropValue::Tag { .. } => {
                 let v = value.trim();

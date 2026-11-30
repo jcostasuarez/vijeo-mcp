@@ -1,9 +1,9 @@
-//! Uso de las variables leído del `.vdz`, sin Vijeo: dónde se nombra cada variable (pantallas y sus objetos,
-//! acciones, alarmas…), cuáles no se usan y qué enlaces apuntan a variables que ya no existen.
+//! Variable usage read from the `.vdz` without Vijeo: where each variable is referenced (panels and their objects,
+//! actions, alarms, etc.), which ones are unused, and which links point to variables that no longer exist.
 //!
-//! Los objetos de los paneles se leen del stream `GraphicalObject` (`objects::PanelObjects`); en ellos una variable
-//! aparece como enlace por id (`{T,2:1.<id>,Nombre}`, `{T,3:1.<id>.<miembro>,Miembro}`) o por nombre en expresiones
-//! y scripts (`TagDB.Carpeta.Var`, `Carpeta.Var.getIntValue()`). El resto de streams del target se buscan enteros.
+//! Panel objects are read from the `GraphicalObject` stream (`objects::PanelObjects`); inside them, a variable
+//! appears as an id link (`{T,2:1.<id>,Name}`, `{T,3:1.<id>.<member>,Member}`) or by name in expressions
+//! and scripts (`TagDB.Folder.Var`, `Folder.Var.getIntValue()`). All other target streams are scanned as a whole.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,23 +11,23 @@ use crate::objects::{strings_in, Node, PanelObjects};
 use crate::tagdb::{prop, TagDb};
 use crate::vxml::identifiers;
 
-/// Un enlace por id que ya no lleva a ninguna variable.
+/// An id link that no longer points to any variable.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Broken {
     pub location: String,
-    /// Nombre que guarda el enlace (el que tenía la variable).
+    /// Name stored in the link (the variable's previous name).
     pub name: String,
     pub id: u32,
 }
 
 #[derive(Debug, Default)]
 pub struct Usage {
-    /// Variable (como en `vdz_variable_list`) → sitios donde se nombra.
+    /// Variable (as in `vdz_variable_list`) → locations where it is referenced.
     pub references: BTreeMap<String, BTreeSet<String>>,
     pub broken: BTreeSet<Broken>,
 }
 
-/// Nombre legible de un stream que no es de un panel.
+/// Human-readable name for a non-panel stream.
 fn stream_label(path: &str) -> String {
     const KNOWN: &[(&str, &str)] = &[
         ("ActionsManagerStream", "Actions"),
@@ -49,15 +49,15 @@ fn stream_label(path: &str) -> String {
     KNOWN.iter().find(|(s, _)| *s == last).map(|(_, l)| (*l).to_owned()).unwrap_or_else(|| path.split("/Component 1/").last().unwrap_or(path).to_owned())
 }
 
-/// Busca los usos en los streams de un target (rutas con `/`, de `swx::all_streams` filtradas al target).
+/// Scans for variable usage across a target's streams (`/`-separated paths from `swx::all_streams` filtered to the target).
 pub fn scan(db: &TagDb, streams: &[(String, Vec<u8>)]) -> Usage {
-    // Referencias sin clonar los buffers de cada stream.
+    // Borrow stream slices without cloning each stream buffer.
     let stream_refs: BTreeMap<String, &[u8]> = streams.iter().map(|(p, b)| (p.replace('\\', "/"), b.as_slice())).collect();
-    // Nombres que se pueden citar: variables de primer nivel y miembros de las instancias de estructura.
+    // Referenceable names: top-level variables and members of structure instances.
     let rows = db.variables("", true, true);
     let names: BTreeSet<&str> = rows.iter().map(|v| v.name.as_str()).collect();
     let by_id: BTreeMap<u32, &str> = db.vars.iter().map(|v| (v.id, v.name.as_str())).collect();
-    // Almacén de cada panel → cómo se llama en los sitios (`Folder «F» › Panel «P»`), sin parsear GraphicalObject.
+    // Each panel storage → its display location (`Folder «F» › Panel «P»`), without parsing GraphicalObject.
     let panels: Vec<(String, String)> = crate::screens::screen_metadata(&stream_refs).into_iter().map(|s| (format!("{}/", s.dir), s.label())).collect();
     let panel_of = |path: &str| panels.iter().find(|(d, _)| path.starts_with(d.as_str())).map(|(_, l)| l.clone());
     let mut u = Usage::default();
@@ -107,7 +107,7 @@ pub fn scan(db: &TagDb, streams: &[(String, Vec<u8>)]) -> Usage {
                 look(&strings_in(b, 0), &stream_label(path), &mut u);
                 continue;
             };
-            // Parseo rápido (una sola vez por panel, sin verificar ida y vuelta en sólo lectura).
+            // Fast parse (once per panel, skipping read-only round-trip verification).
             match PanelObjects::parse_fast(b) {
                 Ok(p) => {
                     fn go(n: &Node, prefix: &str, out: &mut Vec<(String, Vec<String>)>) {
@@ -132,11 +132,11 @@ pub fn scan(db: &TagDb, streams: &[(String, Vec<u8>)]) -> Usage {
         let here = panel_of(path).unwrap_or_else(|| stream_label(path));
         look(&strings_in(b, 0), &here, &mut u);
     }
-    // En la propia base: referencias indirectas (`Carpeta.%s.Var` con su parámetro) y alarmas de cada variable.
+    // Inside the tag database itself: indirect references (`Folder.%s.Var` with its parameter) and each variable's alarms.
     for v in &db.vars {
         let here = format!("Variables › Variable «{}»", v.name);
         let texts: Vec<String> = v.props.iter().filter(|p| p.id != prop::NAME && p.id != prop::DESCRIPTION).filter_map(|p| p.text()).collect();
-        // Tras las propiedades va el parámetro de una referencia indirecta (como enlace `{T,2:1.<id>,…}` y `TagDB.…`).
+        // Following the properties is the parameter of an indirect reference (as a `{T,2:1.<id>,…}` link and `TagDB.…`).
         let after = strings_in(db.b.get(v.props_end..v.end).unwrap_or_default(), 0);
         let mut own = Usage::default();
         look(&texts, &here, &mut own);
@@ -155,7 +155,7 @@ pub fn scan(db: &TagDb, streams: &[(String, Vec<u8>)]) -> Usage {
     u
 }
 
-/// Enlaces `{T,2:1.<id>,Nombre}` y `{T,3:1.<id>.<miembro>,Miembro}` de un texto: (tipo, id, miembro, nombre guardado).
+/// Extracts `{T,2:1.<id>,Name}` and `{T,3:1.<id>.<member>,Member}` links from text: `(kind, id, member, stored_name)`.
 fn links(s: &str) -> Vec<(char, u32, Option<String>, String)> {
     let mut out = Vec::new();
     let mut rest = s;
@@ -164,7 +164,7 @@ fn links(s: &str) -> Vec<(char, u32, Option<String>, String)> {
         let Some(end) = rest.find('}') else { break };
         let body = &rest[..end];
         rest = &rest[end..];
-        // `2:1.157,Var` o `3:1.157.2,Miembro`
+        // `2:1.157,Var` or `3:1.157.2,Member`
         let Some((kind, tail)) = body.split_once(":1.") else { continue };
         let Some((ids, stored)) = tail.split_once(',') else { continue };
         let mut parts = ids.split('.');
@@ -176,42 +176,42 @@ fn links(s: &str) -> Vec<(char, u32, Option<String>, String)> {
     out
 }
 
-/// `s` con la variable `id` renombrada de `old` a `new` (nombres completos, misma carpeta): los enlaces
-/// `{T,2:1.<id>,Viejo}` y el nombre completo donde aparece como identificador (`TagDB.Carpeta.Viejo`,
-/// `Carpeta.Viejo.getIntValue()`, `Carpeta.Viejo.miembro`), no dentro de otro nombre (`Carpeta.Viejo2`).
+/// Returns `s` with variable `id` renamed from `old` to `new` (full names, same folder): updates
+/// `{T,2:1.<id>,Old}` links and full identifier occurrences (`TagDB.Folder.Old`,
+/// `Folder.Old.getIntValue()`, `Folder.Old.member`), without matching substrings of another name (`Folder.Old2`).
 pub fn rename_text(s: &str, id: u32, old: &str, new: &str) -> Option<String> {
     rename_ident(s, 'T', id, old, new)
 }
 
-/// `s` con la carpeta `id` renombrada de `old` a `new` (rutas completas, mismo padre): los enlaces `{F,2:1.<id>,Vieja}`
-/// y la ruta al principio de los nombres de lo que contiene (`TagDB.Vieja.Var` → `TagDB.Nueva.Var`).
+/// Returns `s` with folder `id` renamed from `old` to `new` (full paths, same parent): updates `{F,2:1.<id>,Old}`
+/// links and the path prefix on contained names (`TagDB.Old.Var` → `TagDB.New.Var`).
 pub fn rename_folder_text(s: &str, id: u32, old: &str, new: &str) -> Option<String> {
     rename_ident(s, 'F', id, old, new)
 }
 
-/// Carpetas de la raíz hacia abajo, como (id, nombre) de sus enlaces `{F,2:1.<id>,Nombre}`.
+/// Folders from the root downward, as `(id, name)` pairs matching their `{F,2:1.<id>,Name}` links.
 pub type Ancestors = [(u32, String)];
 
-/// `s` con la variable `id` movida de `old` a `new` (nombres completos, mismo nombre en otra carpeta): las carpetas que van
-/// delante de su enlace (`{F,2:1.1,A}.{T,2:1.<id>,Var}` → `{F,2:1.7,B}.{T,2:1.<id>,Var}`; `old_dirs`/`new_dirs` de
-/// `TagDb::ancestors`) y el nombre completo como identificador, como en [`rename_text`]. Error si un enlace no se puede
-/// reescribir sin dudas (otra cadena de carpetas, un placeholder `$` entre ellas).
+/// Returns `s` with variable `id` moved from `old` to `new` (full names, same leaf name in another folder): updates
+/// the folder links preceding its link (`{F,2:1.1,A}.{T,2:1.<id>,Var}` → `{F,2:1.7,B}.{T,2:1.<id>,Var}`;
+/// `old_dirs`/`new_dirs` from `TagDb::ancestors`) and the full name as an identifier, as in [`rename_text`].
+/// Returns an error if a link cannot be rewritten unambiguously (unexpected folder chain or a `$` placeholder in between).
 pub fn move_text(s: &str, id: u32, old: &str, new: &str, old_dirs: &Ancestors, new_dirs: &Ancestors) -> Result<Option<String>, String> {
     let out = swap_prefix(s, 'T', id, old_dirs, new_dirs)?;
     let out = rename_ident(&out, 'T', id, old, new).unwrap_or(out);
     Ok((out != s).then_some(out))
 }
 
-/// `s` con la carpeta `id` movida de `old` a `new` (rutas completas, mismo nombre en otra carpeta): las carpetas que van
-/// delante de su enlace (las de su padre viejo y nuevo) y la ruta al principio de los nombres de lo que contiene, como en
-/// [`rename_folder_text`].
+/// Returns `s` with folder `id` moved from `old` to `new` (full paths, same leaf name in another folder): updates
+/// the folder links preceding its link (those of its old and new parent) and the path prefix on contained names,
+/// as in [`rename_folder_text`].
 pub fn move_folder_text(s: &str, id: u32, old: &str, new: &str, old_dirs: &Ancestors, new_dirs: &Ancestors) -> Result<Option<String>, String> {
     let out = swap_prefix(s, 'F', id, old_dirs, new_dirs)?;
     let out = rename_ident(&out, 'F', id, old, new).unwrap_or(out);
     Ok((out != s).then_some(out))
 }
 
-/// Enlaces de `s` (`{F,2:1.<id>,…}`, `{T,2:1.<id>,…}`, `{T,3:1.<id>.<m>,…}`): (inicio, fin, tipo, id).
+/// Links in `s` (`{F,2:1.<id>,…}`, `{T,2:1.<id>,…}`, `{T,3:1.<id>.<m>,…}`): `(start, end, kind, id)`.
 fn link_spans(s: &str) -> Vec<(usize, usize, char, u32)> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -232,7 +232,7 @@ fn link_spans(s: &str) -> Vec<(usize, usize, char, u32)> {
     out
 }
 
-/// Cadenas de enlaces seguidos (separados sólo por `.` y los `$` de los placeholders), como rangos de `link_spans`.
+/// Contiguous link chains (separated only by `.` and placeholder `$` characters), as index ranges into `link_spans`.
 fn chains(s: &str, spans: &[(usize, usize, char, u32)]) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -252,8 +252,8 @@ fn chains(s: &str, spans: &[(usize, usize, char, u32)]) -> Vec<std::ops::Range<u
     out
 }
 
-/// Cambia las carpetas que van delante del enlace `(kind, id)` en cada cadena de `s`: tienen que ser `old` (de la raíz
-/// hacia abajo) y pasan a ser `new`. El separador justo delante del enlace (`.` o el `$.` de un placeholder) se conserva.
+/// Replaces the folders preceding the `(kind, id)` link in each chain of `s`: they must match `old` (from the root
+/// downward) and are replaced with `new`. The separator immediately before the link (`.` or a placeholder's `$.`) is preserved.
 fn swap_prefix(s: &str, kind: char, id: u32, old: &Ancestors, new: &Ancestors) -> Result<String, String> {
     let spans = link_spans(s);
     let mut out = String::with_capacity(s.len());
@@ -265,14 +265,14 @@ fn swap_prefix(s: &str, kind: char, id: u32, old: &Ancestors, new: &Ancestors) -
         let before: Vec<u32> = chain[..k].iter().map(|t| t.3).collect();
         let expected: Vec<u32> = old.iter().map(|a| a.0).collect();
         if chain[..k].iter().any(|t| t.2 != 'F') || before != expected {
-            return Err(format!("un enlace lleva otra cadena de carpetas de la esperada: «{shown}»"));
+            return Err(format!("link has an unexpected folder chain: «{shown}»"));
         }
         if (1..k).any(|m| s[chain[m - 1].1..chain[m].0].contains('$')) {
-            return Err(format!("un placeholder ($) corta la cadena de carpetas: «{shown}»; muévelo en Vijeo"));
+            return Err(format!("a placeholder ($) splits the folder chain: «{shown}»; move it in Vijeo"));
         }
         let sep = if k > 0 { &s[chain[k - 1].1..chain[k].0] } else { "." };
         if new.is_empty() && sep.contains('$') {
-            return Err(format!("un placeholder ($) quedaría sin carpetas: «{shown}»; muévelo en Vijeo"));
+            return Err(format!("a placeholder ($) would be left without folders: «{shown}»; move it in Vijeo"));
         }
         let start = if k > 0 { chain[0].0 } else { chain[k].0 };
         out.push_str(&s[last..start]);
@@ -287,8 +287,8 @@ fn swap_prefix(s: &str, kind: char, id: u32, old: &Ancestors, new: &Ancestors) -
     Ok(out)
 }
 
-/// Cadenas de enlaces que no siguen la jerarquía de la base: una carpeta o variable detrás de una carpeta que no es la
-/// suya. Sirve para comparar antes y después de mover (las relativas, si las hay, cuentan igual en los dos).
+/// Counts link chains that violate the database hierarchy: a folder or variable placed under a folder that is not
+/// its parent. Useful for before/after move comparisons (relative links, if any, count equally before and after).
 pub fn chain_errors(db: &TagDb, streams: &[(String, Vec<u8>)]) -> usize {
     let folder_parent: BTreeMap<u32, u32> = db.folders.iter().map(|f| (f.id, f.parent)).collect();
     let var_parent: BTreeMap<u32, u32> = db.vars.iter().map(|v| (v.id, v.name.rsplit_once('.').and_then(|(p, _)| db.find_folder(p)).map(|f| f.id).unwrap_or(0))).collect();
@@ -305,7 +305,7 @@ pub fn chain_errors(db: &TagDb, streams: &[(String, Vec<u8>)]) -> usize {
                         'F' => folder_parent.get(&w[1].3),
                         _ => var_parent.get(&w[1].3),
                     };
-                    // Un miembro de estructura (`{T,3:1.<id>.<m>}`) va detrás de su instancia, no de una carpeta.
+                    // A structure member (`{T,3:1.<id>.<m>}`) follows its instance, not a folder.
                     if w[0].2 == 'F' && parent.is_some_and(|&p| p != w[0].3) {
                         n += 1;
                     }
@@ -316,8 +316,8 @@ pub fn chain_errors(db: &TagDb, streams: &[(String, Vec<u8>)]) -> usize {
     n
 }
 
-/// Nombres en placeholders (`$Carpeta.Sub$.Var`) que, quitando los `$`, siguen nombrando `old` (o, con `folder`, algo
-/// dentro de esa carpeta): el reemplazo por nombre no los ve partidos.
+/// Placeholder names (`$Folder.Sub$.Var`) that, once `$` is stripped, still reference `old` (or, with `folder`,
+/// anything inside that folder): name-based replacement cannot see them when split across `$`.
 pub fn placeholder_leftovers(streams: &[(String, Vec<u8>)], old: &str, folder: bool) -> Vec<String> {
     let pre = format!("{old}.");
     let mut out = Vec::new();
@@ -345,7 +345,7 @@ fn rename_ident(s: &str, kind: char, id: u32, old: &str, new: &str) -> Option<St
         before.push_str(head);
         let prev = before.chars().last();
         let after = tail[old.len()..].chars().next();
-        // Dentro de un enlace (`{T,2:1.9,xDone}`) va sólo el nombre corto: lo cambia el reemplazo del enlace, no este.
+        // Inside a link (`{T,2:1.9,xDone}`), only the leaf name appears: handled by the link replacement, not here.
         let open = before.rfind('{').filter(|&i| before.rfind('}') < Some(i));
         let in_link = open.is_some_and(|i| before[i + 1..].starts_with("T,") || before[i + 1..].starts_with("F,"));
         let starts = !in_link
@@ -354,7 +354,7 @@ fn rename_ident(s: &str, kind: char, id: u32, old: &str, new: &str) -> Option<St
                 Some('.') => before.ends_with("TagDB."),
                 Some(c) => !ident(c),
             };
-        // Una variable acaba ahí (o sigue un método o un miembro); una carpeta siempre va seguida de lo que contiene.
+        // A variable ends here (or is followed by a method or member); a folder is always followed by what it contains.
         let ends = if kind == 'F' { matches!(after, Some('.' | '$')) } else { after.is_none_or(|c| !ident(c)) };
         if starts && ends {
             before.push_str(new);
@@ -367,8 +367,8 @@ fn rename_ident(s: &str, kind: char, id: u32, old: &str, new: &str) -> Option<St
     (before != s).then_some(before)
 }
 
-/// Enlaces a la variable `id` que guardan otro nombre que `leaf` (sitio y nombre guardado). El análisis de uso los da por
-/// buenos (resuelve por id), pero tras renombrar o mover tienen que llevar el nombre nuevo.
+/// Links to variable `id` that store a name other than `leaf` (location and stored name). Usage analysis still
+/// resolves them (by id), but after a rename or move they must carry the new name.
 pub fn stale_links(streams: &[(String, Vec<u8>)], id: u32, leaf: &str) -> Vec<String> {
     streams
         .iter()
@@ -377,10 +377,10 @@ pub fn stale_links(streams: &[(String, Vec<u8>)], id: u32, leaf: &str) -> Vec<St
         .collect()
 }
 
-/// Streams que no se reescriben al renombrar: los textos que ve el usuario y las cachés de Vijeo.
+/// Streams skipped when renaming: user-facing texts and Vijeo caches.
 const RENAME_SKIP: [&str; 5] = ["/TagDatabase", "/NameServer", "/LangManagerData", "/StatusFlags", "/WindowObject"];
 
-/// Como [`rename_in_streams`] con una `f` que puede negarse (devuelve el primer error y entonces no vale lo cambiado).
+/// Like [`rename_in_streams`], with a fallible `f` (returns the first error, in which case partial changes are invalid).
 pub fn try_rename_in_streams(streams: &mut [(String, Vec<u8>)], f: &dyn Fn(&str) -> Result<Option<String>, String>) -> Result<Vec<String>, String> {
     let failed = std::cell::RefCell::new(None::<String>);
     let changed = rename_in_streams(streams, &|s| match f(s) {
@@ -396,8 +396,8 @@ pub fn try_rename_in_streams(streams: &mut [(String, Vec<u8>)], f: &dyn Fn(&str)
     }
 }
 
-/// Aplica `f` (un renombrado) a los streams del target (`GraphicalObject` objeto por objeto; el resto, sus cadenas).
-/// Devuelve las rutas de los streams que cambiaron.
+/// Applies `f` (a rename transform) to the target streams (`GraphicalObject` object by object; others across their strings).
+/// Returns the paths of streams that were modified.
 pub fn rename_in_streams(streams: &mut [(String, Vec<u8>)], f: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
     for (path, b) in streams.iter_mut() {
@@ -429,7 +429,7 @@ pub fn rename_in_streams(streams: &mut [(String, Vec<u8>)], f: &dyn Fn(&str) -> 
     Ok(changed)
 }
 
-/// Sitios que impiden borrar `name`: los de la variable y los de sus miembros, salvo su propia definición (sus alarmas).
+/// Locations that block deleting `name`: references to the variable and its members, excluding its own definition (its alarms).
 pub fn uses_of(u: &Usage, name: &str) -> Vec<String> {
     let own = format!("Variables › Variable «{name}»");
     let member = format!("{name}.");
@@ -450,7 +450,7 @@ mod tests {
 
     const EXAMPLES: &str = r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples";
     const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\docs\reference\vd-6.3\corpus\xml");
-    /// (ejemplo de la instalación, su XML exportado por Vijeo en el corpus).
+    /// `(installed example, its Vijeo-exported XML in the corpus)`.
     const PAIRS: [(&str, &str); 4] = [
         ("Compact_Modbus SL_M221_Book", "Compact_Modbus SL_M221 Book"),
         ("Compact_Hardwired_M221", "Compact_Hardwired_M221"),
@@ -470,8 +470,8 @@ mod tests {
         Some((db, crate::swx::all_streams(&mut c)))
     }
 
-    /// Sitio sin tipos de objeto ni atributo, para comparar con el XML: `Panel «A» › Switch «B» › Bit @Var` → `«A» › «B»`;
-    /// las acciones globales y las alarmas, sólo la sección.
+    /// Location stripped of object types and attributes for comparison with XML: `Panel «A» › Switch «B» › Bit @Var` → `«A» › «B»`;
+    /// global actions and alarms are reduced to the section name only.
     fn normalize(loc: &str) -> String {
         let loc = loc.strip_prefix("GraphicalPanels › ").unwrap_or(loc);
         for section in ["Actions", "Alarms"] {
@@ -487,7 +487,7 @@ mod tests {
         parts.iter().map(|p| p.find('«').map(|i| &p[i..]).unwrap_or(p)).collect::<Vec<_>>().join(" › ")
     }
 
-    /// Los objetos de todos los paneles de los ejemplos se leen y se vuelven a escribir idénticos.
+    /// All panel objects across the examples parse and serialize back identically.
     #[test]
     fn panel_objects_roundtrip() {
         let mut panels = 0;
@@ -502,8 +502,8 @@ mod tests {
         assert_eq!(panels, 63);
     }
 
-    /// Los usos que se leen del `.vdz` son los mismos que da el XML que exporta Vijeo, objeto por objeto (sin las
-    /// variables del sistema, que el XML no tiene).
+    /// Usage read from the `.vdz` matches the XML exported by Vijeo, object by object (excluding
+    /// system variables, which are omitted from the XML).
     #[test]
     fn matches_the_exported_xml() {
         for (name, xml) in PAIRS {
@@ -522,13 +522,13 @@ mod tests {
                 u.references.iter().filter(|(v, _)| !v.starts_with('_')).flat_map(|(v, ls)| ls.iter().map(|l| (v.clone(), normalize(l)))).collect();
             let missing: Vec<_> = expected.difference(&got).collect();
             let extra: Vec<_> = got.difference(&expected).collect();
-            assert!(missing.is_empty() && extra.is_empty(), "{name}: faltan {missing:?}; sobran {extra:?}");
+            assert!(missing.is_empty() && extra.is_empty(), "{name}: missing {missing:?}; extra {extra:?}");
             assert!(u.broken.is_empty(), "{name}: {:?}", u.broken);
             assert!(expected.len() > 20, "{name}: {}", expected.len());
         }
     }
 
-    /// Al borrar de la base una variable que usan las pantallas, sus enlaces quedan rotos y se dicen.
+    /// Deleting a variable used by panels leaves its links broken and reported.
     #[test]
     fn reports_links_to_deleted_variables() {
         let Some((mut db, streams)) = open("Compact_Modbus SL_M221_Book") else { return };
@@ -551,7 +551,7 @@ mod tests {
     fn renames_whole_identifiers_only() {
         let r = |s: &str| rename_text(s, 157, "Carp.Var", "Carp.Nueva");
         assert_eq!(r("{F,2:1.56,Carp}.{T,2:1.157,Var}").as_deref(), Some("{F,2:1.56,Carp}.{T,2:1.157,Nueva}"));
-        assert_eq!(r("{F,2:1.56,Carp}.{T,2:1.158,Var}"), None, "otro id");
+        assert_eq!(r("{F,2:1.56,Carp}.{T,2:1.158,Var}"), None, "different id");
         assert_eq!(r("(TagDB.Carp.Var.getIntValue(0) != 0)").as_deref(), Some("(TagDB.Carp.Nueva.getIntValue(0) != 0)"));
         assert_eq!(r("Carp.Var\n").as_deref(), Some("Carp.Nueva\n"));
         assert_eq!(r("x = Carp.Var2 + Otra.Carp.Var + Carp.VarX;"), None);
@@ -561,8 +561,8 @@ mod tests {
         assert_eq!(root("TagDB.xDone; A.xDone; xDoneX"), Some("TagDB.xHecho; A.xDone; xDoneX".to_owned()));
     }
 
-    /// Renombrar en el ejemplo Modbus una variable de pantalla y otra que usan una acción global y su script: los mismos
-    /// sitios con el nombre nuevo, ninguno con el viejo y los paneles siguen leyéndose.
+    /// Renaming a panel variable and variables used by a global action and its script in the Modbus example:
+    /// all locations switch to the new name, none remain on the old name, and panels still parse cleanly.
     #[test]
     fn renames_in_panels_and_actions() {
         let Some((mut db, mut streams)) = open("Compact_Modbus SL_M221_Book") else { return };
@@ -584,8 +584,8 @@ mod tests {
         for (p, b) in streams.iter().filter(|(p, _)| p.ends_with("GraphicalObject")) {
             PanelObjects::parse(b).unwrap_or_else(|e| panic!("{p}: {e}"));
         }
-        assert!(db.rename_variable("MyController.Energy.reEnergiaTotal", "iTimeSec").unwrap_err().contains("ya hay"));
-        assert!(db.rename_variable("MyController.Energy.reEnergiaTotal", "A.b").unwrap_err().contains("sin carpetas"));
+        assert!(db.rename_variable("MyController.Energy.reEnergiaTotal", "iTimeSec").unwrap_err().contains("already exists"));
+        assert!(db.rename_variable("MyController.Energy.reEnergiaTotal", "A.b").unwrap_err().contains("without folders"));
     }
 
     #[test]
@@ -593,12 +593,12 @@ mod tests {
         let r = |s: &str| rename_folder_text(s, 4, "Ctl.Sys", "Ctl.Sistema");
         assert_eq!(r("{F,2:1.1,Ctl}.{F,2:1.4,Sys}.{T,2:1.124,xPulse}").as_deref(), Some("{F,2:1.1,Ctl}.{F,2:1.4,Sistema}.{T,2:1.124,xPulse}"));
         assert_eq!(r("(TagDB.Ctl.Sys.xPulse.getIntValue(0) != 0)").as_deref(), Some("(TagDB.Ctl.Sistema.xPulse.getIntValue(0) != 0)"));
-        assert_eq!(r("Ctl.Sys2.x; Ctl.Sys; A.Ctl.Sys.x"), None, "otra carpeta, la carpeta sola, otra ruta");
-        assert_eq!(r("{F,2:1.5,Sys}"), None, "otro id");
+        assert_eq!(r("Ctl.Sys2.x; Ctl.Sys; A.Ctl.Sys.x"), None, "different folder, folder alone, different path");
+        assert_eq!(r("{F,2:1.5,Sys}"), None, "different id");
     }
 
-    /// Renombrar en el ejemplo Modbus una subcarpeta y la carpeta raíz de casi todo: cada variable de dentro conserva sus
-    /// usos con su nombre nuevo.
+    /// Renaming a subfolder and the root folder of most variables in the Modbus example:
+    /// every contained variable keeps its usages under its new name.
     #[test]
     fn renames_folders_in_panels_and_actions() {
         let Some((mut db, mut streams)) = open("Compact_Modbus SL_M221_Book") else { return };
@@ -622,9 +622,9 @@ mod tests {
         let actions = streams.iter().find(|(p, _)| p.ends_with("ActionsManagerStream")).unwrap();
         let texts = crate::objects::strings_in(&actions.1, 0).join("\n");
         assert!(texts.contains("TagDB.Controlador.DateAndTime.iGetRTCSec") && !texts.contains("MyController"), "{texts}");
-        assert!(db.rename_folder("Controlador", "Alarms").is_ok(), "no choca con la carpeta Controlador.Alarms, que es de otro nivel");
-        assert!(db.rename_folder("NoExiste", "x").unwrap_err().contains("no hay"));
-        assert!(db.rename_folder("Alarms.Alarms", "Energia").unwrap_err().contains("ya hay"), "hermana con ese nombre");
+        assert!(db.rename_folder("Controlador", "Alarms").is_ok(), "does not collide with folder Controlador.Alarms, which is at another level");
+        assert!(db.rename_folder("NoExiste", "x").unwrap_err().contains("no folder"));
+        assert!(db.rename_folder("Alarms.Alarms", "Energia").unwrap_err().contains("already exists"), "sibling with that name");
     }
 
     fn dirs(v: &[(u32, &str)]) -> Vec<(u32, String)> {
@@ -636,20 +636,20 @@ mod tests {
         let (a, b) = (dirs(&[(1, "Ctl"), (4, "Sys")]), dirs(&[(9, "Otra")]));
         let m = |s: &str| move_text(s, 124, "Ctl.Sys.xPulse", "Otra.xPulse", &a, &b).unwrap();
         assert_eq!(m("${F,2:1.1,Ctl}.{F,2:1.4,Sys}.{T,2:1.124,xPulse}$").as_deref(), Some("${F,2:1.9,Otra}.{T,2:1.124,xPulse}$"));
-        // Placeholder entre las carpetas y la variable (`$.`): se conserva.
+        // Placeholder between folders and variable (`$.`): preserved.
         assert_eq!(m("${F,2:1.1,Ctl}.{F,2:1.4,Sys}$.{T,2:1.124,xPulse}").as_deref(), Some("${F,2:1.9,Otra}$.{T,2:1.124,xPulse}"));
         assert_eq!(m("(TagDB.Ctl.Sys.xPulse.getIntValue(0) != 0)").as_deref(), Some("(TagDB.Otra.xPulse.getIntValue(0) != 0)"));
-        assert_eq!(m("{F,2:1.1,Ctl}.{F,2:1.4,Sys}.{T,2:1.125,xPulse}"), None, "otro id");
-        // Lo que no se puede reescribir sin dudas se niega.
-        assert!(move_text("{F,2:1.4,Sys}.{T,2:1.124,xPulse}", 124, "Ctl.Sys.xPulse", "Otra.xPulse", &a, &b).unwrap_err().contains("otra cadena"));
-        assert!(move_text("${F,2:1.1,Ctl}$.{F,2:1.4,Sys}.{T,2:1.124,xPulse}", 124, "Ctl.Sys.xPulse", "Otra.xPulse", &a, &b).unwrap_err().contains("corta"));
-        assert!(move_text("${F,2:1.1,Ctl}.{F,2:1.4,Sys}$.{T,2:1.124,xPulse}", 124, "Ctl.Sys.xPulse", "xPulse", &a, &[]).unwrap_err().contains("sin carpetas"));
-        // De la raíz a una carpeta y de una carpeta a la raíz.
+        assert_eq!(m("{F,2:1.1,Ctl}.{F,2:1.4,Sys}.{T,2:1.125,xPulse}"), None, "different id");
+        // Anything that cannot be rewritten unambiguously is rejected.
+        assert!(move_text("{F,2:1.4,Sys}.{T,2:1.124,xPulse}", 124, "Ctl.Sys.xPulse", "Otra.xPulse", &a, &b).unwrap_err().contains("unexpected folder chain"));
+        assert!(move_text("${F,2:1.1,Ctl}$.{F,2:1.4,Sys}.{T,2:1.124,xPulse}", 124, "Ctl.Sys.xPulse", "Otra.xPulse", &a, &b).unwrap_err().contains("splits"));
+        assert!(move_text("${F,2:1.1,Ctl}.{F,2:1.4,Sys}$.{T,2:1.124,xPulse}", 124, "Ctl.Sys.xPulse", "xPulse", &a, &[]).unwrap_err().contains("without folders"));
+        // From root to a folder and from a folder to root.
         assert_eq!(move_text("!{T,2:1.9,xDone}", 9, "xDone", "A.xDone", &[], &dirs(&[(3, "A")])).unwrap().as_deref(), Some("!{F,2:1.3,A}.{T,2:1.9,xDone}"));
         assert_eq!(move_text("{F,2:1.3,A}.{T,2:1.9,xDone}; TagDB.A.xDone", 9, "A.xDone", "xDone", &dirs(&[(3, "A")]), &[]).unwrap().as_deref(), Some("{T,2:1.9,xDone}; TagDB.xDone"));
     }
 
-    /// Mover en el ejemplo Modbus: entre dos carpetas, de la raíz a una carpeta nueva y de una carpeta a la raíz.
+    /// Moving variables in the Modbus example: between two folders, from root to a new folder, and from a folder to root.
     #[test]
     fn moves_variables_in_panels_and_actions() {
         let Some((mut db, mut streams)) = open("Compact_Modbus SL_M221_Book") else { return };
@@ -670,9 +670,9 @@ mod tests {
             assert_eq!(db.find_var(&new).unwrap().id, id);
         }
         assert!(db.find_var("Mcp.Sub.xRTCSyncDone").is_some() && db.find_var("iGetRTCSec").is_some());
-        assert!(db.move_variable("Mcp.Sub.xRTCSyncDone", "Mcp.Sub").unwrap_err().contains("ya está"));
+        assert!(db.move_variable("Mcp.Sub.xRTCSyncDone", "Mcp.Sub").unwrap_err().contains("already in that folder"));
         assert!(db.move_variable("MyController.DateAndTime.reTotalEnergy", "MyController.Energy").is_ok());
-        assert!(db.move_variable("iGetRTCSec", "MyController.Energy.reTotalEnergy").unwrap_err().contains("no una carpeta"));
+        assert!(db.move_variable("iGetRTCSec", "MyController.Energy.reTotalEnergy").unwrap_err().contains("not a folder"));
     }
 
     #[test]
@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(move_folder_text("{F,2:1.4,Sys}.{T,2:1.5,x}; TagDB.Sys.x", 4, "Sys", "A.Sys", &[], &dirs(&[(3, "A")])).unwrap().as_deref(), Some("{F,2:1.3,A}.{F,2:1.4,Sys}.{T,2:1.5,x}; TagDB.A.Sys.x"));
     }
 
-    /// Mover carpetas en el ejemplo Modbus: una subcarpeta a otra carpeta, otra a la raíz y una a una carpeta nueva.
+    /// Moving folders in the Modbus example: a subfolder to another folder, another to root, and one to a new folder.
     #[test]
     fn moves_folders_in_panels_and_actions() {
         let Some((mut db, mut streams)) = open("Compact_Modbus SL_M221_Book") else { return };
@@ -713,14 +713,14 @@ mod tests {
             assert!(after.broken.is_empty(), "{old}");
         }
         assert!(db.find_var("DateAndTime.Energy.reTotalEnergy").is_some() && db.find_var("Mcp.Sub.System.xPulse").is_some());
-        assert!(db.move_folder("DateAndTime", "DateAndTime.Energy").unwrap_err().contains("dentro de sí misma"));
-        assert!(db.move_folder("Mcp.Sub.System", "Mcp.Sub").unwrap_err().contains("ya está"));
+        assert!(db.move_folder("DateAndTime", "DateAndTime.Energy").unwrap_err().contains("inside itself"));
+        assert!(db.move_folder("Mcp.Sub.System", "Mcp.Sub").unwrap_err().contains("already in that folder"));
     }
 
     #[test]
     fn reads_links() {
         assert_eq!(links("{F,2:1.56,Carp}.{T,2:1.157,Var}"), vec![('2', 157, None, "Var".to_owned())]);
         assert_eq!(links("{T,3:1.12.2,Miembro}"), vec![('3', 12, Some("Miembro".to_owned()), "Miembro".to_owned())]);
-        assert!(links("sin enlaces {T,").is_empty());
+        assert!(links("no links {T,").is_empty());
     }
 }

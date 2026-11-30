@@ -1,9 +1,9 @@
-﻿# Prueba del export XML de proyecto de la UI (comando 0xC147 de Vijeo-Frame.exe, FUN_004ae510 en 6.3).
-# Lanza una instancia propia por COM, abre una COPIA del proyecto, envía WM_COMMAND al marco principal,
-# rellena el diálogo "Guardar como" y vuelca todos los diálogos que aparezcan.
-# No toca otras instancias de Vijeo-Frame (sólo actúa sobre el PID que crea).
+﻿# Tests the UI XML project export (command 0xC147 in Vijeo-Frame.exe, FUN_004ae510 in 6.3).
+# Launches its own instance via COM, opens a COPY of the project, sends WM_COMMAND to the main frame,
+# fills the "Save As" dialog, and dumps every dialog that appears.
+# Does not touch other Vijeo-Frame instances (acts only on the PID it creates).
 #
-# Uso: ui_export_probe.ps1 -ProjectPath <copia.vdz> -OutFile <salida.vxml|.zdat> [-Command 0xC147] [-DumpOnly]
+# Usage: ui_export_probe.ps1 -ProjectPath <copy.vdz> -OutFile <output.vxml|.zdat> [-Command 0xC147] [-DumpOnly]
 param(
   [Parameter(Mandatory)] [string]$ProjectPath,
   [Parameter(Mandatory)] [string]$OutFile,
@@ -62,23 +62,23 @@ function Dump-Window([IntPtr]$h, [string]$tag) {
 function Dialogs([uint32]$procId) { @([W]::TopLevel($procId) | Where-Object { [W]::Cls($_) -eq '#32770' }) }
 
 $before = @(Get-Process Vijeo-Frame -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-Log "Vijeo-Frame previos (no se tocan): $($before -join ',')"
+Log "Existing Vijeo-Frame instances (untouched): $($before -join ',')"
 $vd = New-Object -ComObject 'VijeoFrame.VijeoDesigner2'
 $sw = [Diagnostics.Stopwatch]::StartNew(); $avail = 0
 while ($sw.Elapsed.TotalSeconds -lt $WaitSeconds) { try { $avail = $vd.IsAvailable() } catch {}; if ($avail -ne 0) { break }; Start-Sleep -Milliseconds 500 }
 $mine = @(Get-Process Vijeo-Frame | Where-Object { $before -notcontains $_.Id })
-if ($mine.Count -ne 1) { throw "no se identifica la instancia propia: $($mine.Id -join ',')" }
+if ($mine.Count -ne 1) { throw "could not identify own instance: $($mine.Id -join ',')" }
 $procId = [uint32]$mine[0].Id
-Log "instancia propia PID=$procId IsAvailable=$avail"
+Log "own instance PID=$procId IsAvailable=$avail"
 try {
   $p = $vd.OpenProject($ProjectPath)
   Log "OpenProject -> $($p.Name)"
   Start-Sleep -Seconds 2
   $frames = @([W]::TopLevel($procId) | Where-Object { [W]::Cls($_) -ne '#32770' -and [W]::Txt($_) -ne '' })
   foreach ($f in $frames) {
-    Log ("ventana: 0x{0:X} class={1} '{2}'" -f $f.ToInt64(), [W]::Cls($f), [W]::Txt($f))
+    Log ("window: 0x{0:X} class={1} '{2}'" -f $f.ToInt64(), [W]::Cls($f), [W]::Txt($f))
     $m = [W]::GetMenu($f)
-    if ($m -ne [IntPtr]::Zero) { $s = New-Object Text.StringBuilder 256; [void][W]::GetMenuString($m, [uint32]$Command, $s, 256, 0); Log "  menú 0x$('{0:X}' -f $Command): '$s'" }
+    if ($m -ne [IntPtr]::Zero) { $s = New-Object Text.StringBuilder 256; [void][W]::GetMenuString($m, [uint32]$Command, $s, 256, 0); Log "  menu 0x$('{0:X}' -f $Command): '$s'" }
   }
   $main = $frames | Select-Object -First 1
   Log ("WM_COMMAND 0x{0:X} -> 0x{1:X}" -f $Command, $main.ToInt64())
@@ -89,7 +89,7 @@ try {
     Start-Sleep -Milliseconds 700
     foreach ($d in (Dialogs $procId)) {
       $key = $d.ToInt64(); if ($handled[$key]) { continue }; $handled[$key] = $true
-      Dump-Window $d 'DIALOGO'
+      Dump-Window $d 'DIALOG'
       if ($DumpOnly) { continue }
       $kids = [W]::Children($d)
       $fname = $kids | Where-Object { [W]::GetDlgCtrlID($_) -eq 1148 -and [W]::Cls($_) -eq 'Edit' } | Select-Object -First 1
@@ -101,25 +101,25 @@ try {
           $ext = [IO.Path]::GetExtension($OutFile).TrimStart('.')
           for ($i = 0; $i -lt $n; $i++) {
             $sb = New-Object Text.StringBuilder 512; [void][W]::SendMessageSb($filter, 0x0148, [IntPtr]$i, $sb) # CB_GETLBTEXT
-            Log "  filtro[$i] = '$sb'"
+            Log "  filter[$i] = '$sb'"
             if ($sb.ToString() -match [regex]::Escape($ext)) { [void][W]::SendMessage($filter, 0x014E, [IntPtr]$i, [IntPtr]::Zero) } # CB_SETCURSEL
           }
         }
         [void][W]::SendMessage($fname, 0x000C, [IntPtr]::Zero, $OutFile) # WM_SETTEXT
         $ok = $kids | Where-Object { [W]::GetDlgCtrlID($_) -eq 1 -and [W]::Cls($_) -eq 'Button' } | Select-Object -First 1
-        Log "  nombre -> $OutFile ; clic en Guardar"
+        Log "  filename -> $OutFile ; clicking Save"
         [void][W]::PostMessage($ok, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) # BM_CLICK
       }
     }
     if ((Test-Path $OutFile) -and (Dialogs $procId).Count -eq 0) { Start-Sleep -Seconds 2; if ((Dialogs $procId).Count -eq 0) { break } }
   }
-  if (Test-Path $OutFile) { Log "SALIDA: $OutFile ($((Get-Item $OutFile).Length) bytes)" } else { Log "SALIDA: no generada" }
-  foreach ($d in (Dialogs $procId)) { Dump-Window $d 'DIALOGO PENDIENTE' }
+  if (Test-Path $OutFile) { Log "OUTPUT: $OutFile ($((Get-Item $OutFile).Length) bytes)" } else { Log "OUTPUT: not generated" }
+  foreach ($d in (Dialogs $procId)) { Dump-Window $d 'PENDING DIALOG' }
 }
 finally {
   if (-not $KeepOpen) {
     if ((Dialogs $procId).Count -gt 0) {
-      Log "quedan diálogos modales: se mata la instancia propia $procId"
+      Log "modal dialogs remain: killing own instance $procId"
       Stop-Process -Id $procId -Force
     } else {
       try { $p.Close() } catch { Log "Close: $($_.Exception.Message)" }

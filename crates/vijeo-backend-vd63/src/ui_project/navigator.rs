@@ -1,4 +1,4 @@
-//! Operaciones sobre el árbol del Navigator, asistentes de targets, importación de variables y editor de paneles.
+//! Navigator tree operations, target wizards, variable import, and panel editor automation.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -13,47 +13,45 @@ use crate::objects;
 
 use super::dialogs::{sorted_buttons, wait_items_update, Backoff};
 use super::{
-    NewTarget, UiProject, BASE_PANELS_NODE, CMD_COPY, CMD_CUT, CMD_IMPORT_VARIABLES, CMD_INSERT,
-    CMD_NEW_PANEL, CMD_NEW_TARGET, CMD_PASTE, CMD_SELECT_ALL, DIALOG_TIMEOUT, EDIT_COMMAND_WAIT,
-    FILE_NAME, FILE_TYPE, IDCANCEL, IDNO, IDOK, IDYES, IMPORT_DELIMITER, IMPORT_KEEP_EXISTING,
-    IMPORT_OVERWRITE, NAVIGATOR_FILL, NAVIGATOR_TREE, OPEN_PANEL_TIMEOUT, POPUP_WINDOWS_NODE,
-    WIZ_FINISH, WIZ_MODEL, WIZ_TARGET_NAME, WIZ_TARGET_TYPE,
+    NewTarget, UiProject, DIALOG_TIMEOUT, EDIT_COMMAND_WAIT, IDCANCEL, IDNO, IDOK, IDYES,
+    NAVIGATOR_FILL, OPEN_PANEL_TIMEOUT,
 };
 
 impl UiProject {
-    /// Rellena la página de target del asistente (New Project / New Target) y pulsa Finish.
+    /// Fills out the target page of the wizard (New Project / New Target) and clicks Finish.
     pub(super) fn fill_target_page(&mut self, target: &NewTarget) -> VijeoResult<()> {
-        let page = |d: &UiDialog| d.has_control(WIZ_TARGET_TYPE) && d.has_control(WIZ_MODEL);
-        // Las páginas del asistente existen todas desde el principio: la de target es la que tiene el combo visible.
-        let d = self.wait_dialog("asistente de target", |d| page(d) && !d.combo_items(WIZ_TARGET_TYPE).is_empty())?;
+        let ui = self.profile;
+        let page = |d: &UiDialog| d.has_control(ui.wiz_target_type) && d.has_control(ui.wiz_model);
+        // All wizard pages exist from the start: the target page is the one whose combo box is populated.
+        let d = self.wait_dialog("target wizard", |d| page(d) && !d.combo_items(ui.wiz_target_type).is_empty())?;
         let fail = |d: &UiDialog, why: String| {
             let _ = d.press(IDCANCEL);
             Err(VijeoError::invalid("model", why))
         };
-        let types = d.combo_items(WIZ_TARGET_TYPE);
+        let types = d.combo_items(ui.wiz_target_type);
         let Some(ti) = find_family(&types, &target.family) else {
-            return fail(&d, format!("el asistente de Vijeo no ofrece la familia «{}» (ofrece: {})", target.family, types.join(", ")));
+            return fail(&d, format!("Vijeo wizard does not offer family \"{}\" (available: {})", target.family, types.join(", ")));
         };
-        let before_models = d.combo_items(WIZ_MODEL);
-        if !d.select(WIZ_TARGET_TYPE, ti) {
-            return fail(&d, "no se pudo elegir la familia en el asistente".into());
+        let before_models = d.combo_items(ui.wiz_model);
+        if !d.select(ui.wiz_target_type, ti) {
+            return fail(&d, "failed to select family in wizard".into());
         }
-        let models = wait_items_update(&before_models, Duration::from_millis(500), Duration::from_millis(120), || d.combo_items(WIZ_MODEL));
+        let models = wait_items_update(&before_models, Duration::from_millis(500), Duration::from_millis(120), || d.combo_items(ui.wiz_model));
         let Some(mi) = find_item(&models, &target.model) else {
-            return fail(&d, format!("el asistente de Vijeo no ofrece el modelo «{}» en {} (ofrece: {})", target.model, target.family, models.join(", ")));
+            return fail(&d, format!("Vijeo wizard does not offer model \"{}\" under {} (available: {})", target.model, target.family, models.join(", ")));
         };
-        if !d.select(WIZ_MODEL, mi) {
-            return fail(&d, "no se pudo elegir el modelo en el asistente".into());
+        if !d.select(ui.wiz_model, mi) {
+            return fail(&d, "failed to select model in wizard".into());
         }
         if let Some(display) = &target.display {
-            // La pantalla de los modulares es otro combo de la misma página: espera a que aparezca/actualice.
+            // Display unit for modular targets is another combo on the same page: wait for it to appear/update.
             let start = Instant::now();
             let mut backoff = Backoff::new();
             let found = loop {
                 let hit = d
                     .controls
                     .iter()
-                    .filter(|c| c.class.eq_ignore_ascii_case("ComboBox") && ![WIZ_TARGET_TYPE, WIZ_MODEL].contains(&c.id))
+                    .filter(|c| c.class.eq_ignore_ascii_case("ComboBox") && ![ui.wiz_target_type, ui.wiz_model].contains(&c.id))
                     .find_map(|c| d.combo_items(c.id).iter().position(|x| x.eq_ignore_ascii_case(display)).map(|i| (c.id, i)));
                 if hit.is_some() || start.elapsed() >= Duration::from_millis(500) {
                     break hit;
@@ -61,30 +59,30 @@ impl UiProject {
                 backoff.sleep();
             };
             let Some((id, di)) = found else {
-                return fail(&d, format!("el asistente de Vijeo no ofrece la pantalla «{display}» para {}", target.model));
+                return fail(&d, format!("Vijeo wizard does not offer display \"{display}\" for {}", target.model));
             };
             if !d.select(id, di) {
-                return fail(&d, "no se pudo elegir la pantalla en el asistente".into());
+                return fail(&d, "failed to select display in wizard".into());
             }
         }
-        if !d.enter_text(WIZ_TARGET_NAME, &target.name) || !d.press(WIZ_FINISH) {
-            return fail(&d, "no se pudo completar el asistente".into());
+        if !d.enter_text(ui.wiz_target_name, &target.name) || !d.press(ui.wiz_finish) {
+            return fail(&d, "failed to complete wizard".into());
         }
-        self.wait_until("asistente de target", self.t.call, |p| p.ui.dialogs().iter().all(|d| !page(d)).then_some(()))
+        self.wait_until("target wizard", self.t.call, |p| p.ui.dialogs().iter().all(|d| !page(d)).then_some(()))
     }
 
-    /// New Target con el asistente. El nombre lo puede ajustar Vijeo: quien llama comprueba el resultado.
+    /// Runs the New Target wizard. Vijeo may adjust the name; the caller verifies the result.
     pub fn add_target(&mut self, target: &NewTarget) -> VijeoResult<()> {
-        self.command(CMD_NEW_TARGET)?;
+        self.command(self.profile.cmd_new_target)?;
         self.fill_target_page(target)?;
         self.save()
     }
 
     pub(super) fn tree(&self) -> VijeoResult<RemoteTree> {
-        RemoteTree::find(self.pid(), NAVIGATOR_TREE).ok_or_else(|| VijeoError::Internal("no se encontró el árbol del Navigator de Vijeo".into()))
+        RemoteTree::find(self.pid(), self.profile.navigator_tree).ok_or_else(|| VijeoError::Internal("Vijeo Navigator tree was not found".into()))
     }
 
-    /// Targets en el orden del Navigator. Recién abierto un proyecto, el árbol tarda un poco en llenarse.
+    /// Targets in Navigator order. Right after opening a project, the tree takes a moment to populate.
     pub fn target_items(&self) -> VijeoResult<Vec<(TreeItem, String)>> {
         let tree = self.tree()?;
         let start = Instant::now();
@@ -94,7 +92,7 @@ impl UiProject {
                 break r;
             }
             if start.elapsed() >= NAVIGATOR_FILL {
-                return Err(VijeoError::Internal("el Navigator de Vijeo está vacío".into()));
+                return Err(VijeoError::Internal("Vijeo Navigator is empty".into()));
             }
             backoff.sleep();
         };
@@ -105,9 +103,9 @@ impl UiProject {
         self.target_items()?.into_iter().find(|(_, t)| t.eq_ignore_ascii_case(name)).map(|(i, _)| i).ok_or_else(|| VijeoError::TargetNotFound(name.to_owned()))
     }
 
-    /// Textos del Navigator bajo el target, `depth` niveles, sangrados (para diagnosticar `open_panel`).
+    /// Indented Navigator labels under the target up to `depth` levels (for diagnosing `open_panel`).
     pub fn navigator_outline(&self, target: &str, depth: usize) -> VijeoResult<Vec<String>> {
-        let mut out: Vec<String> = RemoteTree::describe_all(self.pid()).into_iter().map(|(id, visible, roots)| format!("árbol {id} visible={visible}: {roots:?}")).collect();
+        let mut out: Vec<String> = RemoteTree::describe_all(self.pid()).into_iter().map(|(id, visible, roots)| format!("tree {id} visible={visible}: {roots:?}")).collect();
         let tree = self.tree()?;
         let start = self.target_item(target).map_err(|e| VijeoError::Internal(format!("{e}; {}", out.join(" | "))))?;
         let mut stack = vec![(start, 0usize)];
@@ -121,8 +119,8 @@ impl UiProject {
         Ok(out)
     }
 
-    /// Selecciona el nodo `node` (hijo directo del target) en el Navigator: los comandos del menú Variable
-    /// actúan sobre el target seleccionado.
+    /// Selects `node` (direct child of the target) in the Navigator: Variable menu commands
+    /// act on the selected target.
     fn select_target_node(&self, target: &str, node: &str) -> VijeoResult<()> {
         let tree = self.tree()?;
         let titem = self.target_item(target)?;
@@ -131,40 +129,41 @@ impl UiProject {
             .children(titem)
             .into_iter()
             .find(|&c| tree.text(c).is_some_and(|t| t.eq_ignore_ascii_case(node)))
-            .ok_or_else(|| VijeoError::Internal(format!("no hay nodo «{node}» bajo «{target}» en el Navigator")))?;
+            .ok_or_else(|| VijeoError::Internal(format!("node \"{node}\" not found under \"{target}\" in the Navigator")))?;
         if !tree.focus(item) {
-            return Err(VijeoError::Internal(format!("no se pudo seleccionar «{target} › {node}» en el Navigator")));
+            return Err(VijeoError::Internal(format!("failed to select \"{target} › {node}\" in the Navigator")));
         }
         std::thread::sleep(Duration::from_millis(100));
         Ok(())
     }
 
-    /// Import Variables (`0xC419`) de un CSV delimitado por comas en el target y guarda. Devuelve lo que
-    /// Vijeo escribió en la ventana de salida (`14 variables were imported.`, `Import complete.`).
+    /// Import Variables (`0xC419`) from a comma-delimited CSV into the target and save. Returns what
+    /// Vijeo wrote to the output window (`14 variables were imported.`, `Import complete.`).
     pub fn import_variables(&mut self, target: &str, csv: &Path, overwrite: bool) -> VijeoResult<String> {
+        let ui = self.profile;
         self.select_target_node(target, "Variables")?;
-        self.command(CMD_IMPORT_VARIABLES)?;
-        let is_import = |d: &UiDialog| d.has_control(FILE_NAME) && d.has_control(IMPORT_DELIMITER);
+        self.command(ui.cmd_import_variables)?;
+        let is_import = |d: &UiDialog| d.has_control(ui.file_name) && d.has_control(ui.import_delimiter);
         let d = self.wait_dialog("Import Variables", is_import)?;
-        let types = d.combo_items(FILE_TYPE);
+        let types = d.combo_items(ui.file_type);
         let csv_type = types.iter().position(|t| t.to_ascii_lowercase().contains("*.csv"));
-        let delimiter = d.combo_items(IMPORT_DELIMITER).iter().position(|t| t.contains("Comma"));
+        let delimiter = d.combo_items(ui.import_delimiter).iter().position(|t| t.contains("Comma"));
         let ok = match (csv_type, delimiter) {
             (Some(t), Some(c)) => {
-                d.select(FILE_TYPE, t)
-                    && d.select(IMPORT_DELIMITER, c)
-                    && d.click(if overwrite { IMPORT_OVERWRITE } else { IMPORT_KEEP_EXISTING })
-                    && d.set_text(FILE_NAME, "Edit", &csv.to_string_lossy())
+                d.select(ui.file_type, t)
+                    && d.select(ui.import_delimiter, c)
+                    && d.click(if overwrite { ui.import_overwrite } else { ui.import_keep_existing })
+                    && d.set_text(ui.file_name, "Edit", &csv.to_string_lossy())
             }
             _ => false,
         };
         if !ok || !d.press(IDOK) {
             let _ = d.press(IDCANCEL);
-            return Err(VijeoError::Internal(format!("no se pudo rellenar el diálogo Import Variables (tipos: {types:?})")));
+            return Err(VijeoError::Internal(format!("failed to fill Import Variables dialog (types: {types:?})")));
         }
-        // La ayuda habla de un aviso final, pero 6.3 sólo escribe en la ventana de salida: `Importing variables
-        // from <csv>...`, `<n> variables were imported.` e `Import complete.`, o `Import operation halted. …`
-        // (y entonces no importa nada).
+        // The help mentions a final popup, but 6.3 only writes to the output window: `Importing variables
+        // from <csv>...`, `<n> variables were imported.`, and `Import complete.`, or `Import operation halted. …`
+        // (in which case nothing is imported).
         let mut reader = FeedbackReader::new(self.pid());
         let file = csv.to_string_lossy().to_lowercase();
         let mut report = move || -> Option<Vec<String>> {
@@ -176,15 +175,15 @@ impl UiProject {
         let lines = self.wait_until("Import Variables", self.t.call, |_| report())?;
         self.wait_until("Import Variables", self.t.call, |p| p.ui.dialogs().is_empty().then_some(()))?;
         if let Some(why) = lines.iter().find(|l| l.contains("halted")) {
-            return Err(VijeoError::invalid("csv", format!("Vijeo no importó nada: {why}")));
+            return Err(VijeoError::invalid("csv", format!("Vijeo imported nothing: {why}")));
         }
         self.save()?;
         Ok(lines.join("\n"))
     }
 
-    /// Diagnóstico: selecciona el nodo `node` (hijo directo del target) en el Navigator, manda el comando
-    /// `cmd` y devuelve los controles de cada diálogo que se abra (id, clase, texto, y los elementos de los
-    /// combos). Cierra los diálogos con Cancel.
+    /// Diagnostic helper: selects `node` (direct child of the target) in the Navigator, sends menu command
+    /// `cmd`, and returns the controls of every dialog that opens (id, class, text, and combo box items).
+    /// Closes the dialogs with Cancel.
     pub fn probe_command(&mut self, target: &str, node: &str, cmd: u16) -> VijeoResult<Vec<String>> {
         let mut out: Vec<String> = Vec::new();
         self.select_target_node(target, node)?;
@@ -196,45 +195,46 @@ impl UiProject {
         }
         std::thread::sleep(Duration::from_millis(800));
         for d in self.ui.dialogs() {
-            out.push(format!("diálogo «{}» message_box={} texto={:?}", d.info.title, d.info.message_box, d.info.text));
+            out.push(format!("dialog \"{}\" message_box={} text={:?}", d.info.title, d.info.message_box, d.info.text));
             for c in &d.controls {
                 let items = if c.class.eq_ignore_ascii_case("ComboBox") { format!(" {:?}", d.combo_items(c.id)) } else { String::new() };
                 out.push(format!("  {} {} {:?}{items}", c.id, c.class, c.text));
             }
             let _ = d.click(IDCANCEL);
         }
-        // Que el diálogo cancelado acabe de cerrarse antes de lo siguiente.
-        let _ = self.wait_until("cerrar el diálogo", self.t.call, |p| p.ui.dialogs().is_empty().then_some(()));
+        // Let the cancelled dialog finish closing before continuing.
+        let _ = self.wait_until("close dialog", self.t.call, |p| p.ui.dialogs().is_empty().then_some(()));
         Ok(out)
     }
 
-    /// Crea un panel base en el target: New Panel (`0xC065`) con el nodo «Base Panels» seleccionado en el Navigator.
-    /// Vijeo lo crea al momento, sin diálogo, como `<n>: Panel<n>` (n = el siguiente PanelID libre) y lo abre en el
-    /// editor (verificado en vivo). Con `name`, se renombra editando su etiqueta; si Vijeo no acepta el nombre, el
-    /// panel recién creado se borra y se devuelve el error con su texto. Devuelve (PanelID, nombre que queda).
+    /// Creates a base panel in the target: New Panel (`0xC065`) with "Base Panels" selected in the Navigator.
+    /// Vijeo creates it immediately, with no dialog, as `<n>: Panel<n>` (n = next free PanelID) and opens it in the
+    /// editor (verified live). If `name` is given, renames it by editing its label; if Vijeo rejects the name, the
+    /// newly created panel is deleted and Vijeo's error text is returned. Returns `(PanelID, final_name)`.
     ///
-    /// Con `popup`, una ventana emergente: «Insert» (`0xC066`, New Popup Window) con «Popup Windows» seleccionado crea
-    /// igual, sin diálogo, `<n>: Window<n>` (n = WindowID) con su panel `<10000+n>: Panel<…>` dentro (verificado en vivo,
-    /// ejemplo Modbus: `2: Window1` con `10002: Panel2`); se renombra la ventana y se devuelve (WindowID, nombre).
+    /// With `popup`, creates a popup window: "Insert" (`0xC066`, New Popup Window) with "Popup Windows" selected
+    /// similarly creates `<n>: Window<n>` (n = WindowID) containing `<10000+n>: Panel<…>` (verified live,
+    /// Modbus example: `2: Window1` with `10002: Panel2`); renames the window and returns `(WindowID, name)`.
     pub fn new_panel(&mut self, target: &str, name: Option<&str>, popup: bool) -> VijeoResult<(u32, String)> {
+        let ui = self.profile;
         let tree = self.tree()?;
         let titem = self.target_item(target)?;
-        let group = if popup { POPUP_WINDOWS_NODE } else { BASE_PANELS_NODE[0] };
-        let bp = self.group_item(&tree, titem, group).ok_or_else(|| VijeoError::Internal(format!("no se encontró «{group}» de «{target}» en el Navigator")))?;
+        let group = if popup { ui.popup_windows_node } else { ui.base_panels_node };
+        let bp = self.group_item(&tree, titem, group).ok_or_else(|| VijeoError::Internal(format!("\"{group}\" not found under \"{target}\" in the Navigator")))?;
         tree.expand(bp);
         let before: Vec<TreeItem> = tree.children(bp);
         if !tree.focus(bp) {
-            return Err(VijeoError::Internal(format!("no se pudo seleccionar «{target} › {group}» en el Navigator")));
+            return Err(VijeoError::Internal(format!("failed to select \"{target} › {group}\" in the Navigator")));
         }
         std::thread::sleep(Duration::from_millis(100));
-        self.sync_command("crear el panel", if popup { CMD_INSERT } else { CMD_NEW_PANEL })?;
+        self.sync_command("create panel", if popup { ui.cmd_insert } else { ui.cmd_new_panel })?;
         let (item, label) = self
-            .wait_until("crear el panel", self.t.call, |p| {
+            .wait_until("create panel", self.t.call, |p| {
                 let tree = p.tree().ok()?;
                 tree.expand(bp);
                 tree.children(bp).into_iter().find(|c| !before.contains(c)).and_then(|c| tree.text(c).map(|t| (c, t)))
             })?;
-        let (id, created) = parse_panel_label(&label).ok_or_else(|| VijeoError::Internal(format!("etiqueta de panel no reconocida en el Navigator: «{label}»")))?;
+        let (id, created) = parse_panel_label(&label).ok_or_else(|| VijeoError::Internal(format!("unrecognized panel label in Navigator: \"{label}\"")))?;
         let mut got = created.clone();
         if let Some(want) = name.filter(|n| *n != created) {
             let tree = self.tree()?;
@@ -244,17 +244,17 @@ impl UiProject {
                 Some(d) => {
                     let text = d.info.text.clone();
                     let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
-                    Some(format!("Vijeo no aceptó «{want}»: {text}"))
+                    Some(format!("Vijeo rejected \"{want}\": {text}"))
                 }
-                None if !renamed => Some(format!("no se pudo editar el nombre de «{created}» en el Navigator")),
+                None if !renamed => Some(format!("failed to edit label of \"{created}\" in the Navigator")),
                 None => None,
             };
             got = tree.text(item).and_then(|l| parse_panel_label(&l)).map(|(_, n)| n).unwrap_or_default();
-            if let Some(why) = why.or_else(|| (got != want).then(|| format!("Vijeo dejó el nombre «{got}» en vez de «{want}»"))) {
+            if let Some(why) = why.or_else(|| (got != want).then(|| format!("Vijeo kept the name \"{got}\" instead of \"{want}\""))) {
                 let undone = self.delete_panel_item(item, &got);
                 let tail = match undone {
-                    Ok(()) => format!("; se borró el panel «{created}» que se había creado"),
-                    Err(e) => format!("; el panel quedó creado como «{got}» y no se pudo borrar: {e}"),
+                    Ok(()) => format!("; deleted newly created panel \"{created}\""),
+                    Err(e) => format!("; panel remained created as \"{got}\" and could not be deleted: {e}"),
                 };
                 self.save()?;
                 return Err(VijeoError::invalid("name", format!("{why}{tail}")));
@@ -264,25 +264,25 @@ impl UiProject {
         Ok((id, got))
     }
 
-    /// Nodo del Navigator de una pantalla: «Base Panels» o «Popup Windows» › carpetas › `<n>: <nombre>`.
+    /// Navigator node for a screen: "Base Panels" or "Popup Windows" › folders › `<n>: <name>`.
     fn screen_item(&self, target: &str, popup: bool, path: &str) -> VijeoResult<TreeItem> {
         let tree = self.tree()?;
         let titem = self.target_item(target)?;
-        let group = if popup { POPUP_WINDOWS_NODE } else { BASE_PANELS_NODE[0] };
-        let mut item = self.group_item(&tree, titem, group).ok_or_else(|| VijeoError::Internal(format!("no se encontró «{group}» de «{target}» en el Navigator")))?;
+        let group = if popup { self.profile.popup_windows_node } else { self.profile.base_panels_node };
+        let mut item = self.group_item(&tree, titem, group).ok_or_else(|| VijeoError::Internal(format!("\"{group}\" not found under \"{target}\" in the Navigator")))?;
         for seg in path.split('\\') {
             tree.expand(item);
             item = tree
                 .children(item)
                 .into_iter()
                 .find(|&c| tree.text(c).is_some_and(|t| navigator_label_is(&t, seg)))
-                .ok_or_else(|| VijeoError::Internal(format!("no se encontró «{seg}» de «{path}» en el Navigator")))?;
+                .ok_or_else(|| VijeoError::Internal(format!("\"{seg}\" of \"{path}\" was not found in the Navigator")))?;
         }
         Ok(item)
     }
 
-    /// Renombra un panel base o una ventana emergente editando su etiqueta en el Navigator (F2, como
-    /// [`Self::new_panel`]); un aviso de Vijeo es un error con su texto. El número (`21: `) no cambia. Guarda.
+    /// Renames a base panel or popup window by editing its label in the Navigator (F2, like
+    /// [`Self::new_panel`]); a Vijeo alert becomes an error with its text. The numeric prefix (`21: `) does not change. Saves.
     pub fn rename_screen(&mut self, target: &str, popup: bool, path: &str, new: &str) -> VijeoResult<String> {
         let item = self.screen_item(target, popup, path)?;
         let tree = self.tree()?;
@@ -290,18 +290,18 @@ impl UiProject {
         if let Some(d) = self.wait_after_rename(&tree, item, |l| parse_panel_label(l).is_some_and(|(_, n)| n == new)) {
             let text = d.info.text.clone();
             let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
-            return Err(VijeoError::invalid("new_name", format!("Vijeo no aceptó «{new}»: {text}")));
+            return Err(VijeoError::invalid("new_name", format!("Vijeo rejected \"{new}\": {text}")));
         }
         let got = tree.text(item).and_then(|l| parse_panel_label(&l)).map(|(_, n)| n).unwrap_or_default();
         if !ok || got != new {
-            return Err(VijeoError::Internal(format!("Vijeo dejó el nombre «{got}» en vez de «{new}»")));
+            return Err(VijeoError::Internal(format!("Vijeo kept the name \"{got}\" instead of \"{new}\"")));
         }
         self.save()?;
         Ok(got)
     }
 
-    /// Borra un panel base o una ventana emergente (con sus paneles): Supr en el Navigator y Yes en «Delete
-    /// Panel» / «Delete Popup Window» (`You are about to delete [21 : RFID_1]`). Guarda.
+    /// Deletes a base panel or popup window (and its panels): Delete key in the Navigator and Yes in
+    /// "Delete Panel" / "Delete Popup Window" (`You are about to delete [21 : RFID_1]`). Saves.
     pub fn delete_screen(&mut self, target: &str, popup: bool, path: &str) -> VijeoResult<()> {
         let item = self.screen_item(target, popup, path)?;
         let name = path.rsplit('\\').next().unwrap_or(path).to_owned();
@@ -309,18 +309,18 @@ impl UiProject {
         self.save()
     }
 
-    /// Borra un panel del Navigator: Supr y Yes en la confirmación que nombra el panel.
+    /// Deletes a panel from the Navigator: Delete key and Yes on the confirmation naming the panel.
     fn delete_panel_item(&mut self, item: TreeItem, name: &str) -> VijeoResult<()> {
         let tree = self.tree()?;
         if !tree.press_delete(item) {
-            return Err(VijeoError::Internal(format!("no se pudo seleccionar «{name}» en el Navigator")));
+            return Err(VijeoError::Internal(format!("failed to select \"{name}\" in the Navigator")));
         }
         let lower = name.to_lowercase();
         let confirm = move |d: &UiDialog| sorted_buttons(d) == [IDYES, IDNO] && d.info.text.to_lowercase().contains(&lower);
-        let d = self.wait_dialog("borrar el panel", confirm)?;
+        let d = self.wait_dialog("delete panel", confirm)?;
         d.click(IDYES);
-        // Un aviso tras el Yes (Vijeo no lo borra) es un error con su texto.
-        let r = self.wait_until("borrar el panel", self.t.call, |p| {
+        // An alert after Yes (Vijeo refused to delete it) becomes an error with its text.
+        let r = self.wait_until("delete panel", self.t.call, |p| {
             let warning = p.ui.dialogs().into_iter().find(|d| d.info.message_box && !d.info.text.contains("You are about to delete"));
             if let Some(d) = warning {
                 let text = d.info.text.clone();
@@ -329,20 +329,20 @@ impl UiProject {
             }
             p.tree().ok().filter(|t| t.text(item).is_none()).map(|_| Ok(()))
         })?;
-        r.map_err(|text| VijeoError::invalid("panel", format!("Vijeo no borró «{name}»: {text}")))
+        r.map_err(|text| VijeoError::invalid("panel", format!("Vijeo did not delete \"{name}\": {text}")))
     }
 
-    /// Diagnóstico: selecciona el nodo `path` bajo el target (cada etiqueta empieza por el segmento, para pasar por
-    /// alto ` [ 172.20.10.167 ]`), manda `cmd` y describe los diálogos (combos y listas incluidos); los cancela.
+    /// Diagnostic helper: selects `path` under the target (each label starts with the segment to ignore
+    /// ` [ 172.20.10.167 ]`), sends `cmd`, and describes all opened dialogs (including combos and lists); cancels them.
     pub fn probe_node_command(&mut self, target: &str, path: &[&str], cmd: u16) -> VijeoResult<Vec<String>> {
         let tree = self.tree()?;
         let mut item = self.target_item(target)?;
         for seg in path {
             tree.expand(item);
             let s = seg.to_lowercase();
-            item = tree.children(item).into_iter().find(|&c| tree.text(c).is_some_and(|t| t.to_lowercase().starts_with(&s))).ok_or_else(|| VijeoError::Internal(format!("no hay «{seg}» en {path:?}")))?;
+            item = tree.children(item).into_iter().find(|&c| tree.text(c).is_some_and(|t| t.to_lowercase().starts_with(&s))).ok_or_else(|| VijeoError::Internal(format!("\"{seg}\" not found in {path:?}")))?;
         }
-        let mut out = vec![format!("seleccionado {:?} focus={}", tree.text(item), tree.focus(item))];
+        let mut out = vec![format!("selected {:?} focus={}", tree.text(item), tree.focus(item))];
         std::thread::sleep(Duration::from_millis(500));
         self.command(cmd)?;
         let start = Instant::now();
@@ -352,7 +352,7 @@ impl UiProject {
         }
         std::thread::sleep(Duration::from_millis(800));
         for d in self.ui.dialogs() {
-            out.push(format!("diálogo «{}» message_box={} texto={:?}", d.info.title, d.info.message_box, d.info.text));
+            out.push(format!("dialog \"{}\" message_box={} text={:?}", d.info.title, d.info.message_box, d.info.text));
             for c in &d.controls {
                 let items = if c.class.eq_ignore_ascii_case("ComboBox") {
                     format!(" {:?}", d.combo_items(c.id))
@@ -367,43 +367,43 @@ impl UiProject {
             }
             let _ = d.click(IDCANCEL);
         }
-        let _ = self.wait_until("cerrar el diálogo", self.t.call, |p| p.ui.dialogs().is_empty().then_some(()));
+        let _ = self.wait_until("close dialog", self.t.call, |p| p.ui.dialogs().is_empty().then_some(()));
         Ok(out)
     }
 
-    /// Renombra un nodo del Navigator (driver o equipo) editando su etiqueta; un aviso de Vijeo es un error.
+    /// Renames a Navigator node (driver or equipment) by editing its label; a Vijeo alert is an error.
     pub(super) fn rename_node(&mut self, item: TreeItem, want: &str, field: &str) -> VijeoResult<()> {
         let tree = self.tree()?;
         let ok = tree.rename(item, want);
         if let Some(d) = self.wait_after_rename(&tree, item, |t| node_name(t) == want) {
             let text = d.info.text.clone();
             let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
-            return Err(VijeoError::invalid(field, format!("Vijeo no aceptó «{want}»: {text}")));
+            return Err(VijeoError::invalid(field, format!("Vijeo rejected \"{want}\": {text}")));
         }
         let got = tree.text(item).map(|t| node_name(&t)).unwrap_or_default();
         if !ok || got != want {
-            return Err(VijeoError::invalid(field, format!("Vijeo dejó el nombre «{got}» en vez de «{want}»")));
+            return Err(VijeoError::invalid(field, format!("Vijeo kept the name \"{got}\" instead of \"{want}\"")));
         }
         Ok(())
     }
 
-    /// Borra un nodo del Navigator (driver o equipo): Supr y Yes en la confirmación.
+    /// Deletes a Navigator node (driver or equipment): Delete key and Yes on confirmation.
     pub(super) fn delete_node(&mut self, item: TreeItem) -> VijeoResult<()> {
         let tree = self.tree()?;
         if !tree.press_delete(item) {
-            return Err(VijeoError::Internal("no se pudo seleccionar el nodo en el Navigator".into()));
+            return Err(VijeoError::Internal("failed to select node in the Navigator".into()));
         }
-        let d = self.wait_dialog("borrar", |d| sorted_buttons(d) == [IDYES, IDNO])?;
+        let d = self.wait_dialog("delete", |d| sorted_buttons(d) == [IDYES, IDNO])?;
         d.click(IDYES);
-        self.wait_until("borrar", self.t.call, |p| p.tree().ok().filter(|t| t.text(item).is_none()).map(|_| ()))
+        self.wait_until("delete", self.t.call, |p| p.tree().ok().filter(|t| t.text(item).is_none()).map(|_| ()))
     }
 
-    /// Nodo del Navigator que agrupa los paneles base del target.
+    /// Navigator node grouping the target's base panels.
     fn base_panels_item(&self, tree: &RemoteTree, target: TreeItem) -> Option<TreeItem> {
-        self.group_item(tree, target, BASE_PANELS_NODE[0])
+        self.group_item(tree, target, self.profile.base_panels_node)
     }
 
-    /// Nodo `group` del Navigator (`Base Panels`, `Popup Windows`) en los tres primeros niveles bajo el target.
+    /// Navigator `group` node (`Base Panels`, `Popup Windows`) within the first three levels under the target.
     fn group_item(&self, tree: &RemoteTree, target: TreeItem, group: &str) -> Option<TreeItem> {
         let mut level = vec![target];
         for _ in 0..3 {
@@ -422,19 +422,19 @@ impl UiProject {
         None
     }
 
-    /// Abre el panel base `path` (`Carpeta\Panel`) del target con Intro en el Navigator, como el doble clic.
-    /// Termina cuando el título del marco muestra el panel activo (`… - [<target> - <panel> - <idioma>]`).
+    /// Opens base panel `path` (`Folder\Panel`) of the target via Enter in the Navigator (equivalent to double-click).
+    /// Finishes when the frame title shows the active panel (`… - [<target> - <panel> - <language>]`).
     pub fn open_panel(&mut self, target: &str, path: &str) -> VijeoResult<()> {
         let tree = self.tree()?;
         let titem = self.target_item(target)?;
-        let mut item = self.base_panels_item(&tree, titem).ok_or_else(|| VijeoError::Internal(format!("no se encontró el nodo de paneles base de «{target}» en el Navigator")))?;
+        let mut item = self.base_panels_item(&tree, titem).ok_or_else(|| VijeoError::Internal(format!("base panels node not found under \"{target}\" in the Navigator")))?;
         for seg in path.split('\\') {
             tree.expand(item);
             item = tree
                 .children(item)
                 .into_iter()
                 .find(|&c| tree.text(c).is_some_and(|t| navigator_label_is(&t, seg)))
-                .ok_or_else(|| VijeoError::Internal(format!("no se encontró «{seg}» de «{path}» en el Navigator")))?;
+                .ok_or_else(|| VijeoError::Internal(format!("\"{seg}\" of \"{path}\" was not found in the Navigator")))?;
         }
         let panel = path.rsplit('\\').next().unwrap_or(path);
         let active = format!("[{target} - {panel}").to_lowercase();
@@ -448,17 +448,17 @@ impl UiProject {
             return Ok(());
         }
         if !tree.press_enter(item) {
-            return Err(VijeoError::Internal(format!("no se pudo seleccionar «{path}» en el Navigator")));
+            return Err(VijeoError::Internal(format!("failed to select \"{path}\" in the Navigator")));
         }
-        let r = self.wait_until("abrir el panel", OPEN_PANEL_TIMEOUT, |p| shown(p).then_some(()));
+        let r = self.wait_until("open panel", OPEN_PANEL_TIMEOUT, |p| shown(p).then_some(()));
         r.map_err(|e| match e {
-            VijeoError::Timeout { .. } => VijeoError::Internal(format!("Vijeo no abrió «{path}» (título de la ventana: {:?})", self.ui.title().unwrap_or_default())),
+            VijeoError::Timeout { .. } => VijeoError::Internal(format!("Vijeo did not open \"{path}\" (window title: {:?})", self.ui.title().unwrap_or_default())),
             e => e,
         })
     }
 
-    /// Comando de menú esperando a que Vijeo lo termine. Si no termina en [`EDIT_COMMAND_WAIT`] (un diálogo
-    /// modal, o un pegado grande), se responde a los diálogos conocidos y se espera a que vuelva a atender.
+    /// Sends a menu command and waits for Vijeo to finish it. If it does not return within [`EDIT_COMMAND_WAIT`]
+    /// (a modal dialog, or a large paste), answers known dialogs and waits until Vijeo becomes responsive again.
     fn sync_command(&mut self, op: &str, id: u16) -> VijeoResult<()> {
         if self.ui.command_sync(id, EDIT_COMMAND_WAIT) {
             return self.handle_dialogs(&|_| false);
@@ -466,55 +466,56 @@ impl UiProject {
         self.wait_until(op, self.t.call, |p| (p.ui.dialogs().is_empty() && p.ui.responsive()).then_some(()))
     }
 
-    /// Da el foco al editor del panel abierto: Copy/Cut/Paste van a lo que tiene el foco.
+    /// Gives focus to the open panel editor: Copy/Cut/Paste apply to whatever has focus.
     fn focus_document(&mut self) -> VijeoResult<()> {
         if self.ui.focus_active_document() {
             std::thread::sleep(Duration::from_millis(50));
             Ok(())
         } else {
-            Err(VijeoError::Internal("no hay ningún panel abierto en el editor de Vijeo".into()))
+            Err(VijeoError::Internal("no panel is open in the Vijeo editor".into()))
         }
     }
 
-    /// Abre el panel y copia (o corta, con `cut`) todos sus objetos: Select All + Copy/Cut con el foco en el
-    /// editor. Devuelve el contenido del formato de objetos del portapapeles, o `None` si el panel no tiene
-    /// objetos. Deja el portapapeles con eso: quien llama guarda y devuelve el del usuario.
+    /// Opens the panel and copies (or cuts, if `cut` is true) all of its objects: Select All + Copy/Cut with
+    /// focus in the editor. Returns the object clipboard payload, or `None` if the panel has no objects.
+    /// Leaves the clipboard holding that payload; the caller saves and restores the user's clipboard.
     pub fn copy_objects(&mut self, target: &str, path: &str, cut: bool) -> VijeoResult<Option<Vec<u8>>> {
         self.open_panel(target, path)?;
         self.focus_document()?;
         let fmt = clipboard::format(objects::CLIPBOARD_FORMAT);
         clipboard::clear().map_err(VijeoError::Internal)?;
-        self.sync_command("seleccionar los objetos", CMD_SELECT_ALL)?;
-        let (op, cmd) = if cut { ("cortar los objetos", CMD_CUT) } else { ("copiar los objetos", CMD_COPY) };
+        let ui = self.profile;
+        self.sync_command("select objects", ui.cmd_select_all)?;
+        let (op, cmd) = if cut { ("cut objects", ui.cmd_cut) } else { ("copy objects", ui.cmd_copy) };
         self.sync_command(op, cmd)?;
         if clipboard::has_format(clipboard::format(objects::PANEL_CLIPBOARD_FORMAT)) {
-            return Err(VijeoError::Internal("Vijeo copió el panel entero en vez de sus objetos (el foco estaba en el Navigator)".into()));
+            return Err(VijeoError::Internal("Vijeo copied the entire panel instead of its objects (focus was in the Navigator)".into()));
         }
         if !clipboard::has_format(fmt) {
             return Ok(None);
         }
         let bytes = clipboard::get_ole(fmt).map_err(VijeoError::Internal)?;
-        bytes.map(Some).ok_or_else(|| VijeoError::Internal(format!("Vijeo ofreció {} pero no lo entregó", objects::CLIPBOARD_FORMAT)))
+        bytes.map(Some).ok_or_else(|| VijeoError::Internal(format!("Vijeo advertised {} but did not provide data", objects::CLIPBOARD_FORMAT)))
     }
 
-    /// Pega `cfb` (contenido del formato de objetos) en el panel abierto en el editor.
+    /// Pastes `cfb` (object clipboard payload) into the currently open panel in the editor.
     pub fn paste_objects(&mut self, cfb: &[u8]) -> VijeoResult<()> {
         self.focus_document()?;
         clipboard::set(clipboard::format(objects::CLIPBOARD_FORMAT), cfb).map_err(VijeoError::Internal)?;
-        self.sync_command("pegar los objetos", CMD_PASTE)
+        self.sync_command("paste objects", self.profile.cmd_paste)
     }
 
-    /// Renombra el target editando su etiqueta en el Navigator. Devuelve el nombre que queda.
+    /// Renames the target by editing its label in the Navigator. Returns the resulting name.
     pub fn rename_target(&mut self, old: &str, new: &str) -> VijeoResult<String> {
         let item = self.target_item(old)?;
         let tree = self.tree()?;
         if !tree.rename(item, new) {
-            return Err(VijeoError::Internal(format!("no se pudo editar el nombre de «{old}» en el Navigator")));
+            return Err(VijeoError::Internal(format!("failed to edit name of \"{old}\" in the Navigator")));
         }
-        // Un nombre no válido abre un aviso: se cierra y se informa con su texto.
+        // An invalid name opens an alert: dismiss it and report its message.
         if let Some(d) = self.wait_after_rename(&tree, item, |t| t == new) {
             let _ = d.click(if d.button_ids().contains(&IDOK) { IDOK } else { IDCANCEL });
-            return Err(VijeoError::invalid("new_name", format!("Vijeo no aceptó «{new}»: {}", d.info.text)));
+            return Err(VijeoError::invalid("new_name", format!("Vijeo rejected \"{new}\": {}", d.info.text)));
         }
         self.handle_dialogs(&|_| false)?;
         let got = tree.text(item).unwrap_or_default();
@@ -522,22 +523,22 @@ impl UiProject {
         Ok(got)
     }
 
-    /// Borra el target: Supr en el Navigator y Yes en «Delete Target».
+    /// Deletes the target: Delete key in the Navigator and Yes on "Delete Target".
     pub fn delete_target(&mut self, name: &str) -> VijeoResult<()> {
         let item = self.target_item(name)?;
         if !self.tree()?.press_delete(item) {
-            return Err(VijeoError::Internal(format!("no se pudo seleccionar «{name}» en el Navigator")));
+            return Err(VijeoError::Internal(format!("failed to select \"{name}\" in the Navigator")));
         }
         let lower = name.to_lowercase();
         let confirm = move |d: &UiDialog| sorted_buttons(d) == [IDYES, IDNO] && d.info.text.to_lowercase().contains(&lower);
         let d = self.wait_dialog("Delete Target", confirm)?;
         d.click(IDYES);
-        self.wait_until("borrar el target", self.t.call, |p| p.target_items().ok().filter(|ts| !ts.iter().any(|(_, t)| t.eq_ignore_ascii_case(name))).map(|_| ()))?;
+        self.wait_until("delete target", self.t.call, |p| p.target_items().ok().filter(|ts| !ts.iter().any(|(_, t)| t.eq_ignore_ascii_case(name))).map(|_| ()))?;
         self.save()
     }
 }
 
-/// Elemento de una lista de Vijeo: el que es `want` sin distinguir mayúsculas o, si no, el único que lo contiene.
+/// Picks an item from a Vijeo list: exact case-insensitive match, or otherwise the unique substring match.
 pub(super) fn pick(items: &[String], want: &str) -> Result<usize, String> {
     let w = want.trim().to_lowercase();
     if let Some(i) = items.iter().position(|x| x.trim().to_lowercase() == w) {
@@ -546,23 +547,23 @@ pub(super) fn pick(items: &[String], want: &str) -> Result<usize, String> {
     let hits: Vec<usize> = items.iter().enumerate().filter(|(_, x)| !w.is_empty() && x.to_lowercase().contains(&w)).map(|(i, _)| i).collect();
     match hits.as_slice() {
         [i] => Ok(*i),
-        [] => Err(format!("«{want}» no está entre {items:?}")),
-        _ => Err(format!("«{want}» es ambiguo: {:?}", hits.iter().map(|&i| &items[i]).collect::<Vec<_>>())),
+        [] => Err(format!("\"{want}\" is not in {items:?}")),
+        _ => Err(format!("\"{want}\" is ambiguous: {:?}", hits.iter().map(|&i| &items[i]).collect::<Vec<_>>())),
     }
 }
 
-/// Nombre de un driver o equipo en el Navigator, sin la dirección que Vijeo pone detrás (`M221 [ 172.20.10.167 ]`).
+/// Name of a driver or equipment in the Navigator, without Vijeo's trailing address suffix (`M221 [ 172.20.10.167 ]`).
 pub(super) fn node_name(label: &str) -> String {
     label.split(" [").next().unwrap_or(label).trim().to_owned()
 }
 
-/// PanelID y nombre de la etiqueta de un panel base en el Navigator (`5: Panel5` → `(5, "Panel5")`).
+/// PanelID and name from a base panel label in the Navigator (`5: Panel5` → `(5, "Panel5")`).
 pub(super) fn parse_panel_label(label: &str) -> Option<(u32, String)> {
     let (id, name) = label.split_once(": ")?;
     Some((id.trim().parse().ok()?, name.trim().to_owned())).filter(|(_, n)| !n.is_empty())
 }
 
-/// Etiqueta de un nodo del Navigator que es `name`: los paneles base llevan delante su número (`1: Start`).
+/// Checks whether a Navigator node label matches `name`: base panels are prefixed with their number (`1: Start`).
 pub(super) fn navigator_label_is(label: &str, name: &str) -> bool {
     let bare = match label.split_once(": ") {
         Some((id, rest)) if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) => rest,
@@ -571,8 +572,8 @@ pub(super) fn navigator_label_is(label: &str, name: &str) -> bool {
     bare.trim().eq_ignore_ascii_case(name.trim())
 }
 
-/// Elemento de un combo del asistente: el que es `want` o, si no hay, el único que es `want (…)` (el
-/// asistente puede añadir la resolución al nombre comercial: `HMIGTO1300 (320x240)`).
+/// Finds an item in a wizard combo: exact match, or otherwise the unique `want (…)` prefix match
+/// (the wizard may append resolution to the commercial name: `HMIGTO1300 (320x240)`).
 pub(super) fn find_item(items: &[String], want: &str) -> Option<usize> {
     if let Some(i) = items.iter().position(|x| x.trim().eq_ignore_ascii_case(want.trim())) {
         return Some(i);
@@ -585,8 +586,8 @@ pub(super) fn find_item(items: &[String], want: &str) -> Option<usize> {
     }
 }
 
-/// Familia en el combo del asistente: como [`find_item`] o, si no, el único elemento que empieza por el
-/// nombre del catálogo (`Tablet` es «Tablets and Smartphones» en el asistente, verificado con --probe-models).
+/// Finds a family in the wizard combo: like [`find_item`], or otherwise the unique item starting with
+/// the catalog name (`Tablet` appears as "Tablets and Smartphones" in the wizard, verified with --probe-models).
 pub(super) fn find_family(items: &[String], want: &str) -> Option<usize> {
     find_item(items, want).or_else(|| {
         let w = want.trim().to_ascii_lowercase();

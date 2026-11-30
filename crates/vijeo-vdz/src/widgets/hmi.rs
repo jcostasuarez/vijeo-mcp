@@ -1,38 +1,38 @@
-//! Bloques compartidos de HMIManagers.dll que guardan los objetos nativos (Switch, Lamp, DataDisplay...):
-//! bloque de color con su biblioteca (CColorLibrary), etiquetas (CLabelStorage, CLabelInfoBase,
-//! CLanguageDataList, CLanguageFont, CFontLibrary, CTextLibrary), imágenes (CImageStorage, CImageInfo,
-//! CImageLibrary) y el estilo nativo (CNativePart, vía CNPManager::SavePart).
+//! Shared blocks from `HMIManagers.dll` serialized by native objects (Switch, Lamp, DataDisplay, ...):
+//! color block with its library (`CColorLibrary`), labels (`CLabelStorage`, `CLabelInfoBase`,
+//! `CLanguageDataList`, `CLanguageFont`, `CFontLibrary`, `CTextLibrary`), images (`CImageStorage`, `CImageInfo`,
+//! `CImageLibrary`), and native style (`CNativePart`, via `CNPManager::SavePart`).
 //!
-//! Todos se escriben con `IStream::Write` directo salvo CNativePart, que usa un CArchive de MFC
-//! (mismo resultado byte a byte: enteros LE y CString con `FF FE FF` + longitud).
-//! `save_flags` es el argumento de guardado del objeto (9 en el portapapeles): con el bit 0 se
-//! incrustan copias de las bibliotecas del proyecto, las imágenes y la parte nativa.
+//! All are written with direct `IStream::Write` except `CNativePart`, which uses an MFC `CArchive`
+//! (same byte-for-byte layout: LE integers and `CString` with `FF FE FF` + length).
+//! `save_flags` is the object's save argument (9 on clipboard): bit 0 embeds copies of the project's
+//! libraries, images, and native part.
 //!
-//! La gramática detallada está en NOTAS.md.
+//! Detailed grammar is in NOTAS.md.
 
 use super::bin::{Reader, Writer, R};
 
 // ---------------------------------------------------------------------------------------------
-// Tablas de recursos (CResourceManager::SaveRow) y widgets
+// Resource tables (CResourceManager::SaveRow) and widgets
 // ---------------------------------------------------------------------------------------------
 
-/// Valor de una celda (CBaseWidget). La clase la decide el byte alto de la columna
+/// Cell value (`CBaseWidget`). The class is determined by the column's high byte
 /// (`CResourceManager::CreateWidget`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Widget {
     /// 0x1xx CColorWidget: COLORREF (0x00BBGGRR).
     Color(u32),
-    /// 0x2xx CBlinkWidget: modo de parpadeo (0 = None).
+    /// 0x2xx CBlinkWidget: blink mode (0 = None).
     Blink(u8),
-    /// 0x3xx CDynamicWidget: cadena.
+    /// 0x3xx CDynamicWidget: string.
     Dynamic(String),
-    /// 0x4xx CLabelWidget: id de cadena del proyecto, o textos por idioma.
+    /// 0x4xx CLabelWidget: project string ID, or per-language texts.
     Label(LabelText),
-    /// 0x5xx CFontIDWidget: nombre de fuente + copia opcional de la biblioteca de fuentes.
+    /// 0x5xx CFontIDWidget: font name + optional copy of the font library.
     FontId { name: String, library: Option<FontLibrary> },
-    /// 0x6xx CImageWidget: fichero de imagen incrustado o referencia a biblioteca.
+    /// 0x6xx CImageWidget: embedded image file or library reference.
     Image(ImageWidget),
-    /// 0x7xx CPatternWidget: trama (1 = sólida).
+    /// 0x7xx CPatternWidget: fill pattern (1 = solid).
     Pattern(u8),
 }
 
@@ -44,9 +44,9 @@ pub enum LabelText {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImageWidget {
-    /// u8 0, BSTR fichero, y si no está vacío u32 n + n bytes de imagen.
+    /// u8 0, BSTR filename, and if non-empty u32 n + n image bytes.
     File { name: String, data: Option<Vec<u8>> },
-    /// u8 != 0, BSTR biblioteca, u32 id.
+    /// u8 != 0, BSTR library, u32 id.
     Library { flag: u8, library: String, id: u32 },
 }
 
@@ -86,7 +86,7 @@ impl Widget {
                 }
             }
             0x700 => Widget::Pattern(r.u8()?),
-            _ => return Err(format!("columna {col:#x} desconocida en {at:#x}")),
+            _ => return Err(format!("unknown column {col:#x} at {at:#x}")),
         })
     }
 
@@ -127,8 +127,8 @@ impl Widget {
     }
 }
 
-/// Fila de una tabla de recursos: u32 fila (eRM_ROW) + u32 n + n × (u32 columna, widget).
-/// El orden de las celdas es el de iteración del CMap de Vijeo: se conserva tal cual.
+/// Resource table row: u32 row (`eRM_ROW`) + u32 n + n × (u32 column, widget).
+/// Cell order matches Vijeo's CMap iteration order and is preserved as-is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub row: u32,
@@ -141,7 +141,7 @@ impl Row {
         let at = r.p;
         let n = r.u32()?;
         if n > 64 {
-            return Err(format!("fila {row:#x} con {n} columnas en {at:#x}"));
+            return Err(format!("row {row:#x} has {n} columns at {at:#x}"));
         }
         let mut cells = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -173,7 +173,7 @@ fn parse_rows(r: &mut Reader) -> R<Vec<Row>> {
     let at = r.p;
     let n = r.u32()?;
     if n > 256 {
-        return Err(format!("{n} filas en {at:#x}"));
+        return Err(format!("{n} rows at {at:#x}"));
     }
     (0..n).map(|_| Row::parse(r)).collect()
 }
@@ -185,8 +185,8 @@ fn write_rows(w: &mut Writer, rows: &[Row]) {
     }
 }
 
-/// Columnas de color (eRM_COLUMN) usadas por los Switch, con su atributo en el XML (`<State .../>`).
-/// Comprobado con el orden de atributos del XML, que es el mismo que el de las celdas del binario
+/// Color columns (`eRM_COLUMN`) used by Switches, with their XML attribute (`<State .../>`).
+/// Verified against XML attribute order, which matches binary cell order
 /// (ButtonOnYellow: Pattern, TextColor, Color3D, FrameColor, ForeColor, BackColor = 700,100,101,104,108,109).
 pub mod col {
     pub const TEXT_COLOR: u32 = 0x100;
@@ -197,8 +197,8 @@ pub mod col {
     pub const PATTERN: u32 = 0x700;
 }
 
-/// Colores de un estado de Switch (`<State StateType="OnUp|OffUp" .../>`). COLORREF = 0x00BBGGRR,
-/// que es lo que el XML escribe en hexadecimal (FF00 = verde, 696462 = gris oscuro).
+/// Colors for a Switch state (`<State StateType="OnUp|OffUp" .../>`). COLORREF = 0x00BBGGRR,
+/// matching the hex format written in XML (FF00 = green, 696462 = dark gray).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StateColors {
     pub pattern: u8,
@@ -210,7 +210,7 @@ pub struct StateColors {
 }
 
 impl StateColors {
-    /// Fila con las celdas en el orden más común del corpus (700, 109, 108, 104, 101, 100).
+    /// Row with cells in the most common corpus order (700, 109, 108, 104, 101, 100).
     pub fn row(&self, row: u32) -> Row {
         Row {
             row,
@@ -224,7 +224,7 @@ impl StateColors {
             ],
         }
     }
-    /// Lee una fila de Switch (en cualquier orden de celdas).
+    /// Reads a Switch row (in any cell order).
     pub fn from_row(r: &Row) -> Option<StateColors> {
         let pattern = match r.get(col::PATTERN)? {
             Widget::Pattern(p) => *p,
@@ -239,16 +239,16 @@ impl StateColors {
             text: r.color(col::TEXT_COLOR)?,
         })
     }
-    /// Base de las bibliotecas estándar de los ejemplos (marco 707070, texto 696462, fondo y 3D negros).
+    /// Base of the standard sample libraries (707070 frame, 696462 text, black back and 3D).
     pub const fn standard(fore: u32) -> StateColors {
         StateColors { pattern: 1, back: 0, fore, frame: 0x707070, color_3d: 0, text: 0x696462 }
     }
 }
 
-/// Colores de las bibliotecas que traen los proyectos de ejemplo (mismo nombre en los tres).
+/// Colors of the libraries shipped in the sample projects (same names across all three).
 pub mod palette {
     use super::StateColors;
-    /// (nombre, encendido OnUp, apagado OffUp)
+    /// (name, OnUp colors, OffUp colors)
     pub const BUTTON_ON_GREEN: (&str, StateColors, StateColors) =
         ("ButtonOnGreen", StateColors::standard(0x00FF00), StateColors::standard(0xC0C0C0));
     pub const BUTTON_ON_RED: (&str, StateColors, StateColors) =
@@ -261,23 +261,23 @@ pub mod palette {
         ("NavigationButtonGrey", StateColors::standard(0xC0C0C0), StateColors::standard(0xC0C0C0));
 }
 
-/// Filas (eRM_ROW) de la biblioteca de colores de un Switch (StateType del XML).
+/// Rows (`eRM_ROW`) of a Switch color library (XML `StateType`).
 pub mod row {
     pub const ON_UP: u32 = 9;
     pub const OFF_UP: u32 = 10;
-    /// Filas «de estado» (segunda lista): siempre se escriben con el id 8.
+    /// State rows (second list): always written with id 8.
     pub const STATE: u32 = 8;
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bibliotecas: colores, textos, fuentes, imágenes
+// Libraries: colors, texts, fonts, images
 // ---------------------------------------------------------------------------------------------
 
-/// CColorLibrary::Save: u32 5, BSTR nombre, u32 `v28`, filas, u32 m + m filas de estado (id 8).
+/// CColorLibrary::Save: u32 5, BSTR name, u32 `v28`, rows, u32 m + m state rows (id 8).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorLibrary {
     pub name: String,
-    /// Campo +0x28 (16 en todo el corpus; Load cambia 0xFFFF por 0xF en versiones < 2).
+    /// Field +0x28 (16 across the corpus; Load replaces 0xFFFF with 0xF for versions < 2).
     pub v28: u32,
     pub rows: Vec<Row>,
     pub states: Vec<Row>,
@@ -298,13 +298,13 @@ impl ColorLibrary {
     pub fn row(&self, id: u32) -> Option<&Row> {
         self.rows.iter().find(|r| r.row == id)
     }
-    /// Biblioteca de un Switch: filas OnUp (9) y OffUp (10), sin filas de estado.
+    /// Switch library: OnUp (9) and OffUp (10) rows, no state rows.
     pub fn switch(name: &str, on: StateColors, off: StateColors) -> ColorLibrary {
         ColorLibrary { name: name.into(), v28: 16, rows: vec![on.row(row::ON_UP), off.row(row::OFF_UP)], states: Vec::new() }
     }
 }
 
-/// CTextLibrary::Save: u32 5, BSTR nombre, u32 `v28`, u8 `v2c`, filas, filas de estado.
+/// CTextLibrary::Save: u32 5, BSTR name, u32 `v28`, u8 `v2c`, rows, state rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextLibrary {
     pub name: String,
@@ -329,7 +329,7 @@ impl TextLibrary {
     }
 }
 
-/// CImageLibrary::Save: u32 5, BSTR nombre, u32 `v28`, u8 `v38`, u32 `v2c`, u32 `v30`, filas, filas de estado.
+/// CImageLibrary::Save: u32 5, BSTR name, u32 `v28`, u8 `v38`, u32 `v2c`, u32 `v30`, rows, state rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageLibrary {
     pub name: String,
@@ -366,7 +366,7 @@ impl ImageLibrary {
     }
 }
 
-/// CFontLibrary::Save: u32 5, BSTR nombre, u8 hay textos; textos por idioma, o u32 id de fuente.
+/// CFontLibrary::Save: u32 5, BSTR name, u8 has_texts; per-language texts, or u32 font ID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontLibrary {
     pub name: String,
@@ -397,18 +397,18 @@ impl FontLibrary {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bloque de color del objeto (Switch.dll FUN_6189bbb0)
+// Object color block (Switch.dll FUN_6189bbb0)
 // ---------------------------------------------------------------------------------------------
 
-/// u8 2, BSTR biblioteca del proyecto ("" = colores propios), u8 hay copia;
-/// si hay copia: u8 `flag_c` (bit 0 de +0xC), u8 `flag_d`, CColorLibrary.
+/// u8 2, BSTR project library ("" = own colors), u8 has_copy;
+/// if has_copy: u8 `flag_c` (bit 0 of +0xC), u8 `flag_d`, CColorLibrary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorBlock {
-    /// Nombre de la biblioteca de colores del proyecto (XML `Colors ColorResourceID`); "" si los colores son propios.
+    /// Project color library name (XML `Colors ColorResourceID`); "" if the object owns its colors.
     pub resource: String,
     pub flag_c: u8,
     pub flag_d: u8,
-    /// Copia de la biblioteca (o los colores propios, con nombre ""). Siempre presente en el portapapeles.
+    /// Copy of the library (or own colors, with name ""). Always present on clipboard.
     pub library: Option<ColorLibrary>,
 }
 
@@ -417,7 +417,7 @@ impl ColorBlock {
         let at = r.p;
         let v = r.u8()?;
         if v != 2 {
-            return Err(format!("bloque de color con versión {v} en {at:#x}"));
+            return Err(format!("color block with unsupported version {v} at {at:#x}"));
         }
         let resource = r.bstr()?;
         let has = r.u8()?;
@@ -428,12 +428,12 @@ impl ColorBlock {
         let flag_d = r.u8()?;
         Ok(ColorBlock { resource, flag_c, flag_d, library: Some(ColorLibrary::parse(r)?) })
     }
-    /// Colores propios del objeto (XML `<Colors><State .../></Colors>`).
+    /// Object-owned colors (XML `<Colors><State .../></Colors>`).
     pub fn own(on: StateColors, off: StateColors) -> ColorBlock {
         ColorBlock { resource: String::new(), flag_c: 0, flag_d: 0, library: Some(ColorLibrary::switch("", on, off)) }
     }
-    /// Biblioteca de colores del proyecto (XML `Colors ColorResourceID`), con su copia incrustada.
-    /// Los colores deben ser los de la biblioteca del proyecto (ver NOTAS.md).
+    /// Project color library (XML `Colors ColorResourceID`), with its embedded copy.
+    /// The colors should match those of the project's library (see NOTAS.md).
     pub fn resource(name: &str, on: StateColors, off: StateColors) -> ColorBlock {
         ColorBlock { resource: name.into(), flag_c: 1, flag_d: 0, library: Some(ColorLibrary::switch(name, on, off)) }
     }
@@ -451,27 +451,27 @@ impl ColorBlock {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Textos por idioma y fuentes
+// Per-language texts and fonts
 // ---------------------------------------------------------------------------------------------
 
-/// CLanguageFont::Save: u32 4 + campos. `font_type`: 0 GP (fuente de mapa de bits del terminal),
+/// CLanguageFont::Save: u32 4 + fields. `font_type`: 0 GP (terminal bitmap font),
 /// 1 TrueType (Windows), 2 PSP.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanguageFont {
     pub font_type: u32,
-    /// FontStyle del XML (0 Normal, 1 Bold...).
+    /// XML FontStyle (0 Normal, 1 Bold, ...).
     pub style: u32,
-    /// TrueType: altura (FontHeightOrSize) y anchura/peso (FontWidth).
+    /// TrueType: height (`FontHeightOrSize`) and width/weight (`FontWidth`).
     pub tt_height: i32,
     pub tt_width: i32,
     pub tt_face: String,
-    /// GP: FontHeightOrSize, FontWidth, FontFace (enum eGPFontFace: 9 = GPFontModern6x10).
+    /// GP: FontHeightOrSize, FontWidth, FontFace (`eGPFontFace` enum: 9 = GPFontModern6x10).
     pub gp_height: i32,
     pub gp_width: i32,
     pub gp_face: u32,
-    /// Byte en +8 (0 en todo el corpus).
+    /// Byte at +8 (0 across the corpus).
     pub b8: u8,
-    /// PSP: tamaño en píxeles y cara.
+    /// PSP: pixel size and face.
     pub psp_size: i32,
     pub psp_face: u32,
 }
@@ -508,9 +508,9 @@ impl LanguageFont {
         w.u32(self.psp_face);
     }
 
-    /// Fuente GP (`FontType="GP"`). Los campos TrueType/PSP que acompañan son los del corpus:
-    /// GPFontModern6x10 (cara 9) → «Lucida Console» -8 y PSP -8; GPFontModern8x13 (cara 10) → «Arial» -19
-    /// y PSP -19; peso 700 si es negrita (FontStyle="Bold" = 1), 400 si no.
+    /// GP font (`FontType="GP"`). Accompanying TrueType/PSP fields match the corpus:
+    /// GPFontModern6x10 (face 9) → "Lucida Console" -8 and PSP -8; GPFontModern8x13 (face 10) → "Arial" -19
+    /// and PSP -19; weight 700 if bold (`FontStyle="Bold"` = 1), 400 otherwise.
     pub fn gp(face: u32, width: i32, height: i32, bold: bool) -> LanguageFont {
         let (tt_face, tt_height) = if face == GP_MODERN_6X10 { ("Lucida Console", -8) } else { ("Arial", -19) };
         LanguageFont {
@@ -527,33 +527,33 @@ impl LanguageFont {
             psp_face: 4,
         }
     }
-    /// GPFontModern6x10 normal: la fuente de 55 de las 59 etiquetas del corpus.
+    /// Regular GPFontModern6x10: used by 55 of the 59 labels in the corpus.
     pub fn modern_6x10() -> LanguageFont {
         LanguageFont::gp(GP_MODERN_6X10, 6, 10, false)
     }
-    /// GPFontModern8x13 normal: la «fuente base» que acompaña a todos los textos del corpus.
+    /// Regular GPFontModern8x13: the "base font" accompanying all texts in the corpus.
     pub fn modern_8x13() -> LanguageFont {
         LanguageFont::gp(GP_MODERN_8X13, 8, 13, false)
     }
 }
 
-/// Caras GP (eGPFontFace) vistas en el corpus.
+/// GP font faces (`eGPFontFace`) observed in the corpus.
 pub const GP_MODERN_6X10: u32 = 9;
 pub const GP_MODERN_8X13: u32 = 10;
 
-/// Texto de un idioma: BSTR idioma, BSTR texto, fuente base, u32 hay fuente propia + fuente propia, u32, u32.
+/// Per-language text: BSTR language, BSTR text, base font, u32 has_own_font + own font, u32, u32.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LanguageData {
-    /// Nombre interno del idioma («Language1» = L1).
+    /// Internal language name ("Language1" = L1).
     pub language: String,
     pub text: String,
-    /// El texto es un BSTR nulo (`00 00 00 00`), no una cadena vacía: displays y lámparas sin texto.
+    /// Text is a null BSTR (`00 00 00 00`) rather than an empty string: displays and lamps without text.
     pub text_null: bool,
-    /// Primera fuente (la del idioma por defecto).
+    /// First font (the default language font).
     pub base_font: LanguageFont,
-    /// Segunda fuente, la que exporta el XML (`<Font .../>`), si la hay.
+    /// Second font, exported to XML (`<Font .../>`), if present.
     pub font: Option<LanguageFont>,
-    /// Dos u32 finales (1 y 0 en todo el corpus).
+    /// Two trailing u32s (1 and 0 across the corpus).
     pub tail_a: u32,
     pub tail_b: u32,
 }
@@ -570,7 +570,7 @@ impl LanguageDataList {
         let at = r.p;
         let n = r.u32()?;
         if n > 64 {
-            return Err(format!("{n} idiomas en {at:#x}"));
+            return Err(format!("{n} languages at {at:#x}"));
         }
         let mut items = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -583,7 +583,7 @@ impl LanguageDataList {
             let font = match has {
                 0 => None,
                 1 => Some(LanguageFont::parse(r)?),
-                _ => return Err(format!("CLanguageDataList: indicador de fuente {has} en {at:#x}")),
+                _ => return Err(format!("CLanguageDataList: invalid font flag {has} at {at:#x}")),
             };
             items.push(LanguageData { language, text, text_null, base_font, font, tail_a: r.u32()?, tail_b: r.u32()? });
         }
@@ -610,7 +610,7 @@ impl LanguageDataList {
     }
 }
 
-/// CLabelInfoBase::Save: u8 1, u32 id de cadena; si id != -1 y save_flags & 1, la lista de textos.
+/// CLabelInfoBase::Save: u8 1, u32 string_id; if id != -1 and save_flags & 1, the text list follows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelInfo {
     pub string_id: u32,
@@ -622,7 +622,7 @@ impl LabelInfo {
         let at = r.p;
         let v = r.u8()?;
         if v != 1 {
-            return Err(format!("CLabelInfoBase con marca {v} en {at:#x}"));
+            return Err(format!("CLabelInfoBase unexpected marker {v} at {at:#x}"));
         }
         let string_id = r.u32()?;
         let texts =
@@ -638,8 +638,8 @@ impl LabelInfo {
     }
 }
 
-/// Referencia opcional a una biblioteca del proyecto (fuente o texto) dentro de CLabelStorage:
-/// u8 hay nombre; si hay: BSTR nombre, y con save_flags & 1: u8 hay copia + copia.
+/// Optional reference to a project library (font or text) inside `CLabelStorage`:
+/// u8 has_name; if set: BSTR name, and when save_flags & 1: u8 has_copy + copy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LibRef<T> {
     pub name: String,
@@ -671,7 +671,7 @@ fn write_libref<T>(w: &mut Writer, l: &Option<LibRef<T>>, f: fn(&T, &mut Writer)
     }
 }
 
-/// Tipo de etiqueta (CLabelStorage +4).
+/// Label kind (`CLabelStorage` +4).
 pub mod label_kind {
     pub const NONE: u8 = 0;
     pub const AUTO: u8 = 1;
@@ -684,19 +684,19 @@ pub mod label_kind {
 /// CLabelStorage::Save.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelStorage {
-    /// `label_kind` (Switch: 0 sin etiqueta, 5 estática, 4 On/Off).
+    /// `label_kind` (Switch: 0 no label, 5 static, 4 On/Off).
     pub kind: u8,
-    /// Bit 0 de +8: etiqueta numérica habilitada.
+    /// Bit 0 of +8: numeric label enabled.
     pub numeric: u8,
     /// HAlign: 0 Left, 1 Center, 2 Right. VAlign: 0 Top, 1 Middle, 2 Bottom.
     pub halign: u32,
     pub valign: u32,
-    /// Con `numeric`: fuente de la parte numérica.
+    /// When `numeric` is set: font for the numeric part.
     pub numeric_font: Option<LibRef<FontLibrary>>,
     pub labels: Vec<LabelInfo>,
-    /// Tipos 3 y 4: biblioteca de textos.
+    /// Kinds 3 and 4: text library.
     pub text_library: Option<LibRef<TextLibrary>>,
-    /// Tipos 1 y 2: biblioteca de fuentes.
+    /// Kinds 1 and 2: font library.
     pub font_library: Option<LibRef<FontLibrary>>,
 }
 
@@ -712,7 +712,7 @@ impl LabelStorage {
         let at = r.p;
         let v = r.u8()?;
         if v != 2 {
-            return Err(format!("CLabelStorage versión {v} en {at:#x}"));
+            return Err(format!("CLabelStorage unsupported version {v} at {at:#x}"));
         }
         let mut s = LabelStorage {
             kind: r.u8()?,
@@ -730,7 +730,7 @@ impl LabelStorage {
         let at = r.p;
         let n = r.i16()?;
         if !(0..=256).contains(&n) {
-            return Err(format!("CLabelStorage con {n} etiquetas en {at:#x}"));
+            return Err(format!("CLabelStorage has {n} labels at {at:#x}"));
         }
         for _ in 0..n {
             s.labels.push(LabelInfo::parse(r, save_flags)?);
@@ -765,8 +765,8 @@ impl LabelStorage {
         }
     }
 
-    /// Etiqueta estática con un texto en el idioma 1 (`Language1`) y la fuente indicada.
-    /// `string_id` es el id de cadena del proyecto: Vijeo lo vuelve a asignar al pegar (ver NOTAS.md).
+    /// Static label with text in language 1 (`Language1`) and the specified font.
+    /// `string_id` is the project string ID: Vijeo reassigns it on paste (see NOTAS.md).
     pub fn static_text(text: &str, font: LanguageFont, halign: u32, valign: u32, string_id: u32) -> LabelStorage {
         LabelStorage {
             kind: label_kind::STATIC,
@@ -808,11 +808,11 @@ impl LabelStorage {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Imágenes
+// Images
 // ---------------------------------------------------------------------------------------------
 
-/// CImageInfo::Save. Con save_flags & 1: BSTR fichero y, si no está vacío, u32 n + n bytes de imagen
-/// (CxImage). Sin el bit 0: u32 1, BSTR id en el gestor de mapas de bits, u32.
+/// CImageInfo::Save. When `save_flags & 1 != 0`: BSTR filename and, if non-empty, u32 n + n image bytes
+/// (CxImage). Without bit 0: u32 1, BSTR id in the bitmap manager, u32.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImageInfo {
     Embedded { name: String, data: Option<Vec<u8>> },
@@ -832,7 +832,7 @@ impl ImageInfo {
                 let at = r.p;
                 let n = r.u32()? as usize;
                 if n > r.left() {
-                    return Err(format!("imagen de {n} B en {at:#x}"));
+                    return Err(format!("image of {n} B exceeds remaining data at {at:#x}"));
                 }
                 Some(r.bytes(n)?.to_vec())
             };
@@ -859,25 +859,25 @@ impl ImageInfo {
     }
 }
 
-/// Imágenes por estado cuando vienen de una biblioteca de imágenes del proyecto.
+/// Per-state images when sourced from a project image library.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImageLibRef {
-    /// Bit 3 a 0: u16 n + n × u32 (id de la imagen en la biblioteca).
+    /// Bit 3 clear: u16 n + n × u32 (image IDs in the library).
     Ids(Vec<u32>),
-    /// Bit 3 a 1: copia de la biblioteca + u16 n.
+    /// Bit 3 set: embedded library copy + u16 n.
     Copy(ImageLibrary, u16),
 }
 
-/// CImageStorage::Save: u8 flags (bit 0 y 1: propiedades; bit 2: hay biblioteca; bit 3: copia
-/// incrustada; bit 4: siempre), u32 color transparente (0x7B08FF), u32 `v14`, y las imágenes.
+/// CImageStorage::Save: u8 flags (bits 0 and 1: properties; bit 2: has library; bit 3: embedded
+/// copy; bit 4: always set), u32 transparent color (0x7B08FF), u32 `v14`, and the images.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageStorage {
     pub flags: u8,
     pub transparent: u32,
     pub v14: u32,
-    /// Sin biblioteca: u16 n + n × CImageInfo (Switch: 2, una por estado).
+    /// Without library: u16 n + n × CImageInfo (Switch: 2, one per state).
     pub images: Vec<ImageInfo>,
-    /// Con biblioteca (bit 2): BSTR nombre + `ImageLibRef`.
+    /// With library (bit 2): BSTR name + `ImageLibRef`.
     pub library: Option<(String, ImageLibRef)>,
 }
 
@@ -891,7 +891,7 @@ impl ImageStorage {
             let at = r.p;
             let n = r.i16()?;
             if !(0..=64).contains(&n) {
-                return Err(format!("CImageStorage con {n} imágenes en {at:#x}"));
+                return Err(format!("CImageStorage has {n} images at {at:#x}"));
             }
             for _ in 0..n {
                 s.images.push(ImageInfo::parse(r, save_flags)?);
@@ -938,7 +938,7 @@ impl ImageStorage {
         }
     }
 
-    /// Sin imágenes: flags 0x10, transparente 0x7B08FF, v14 16 y `n` imágenes vacías (Switch: 2).
+    /// No images: flags 0x10, transparent 0x7B08FF, v14 16, and `n` empty images (Switch: 2).
     pub fn empty(n: usize) -> ImageStorage {
         ImageStorage { flags: 0x10, transparent: 0x7B08FF, v14: 16, images: vec![ImageInfo::empty(); n], library: None }
     }
@@ -946,36 +946,36 @@ impl ImageStorage {
 
 
 // ---------------------------------------------------------------------------------------------
-// Estilo nativo (CNativePart::Save, por CArchive)
+// Native style (CNativePart::Save, via CArchive)
 // ---------------------------------------------------------------------------------------------
 
-/// Cuerpo de la parte nativa según su tipo (+4).
+/// Native part body, by part type (+4).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartBody {
-    /// Tipo 1 (Switch). `actions`: u16 n listas (al tocar, al soltar, mientras se pulsa) + por lista
-    /// u16 m + m × u32 tipo de acción (eNP_ACTION_TYPE): repite los tipos de las acciones del objeto.
-    /// Después 6 × u32: ReverseOnTouch (+8), Interlock (+0xC), Lamp (+0x10), +0x14, +0x24, HoldDelay (+0x28).
+    /// Type 1 (Switch). `actions`: u16 n lists (on touch, on release, while pressed) + per list
+    /// u16 m + m × u32 action kind (`eNP_ACTION_TYPE`): mirrors the object's action kinds.
+    /// Followed by 6 × u32: ReverseOnTouch (+8), Interlock (+0xC), Lamp (+0x10), +0x14, +0x24, HoldDelay (+0x28).
     Switch { actions: Vec<Vec<u32>>, reverse_on_touch: u32, interlock: u32, lamp: u32, v14: u32, v24: u32, hold_delay: u32 },
-    /// Tipo 2 (Lamp): u16 +0x2C (tipo de control), u16 +0x30 (estados).
+    /// Type 2 (Lamp): u16 +0x2C (control type), u16 +0x30 (state count).
     Lamp(u16, u16),
-    /// Tipo 4: sin cuerpo.
+    /// Type 4: empty body.
     Empty,
-    /// Otros tipos (selector 8/0x10, medidor 0x20, barra 0x40, lista 0x80/0x100): bytes sin descifrar
-    /// hasta el final del objeto.
+    /// Other types (selector 8/0x10, meter 0x20, bar 0x40, list 0x80/0x100): undecoded bytes
+    /// up to the end of the object.
     Raw(Vec<u8>),
 }
 
-/// Copia de la parte nativa (estilo de `Vijeo-Frame\NativeStyles\<Categoría>\<Nombre>.NPS`):
-/// u32 4, CString StyleID (+0x38), u32 tipo (+4), u32 LabelType (+0x34), u32 +0x18, u32 +0x1C,
-/// u32 BlinkType (+0x20), cuerpo.
+/// Native part copy (style from `Vijeo-Frame\NativeStyles\<Category>\<Name>.NPS`):
+/// u32 4, CString StyleID (+0x38), u32 part_type (+4), u32 LabelType (+0x34), u32 +0x18, u32 +0x1C,
+/// u32 BlinkType (+0x20), body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativePart {
-    /// Nombre del estilo (fichero .NPS sin extensión): «Square03», «Square05», «BlankArea»...
+    /// Style name (`.NPS` filename without extension): "Square03", "Square05", "BlankArea", ...
     pub name: String,
     pub part_type: u32,
-    /// eNP_LABEL_TYPE: 1 con etiqueta, 0 sin etiqueta (en el corpus coincide con CLabelStorage).
+    /// eNP_LABEL_TYPE: 1 with label, 0 without label (matches CLabelStorage across the corpus).
     pub label_type: u32,
-    /// +0x18: 1 si el objeto tiene animación de visibilidad (máscara bit 4) en todo el corpus.
+    /// +0x18: 1 if the object has a visibility animation (mask bit 4) across the corpus.
     pub visibility: u32,
     pub v1c: u32,
     pub blink_type: u32,
@@ -983,7 +983,7 @@ pub struct NativePart {
 }
 
 impl NativePart {
-    /// Va al final del objeto: `Raw` se queda con todo lo que falte.
+    /// Placed at the end of the object: `Raw` consumes all remaining bytes.
     pub fn parse(r: &mut Reader) -> R<NativePart> {
         r.expect_u32(4, "CNativePart")?;
         let name = r.cstring()?;
@@ -1044,9 +1044,9 @@ impl NativePart {
         }
     }
 
-    /// Parte nativa de un Switch con el estilo `name` (p. ej. «Square03»): los indicadores repiten
-    /// los del objeto (tipos de acción por lista, lámpara, visibilidad, etiqueta).
-    /// `interlock` sigue la misma lógica que `lamp` (SetInterlock); no hay enclavamientos en los clips del corpus.
+    /// Native part for a Switch with style `name` (e.g., "Square03"): flags mirror
+    /// those of the object (action kinds per list, lamp, visibility, label).
+    /// `interlock` follows the same logic as `lamp` (SetInterlock); no interlocks exist in the corpus clips.
     pub fn switch(name: &str, action_kinds: [Vec<u32>; 3], label: bool, lamp: bool, visibility: bool, interlock: bool) -> NativePart {
         let [a, b, c] = action_kinds;
         NativePart {

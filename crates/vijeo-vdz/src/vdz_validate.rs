@@ -1,14 +1,14 @@
-//! Validador estático offline previo a compilación para proyectos `.vdz` y `.SwxCF`, sin abrir Vijeo.
+//! Offline pre-build static validator for `.vdz` and `.SwxCF` projects without opening Vijeo.
 //!
-//! Comprueba en <1 s los errores y avisos de compilación más frecuentes de Vijeo-Designer 6.3:
-//! - `4310` enlaces rotos a variables (`usage::scan`)
-//! - `4336` smart objects con propiedades de variable sin enlazar (`widgets::smartobj`)
-//! - `2010` referencias a `PanelID` / `PopupPanelID` / `InitialPanelID` inexistentes (`actions` + `screens`)
-//! - `1125` / `1126` / `1331` configuración de red, puerta de enlace, ETH2 y equipos I/O (`swx` + `catalog`)
-//! - `1110` / `2003` reglas de variables (`UDINT` interna, nombres inválidos o reservados, scan group inexistente,
-//!   duplicados, dirección de dispositivo vacía) (`tagdb`)
-//! - errores y avisos de scripts mediante análisis estático (`actions::extract_scripts` + `lint::lint`)
-//! - paneles vacíos (`Warning`) y variables sin usar (`Info`)
+//! Checks the most common Vijeo-Designer 6.3 build errors and warnings in <1 s:
+//! - `4310` broken variable links (`usage::scan`)
+//! - `4336` smart objects with unbound variable properties (`widgets::smartobj`)
+//! - `2010` references to non-existent `PanelID` / `PopupPanelID` / `InitialPanelID` (`actions` + `screens`)
+//! - `1125` / `1126` / `1331` network configuration, default gateway, ETH2, and I/O equipment (`swx` + `catalog`)
+//! - `1110` / `2003` variable rules (internal `UDINT`, invalid or reserved names, missing scan group,
+//!   duplicates, empty device address) (`tagdb`)
+//! - script errors and warnings via static analysis (`actions::extract_scripts` + `lint::lint`)
+//! - empty panels (`Warning`) and unused variables (`Info`)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -30,8 +30,8 @@ use crate::widgets::smartobj::{self, PropValue};
 
 type Cfb = cfb::CompoundFile<Cursor<Vec<u8>>>;
 
-/// Palabras reservadas de Vijeo (ayuda, apéndice 3 «Reserved Words»): no pueden usarse como nombre de
-/// variable ni de carpeta (sin distinguir mayúsculas).
+/// Vijeo reserved words (help Appendix 3, "Reserved Words"): cannot be used as variable or folder
+/// names (case-insensitive).
 const RESERVED_WORDS: &[&str] = &[
     "abstract", "APPLICATION_BUILD_DATE", "APPLICATION_BUILD_TIME", "array", "assert", "bitfield16", "bitfield32", "blockdint", "blockfloat", "blockint",
     "blockinteger", "blockudint", "blockuint", "bool", "boolean", "bottom", "break", "BUILD_NUM", "byte", "case", "catch", "char", "class", "const",
@@ -55,10 +55,10 @@ pub enum DiagnosticSeverity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationDiagnostic {
     pub severity: DiagnosticSeverity,
-    /// Código de error de compilación de Vijeo cuando aplica (`4310`, `4336`, `2010`, `1125`, `1126`, `1110`, `2003`, `1331`).
+    /// Vijeo build error code when applicable (`4310`, `4336`, `2010`, `1125`, `1126`, `1110`, `2003`, `1331`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<u32>,
-    /// Identificador estable de la regla (`broken_variable_link`, `dangling_panel_ref`, …).
+    /// Stable rule identifier (`broken_variable_link`, `dangling_panel_ref`, ...).
     pub rule: String,
     pub target: String,
     pub location: String,
@@ -69,7 +69,7 @@ pub struct ValidationDiagnostic {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationReport {
-    /// `true` si no hay diagnósticos con severidad `Error`.
+    /// `true` if there are no diagnostics with `Error` severity.
     pub valid: bool,
     pub errors: usize,
     pub warnings: usize,
@@ -82,13 +82,13 @@ pub struct ValidationReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidateOptions {
-    /// Si se indica, valida sólo el target con ese nombre (sin distinguir mayúsculas).
+    /// If set, validates only the target with this name (case-insensitive).
     #[serde(default)]
     pub target: Option<String>,
-    /// Incluir avisos `Info` para variables sin referencias (`true` por defecto).
+    /// Include `Info` diagnostics for unreferenced variables (`true` by default).
     #[serde(default = "default_true")]
     pub include_unused: bool,
-    /// Analizar scripts extraídos con `lint::lint` (`true` por defecto).
+    /// Analyze extracted scripts with `lint::lint` (`true` by default).
     #[serde(default = "default_true")]
     pub include_scripts: bool,
 }
@@ -103,19 +103,19 @@ impl Default for ValidateOptions {
     }
 }
 
-/// Valida un proyecto `.vdz` en modo offline sin abrir Vijeo.
+/// Validates a `.vdz` project offline without opening Vijeo.
 pub fn validate_vdz(vdz: &Path, catalog: Option<&Catalog>, opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
     let mut cfb = swx::open_vdz(vdz)?;
     validate_cfb(&mut cfb, catalog, opts)
 }
 
-/// Valida un fichero `.SwxCF` suelto en modo offline.
+/// Validates a standalone `.SwxCF` file offline.
 pub fn validate_swx(swx_path: &Path, catalog: Option<&Catalog>, opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
     let mut cfb = swx::open_swx(swx_path)?;
     validate_cfb(&mut cfb, catalog, opts)
 }
 
-/// Valida un `.SwxCF` ya abierto en memoria.
+/// Validates a `.SwxCF` already opened in memory.
 pub fn validate_cfb(cfb: &mut Cfb, catalog: Option<&Catalog>, opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
     let targets = swx::read_targets(cfb, None);
     let selected: Vec<(usize, &TargetConfig)> = match &opts.target {
@@ -138,12 +138,12 @@ pub fn validate_cfb(cfb: &mut Cfb, catalog: Option<&Catalog>, opts: &ValidateOpt
         (Some(t), Some(ns)) => match TagDb::parse(t, ns) {
             Ok(d) => Some(d),
             Err(e) => {
-                notes.push(format!("No se pudo leer TagDatabase: {e}"));
+                notes.push(format!("Failed to read TagDatabase: {e}"));
                 None
             }
         },
         _ => {
-            notes.push("El proyecto no contiene /Services/TagDatabase o /Services/NameServer".to_owned());
+            notes.push("Project does not contain /Services/TagDatabase or /Services/NameServer".to_owned());
             None
         }
     };
@@ -161,16 +161,16 @@ pub fn validate_cfb(cfb: &mut Cfb, catalog: Option<&Catalog>, opts: &ValidateOpt
         let screen_list = screens::screens(&stream_map);
         let dual_eth = catalog.and_then(|c| target.model.as_deref().and_then(|m| c.dual_ethernet(m))).unwrap_or(false);
 
-        // 1. Red, puerta de enlace, ETH2 y equipos I/O
+        // 1. Network, default gateway, ETH2, and I/O equipment
         check_network_and_io(&target.name, target, doc_bytes, dual_eth, &mut diagnostics);
 
-        // 2. Referencias a PanelID / PopupPanelID / InitialPanelID
+        // 2. PanelID / PopupPanelID / InitialPanelID references
         check_panel_refs(&target.name, doc_bytes, &screen_list, &stream_map, &mut diagnostics);
 
-        // 3. Smart objects con variables sin enlazar (4336) y paneles vacíos
+        // 3. Smart objects with unbound variables (4336) and empty panels
         check_smart_objects_and_panels(&target.name, &screen_list, &stream_map, &mut diagnostics);
 
-        // 4. Reglas de variables, enlaces rotos (4310), scripts y variables sin usar
+        // 4. Variable rules, broken links (4310), scripts, and unused variables
         if let Some(ref mut tag_db) = db {
             if idx < tag_db.targets && tag_db.select(idx).is_ok() {
                 check_variables(&target.name, tag_db, &mut diagnostics);
@@ -185,7 +185,7 @@ pub fn validate_cfb(cfb: &mut Cfb, catalog: Option<&Catalog>, opts: &ValidateOpt
                     check_unused_variables(&target.name, tag_db, &u, &mut diagnostics);
                 }
             } else {
-                notes.push(format!("El target «{}» (índice {idx}) no tiene bloque en TagDatabase", target.name));
+                notes.push(format!("Target '{}' (index {idx}) has no block in TagDatabase", target.name));
             }
         } else if opts.include_scripts {
             let ctx = lint::Context::default();
@@ -193,7 +193,7 @@ pub fn validate_cfb(cfb: &mut Cfb, catalog: Option<&Catalog>, opts: &ValidateOpt
         }
     }
 
-    // Orden determinista: primero errores, luego avisos, luego info; dentro de cada severidad por target y ubicación.
+    // Deterministic order: errors first, then warnings, then info; within each severity by target and location.
     diagnostics.sort_by(|a, b| {
         a.severity
             .cmp(&b.severity)
@@ -210,8 +210,8 @@ pub fn validate_cfb(cfb: &mut Cfb, catalog: Option<&Catalog>, opts: &ValidateOpt
     Ok(ValidationReport { valid: errors == 0, errors, warnings, info, targets_checked, diagnostics, notes })
 }
 
-/// Construye un [`lint::Context`] offline combinando `TagDb` (variables, estructuras y grupos de alarmas)
-/// con pantallas, ventanas emergentes, objetos gráficos y equipos I/O del target.
+/// Builds an offline [`lint::Context`] combining `TagDb` (variables, structures, and alarm groups)
+/// with panels, popup windows, graphical objects, and I/O equipment of the target.
 pub fn build_lint_context(
     db: &TagDb,
     screen_list: &[ScreenFile],
@@ -249,7 +249,7 @@ pub fn build_lint_context(
             }
         }
     }
-    // Grupos de logging también pueden aparecer como objetos en scripts
+    // Logging groups can also appear as objects in scripts
     if let Some(log_groups) = db.groups.get("logging") {
         for name in log_groups.values() {
             ctx.add_object(name);
@@ -259,7 +259,7 @@ pub fn build_lint_context(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Reglas individuales
+// Individual rules
 // ---------------------------------------------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -293,14 +293,14 @@ fn check_broken_links(target: &str, u: &usage::Usage, out: &mut Vec<ValidationDi
             "broken_variable_link",
             target,
             &b.location,
-            format!("enlace roto a variable «{}» (id {}) que no existe en TagDatabase", b.name, b.id),
-            Some("Crea o renombra la variable, o actualiza la referencia en el objeto/acción.".to_owned()),
+            format!("broken link to variable '{}' (id {}) which does not exist in TagDatabase", b.name, b.id),
+            Some("Create or rename the variable, or update the reference in the object/action.".to_owned()),
         );
     }
 }
 
-/// Parsea `<comp>/SOManager/SOManagerData` para obtener las definiciones `CSOItem` (incluyendo
-/// `Placeholder.f8` y `CComboItem.extra`, que indican qué propiedades quedan deshabilitadas según el modo).
+/// Parses `<comp>/SOManager/SOManagerData` to obtain `CSOItem` definitions (including
+/// `Placeholder.f8` and `CComboItem.extra`, which indicate which properties are disabled per mode).
 fn parse_so_manager_data(streams: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, smartobj::SoItem> {
     let mut out = BTreeMap::new();
     let Some((_, bytes)) = streams.iter().find(|(k, _)| k.ends_with("/SOManager/SOManagerData")) else {
@@ -324,11 +324,11 @@ fn parse_so_manager_data(streams: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String
     out
 }
 
-/// Calcula los `f8 + 1` de propiedades deshabilitadas por los combos activos de un `CSOItem`.
-/// En `CComboItem.extra`, cada valor es `placeholder.f8 + 1` de una propiedad inactiva cuando esa opción está elegida.
+/// Computes the `f8 + 1` values of properties disabled by the active combo selections of a `CSOItem`.
+/// In `CComboItem.extra`, each value is `placeholder.f8 + 1` of a property that is inactive when that option is selected.
 fn disabled_placeholders(item: &smartobj::SoItem, props: &[smartobj::Prop]) -> BTreeSet<u32> {
     let mut disabled = BTreeSet::new();
-    // Dos pasadas para que un combo deshabilitado por otro combo padre no desactive propiedades ajenas.
+    // Two passes so a combo disabled by a parent combo does not disable unrelated properties.
     for _ in 0..2 {
         let mut next = BTreeSet::new();
         for p in props {
@@ -370,7 +370,7 @@ fn check_smart_objects_and_panels(
                 "empty_panel",
                 target,
                 &label,
-                format!("el panel «{}» (P{}) no tiene objetos ni acciones", s.name, s.id),
+                format!("panel '{}' (P{}) has no objects or actions", s.name, s.id),
                 None,
             );
         }
@@ -408,9 +408,9 @@ fn walk_smart_objects(
                                 Some(4336),
                                 "smart_object_unbound_variable",
                                 target,
-                                format!("{panel_label} › SmartObject «{}» › {}", node.name(), p.id),
-                                format!("la propiedad de variable «{}» del smart object «{}» está sin enlazar", p.id, node.name()),
-                                Some("Asigna una variable válida a la propiedad del smart object.".to_owned()),
+                                format!("{panel_label} › SmartObject '{}' › {}", node.name(), p.id),
+                                format!("variable property '{}' of smart object '{}' is unbound", p.id, node.name()),
+                                Some("Assign a valid variable to the smart object property.".to_owned()),
                             );
                         }
                     }
@@ -422,9 +422,9 @@ fn walk_smart_objects(
                             Some(4336),
                             "smart_object_unbound_variable",
                             target,
-                            format!("{panel_label} › SmartObject «{}» › {}", node.name(), p.id),
-                            format!("la propiedad de variable «{}» del smart object «{}» está sin enlazar", p.id, node.name()),
-                            Some("Asigna una variable válida a la propiedad del smart object.".to_owned()),
+                            format!("{panel_label} › SmartObject '{}' › {}", node.name(), p.id),
+                            format!("variable property '{}' of smart object '{}' is unbound", p.id, node.name()),
+                            Some("Assign a valid variable to the smart object property.".to_owned()),
                         );
                     }
                 }
@@ -436,8 +436,8 @@ fn walk_smart_objects(
     }
 }
 
-/// Regla `1392`: en Vijeo 6.3, `TrendGraph` siempre lee valores registrados (Data Logging), por lo que
-/// cada variable de canal habilitado debe tener un `logging_group` asignado en `TagDatabase`.
+/// Rule `1392`: in Vijeo 6.3, `TrendGraph` always reads logged values (Data Logging), so every
+/// enabled channel variable must have a `logging_group` assigned in `TagDatabase`.
 fn check_trend_graph_logging(
     target: &str,
     screen_list: &[ScreenFile],
@@ -464,13 +464,13 @@ fn check_trend_graph_logging(
                             Some(1392),
                             "trend_graph_unlogged_variable",
                             target,
-                            format!("{panel_label} › TrendGraph «{}» › Canal {}", node.name(), i + 1),
+                            format!("{panel_label} › TrendGraph '{}' › Channel {}", node.name(), i + 1),
                             format!(
-                                "la variable «{}» del gráfico de tendencias «{}» no tiene grupo de registro (logging_group) asignado",
+                                "variable '{}' in trend graph '{}' has no logging_group assigned",
                                 v.name,
                                 node.name()
                             ),
-                            Some("Asigna logging_group a la variable con vdz_variable_edit".to_owned()),
+                            Some("Assign logging_group to the variable using vdz_variable_edit.".to_owned()),
                         );
                     }
                 }
@@ -483,7 +483,7 @@ fn check_trend_graph_logging(
     for s in screen_list {
         let Some(go) = streams.get(&format!("{}/GraphicalObject", s.dir)) else { continue };
         let Ok(po) = PanelObjects::parse_fast(go) else { continue };
-        let label = format!("Panel «{}»", s.path());
+        let label = format!("Panel '{}'", s.path());
         for (_, node) in &po.objects {
             visit(target, &label, node, db, out);
         }
@@ -509,8 +509,8 @@ fn check_panel_refs(
                 "invalid_initial_panel",
                 target,
                 "Target › InitialPanelID",
-                format!("el panel inicial P{init_id} no existe entre los paneles base del target"),
-                Some("Ajusta InitialPanelID a un PanelID de panel base existente.".to_owned()),
+                format!("initial panel P{init_id} does not exist among the target's base panels"),
+                Some("Set InitialPanelID to an existing base panel PanelID.".to_owned()),
             );
         }
     }
@@ -525,8 +525,8 @@ fn check_panel_refs(
                     "popup_close_outside_popup",
                     target,
                     &r.location,
-                    "PopupClose(-1) cierra el popup actual, pero la acción no está dentro de una ventana emergente",
-                    Some("Indica el PanelID de la ventana emergente a cerrar o mueve la acción a un popup.".to_owned()),
+                    "PopupClose(-1) closes the current popup, but the action is not inside a popup window",
+                    Some("Specify the PanelID of the popup window to close or move the action into a popup.".to_owned()),
                 );
             }
             continue;
@@ -540,8 +540,8 @@ fn check_panel_refs(
                     "dangling_panel_ref",
                     target,
                     &r.location,
-                    format!("{} referencia al popup P{}, que no existe en el target", r.kind, r.panel_id),
-                    Some("Actualiza el destino a un PanelID de ventana emergente existente.".to_owned()),
+                    format!("{} references popup P{}, which does not exist in the target", r.kind, r.panel_id),
+                    Some("Update the target destination to an existing popup window PanelID.".to_owned()),
                 );
             }
         } else if !base_ids.contains(&r.panel_id) {
@@ -552,8 +552,8 @@ fn check_panel_refs(
                 "dangling_panel_ref",
                 target,
                 &r.location,
-                format!("{} referencia al panel base P{}, que no existe en el target", r.kind, r.panel_id),
-                Some("Actualiza el destino a un PanelID de panel base existente.".to_owned()),
+                format!("{} references base panel P{}, which does not exist in the target", r.kind, r.panel_id),
+                Some("Update the target destination to an existing base panel PanelID.".to_owned()),
             );
         }
     }
@@ -570,8 +570,8 @@ fn same_subnet(a: &str, b: &str, mask: &str) -> bool {
     matches!((parse(a), parse(b), parse(mask)), (Some(a), Some(b), Some(m)) if (a & m) == (b & m))
 }
 
-/// Extrae las cadenas MFC (`FF FE FF <len> + UTF-16`) de `PrimaryTarget/Document` para localizar
-/// la segunda red (IP, puerta de enlace, máscara) que Vijeo usa para validar la puerta de enlace.
+/// Extracts MFC strings (`FF FE FF <len> + UTF-16`) from `PrimaryTarget/Document` to locate
+/// the second network (IP, default gateway, subnet mask) that Vijeo uses to validate the gateway.
 fn mfc_strings(b: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -604,7 +604,7 @@ fn mfc_strings(b: &[u8]) -> Vec<String> {
     out
 }
 
-/// Segunda red del `Document` (`[ip, gateway, mask]` detrás de las 8 propiedades iniciales).
+/// Second network in `Document` (`[ip, gateway, mask]` after the initial 8 properties).
 fn second_network(doc: &[u8]) -> Option<(String, String, String)> {
     let strings = mfc_strings(doc);
     let is_ip = |s: &str| s.parse::<Ipv4Addr>().is_ok();
@@ -633,7 +633,7 @@ fn check_network_and_io(
                 "invalid_ip_address",
                 target,
                 "Target › Download › IPAddress",
-                format!("la dirección IP de descarga «{v}» no es una IPv4 válida"),
+                format!("download IP address '{v}' is not a valid IPv4 address"),
                 None,
             );
             false
@@ -650,7 +650,7 @@ fn check_network_and_io(
                 "invalid_subnet_mask",
                 target,
                 "Target › Download › SubnetMask",
-                format!("la máscara de subred «{v}» no es válida (debe tener bits contiguos)"),
+                format!("subnet mask '{v}' is not valid (must have contiguous bits)"),
                 None,
             );
             false
@@ -667,7 +667,7 @@ fn check_network_and_io(
                 "invalid_default_gateway",
                 target,
                 "Target › Download › DefaultGateway",
-                format!("la puerta de enlace «{v}» no es una IPv4 válida"),
+                format!("default gateway '{v}' is not a valid IPv4 address"),
                 None,
             );
             false
@@ -689,10 +689,10 @@ fn check_network_and_io(
             if net_ip != "0.0.0.0" && net_mask != "0.0.0.0" && !same_subnet(g, net_ip, net_mask) {
                 let hint = if via_eth2 {
                     format!(
-                        "Vijeo valida la puerta de enlace contra la segunda red del target ({net_ip}/{net_mask}, ETH2). Usa 0.0.0.0 o una IP en esa subred."
+                        "Vijeo validates the default gateway against the target's second network ({net_ip}/{net_mask}, ETH2). Use 0.0.0.0 or an IP in that subnet."
                     )
                 } else {
-                    format!("Usa 0.0.0.0 (sin puerta) o una puerta de enlace dentro de {net_ip}/{net_mask}.")
+                    format!("Use 0.0.0.0 (no gateway) or a default gateway within {net_ip}/{net_mask}.")
                 };
                 push_diag(
                     out,
@@ -701,14 +701,14 @@ fn check_network_and_io(
                     "invalid_default_gateway",
                     target,
                     "Target › Download › DefaultGateway",
-                    format!("la puerta de enlace {g} no pertenece a la subred {net_ip}/{net_mask}"),
+                    format!("default gateway {g} is not in subnet {net_ip}/{net_mask}"),
                     Some(hint),
                 );
             }
         }
     }
 
-    // Conflicto de subred entre ETH1 y ETH2 en modelos con doble Ethernet
+    // Subnet conflict between ETH1 and ETH2 on dual-Ethernet models
     if dual_ethernet {
         if let (Some(dl_ip), Some(dl_mask), Some((eth2_ip, _, eth2_mask))) = (ip, mask, &sec) {
             if dl_ip != "0.0.0.0" && dl_mask != "0.0.0.0" && eth2_ip != "0.0.0.0" && eth2_mask != "0.0.0.0"
@@ -720,14 +720,14 @@ fn check_network_and_io(
                         "dual_ethernet_same_subnet",
                         target,
                         "Target › Ethernet (ETH1/ETH2)",
-                        format!("ETH1 ({dl_ip}/{dl_mask}) y ETH2 ({eth2_ip}/{eth2_mask}) comparten subred en un modelo con doble Ethernet"),
-                        Some("Asigna subredes distintas a ETH1 y ETH2 para evitar errores 1125 al compilar.".to_owned()),
+                        format!("ETH1 ({dl_ip}/{dl_mask}) and ETH2 ({eth2_ip}/{eth2_mask}) share a subnet on a dual-Ethernet model"),
+                        Some("Assign distinct subnets to ETH1 and ETH2 to avoid build error 1125.".to_owned()),
                     );
                 }
         }
     }
 
-    // Equipos I/O
+    // I/O equipment
     for d in &cfg.drivers {
         let mut seen_endpoints: BTreeMap<(String, Option<u16>, Option<u8>), String> = BTreeMap::new();
         for eq in &d.equipment {
@@ -744,8 +744,8 @@ fn check_network_and_io(
                     "equipment_zero_ip",
                     target,
                     &loc,
-                    format!("el equipo «{}» tiene la IP 0.0.0.0 sin configurar", eq.name),
-                    Some("Configura la dirección IP del PLC/equipo con vdz_config_edit.".to_owned()),
+                    format!("equipment '{}' has unconfigured IP address 0.0.0.0", eq.name),
+                    Some("Configure the PLC/equipment IP address with vdz_config_edit.".to_owned()),
                 );
             }
             if let Some(eip) = eq.ip_address.as_deref().filter(|ip| *ip != "0.0.0.0") {
@@ -758,7 +758,7 @@ fn check_network_and_io(
                         "duplicate_equipment_endpoint",
                         target,
                         &loc,
-                        format!("el equipo «{}» usa el mismo endpoint ({eip}) que «{prev}» en el driver «{}»", eq.name, d.name),
+                        format!("equipment '{}' uses the same endpoint ({eip}) as '{prev}' in driver '{}'", eq.name, d.name),
                         None,
                     );
                 }
@@ -785,12 +785,12 @@ fn prop_text(props: &[Prop], id: u32) -> Option<String> {
 }
 
 fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>) {
-    // 1. Nombres de carpetas (omitir carpetas de sistema/recetas generadas por Vijeo con prefijo `_`)
+    // 1. Folder names (skip system/recipe folders generated by Vijeo with leading `_`)
     for f in &db.folders {
         if f.path.starts_with('_') {
             continue;
         }
-        let loc = format!("Variables › Folder «{}»", f.path);
+        let loc = format!("Variables › Folder '{}'", f.path);
         for seg in f.path.split('.') {
             if !is_valid_ident_segment(seg) {
                 push_diag(
@@ -800,8 +800,8 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                     "invalid_variable_name",
                     target,
                     &loc,
-                    format!("la carpeta «{}» (segmento «{seg}») no cumple la convención de nombres de Vijeo", f.path),
-                    Some("Usa una letra inicial seguida de letras ASCII, dígitos o «_».".to_owned()),
+                    format!("folder '{}' (segment '{seg}') does not follow Vijeo naming rules", f.path),
+                    Some("Use an initial ASCII letter followed by ASCII letters, digits, or '_'.".to_owned()),
                 );
                 break;
             }
@@ -813,15 +813,15 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                     "reserved_variable_name",
                     target,
                     &loc,
-                    format!("la carpeta «{}» usa la palabra reservada de Vijeo «{seg}»", f.path),
-                    Some("Renombra la carpeta para evitar el error 2003 / fallo de Import Variables.".to_owned()),
+                    format!("folder '{}' uses Vijeo reserved word '{seg}'", f.path),
+                    Some("Rename the folder to avoid error 2003 / Import Variables failure.".to_owned()),
                 );
                 break;
             }
         }
     }
 
-    // 2. Variables de usuario
+    // 2. User variables
     let scan_groups = db.groups.get("scan");
     let mut seen_lower: BTreeMap<String, String> = BTreeMap::new();
 
@@ -829,7 +829,7 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
         if v.system {
             continue;
         }
-        let loc = format!("Variables › Variable «{}»", v.name);
+        let loc = format!("Variables › Variable '{}'", v.name);
         let lower = v.name.to_ascii_lowercase();
         if let Some(prev) = seen_lower.insert(lower, v.name.clone()) {
             push_diag(
@@ -839,13 +839,13 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                 "duplicate_variable",
                 target,
                 &loc,
-                format!("variable duplicada «{}» (colisiona sin mayúsculas con «{prev}»)", v.name),
+                format!("duplicate variable '{}' (case-insensitive collision with '{prev}')", v.name),
                 None,
             );
         }
 
-        // Comprobación del nombre de la variable (último segmento; los de carpeta ya se comprueban arriba,
-        // pero verificamos todos los segmentos por si la variable está en una ruta sin nodo de carpeta).
+        // Variable name check (last segment; folder segments are checked above, but we verify
+        // all segments in case the variable sits in a path without a folder node).
         for seg in v.name.split('.') {
             if !is_valid_ident_segment(seg) {
                 push_diag(
@@ -855,8 +855,8 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                     "invalid_variable_name",
                     target,
                     &loc,
-                    format!("el nombre «{}» (segmento «{seg}») no sigue la convención de nombres de Vijeo", v.name),
-                    Some("Debe empezar por letra ASCII y contener sólo letras, dígitos o «_».".to_owned()),
+                    format!("name '{}' (segment '{seg}') does not follow Vijeo naming rules", v.name),
+                    Some("Must start with an ASCII letter and contain only letters, digits, or '_'.".to_owned()),
                 );
                 break;
             }
@@ -868,8 +868,8 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                     "reserved_variable_name",
                     target,
                     &loc,
-                    format!("el nombre «{}» usa la palabra reservada de Vijeo «{seg}»", v.name),
-                    Some("Renombra la variable para evitar el error 2003.".to_owned()),
+                    format!("name '{}' uses Vijeo reserved word '{seg}'", v.name),
+                    Some("Rename the variable to avoid error 2003.".to_owned()),
                 );
                 break;
             }
@@ -885,7 +885,7 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
         let has_addr = addr.as_deref().is_some_and(|a| !a.trim().is_empty());
         let is_external = scan_id.is_some() || external_flag || has_addr;
 
-        // UDINT interna (Vijeo 6.3 error 1110)
+        // Internal UDINT (Vijeo 6.3 error 1110)
         if !is_external && !indirect && data_type == "UDINT" {
             push_diag(
                 out,
@@ -894,12 +894,12 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                 "internal_udint",
                 target,
                 &loc,
-                format!("la variable interna «{}» tiene tipo UDINT, no soportado como variable interna en Vijeo 6.3", v.name),
-                Some("Cambia el tipo a DINT o UINT, o configúrala como variable externa.".to_owned()),
+                format!("internal variable '{}' has type UDINT, which is not supported as an internal variable in Vijeo 6.3", v.name),
+                Some("Change the type to DINT or UINT, or configure it as an external variable.".to_owned()),
             );
         }
 
-        // Variable externa sin scan group válido
+        // External variable without a valid scan group
         if is_external && !indirect {
             match scan_id {
                 None => {
@@ -910,8 +910,8 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                         "missing_scan_group",
                         target,
                         &loc,
-                        format!("la variable externa «{}» no tiene ScanGroup asignado", v.name),
-                        Some("Asigna un ScanGroup válido de un equipo del I/O Manager.".to_owned()),
+                        format!("external variable '{}' has no ScanGroup assigned", v.name),
+                        Some("Assign a valid ScanGroup from an I/O Manager equipment device.".to_owned()),
                     );
                 }
                 Some(sid) if scan_groups.is_none_or(|g| !g.contains_key(&sid)) => {
@@ -922,8 +922,8 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                         "missing_scan_group",
                         target,
                         &loc,
-                        format!("la variable externa «{}» apunta a un ScanGroup inexistente (#{sid})", v.name),
-                        Some("Reasigna el ScanGroup a uno existente en el target.".to_owned()),
+                        format!("external variable '{}' references non-existent ScanGroup (#{sid})", v.name),
+                        Some("Reassign the ScanGroup to one that exists in the target.".to_owned()),
                     );
                 }
                 _ => {}
@@ -936,7 +936,7 @@ fn check_variables(target: &str, db: &TagDb, out: &mut Vec<ValidationDiagnostic>
                     "empty_device_address",
                     target,
                     &loc,
-                    format!("la variable externa «{}» no tiene dirección de dispositivo (DeviceAddress)", v.name),
+                    format!("external variable '{}' has no device address (DeviceAddress)", v.name),
                     None,
                 );
             }
@@ -957,7 +957,7 @@ fn check_scripts(target: &str, streams: &BTreeMap<String, Vec<u8>>, ctx: &lint::
                 None,
                 "script_issue",
                 target,
-                format!("{} (línea {}:{})", s.location, issue.line, issue.column),
+                format!("{} (line {}:{})", s.location, issue.line, issue.column),
                 issue.message,
                 None,
             );
@@ -965,7 +965,7 @@ fn check_scripts(target: &str, streams: &BTreeMap<String, Vec<u8>>, ctx: &lint::
     }
 }
 
-/// Comprueba si `name` encaja con un patrón de variable indirecta como `Carpeta.%s.Var` o `Tag_%d`.
+/// Checks whether `name` matches an indirect variable pattern such as `Folder.%s.Var` or `Tag_%d`.
 fn matches_indirect_pattern(name: &str, pattern: &str) -> bool {
     let Some((prefix, suffix)) = pattern.split_once("%s").or_else(|| pattern.split_once("%d")) else {
         return false;
@@ -999,8 +999,8 @@ fn check_unused_variables(target: &str, db: &TagDb, u: &usage::Usage, out: &mut 
             None,
             "unused_variable",
             target,
-            format!("Variables › Variable «{}»", v.name),
-            format!("la variable «{}» no tiene referencias en pantallas, acciones ni alarmas", v.name),
+            format!("Variables › Variable '{}'", v.name),
+            format!("variable '{}' has no references in panels, actions, or alarms", v.name),
             None,
         );
     }
@@ -1031,7 +1031,7 @@ mod tests {
         s.write_all(data).unwrap();
     }
 
-    /// Los 4 ejemplos oficiales de Schneider Electric validan sin falsos positivos críticos y en <1 s.
+    /// The 4 official Schneider Electric examples validate without critical false positives in <1 s.
     #[test]
     fn clean_examples_validate_fast_without_false_errors() {
         for name in [
@@ -1054,7 +1054,7 @@ mod tests {
         }
     }
 
-    /// Regla 4310 (broken_variable_link): inyecta un enlace `{T,2:1.999999,DeletedVar}` en un panel y comprueba que se detecta.
+    /// Rule 4310 (broken_variable_link): injects a `{T,2:1.999999,DeletedVar}` link into a panel and verifies it is detected.
     #[test]
     fn detects_broken_variable_link_4310() {
         let p = corpus_vdz("McpAlarmas.vdz");
@@ -1063,7 +1063,7 @@ mod tests {
         }
         let mut cfb = swx::open_vdz(&p).unwrap();
         let st = first_target_storage(&cfb);
-        // Añade un stream extra bajo el target con un BSTR que contiene un enlace a un id inexistente.
+        // Add an extra stream under the target with a BSTR containing a link to a non-existent ID.
         let mut w = crate::widgets::bin::Writer::new();
         w.bstr("{T,2:1.999999,GhostVar}");
         write_stream_in(&mut cfb, &format!("/Targets/{st}/Component 1/CustomCheckStream"), &w.o);
@@ -1076,7 +1076,7 @@ mod tests {
         assert!(d.message.contains("GhostVar"));
     }
 
-    /// Regla 4336 (smart_object_unbound_variable): vacía una propiedad `Tag` de un SmartObject real en memoria y comprueba 4336.
+    /// Rule 4336 (smart_object_unbound_variable): clears a `Tag` property of a real SmartObject in memory and verifies 4336.
     #[test]
     fn detects_unbound_smart_object_variable_4336() {
         let vdz = std::path::Path::new(EXAMPLES).join("Compact_Modbus SL_M221_Book.vdz");
@@ -1133,8 +1133,8 @@ mod tests {
         assert_eq!(d.severity, DiagnosticSeverity::Error);
     }
 
-    /// Regla 2010 (dangling_panel_ref + invalid_initial_panel): inyecta una acción con ChangePanel("9999")
-    /// y modifica `InitialPanelID` a 8888, y comprueba que ambos disparan 2010.
+    /// Rule 2010 (dangling_panel_ref + invalid_initial_panel): injects an action with ChangePanel("9999")
+    /// and sets `InitialPanelID` to 8888, then verifies both trigger 2010.
     #[test]
     fn detects_dangling_panel_ref_and_invalid_initial_panel_2010() {
         let p = corpus_vdz("McpAlarmas.vdz");
@@ -1144,7 +1144,7 @@ mod tests {
         let mut cfb = swx::open_vdz(&p).unwrap();
         let st = first_target_storage(&cfb);
 
-        // 1. Inyecta una acción global con ChangePanel("9999") y PopupOpenCentered("19999")
+        // 1. Inject a global action with ChangePanel("9999") and PopupOpenCentered("19999")
         let mut w = crate::widgets::bin::Writer::new();
         w.u8(2);
         w.u32(0);
@@ -1162,12 +1162,12 @@ mod tests {
         w.u32(0x1CED_50DA);
         write_stream_in(&mut cfb, &format!("/Targets/{st}/Component 1/ActionsManagerStorage/ActionsManagerStream"), &w.o);
 
-        // 2. Cambia InitialPanelID en PrimaryTarget/Document a 8888
+        // 2. Change InitialPanelID in PrimaryTarget/Document to 8888
         let doc_path = format!("/Targets/{st}/PrimaryTarget/Document");
         let mut doc = swx::stream(&mut cfb, &doc_path).unwrap();
         let orig_id = actions::initial_panel_id(&doc).unwrap();
         assert_eq!(orig_id, 1);
-        // Encuentra el final de la 3.ª cadena MFC y reemplaza el u32
+        // Find the end of the 3rd MFC string and overwrite the u32
         let mut ends = Vec::new();
         let mut i = 0;
         while i + 4 <= doc.len() && ends.len() < 3 {
@@ -1191,7 +1191,7 @@ mod tests {
         assert_eq!(dangling.len(), 2, "expected both ChangePanel(9999) and PopupOpenCentered(19999)");
     }
 
-    /// Reglas de red (1125, 1126, 1331): puerta fuera de subred, máscara inválida, ETH1/ETH2 en misma subred, IP 0.0.0.0 en equipo TCP.
+    /// Network rules (1125, 1126, 1331): gateway outside subnet, invalid mask, ETH1/ETH2 on same subnet, TCP equipment with IP 0.0.0.0.
     #[test]
     fn detects_network_and_io_issues_1125_1126_1331() {
         let cfg = TargetConfig {
@@ -1256,7 +1256,7 @@ mod tests {
             }],
         };
 
-        // Construye un Document mínimo con 8 cadenas iniciales + ETH2 en la misma subred 192.168.1.11/255.255.255.0
+        // Build a minimal Document with 8 initial strings + ETH2 in the same subnet 192.168.1.11/255.255.255.0
         let mut doc = Vec::new();
         let push_mfc = |buf: &mut Vec<u8>, s: &str| {
             let u: Vec<u16> = s.encode_utf16().collect();
@@ -1280,7 +1280,7 @@ mod tests {
         assert!(diags.iter().any(|d| d.rule == "equipment_zero_ip" && d.code == Some(1331)));
         assert!(diags.iter().any(|d| d.rule == "duplicate_equipment_endpoint" && d.code == Some(1331)));
 
-        // Máscara no contigua -> 1126
+        // Non-contiguous subnet mask -> 1126
         let mut bad_mask_cfg = cfg.clone();
         bad_mask_cfg.download.subnet_mask = Some("255.0.255.0".into());
         let mut d2 = Vec::new();
@@ -1288,7 +1288,7 @@ mod tests {
         assert!(d2.iter().any(|d| d.rule == "invalid_subnet_mask" && d.code == Some(1126)));
     }
 
-    /// Reglas de variables (1110 UDINT interna, 2003 nombre inválido y palabra reservada, 1110 scan group faltante, dirección vacía).
+    /// Variable rules (1110 internal UDINT, 2003 invalid name and reserved word, 1110 missing scan group, empty address).
     #[test]
     fn detects_variable_rules_1110_and_2003() {
         let p = corpus_vdz("McpAlarmas.vdz");
@@ -1298,7 +1298,7 @@ mod tests {
         let mut cfb = swx::open_vdz(&p).unwrap();
         let mut db = TagDb::parse(swx::stream(&mut cfb, "/Services/TagDatabase").unwrap(), swx::stream(&mut cfb, "/Services/NameServer").unwrap()).unwrap();
 
-        // Inyecta variables sintéticas en db.vars para ejercitar todas las reglas
+        // Inject synthetic variables into db.vars to exercise all rules
         let make_var = |id: u32, name: &str, props: Vec<Prop>| crate::tagdb::Var {
             id,
             at: 0,
@@ -1308,16 +1308,16 @@ mod tests {
             name: name.to_owned(),
             system: false,
         };
-        db.vars.push(make_var(9001, "BadUdint", vec![Prop::u32_value(prop::TYPE, 3, 11)])); // UDINT interna -> 1110
-        db.vars.push(make_var(9002, "1BadName", vec![Prop::u32_value(prop::TYPE, 3, 8)])); // empieza por dígito -> 2003
-        db.vars.push(make_var(9003, "Folder.switch", vec![Prop::u32_value(prop::TYPE, 3, 8)])); // palabra reservada -> 2003
+        db.vars.push(make_var(9001, "BadUdint", vec![Prop::u32_value(prop::TYPE, 3, 11)])); // internal UDINT -> 1110
+        db.vars.push(make_var(9002, "1BadName", vec![Prop::u32_value(prop::TYPE, 3, 8)])); // starts with digit -> 2003
+        db.vars.push(make_var(9003, "Folder.switch", vec![Prop::u32_value(prop::TYPE, 3, 8)])); // reserved word -> 2003
         db.vars.push(make_var(
             9004,
             "ExtNoScan",
             vec![Prop::u32_value(prop::TYPE, 3, 8), Prop::byte_value(prop::EXTERNAL, 1), Prop::text_value(prop::ADDRESS, "%MW0")],
-        )); // externa sin scan group -> 1110
+        )); // external without scan group -> 1110
         db.vars.push(make_var(9005, "DupVar", vec![Prop::u32_value(prop::TYPE, 3, 8)]));
-        db.vars.push(make_var(9006, "dupvar", vec![Prop::u32_value(prop::TYPE, 3, 8)])); // duplicada -> 2003
+        db.vars.push(make_var(9006, "dupvar", vec![Prop::u32_value(prop::TYPE, 3, 8)])); // duplicate -> 2003
 
         let mut diags = Vec::new();
         check_variables("Target1", &db, &mut diags);
@@ -1328,7 +1328,7 @@ mod tests {
         assert!(diags.iter().any(|d| d.rule == "duplicate_variable" && d.code == Some(2003) && d.message.contains("dupvar")));
     }
 
-    /// Regla de scripts (`script_issue`): inyecta un script con error de sintaxis y variable desconocida y verifica el diagnóstico.
+    /// Script rule (`script_issue`): injects a script with a syntax error and an unknown variable and verifies the diagnostics.
     #[test]
     fn detects_script_lint_issues_and_unused_variables() {
         let p = corpus_vdz("McpAlarmas.vdz");
@@ -1366,13 +1366,13 @@ mod tests {
         let script_errs: Vec<_> = rep.diagnostics.iter().filter(|d| d.rule == "script_issue" && d.severity == DiagnosticSeverity::Error).collect();
         assert!(script_errs.len() >= 2, "expected unknown variable + float literal errors, got {script_errs:#?}");
 
-        // También comprueba que el corpus detecta empty_panel y/o unused_variable cuando aplica
+        // Also verify that the corpus detects empty_panel and/or unused_variable when applicable
         let opts_no_unused = ValidateOptions { include_unused: false, ..Default::default() };
         let rep2 = validate_cfb(&mut cfb, None, &opts_no_unused).unwrap();
         assert!(!rep2.diagnostics.iter().any(|d| d.rule == "unused_variable"));
     }
 
-    /// Filtro por target en un proyecto multi-target (`McpDosTargets.vdz`).
+    /// Target filtering in a multi-target project (`McpDosTargets.vdz`).
     #[test]
     fn filters_by_target_in_multi_target_vdz() {
         let p = corpus_vdz("McpDosTargets.vdz");
@@ -1390,7 +1390,7 @@ mod tests {
         assert!(matches!(err, Err(VijeoError::TargetNotFound(_))));
     }
 
-    /// Regla 1392: `TrendGraph` con variable sin `logging_group` emite error 1392 y pista `vdz_variable_edit`.
+    /// Rule 1392: `TrendGraph` with a variable missing `logging_group` emits error 1392 and hints at `vdz_variable_edit`.
     #[test]
     fn detects_trend_graph_unlogged_variable_1392() {
         let p = Path::new(EXAMPLES).join("Compact_Modbus SL_M221_Book.vdz");
@@ -1418,18 +1418,18 @@ mod tests {
             .diagnostics
             .iter()
             .find(|d| d.code == Some(1392) && d.rule == "trend_graph_unlogged_variable")
-            .unwrap_or_else(|| panic!("esperado Error 1392 en diagnostics: {:#?}", rep.diagnostics));
+            .unwrap_or_else(|| panic!("expected Error 1392 in diagnostics: {:#?}", rep.diagnostics));
         assert_eq!(d.severity, DiagnosticSeverity::Error);
         assert!(d.message.contains("xRTCSyncDone"));
         assert!(d.hint.as_deref().unwrap_or("").contains("vdz_variable_edit"));
 
-        // El ejemplo Packaging_TempCtrl_HW_M221.vdz SÍ tiene logging_group en sus canales -> 0 errores 1392.
+        // The Packaging_TempCtrl_HW_M221.vdz example DOES have logging_group on its channels -> 0 error 1392 diagnostics.
         let pk = Path::new(EXAMPLES).join("Packaging_TempCtrl_HW_M221.vdz");
         if pk.is_file() {
             let pk_rep = validate_vdz(&pk, None, &ValidateOptions::default()).unwrap();
             assert!(
                 !pk_rep.diagnostics.iter().any(|d| d.code == Some(1392)),
-                "falso positivo 1392 en Packaging_TempCtrl_HW_M221.vdz: {:#?}",
+                "false positive 1392 in Packaging_TempCtrl_HW_M221.vdz: {:#?}",
                 pk_rep.diagnostics
             );
         }

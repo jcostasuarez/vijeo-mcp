@@ -1,13 +1,13 @@
-//! Validador estático offline con paridad con la Feedback Zone de Vijeo-Designer 6.3.
+//! Offline static validator with parity to the Vijeo-Designer 6.3 Feedback Zone.
 //!
-//! Orquesta todas las fases en el orden exacto de `Vijeo-Frame.exe` (`FUN_00463980`):
+//! Orchestrates all phases in the exact order of `Vijeo-Frame.exe` (`FUN_00463980`):
 //! 1. `Validating Services` (TagDatabase / NameServer)
-//! 2. Por cada target seleccionado:
-//!    - `Target - <T>` (red, descarga, seguridad de descarga, límite de variables)
-//!    - `<T> - HMI` (TagDB, subsistemas, paneles, widgets, smart objects, expresiones `ExprMgr`, acciones y scripts)
-//!    - `<T> - I/O` (drivers, equipos, direcciones)
-//! 3. Resumen final (`Validation Complete`, `Validation Complete - W Warning(s)` o
-//!    `Validation Failed - E Error(s), W Warning(s)` + aviso F4).
+//! 2. For each selected target:
+//!    - `Target - <T>` (network, download, download security, variable limit)
+//!    - `<T> - HMI` (TagDB, subsystems, panels, widgets, smart objects, `ExprMgr` expressions, actions and scripts)
+//!    - `<T> - I/O` (drivers, equipment, addresses)
+//! 3. Final summary (`Validation Complete`, `Validation Complete - W Warning(s)` or
+//!    `Validation Failed - E Error(s), W Warning(s)` + F4 hint).
 
 pub mod audit;
 pub mod autofix;
@@ -44,7 +44,7 @@ use rules::hmi::HmiCapabilities;
 
 type Cfb = cfb::CompoundFile<Cursor<Vec<u8>>>;
 
-/// Scripts extraídos de un target junto con su tabla de símbolos y objetos para `vijeo-script-x86`.
+/// Scripts extracted from a target along with its symbol and object tables for `vijeo-script-x86`.
 #[derive(Debug, Clone)]
 pub struct TargetScriptBatch {
     pub target: String,
@@ -53,7 +53,7 @@ pub struct TargetScriptBatch {
     pub scripts: Vec<ExtractedScript>,
 }
 
-/// Resultado intermedio de la validación estática (antes de compilar scripts con `ScriptEngine.dll`).
+/// Intermediate result of static validation (before compiling scripts with `ScriptEngine.dll`).
 #[derive(Debug, Clone)]
 pub struct CollectedValidation {
     pub validate_all: bool,
@@ -63,7 +63,7 @@ pub struct CollectedValidation {
     pub notes: Vec<String>,
 }
 
-/// Valida un `.vdz` en disco (sólo reglas estáticas + `ExprMgr`, sin `ScriptEngine.dll`).
+/// Validates a `.vdz` file on disk (static rules + `ExprMgr` only, without `ScriptEngine.dll`).
 pub fn validate_vdz_offline(vdz: &Path, cat: Option<&Catalog>, target: Option<&str>) -> VijeoResult<BuildResult> {
     let t0 = Instant::now();
     let mut cfb = swx::open_vdz(vdz)?;
@@ -77,9 +77,9 @@ pub fn validate_vdz_offline(vdz: &Path, cat: Option<&Catalog>, target: Option<&s
     ))
 }
 
-/// Valida un `.SwxCF` ya abierto en memoria y devuelve diagnósticos + scripts extraídos para que el
-/// llamador (p. ej. `vijeo-backend-vd63`) pueda ejecutar `ScriptEngine.dll` y fusionar sus errores
-/// antes de renderizar el [`BuildResult`] final.
+/// Validates an already-open `.SwxCF` in memory and returns diagnostics + extracted scripts so the
+/// caller (e.g., `vijeo-backend-vd63`) can run `ScriptEngine.dll` and merge its errors
+/// before rendering the final [`BuildResult`].
 pub fn collect_cfb(cfb: &mut Cfb, cat: Option<&Catalog>, target_filter: Option<&str>) -> VijeoResult<CollectedValidation> {
     let targets = swx::read_targets(cfb, None);
     let selected: Vec<(usize, TargetConfig)> = match target_filter {
@@ -109,12 +109,12 @@ pub fn collect_cfb(cfb: &mut Cfb, cat: Option<&Catalog>, target_filter: Option<&
         (Some(t), Some(ns)) => match TagDb::parse(t, ns) {
             Ok(d) => Some(d),
             Err(e) => {
-                notes.push(format!("No se pudo leer TagDatabase: {e}"));
+                notes.push(format!("Could not read TagDatabase: {e}"));
                 None
             }
         },
         _ => {
-            notes.push("El proyecto no contiene /Services/TagDatabase o /Services/NameServer".to_owned());
+            notes.push("Project does not contain /Services/TagDatabase or /Services/NameServer".to_owned());
             None
         }
     };
@@ -160,7 +160,7 @@ pub fn collect_cfb(cfb: &mut Cfb, cat: Option<&Catalog>, target_filter: Option<&
             &mut diagnostics,
         );
 
-        // 2. <T> - HMI (TagDB, Subsistemas, Paneles/Widgets/Expresiones)
+        // 2. <T> - HMI (TagDB, Subsystems, Panels/Widgets/Expressions)
         if let Some(tag_db) = active_db {
             rules::tagdb::validate_tagdb(target, tag_db, &mut diagnostics);
         }
@@ -186,7 +186,7 @@ pub fn collect_cfb(cfb: &mut Cfb, cat: Option<&Catalog>, target_filter: Option<&
         // 3. <T> - I/O
         rules::io::validate_io(target, &mut diagnostics);
 
-        // 4. Extraer scripts de usuario para compilar con ScriptEngine.dll si está disponible.
+        // 4. Extract user scripts to compile with ScriptEngine.dll if available.
         let extracted = actions::extract_scripts(&stream_map);
         if !extracted.is_empty() {
             let (symbols, objects) = match active_db {
@@ -215,8 +215,8 @@ pub fn collect_cfb(cfb: &mut Cfb, cat: Option<&Catalog>, target_filter: Option<&
     })
 }
 
-/// Construye un [`BuildResult`] 100% compatible con `project_build` / `target_build` y `feedback::parse`,
-/// agrupando los diagnósticos en las secciones exactas de la Feedback Zone de Vijeo-Designer 6.3.
+/// Builds a [`BuildResult`] 100% compatible with `project_build` / `target_build` and `feedback::parse`,
+/// grouping diagnostics into the exact Vijeo-Designer 6.3 Feedback Zone sections.
 pub fn render_build_result(
     validate_all: bool,
     targets: &[String],
@@ -230,13 +230,13 @@ pub fn render_build_result(
     output.push(catalog::header_line(validate_all).to_owned());
     output.push(catalog::services_line().to_owned());
 
-    // 1. Diagnósticos globales de servicios (section == "")
+    // 1. Global service diagnostics (section == "")
     for d in diags.iter().filter(|d| d.section.is_empty()) {
         output.push(d.line.clone());
         messages.push(raw_to_build_message(d));
     }
 
-    // 2. Por cada target: Target - <T>, <T> - HMI, <T> - I/O
+    // 2. Per target: Target - <T>, <T> - HMI, <T> - I/O
     let mut emitted_sections = std::collections::BTreeSet::new();
     emitted_sections.insert(String::new());
 
@@ -248,8 +248,8 @@ pub fn render_build_result(
         ];
         for (i, sec) in sections.iter().enumerate() {
             let sec_diags: Vec<&RawDiagnostic> = diags.iter().filter(|d| d.section == *sec).collect();
-            // "Target - <T>" siempre se imprime; "<T> - HMI" y "<T> - I/O" se imprimen si tienen diagnósticos
-            // (o siempre para mantener paridad de sección con Vijeo-Frame).
+            // "Target - <T>" is always printed; "<T> - HMI" and "<T> - I/O" are printed if they have diagnostics
+            // (to match Vijeo-Frame section parity).
             if i == 0 || !sec_diags.is_empty() {
                 output.push(sec.clone());
                 for d in sec_diags {
@@ -261,7 +261,7 @@ pub fn render_build_result(
         }
     }
 
-    // 3. Cualquier diagnóstico con otra sección no cubierta arriba (defensivo)
+    // 3. Any diagnostic with another section not covered above (defensive)
     let mut extra_sections: Vec<String> = diags
         .iter()
         .map(|d| d.section.clone())
@@ -296,7 +296,7 @@ pub fn render_build_result(
     }
 }
 
-/// Convierte un [`RawDiagnostic`] en el [`BuildMessage`] de `vijeo-core` que produce `feedback::parse`.
+/// Converts a [`RawDiagnostic`] into the `vijeo-core` [`BuildMessage`] produced by `feedback::parse`.
 pub fn raw_to_build_message(d: &RawDiagnostic) -> BuildMessage {
     let severity = match d.severity {
         Severity::Error => MessageSeverity::Error,
@@ -316,11 +316,11 @@ pub fn raw_to_build_message(d: &RawDiagnostic) -> BuildMessage {
     }
 }
 
-/// Deriva capacidades HMI conocidas a partir del modelo del target (`TargetInfo\Models_*.dat`).
+/// Derives known HMI capabilities from the target model (`TargetInfo\Models_*.dat`).
 fn capabilities_for_target(target: &TargetConfig) -> HmiCapabilities {
-    // En TargetInfo\Models_*.dat de VD 6.3, casi todos los paneles TFT (HMIGTO, HMIGTU, HMISTU, iPC, etc.)
-    // tienen `<BacklightColor>false</BacklightColor>`. Sólo los modelos monocromo con retroiluminación
-    // tricolor (p. ej. XBTGC1100, HMISTO5xx, XBTGT11xx) soportan control de color de retroiluminación.
+    // In VD 6.3 TargetInfo\Models_*.dat, almost all TFT panels (HMIGTO, HMIGTU, HMISTU, iPC, etc.)
+    // have `<BacklightColor>false</BacklightColor>`. Only monochrome models with tri-color backlight
+    // (e.g. XBTGC1100, HMISTO5xx, XBTGT11xx) support backlight color control.
     HmiCapabilities {
         supports_backlight_color: target.model.as_deref().is_some_and(|m| {
             let upper = m.to_ascii_uppercase();

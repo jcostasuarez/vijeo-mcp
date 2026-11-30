@@ -1,6 +1,6 @@
-﻿# Inventario de los binarios PE de una carpeta (por defecto, todo Schneider Electric): bits, .NET o nativo,
-# versión, exports e imports vigilados (portapapeles, DnD, DDE, tuberías, COM, structured storage). Usa dumpbin.
-# Uso: pe_inventory.ps1 -Out <fichero.json> [-Root <carpeta>]   (§13 del inventario de APIs)
+﻿# Inventory of PE binaries in a directory (default: all of Schneider Electric): bitness, .NET or native,
+# version, exports, and watched imports (clipboard, DnD, DDE, pipes, COM, structured storage). Uses dumpbin.
+# Usage: pe_inventory.ps1 -Out <file.json> [-Root <dir>]   (§13 of the API inventory)
 param(
   [string]$Root = 'C:\Program Files (x86)\Schneider Electric',
   [Parameter(Mandatory)][string]$Out

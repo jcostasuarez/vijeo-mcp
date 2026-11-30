@@ -1,10 +1,11 @@
-//! `Vd63Backend`: cada proyecto abierto es una instancia normal de Vijeo-Frame (D2, inventario §12.10),
-//! con una copia del proyecto en `Vijeo-Manager\MCP_TMP_*` ([`UiProject`]).
+//! `Vd63Backend`: each open project is a normal Vijeo-Frame instance (D2, inventory §12.10),
+//! with a working copy of the project in `Vijeo-Manager\MCP_TMP_*` ([`UiProject`]).
 //!
-//! El MCP no usa la API COM: por COM Vijeo trabaja en modo SoMachine (§12.9), la validación añade a cada
-//! target una red SoMachine sin dirección (falso `Error 1331`) y `Save` la guarda. Aquí todo pasa por la
-//! interfaz: menús, asistentes, el Navigator y Export Project para leer variables, paneles y acciones del
-//! `.vxml`. El nombre del proyecto es sólo el de la entrada `.SwxCF` del `.vdz`: lo pone el MCP al empaquetar.
+//! The MCP does not use the COM API: over COM Vijeo runs in SoMachine mode (§12.9), validation adds an
+//! unaddressed SoMachine network to each target (false `Error 1331`), and `Save` persists it. Here everything
+//! goes through the UI: menus, wizards, the Navigator, and Export Project to read variables, panels, and
+//! actions from `.vxml`. The project name is only the `.SwxCF` entry name inside the `.vdz`, set by the MCP
+//! when packaging.
 
 mod batch;
 mod cache;
@@ -24,6 +25,7 @@ use vijeo_core::*;
 use vijeo_ui::process;
 
 use crate::catalog::{split_hmi_type, Catalog, LazyCatalog};
+use crate::profile::{Vd6xProfile, VD63_PROFILE};
 use crate::ui_project::{NewTarget, Timeouts, UiProject};
 use crate::{dataconv, drivers, feedback, probe, script, swx, toolchest, validate, vdz, xsd};
 
@@ -31,30 +33,23 @@ use cache::SwxCache;
 
 pub(super) type Cfb = cfb::CompoundFile<std::io::Cursor<Vec<u8>>>;
 
-/// Esquema público del XML de proyecto, relativo a `Vijeo-Frame`.
-const PUBLIC_XSD: &str = r"XML\public.xsd";
-
-/// Modelos que el asistente New Target muestra con otro nombre que el del catálogo (los dos de tablets se
-/// llaman «Tablet» en `Models_Tablets`; el nombre del asistente sale de sus recursos). Visto con --probe-models.
-const WIZARD_MODEL_NAMES: &[(&str, &str)] = &[("Model_Tablets", "Android"), ("Model_iOS", "iOS"), ("TARGET_HMI_P6", "Harmony P6 Box PN")];
-
-/// Mínimo para abrir una copia: incluye actualizarla de versión.
+/// Minimum timeout to open a copy: includes version upgrade.
 const UI_OPEN_TIMEOUT: Duration = Duration::from_secs(180);
 
 struct Instance {
     id: ProjectId,
     pid: u32,
-    /// `None` cuando ya se cerró.
+    /// `None` once closed.
     ui: Mutex<Option<UiProject>>,
-    /// Ruta del `.SwxCF` de la copia de trabajo (inmutable durante la vida de la instancia).
+    /// Path to the working copy's `.SwxCF` (immutable for the lifetime of the instance).
     swx_path: PathBuf,
-    /// Carpeta de trabajo propia (exports); se borra al cerrar.
+    /// Per-instance working directory (exports); deleted on close.
     work: PathBuf,
     path: Mutex<Option<PathBuf>>,
     name: Mutex<String>,
-    /// Hay cambios que no están en el `.vdz` (la copia de trabajo se guarda tras cada operación).
+    /// There are changes not yet written to the `.vdz` (the working copy is saved after each operation).
     unsaved: AtomicBool,
-    /// La UI de Vijeo tiene cambios en memoria aún no guardados en `.SwxCF` (p.ej. `defer_save=true` o `probe_node_command`).
+    /// The Vijeo UI has in-memory changes not yet saved to `.SwxCF` (e.g., `defer_save=true` or `probe_node_command`).
     needs_ui_sync: AtomicBool,
 }
 
@@ -79,19 +74,19 @@ impl Instance {
         self.needs_ui_sync.store(false, Ordering::SeqCst);
     }
 
-    /// Ejecuta `f` con la instancia de Vijeo del proyecto (una operación a la vez).
+    /// Runs `f` against the project's Vijeo instance (one operation at a time).
     fn with_ui<R>(&self, op: &str, f: impl FnOnce(&mut UiProject) -> VijeoResult<R>) -> VijeoResult<R> {
         let mut guard = self.ui.lock().unwrap_or_else(|e| e.into_inner());
         let ui = guard.as_mut().ok_or(VijeoError::ProjectNotFound(self.id.0))?;
         if !ui.is_alive() {
             return Err(VijeoError::ServerCrashed {
-                op: format!("{op}: Vijeo (PID {}) del proyecto {} ya no existe; ciérralo con project_close y vuelve a abrirlo", self.pid, self.id),
+                op: format!("{op}: Vijeo (PID {}) for project {} is no longer running; close it with project_close and reopen it", self.pid, self.id),
             });
         }
         f(ui)
     }
 
-    /// Cierra Vijeo sin guardar y borra la copia de trabajo. Devuelve un aviso si quedó algo sin borrar.
+    /// Closes Vijeo without saving and deletes the working copy. Returns a warning if anything could not be deleted.
     fn shutdown(&self) -> Option<String> {
         let ui = self.ui.lock().unwrap_or_else(|e| e.into_inner()).take();
         let warning = ui.and_then(UiProject::close);
@@ -106,7 +101,7 @@ struct Pool {
     starting: usize,
 }
 
-/// Plaza reservada en el pool para una instancia que arranca; se libera al soltarla.
+/// Reserved pool slot for a starting instance; released on drop.
 struct Slot<'a>(&'a Mutex<Pool>);
 
 impl Drop for Slot<'_> {
@@ -117,29 +112,30 @@ impl Drop for Slot<'_> {
 }
 
 pub struct Vd63Backend {
+    profile: &'static Vd6xProfile,
     inst: Installation,
     support: Support,
-    /// `true` cuando se arranca sin instalación de Vijeo-Designer (sólo operaciones offline sobre `.vdz`).
+    /// `true` when started without a Vijeo-Designer installation (offline `.vdz` operations only).
     offline_only: bool,
     cfg: BackendConfig,
     caps: CapabilitySet,
     catalog: LazyCatalog,
     drivers: Vec<DriverInfo>,
-    /// Fichero de `--probe-models` de esta instalación (`None` sin carpeta de caché).
+    /// `--probe-models` cache file for this installation (`None` without a cache directory).
     probe_cache: Option<PathBuf>,
     workspace: PathBuf,
     protected: Vec<PathBuf>,
     pool: Mutex<Pool>,
-    /// Un arranque a la vez: varias instancias arrancando a la vez se estorban (diálogos, `Vijeo-Manager`).
+    /// One launch at a time: multiple instances starting simultaneously interfere with each other (dialogs, `Vijeo-Manager`).
     launching: Mutex<()>,
     next_id: AtomicU32,
-    /// Índice cacheado de bibliotecas y piezas de la Toolchest (se carga la primera vez que hace falta).
+    /// Cached index of Toolchest libraries and parts (loaded on first use).
     toolchest: OnceLock<toolchest::ToolchestIndex>,
-    /// Caché en memoria acotada de `.SwxCF` para evitar descomprimir el mismo `.vdz` en lecturas seguidas.
+    /// Bounded in-memory `.SwxCF` cache to avoid decompressing the same `.vdz` on consecutive reads.
     swx_cache: SwxCache,
 }
 
-/// `%PUBLIC%\Documents\Vijeo-Designer <x.y>\Vijeo-Manager`: proyectos reales del usuario.
+/// `%PUBLIC%\Documents\Vijeo-Designer <x.y>\Vijeo-Manager`: the user's real projects.
 fn workspace_dir(v: Version) -> PathBuf {
     let public = std::env::var_os("PUBLIC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
     public.join("Documents").join(format!("Vijeo-Designer {}", v.short())).join("Vijeo-Manager")
@@ -154,21 +150,21 @@ fn temp_dir(kind: &str) -> VijeoResult<PathBuf> {
 
 fn check_vdz_input(field: &str, vdz: &Path) -> VijeoResult<()> {
     if !vdz.is_absolute() || !vdz.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdz")) {
-        return Err(VijeoError::invalid(field, "debe ser la ruta absoluta de un .vdz"));
+        return Err(VijeoError::invalid(field, "must be the absolute path to a .vdz file"));
     }
     if !vdz.is_file() {
-        return Err(VijeoError::invalid(field, format!("{} no existe", vdz.display())));
+        return Err(VijeoError::invalid(field, format!("{} does not exist", vdz.display())));
     }
     Ok(())
 }
 
-/// Resolución de una pantalla (`HMIDT351 (800x480)` → `800x480`).
+/// Display resolution (`HMIDT351 (800x480)` → `800x480`).
 fn display_resolution(display: &str) -> Option<String> {
     let inner = display.rsplit_once('(')?.1.strip_suffix(')')?;
     Some(inner.replace(' ', ""))
 }
 
-/// Deja sólo el target pedido (sin distinguir mayúsculas).
+/// Keeps only the requested target (case-insensitive).
 fn select_target(targets: Vec<TargetConfig>, target: Option<&str>) -> VijeoResult<Vec<TargetConfig>> {
     let Some(t) = target else { return Ok(targets) };
     let found: Vec<TargetConfig> = targets.into_iter().filter(|x| x.name.eq_ignore_ascii_case(t)).collect();
@@ -178,7 +174,7 @@ fn select_target(targets: Vec<TargetConfig>, target: Option<&str>) -> VijeoResul
     Ok(found)
 }
 
-/// Cuenta errores y warnings de una compilación (de todo el proyecto o sólo de `target`).
+/// Counts build errors and warnings (for the entire project or only for `target`).
 fn build_result(lines: &[String], target: Option<&str>, duration_ms: u64, notes: Vec<String>) -> BuildResult {
     let log = feedback::parse(lines);
     let count = |m: &[BuildMessage], s| m.iter().filter(|x| x.severity == s).count() as i32;
@@ -198,7 +194,7 @@ fn build_result(lines: &[String], target: Option<&str>, duration_ms: u64, notes:
     BuildResult { errors, warnings, duration_ms, messages, output: log.output, output_note: None, notes }
 }
 
-/// Pone `name` en el `<Project Name>` de un `.vxml` exportado de la copia `temp`.
+/// Sets `name` in `<Project Name>` of a `.vxml` exported from temporary copy `temp`.
 fn rename_exported_project(xml: &str, temp: &str, name: &str) -> String {
     let attr = format!("Name=\"{temp}\"");
     match (xml.find("<Project"), xml.find(&attr)) {
@@ -209,7 +205,7 @@ fn rename_exported_project(xml: &str, temp: &str, name: &str) -> String {
     }
 }
 
-/// Misma ruta, sin distinguir mayúsculas ni el tipo de barra.
+/// Same path, ignoring case and slash style.
 fn same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().replace('/', "\\");
     norm(a).eq_ignore_ascii_case(&norm(b))
@@ -217,8 +213,12 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 impl Vd63Backend {
     pub fn new(inst: &Installation, support: Support, cfg: &BackendConfig) -> VijeoResult<Self> {
+        Self::with_profile(&VD63_PROFILE, inst, support, cfg)
+    }
+
+    pub fn with_profile(profile: &'static Vd6xProfile, inst: &Installation, support: Support, cfg: &BackendConfig) -> VijeoResult<Self> {
         if !inst.frame_dir.join("Vijeo-Frame.exe").is_file() {
-            return Err(VijeoError::NotInstalled(format!("no está Vijeo-Frame.exe en {}", inst.frame_dir.display())));
+            return Err(VijeoError::NotInstalled(format!("Vijeo-Frame.exe not found in {}", inst.frame_dir.display())));
         }
         let probe_cache = cfg.cache_dir.clone().or_else(probe::default_dir).map(|d| probe::cache_file(&d, inst));
         let has_target_info = inst.frame_dir.join("TargetInfo").is_dir();
@@ -227,10 +227,18 @@ impl Vd63Backend {
         let mut protected = vec![workspace.clone(), inst.root_dir()];
         protected.extend(cfg.protected_dirs.iter().cloned());
 
-        // Menús, diálogos y formatos verificados sólo con 6.3.
+        // Menus, dialogs, and binary formats verified only for the profile's exact version.
         let gate = |caps: CapabilitySet, cap| match support {
             Support::Exact => caps.supported(cap),
-            _ => caps.with(cap, CapabilityState::Gated { option: "versión no verificada: usa --vijeo-version para forzar el backend 6.3".into() }),
+            _ => caps.with(
+                cap,
+                CapabilityState::Gated {
+                    option: format!(
+                        "unverified version {}: verified backend is {} ({}); wait for an exact profile or verify UI/binary compatibility first",
+                        inst.product_version, profile.id, profile.ui.version_label
+                    ),
+                },
+            ),
         };
         let mut caps = CapabilitySet::new();
         for cap in [
@@ -239,7 +247,7 @@ impl Vd63Backend {
             Capability::Build,
             Capability::Reports,
             Capability::VariableLookup,
-            // El formato de lo que se escribe sólo está verificado con 6.3.
+            // Written binary format is only verified for the exact profile version.
             Capability::ConfigEdit,
             Capability::OfflineVariables,
             Capability::VdzFiles,
@@ -250,46 +258,47 @@ impl Vd63Backend {
             Capability::EquipmentAdd,
             Capability::PanelManage,
             Capability::VariableImport,
-            // Formato binario de los objetos y comandos del editor verificados con 6.3 (inventario §13.2).
+            // Binary format of objects and editor commands verified for the exact profile version.
             Capability::PanelObjects,
         ] {
             caps = gate(caps, cap);
         }
-        // Herramientas y esquema de la propia instalación: valen para la versión que sea.
-        caps = if inst.frame_dir.join(PUBLIC_XSD).is_file() {
+        // Installation tools and schema: work with any 6.x version.
+        caps = if inst.frame_dir.join(profile.public_xsd).is_file() {
             caps.supported(Capability::XmlValidate)
         } else {
-            caps.unsupported(Capability::XmlValidate, format!("no está {PUBLIC_XSD} en la instalación"))
+            caps.unsupported(Capability::XmlValidate, format!("{} not found in the installation", profile.public_xsd))
         };
         caps = if inst.frame_dir.join(dataconv::EXE).is_file() {
             caps.supported(Capability::DataConvert)
         } else {
-            caps.unsupported(Capability::DataConvert, format!("no está {} en la instalación", dataconv::EXE))
+            caps.unsupported(Capability::DataConvert, format!("{} not found in the installation", dataconv::EXE))
         };
         caps = if has_target_info {
             caps.supported(Capability::ModelCatalog)
         } else {
-            caps.unsupported(Capability::ModelCatalog, "no está la carpeta TargetInfo en la instalación")
+            caps.unsupported(Capability::ModelCatalog, "TargetInfo directory not found in the installation")
         };
-        // Sin catálogo no se sabe qué familia y modelo elegir en el asistente.
+        // Without the catalog we cannot know which family and model to pick in the wizard.
         if !has_target_info {
-            caps = caps.unsupported(Capability::TargetManage, "sin catálogo de modelos no se pueden elegir los targets");
+            caps = caps.unsupported(Capability::TargetManage, "cannot select targets without the model catalog");
         }
-        // Se lee del .vdz, sin Vijeo: no depende de que la versión esté verificada.
+        // Read directly from .vdz, without Vijeo: does not depend on version verification.
         caps = caps.supported(Capability::ProjectConfig);
-        // Las piezas usan el formato de objetos de 6.3: sólo con esa versión.
+        // Parts use the version's object format: gated on unverified versions.
         caps = if !toolchest::root(&inst.frame_dir).is_dir() {
-            caps.unsupported(Capability::Toolchest, "no está la carpeta Toolchest en la instalación")
+            caps.unsupported(Capability::Toolchest, "Toolchest directory not found in the installation")
         } else {
             gate(caps, Capability::Toolchest)
         };
         let drivers = drivers::load(&inst.frame_dir);
         caps = match &drivers {
             Ok(d) if !d.is_empty() => caps.supported(Capability::DriverCatalog),
-            Ok(_) => caps.unsupported(Capability::DriverCatalog, "no hay ningún *_PDL.dll en HMI IO"),
-            Err(e) => caps.unsupported(Capability::DriverCatalog, format!("no se pudo leer HMI IO: {e}")),
+            Ok(_) => caps.unsupported(Capability::DriverCatalog, "no *_PDL.dll found in HMI IO"),
+            Err(e) => caps.unsupported(Capability::DriverCatalog, format!("failed to read HMI IO: {e}")),
         };
         Ok(Self {
+            profile,
             inst: inst.clone(),
             support,
             offline_only: false,
@@ -308,13 +317,17 @@ impl Vd63Backend {
         })
     }
 
-    /// Crea un backend 6.3 en modo exclusivamente offline, sin requerir instalación de Vijeo-Designer en disco.
+    /// Creates a 6.3 backend in offline-only mode, without requiring a Vijeo-Designer installation on disk.
     ///
-    /// Anuncia únicamente las capacidades que operan sobre ficheros `.vdz`/`.SwxCF` sin `frame_dir`
-    /// (`ScriptLint` en modo estático de Rust) y desactiva `projects()`, `targets()`, `build()`, `catalog()` y `panels()`.
+    /// Advertises only capabilities that operate on `.vdz`/`.SwxCF` files without `frame_dir`
+    /// (`ScriptLint` in static Rust mode) and disables `projects()`, `targets()`, `build()`, `catalog()`, and `panels()`.
     pub fn new_offline(cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
+        Self::new_offline_with_profile(&VD63_PROFILE, cfg)
+    }
+
+    pub fn new_offline_with_profile(profile: &'static Vd6xProfile, cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
         let inst = Installation {
-            product_version: Version::new(6, 3, 0, 0),
+            product_version: profile.offline_version(),
             frame_dir: PathBuf::new(),
             registry_key: String::new(),
         };
@@ -335,7 +348,7 @@ impl Vd63Backend {
             Capability::PanelObjects,
             Capability::ScriptLint,
         ];
-        const REASON: &str = "Vijeo-Designer no está instalado (modo offline)";
+        const REASON: &str = "Vijeo-Designer is not installed (offline mode)";
 
         let mut caps = CapabilitySet::new();
         for cap in Capability::ALL {
@@ -347,6 +360,7 @@ impl Vd63Backend {
         }
 
         Ok(Arc::new(Self {
+            profile,
             inst,
             support: Support::Exact,
             offline_only: true,
@@ -365,7 +379,7 @@ impl Vd63Backend {
         }))
     }
 
-    /// Limpia la caché en memoria de `.SwxCF` (útil para `--bench`).
+    /// Clears the in-memory `.SwxCF` cache (useful for `--bench`).
     pub fn clear_swx_cache(&self) {
         self.swx_cache.clear();
     }
@@ -391,13 +405,13 @@ impl Vd63Backend {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.get(&p).cloned().ok_or(VijeoError::ProjectNotFound(p.0))
     }
 
-    /// Reserva una instancia de Vijeo más (`--max-instances`) para `what`.
+    /// Reserves an additional Vijeo instance slot (`--max-instances`) for `what`.
     fn reserve(&self, what: &str) -> VijeoResult<Slot<'_>> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let used = pool.map.len() + pool.starting;
         if used >= self.cfg.max_instances {
             return Err(VijeoError::Limit(format!(
-                "{what} necesita una instancia de Vijeo más y ya hay {used} (máximo {}, --max-instances); cierra algún proyecto con project_close",
+                "{what} needs another Vijeo instance and {used} are already running (max {}, --max-instances); close a project with project_close",
                 self.cfg.max_instances
             )));
         }
@@ -405,18 +419,18 @@ impl Vd63Backend {
         Ok(Slot(&self.pool))
     }
 
-    /// Nombre temporal libre en el workspace.
+    /// Unused temporary project name in the workspace.
     fn temp_name(&self) -> VijeoResult<String> {
         let name = vdz::temp_project_name();
         if self.workspace.join(&name).exists() {
-            return Err(VijeoError::Internal(format!("ya existe Vijeo-Manager\\{name}")));
+            return Err(VijeoError::Internal(format!("Vijeo-Manager\\{name} already exists")));
         }
         Ok(name)
     }
 
-    /// Arranca Vijeo con `start(carpeta de trabajo, nombre temporal, tiempos)` y registra el proyecto.
+    /// Launches Vijeo with `start(work_dir, temp_name, timeouts)` and registers the project.
     fn launch(&self, path: Option<PathBuf>, name: String, start: impl FnOnce(&Path, &str, Timeouts) -> VijeoResult<UiProject>) -> VijeoResult<Arc<Instance>> {
-        let _slot = self.reserve("abrir un proyecto")?;
+        let _slot = self.reserve("opening a project")?;
         let _one_at_a_time = self.launching.lock().unwrap_or_else(|e| e.into_inner());
         let temp = self.temp_name()?;
         let work = temp_dir("project")?;
@@ -441,11 +455,11 @@ impl Vd63Backend {
             needs_ui_sync: AtomicBool::new(false),
         });
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.insert(id, inst.clone());
-        tracing::info!(project = %id, pid = inst.pid, "proyecto abierto");
+        tracing::info!(project = %id, pid = inst.pid, "project opened");
         Ok(inst)
     }
 
-    /// Quita el proyecto del pool y cierra su Vijeo.
+    /// Removes the project from the pool and shuts down its Vijeo instance.
     fn discard(&self, inst: &Instance) {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).map.remove(&inst.id);
         self.swx_cache.invalidate(&inst.swx_path);
@@ -464,7 +478,7 @@ impl Vd63Backend {
         TargetInfo { name: t.name.clone(), hmi_type, model }
     }
 
-    /// Targets de la copia de trabajo (lo último guardado por Vijeo: las operaciones del MCP guardan al terminar).
+    /// Targets from the working copy (as last saved by Vijeo; MCP operations save upon completion).
     fn read_project(&self, inst: &Instance, _op: &str) -> VijeoResult<Vec<TargetConfig>> {
         let mut c = self.swx_cache.open_swx(&inst.swx_path)?;
         let mut targets = swx::read_targets(&mut c, None);
@@ -475,7 +489,7 @@ impl Vd63Backend {
     }
 
     fn targets_of(&self, inst: &Instance) -> VijeoResult<Vec<TargetConfig>> {
-        self.read_project(inst, "leer los targets")
+        self.read_project(inst, "read targets")
     }
 
     fn info_of(&self, inst: &Instance) -> VijeoResult<ProjectInfo> {
@@ -490,10 +504,12 @@ impl Vd63Backend {
         })
     }
 
-    /// Lo que se pide al asistente para el modelo `resolved`.
+    /// Wizard parameters for the `resolved` model.
     fn new_target(&self, name: &str, resolved: &ResolvedModel) -> VijeoResult<NewTarget> {
         let display = (!resolved.model.display_units.is_empty()).then(|| split_hmi_type(&resolved.hmi_type).1.map(str::to_owned)).flatten();
-        let model = WIZARD_MODEL_NAMES
+        let model = self
+            .profile
+            .wizard_model_names
             .iter()
             .find(|(internal, _)| internal.eq_ignore_ascii_case(&resolved.model.internal_name))
             .map(|(_, shown)| (*shown).to_owned())
@@ -501,27 +517,27 @@ impl Vd63Backend {
         Ok(NewTarget { name: name.to_owned(), family: self.catalog_ref()?.family_name(&resolved.model), model, display })
     }
 
-    /// Comprueba el target que acaba de crear el asistente (el que no estaba en `before`): le pone `name`
-    /// si Vijeo no lo tomó y verifica modelo y pantalla.
+    /// Verifies the target just created by the wizard (the one not in `before`): renames it to `name`
+    /// if Vijeo did not apply it, and checks model and display unit.
     fn check_new_target(&self, inst: &Instance, before: &[String], name: &str, resolved: &ResolvedModel) -> VijeoResult<TargetInfo> {
         let targets = self.targets_of(inst)?;
         let new: Vec<&TargetConfig> = targets.iter().filter(|t| !before.iter().any(|b| b.eq_ignore_ascii_case(&t.name))).collect();
         let [t] = new.as_slice() else {
             let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
-            return Err(VijeoError::Internal(format!("el asistente de Vijeo no creó el target (targets: {})", names.join(", "))));
+            return Err(VijeoError::Internal(format!("Vijeo wizard did not create the target (targets: {})", names.join(", "))));
         };
         let mut t = (*t).clone();
         if t.name != name {
-            let got = inst.with_ui("poner el nombre del target", |u| u.rename_target(&t.name, name))?;
+            let got = inst.with_ui("set target name", |u| u.rename_target(&t.name, name))?;
             if got != name {
-                return Err(VijeoError::invalid("name", format!("Vijeo creó el target como «{}» y no aceptó «{name}»", t.name)));
+                return Err(VijeoError::invalid("name", format!("Vijeo created the target as \"{}\" and rejected \"{name}\"", t.name)));
             }
             t.name = got;
         }
-        // El `Document` de los iPC no tiene las propiedades en el orden conocido y no da el modelo: no se
-        // puede comprobar, pero Vijeo creó el target con lo elegido en el asistente (--probe-models).
+        // iPC `Document` streams do not store properties in the known order and do not expose the model:
+        // cannot be verified, but Vijeo created the target with what was chosen in the wizard (--probe-models).
         if t.model.is_none() {
-            tracing::warn!(target = %t.name, model = %resolved.model.internal_name, "no se pudo leer el modelo del target nuevo en el .SwxCF: no se comprueba");
+            tracing::warn!(target = %t.name, model = %resolved.model.internal_name, "could not read new target model from .SwxCF: skipping check");
             return Ok(self.target_info(&t));
         }
         let model_ok = t.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&resolved.model.internal_name));
@@ -534,7 +550,7 @@ impl Vd63Backend {
             return Err(VijeoError::invalid(
                 "model",
                 format!(
-                    "Vijeo creó el target «{}» como {} ({}) en vez de {}",
+                    "Vijeo created target \"{}\" as {} ({}) instead of {}",
                     t.name,
                     t.model.as_deref().unwrap_or("?"),
                     t.resolution.as_deref().unwrap_or("?"),
@@ -545,16 +561,16 @@ impl Vd63Backend {
         Ok(self.target_info(&t))
     }
 
-    /// Proyecto nuevo (asistente New Project) con su primer target ya comprobado; todavía sin `.vdz`.
+    /// New project (New Project wizard) with its first target already verified; no `.vdz` yet.
     fn launch_new(&self, name: &str, target: &str, resolved: &ResolvedModel) -> VijeoResult<Arc<Instance>> {
         let nt = self.new_target(target, resolved)?;
-        let (frame, ws) = (self.inst.frame_dir.clone(), self.workspace.clone());
-        let inst = self.launch(None, name.to_owned(), |_, temp, t| UiProject::create(&frame, &ws, temp, &nt, t))?;
+        let (frame, ws, ui_profile) = (self.inst.frame_dir.clone(), self.workspace.clone(), &self.profile.ui);
+        let inst = self.launch(None, name.to_owned(), |_, temp, t| UiProject::create(&frame, &ws, temp, &nt, t, ui_profile))?;
         let mut check = self.check_new_target(&inst, &[], target, resolved);
-        // En frío, el primer Save puede llegar antes de que Vijeo acabe de crear el proyecto y dejar el
-        // `.SwxCF` sin el target (visto una vez con HMIG3U en --probe-models): se guarda otra vez y se mira.
+        // On a cold start, the first Save can arrive before Vijeo finishes creating the project and leave
+        // `.SwxCF` without the target (seen once with HMIG3U in --probe-models): save again and re-check.
         if matches!(check, Err(VijeoError::Internal(_))) && self.targets_of(&inst).is_ok_and(|t| t.is_empty()) {
-            tracing::warn!("el proyecto nuevo se guardó sin targets: se guarda otra vez");
+            tracing::warn!("new project was saved without targets: saving again");
             check = inst.with_ui("project_new", |u| u.save()).and_then(|_| self.check_new_target(&inst, &[], target, resolved));
         }
         if let Err(e) = check {
@@ -564,14 +580,14 @@ impl Vd63Backend {
         Ok(inst)
     }
 
-    /// New Target con un modelo ya resuelto. Si el target no queda como se pidió, se deshace.
+    /// New Target with an already resolved model. If the resulting target does not match, it is undone.
     fn add_resolved(&self, inst: &Instance, name: &str, resolved: &ResolvedModel) -> VijeoResult<TargetInfo> {
         let before: Vec<String> = self.targets_of(inst)?.into_iter().map(|t| t.name).collect();
         if before.len() >= validate::MAX_TARGETS {
-            return Err(VijeoError::Limit(format!("el proyecto ya tiene {} targets (Vijeo admite {})", before.len(), validate::MAX_TARGETS)));
+            return Err(VijeoError::Limit(format!("the project already has {} targets (Vijeo allows {})", before.len(), validate::MAX_TARGETS)));
         }
         if before.iter().any(|x| x.eq_ignore_ascii_case(name)) {
-            return Err(VijeoError::invalid("name", format!("ya existe un target «{name}»")));
+            return Err(VijeoError::invalid("name", format!("a target named \"{name}\" already exists")));
         }
         let nt = self.new_target(name, resolved)?;
         inst.with_ui("New Target", |u| u.add_target(&nt))?;
@@ -580,10 +596,10 @@ impl Vd63Backend {
         match self.check_new_target(inst, &before, name, resolved) {
             Ok(t) => Ok(t),
             Err(e) => {
-                // Se deshace: el target nuevo es el que no estaba antes.
+                // Undo: the new target is whichever was not present before.
                 if let Ok(ts) = self.targets_of(inst) {
                     for t in ts.iter().filter(|t| !before.iter().any(|b| b.eq_ignore_ascii_case(&t.name))) {
-                        let _ = inst.with_ui("deshacer New Target", |u| u.delete_target(&t.name));
+                        let _ = inst.with_ui("undo New Target", |u| u.delete_target(&t.name));
                     }
                 }
                 Err(e)
@@ -591,8 +607,8 @@ impl Vd63Backend {
         }
     }
 
-    /// Carpetas temporales que quedaron de procesos que ya no existen: `M5DTemPHolder*` de Vijeo (las borra
-    /// en su próximo arranque) y `MCP_TMP_<pid del MCP>_*` del MCP.
+    /// Temporary directories left behind by dead processes: Vijeo's `M5DTemPHolder*` (cleaned up
+    /// on its next launch) and the MCP's `MCP_TMP_<mcp_pid>_*`.
     fn orphan_temp_dirs(&self) -> Vec<PathBuf> {
         let Ok(rd) = std::fs::read_dir(&self.workspace) else { return Vec::new() };
         rd.filter_map(Result::ok)
@@ -618,7 +634,7 @@ impl Drop for Vd63Backend {
 impl Backend for Vd63Backend {
     fn info(&self) -> BackendInfo {
         BackendInfo {
-            id: if self.offline_only { "vd63-offline".into() } else { "vd63".into() },
+            id: if self.offline_only { self.profile.offline_id.into() } else { self.profile.id.into() },
             product_version: self.inst.product_version,
             support: self.support,
             frame_dir: self.inst.frame_dir.clone(),
@@ -687,10 +703,14 @@ impl Backend for Vd63Backend {
         (!self.offline_only).then_some(self)
     }
 
+    fn clear_caches(&self) {
+        self.clear_swx_cache();
+    }
+
     fn shutdown(&self) -> VijeoResult<()> {
         let all: Vec<Arc<Instance>> = std::mem::take(&mut self.pool.lock().unwrap_or_else(|e| e.into_inner()).map).into_values().collect();
         for inst in all {
-            tracing::info!(project = %inst.id, "cerrando instancia (sin guardar)");
+            tracing::info!(project = %inst.id, "closing instance (without saving)");
             self.swx_cache.invalidate(&inst.swx_path);
             if let Some(w) = inst.shutdown() {
                 tracing::warn!("{w}");
@@ -702,32 +722,76 @@ impl Backend for Vd63Backend {
     }
 }
 
-/// Factoría del backend 6.3.
+/// Profile-driven factory for any Vijeo-Designer 6.x release (`6.2`, `6.3`, `6.4`, …).
+#[derive(Debug, Clone, Copy)]
+pub struct Vd6xFactory {
+    profile: &'static Vd6xProfile,
+}
+
+impl Vd6xFactory {
+    pub const fn new(profile: &'static Vd6xProfile) -> Self {
+        Self { profile }
+    }
+
+    pub const fn profile(&self) -> &'static Vd6xProfile {
+        self.profile
+    }
+}
+
+impl BackendFactory for Vd6xFactory {
+    fn id(&self) -> &'static str {
+        self.profile.id
+    }
+
+    fn supports(&self, inst: &Installation) -> Support {
+        self.profile.support_for(inst.product_version)
+    }
+
+    fn create(&self, inst: &Installation, support: Support, cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
+        Ok(Arc::new(Vd63Backend::with_profile(self.profile, inst, support, cfg)?))
+    }
+
+    fn supports_offline(&self, version: Option<Version>) -> Support {
+        match version {
+            None => Support::Exact,
+            Some(v) => self.profile.support_for(v),
+        }
+    }
+
+    fn create_offline(&self, cfg: &BackendConfig) -> Option<VijeoResult<Arc<dyn Backend>>> {
+        Some(Vd63Backend::new_offline_with_profile(self.profile, cfg))
+    }
+}
+
+/// Factory for the verified Vijeo-Designer 6.3 backend (wrapper around [`Vd6xFactory::new(&VD63_PROFILE)`]).
 pub struct Vd63Factory;
 
 impl Vd63Factory {
-    /// Crea un backend 6.3 en modo offline cuando no hay instalación de Vijeo-Designer en el equipo.
+    /// Creates a 6.3 backend in offline mode when Vijeo-Designer is not installed on the machine.
     pub fn create_offline(cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
-        Vd63Backend::new_offline(cfg)
+        Vd63Backend::new_offline_with_profile(&VD63_PROFILE, cfg)
     }
 }
 
 impl BackendFactory for Vd63Factory {
     fn id(&self) -> &'static str {
-        "vd63"
+        Vd6xFactory::new(&VD63_PROFILE).id()
     }
 
     fn supports(&self, inst: &Installation) -> Support {
-        let v = inst.product_version;
-        match (v.major, v.minor) {
-            (6, 3) => Support::Exact,
-            (6, m) if m > 3 => Support::Compatible,
-            _ => Support::No,
-        }
+        Vd6xFactory::new(&VD63_PROFILE).supports(inst)
     }
 
     fn create(&self, inst: &Installation, support: Support, cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
-        Ok(Arc::new(Vd63Backend::new(inst, support, cfg)?))
+        Vd6xFactory::new(&VD63_PROFILE).create(inst, support, cfg)
+    }
+
+    fn supports_offline(&self, version: Option<Version>) -> Support {
+        Vd6xFactory::new(&VD63_PROFILE).supports_offline(version)
+    }
+
+    fn create_offline(&self, cfg: &BackendConfig) -> Option<VijeoResult<Arc<dyn Backend>>> {
+        Vd6xFactory::new(&VD63_PROFILE).create_offline(cfg)
     }
 }
 
@@ -752,9 +816,9 @@ mod tests {
         assert_eq!(find(PanelKind::Base, r"BP:\Start"), Ok(1));
         assert_eq!(find(PanelKind::Base, r"bp:\b\motor"), Ok(3));
         assert_eq!(find(PanelKind::Base, "bomba"), Ok(4));
-        assert!(find(PanelKind::Base, "Motor").unwrap_err().contains("ambiguo"));
+        assert!(find(PanelKind::Base, "Motor").unwrap_err().contains("ambiguous"));
         assert_eq!(find(PanelKind::Popup, "motor"), Ok(1));
-        assert!(find(PanelKind::Popup, "Start").unwrap_err().contains("hay: Motor"));
+        assert!(find(PanelKind::Popup, "Start").unwrap_err().contains("available: Motor"));
         assert_eq!(screen_path(PanelKind::Base, r"B\Bomba"), r"BP:\B\Bomba");
     }
 

@@ -1,5 +1,5 @@
-//! Uso: vjd-dat <fichero.dat | directorio>... -o <directorio_salida>
-//! Escribe un `.xml` (UTF-8) por cada `.dat` descifrado.
+//! Usage: vjd-dat <file.dat | directory>... -o <output_dir>
+//! Writes one UTF-8 `.xml` file per decrypted `.dat`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,11 +22,11 @@ fn collect(input: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(pos) = args.iter().position(|a| a == "-o") else {
-        eprintln!("uso: vjd-dat <fichero.dat | directorio>... -o <directorio_salida>");
+        eprintln!("usage: vjd-dat <file.dat | directory>... -o <output_dir>");
         return ExitCode::from(2);
     };
     let Some(out_dir) = args.get(pos + 1).map(PathBuf::from) else {
-        eprintln!("falta el directorio de salida tras -o");
+        eprintln!("missing output directory after -o");
         return ExitCode::from(2);
     };
     let mut files = Vec::new();

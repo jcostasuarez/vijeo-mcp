@@ -1,5 +1,5 @@
-﻿# Lee la cadena (ASCII y UTF-16LE) situada en una VA de un PE de 32 bits.
-# Uso: read_va.ps1 -File <pe> -Address 0x5D634C[,...]
+﻿# Reads the string (ASCII and UTF-16LE) located at a VA in a 32-bit PE.
+# Usage: read_va.ps1 -File <pe> -Address 0x5D634C[,...]
 param([string]$File, [string[]]$Address)
 $b = [IO.File]::ReadAllBytes($File)
 $peOff = [BitConverter]::ToInt32($b, 0x3C)
@@ -18,7 +18,7 @@ function ToOff([uint32]$va) {
 foreach ($v in $Address) {
   $addr = [Convert]::ToUInt32(($v -replace '^0x', '' -replace 'h$', ''), 16)
   $off = ToOff $addr
-  if ($off -lt 0) { "0x{0:X8}`t<no mapeada>" -f $addr; continue }
+  if ($off -lt 0) { "0x{0:X8}`t<unmapped>" -f $addr; continue }
   $a = New-Object Text.StringBuilder; for ($i = $off; $i -lt $b.Length -and $b[$i] -ne 0 -and $a.Length -lt 200; $i++) { [void]$a.Append([char]$b[$i]) }
   $u = New-Object Text.StringBuilder; for ($i = $off; $i -lt $b.Length - 1 -and ($b[$i] -ne 0 -or $b[$i + 1] -ne 0) -and $u.Length -lt 200; $i += 2) { [void]$u.Append([char]($b[$i] + 256 * $b[$i + 1])) }
   $hex = ($b[$off..($off + 15)] | ForEach-Object { $_.ToString('X2') }) -join ' '

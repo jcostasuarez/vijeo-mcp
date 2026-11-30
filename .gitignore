@@ -1,28 +1,28 @@
-# Compilación
+# Build artifacts
 /target/
 /dist/
 /tools/vdobj/target/
 /*.log
 *.mcp-tmp
 
-# Configuración local de Claude Code (rutas de esta máquina)
+# Local Claude Code configuration (machine-specific paths)
 /.mcp.json
 /.claude/settings.local.json
 
-# Memoria y documentación de trabajo (sólo local, por ahora no se publica): qué se hizo y qué falta,
-# bibliotecas de Vijeo analizadas y lo que se sacó de cada una, formatos, pruebas. Incluye material de
-# Schneider Electric (volcados de type libraries, ficheros copiados de la instalación).
+# Working notes and reverse-engineering docs (local only, not published): progress and backlog,
+# analyzed Vijeo libraries and findings, file formats, test notes. Contains Schneider Electric
+# material (type library dumps, files copied from the installation).
 /docs/
 
-# Material de Schneider Electric que no se publica: la herramienta de descifrado de .zdat.
+# Unpublished Schneider Electric material: .zdat decryption helper.
 /tools/vdat_decrypt32.ps1
 
-# Proyectos y exportaciones de Vijeo (pueden ser de clientes)
+# Vijeo projects and exports (may belong to clients)
 *.vdz
 *.zdat
 *.vdat
 *.vxml
 *.SwxCF
 
-# Galerías locales de previsualización SVG
+# Local SVG preview galleries
 print/

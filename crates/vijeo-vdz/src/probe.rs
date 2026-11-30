@@ -1,8 +1,8 @@
-//! Caché de `--probe-models` (D5): qué modelos crea de verdad el asistente New Target de esta instalación.
+//! Cache for `--probe-models` (D5): which models the New Target wizard actually creates on this installation.
 //!
-//! La regla de `creatable` supone la licencia estándar; la prueba en vivo crea y borra un target de cada
-//! modelo y su resultado manda sobre la regla. Se guarda por instalación y sólo vale mientras no cambien
-//! los catálogos (`TargetInfo\*.dat`): una actualización de Vijeo la invalida.
+//! The `creatable` rule assumes the standard license; the live probe creates and deletes a target of each
+//! model and its result overrides the rule. Stored per installation and valid only while the catalogs
+//! (`TargetInfo\*.dat`) do not change: a Vijeo update invalidates it.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,14 +14,14 @@ use vijeo_core::{Installation, ModelProbe, ProbeOutcome, VijeoError, VijeoResult
 struct ProbeCache {
     product_version: String,
     frame_dir: PathBuf,
-    /// Nombre, tamaño y fecha de los `TargetInfo\*.dat` al probar.
+    /// Name, size, and timestamp of `TargetInfo\*.dat` files when probed.
     catalog: String,
-    /// Segundos desde 1970 de la última prueba.
+    /// Seconds since 1970 of the last probe.
     probed_at: u64,
     models: Vec<ModelProbe>,
 }
 
-/// Carpeta por defecto: `%LOCALAPPDATA%\vijeo-mcp`.
+/// Default folder: `%LOCALAPPDATA%\vijeo-mcp`.
 pub fn default_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("vijeo-mcp"))
 }
@@ -30,17 +30,17 @@ pub fn cache_file(dir: &Path, inst: &Installation) -> PathBuf {
     dir.join(format!("models-{}.json", inst.product_version))
 }
 
-/// Fichero de caché en disco para el catálogo descifrado (`TargetInfo\*.dat`) de `inst`.
+/// On-disk cache file for the decrypted catalog (`TargetInfo\*.dat`) of `inst`.
 pub fn catalog_cache_file(dir: &Path, inst: &Installation) -> PathBuf {
     dir.join(format!("catalog-{}.json", inst.product_version))
 }
 
-/// Fichero de caché en disco para los metadatos de la Toolchest de `inst`.
+/// On-disk cache file for the Toolchest metadata of `inst`.
 pub fn toolchest_cache_file(dir: &Path, inst: &Installation) -> PathBuf {
     dir.join(format!("toolchest-{}.json", inst.product_version))
 }
 
-/// Huella de los catálogos de la instalación.
+/// Fingerprint of the installation's catalogs.
 pub fn catalog_stamp(frame_dir: &Path) -> String {
     let Ok(rd) = std::fs::read_dir(frame_dir.join("TargetInfo")) else { return String::new() };
     let mut parts: Vec<String> = rd
@@ -60,24 +60,24 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
 }
 
-/// Resultados guardados para `inst`; nada si no hay caché o es de otra instalación o de otros catálogos.
+/// Saved results for `inst`; empty if there is no cache or it belongs to another installation or catalogs.
 pub fn load(file: &Path, inst: &Installation) -> Vec<ModelProbe> {
     let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
     match serde_json::from_str::<ProbeCache>(&text) {
         Ok(c) if c.product_version == inst.product_version.to_string() && same_dir(&c.frame_dir, &inst.frame_dir) && c.catalog == catalog_stamp(&inst.frame_dir) => c.models,
         Ok(_) => {
-            tracing::info!(file = %file.display(), "la caché de --probe-models es de otra instalación o de otros catálogos: no se usa");
+            tracing::info!(file = %file.display(), "--probe-models cache is from another installation or different catalogs: ignoring");
             Vec::new()
         }
         Err(e) => {
-            tracing::warn!(file = %file.display(), "caché de --probe-models ilegible: {e}");
+            tracing::warn!(file = %file.display(), "unreadable --probe-models cache: {e}");
             Vec::new()
         }
     }
 }
 
-/// Junta `new` con lo que ya había: un modelo probado otra vez se reemplaza, salvo que ahora fallara la
-/// prueba (`failed`) y antes no.
+/// Merges `new` with existing entries: a re-probed model is replaced unless the new probe
+/// failed (`failed`) and the previous one did not.
 pub fn merge(mut models: Vec<ModelProbe>, new: &[ModelProbe]) -> Vec<ModelProbe> {
     for n in new {
         match models.iter_mut().find(|m| m.internal_name.eq_ignore_ascii_case(&n.internal_name)) {
@@ -90,7 +90,7 @@ pub fn merge(mut models: Vec<ModelProbe>, new: &[ModelProbe]) -> Vec<ModelProbe>
     models
 }
 
-/// Añade `new` a la caché de `inst` y la escribe (temporal + renombrar).
+/// Appends `new` to the cache for `inst` and writes it atomically (temp file + rename).
 pub fn store(file: &Path, inst: &Installation, new: &[ModelProbe]) -> VijeoResult<()> {
     let cache = ProbeCache {
         product_version: inst.product_version.to_string(),
@@ -102,7 +102,7 @@ pub fn store(file: &Path, inst: &Installation, new: &[ModelProbe]) -> VijeoResul
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| VijeoError::io(dir, e))?;
     }
-    let json = serde_json::to_string_pretty(&cache).map_err(|e| VijeoError::Internal(format!("caché de --probe-models: {e}")))?;
+    let json = serde_json::to_string_pretty(&cache).map_err(|e| VijeoError::Internal(format!("--probe-models cache: {e}")))?;
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(|e| VijeoError::io(&tmp, e))?;
     std::fs::rename(&tmp, file).map_err(|e| VijeoError::io(file, e))
@@ -141,9 +141,9 @@ mod tests {
         store(&file, &inst, &[probe("Model_B", ProbeOutcome::Rejected)]).unwrap();
         assert_eq!(load(&file, &inst).len(), 2);
         let other = Installation { product_version: Version::parse("6.3.0.104").unwrap(), ..inst.clone() };
-        assert!(load(&file, &other).is_empty(), "otra versión");
+        assert!(load(&file, &other).is_empty(), "different version");
         std::fs::write(frame.join("TargetInfo").join("Targets.dat"), b"xy").unwrap();
-        assert!(load(&file, &inst).is_empty(), "catálogo cambiado");
+        assert!(load(&file, &inst).is_empty(), "catalog changed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

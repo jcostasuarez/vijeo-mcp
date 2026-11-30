@@ -1,13 +1,13 @@
-//! Drivers de comunicación instalados: `Vijeo-Frame\HMI IO\<id>_PDL.dll`.
+//! Installed communication drivers: `Vijeo-Frame\HMI IO\<id>_PDL.dll`.
 //!
-//! Los nombres comerciales viven en tablas de strings de `<id>_PDL_Lang.<idioma>` con IDs distintos
-//! en cada driver, así que fabricante, protocolo y medio se deducen del nombre del fichero.
+//! Commercial names live in string tables of `<id>_PDL_Lang.<lang>` with different IDs
+//! per driver, so manufacturer, protocol, and transport are inferred from the filename.
 
 use std::path::Path;
 
 use vijeo_core::{DriverFilter, DriverInfo, VijeoError, VijeoResult};
 
-/// Prefijo del fichero → fabricante. Se prueban en orden: los más largos primero.
+/// Filename prefix -> manufacturer. Tried in order: longest first.
 const MANUFACTURERS: &[(&str, &str)] = &[
     ("GE_Fanuc_Automation_", "GE Fanuc Automation"),
     ("Rockwell_AB_", "Rockwell Automation (Allen-Bradley)"),
@@ -25,7 +25,7 @@ const MANUFACTURERS: &[(&str, &str)] = &[
     ("FieldBus_", "Fieldbus"),
 ];
 
-/// Medio físico según los trozos del nombre (en minúsculas).
+/// Physical transport inferred from filename tokens (lowercased).
 fn transport(tokens: &[String]) -> Option<&'static str> {
     let any = |set: &[&str]| tokens.iter().any(|t| set.contains(&t.as_str()));
     if tokens.iter().any(|t| t.ends_with("usb")) {
@@ -41,7 +41,7 @@ fn transport(tokens: &[String]) -> Option<&'static str> {
     }
 }
 
-/// Describe un driver a partir de su id (`Schneider_Modbus_TCP`).
+/// Describes a driver from its id (`Schneider_Modbus_TCP`).
 pub fn describe(id: &str, file: &str) -> DriverInfo {
     let (manufacturer, rest) = MANUFACTURERS
         .iter()
@@ -63,7 +63,7 @@ pub fn describe(id: &str, file: &str) -> DriverInfo {
     }
 }
 
-/// Lista los `*_PDL.dll` de `frame_dir\HMI IO`, ordenados por id.
+/// Lists all `*_PDL.dll` files in `frame_dir\HMI IO`, sorted by id.
 pub fn load(frame_dir: &Path) -> VijeoResult<Vec<DriverInfo>> {
     let dir = frame_dir.join("HMI IO");
     let mut out = Vec::new();

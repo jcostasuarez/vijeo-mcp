@@ -1,4 +1,4 @@
-//! Informes (`ReportOps`), análisis/compilación de scripts y consulta/importación de variables (`VariableOps`).
+//! Reports (`ReportOps`), script linting/compilation, and variable lookup/import (`VariableOps`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,21 +22,21 @@ impl ReportOps for Vd63Backend {
         let out = dir.join(format!("{name}.vxml"));
         let images_dir = dir.join(&name);
         if (out.exists() || images_dir.exists()) && !overwrite {
-            return Err(VijeoError::invalid("dir", format!("ya existe {} o la carpeta {} (usa overwrite=true)", out.display(), images_dir.display())));
+            return Err(VijeoError::invalid("dir", format!("{} or folder {} already exists (use overwrite=true)", out.display(), images_dir.display())));
         }
-        report_progress(1, 2, "Exportando proyecto a .vxml...");
+        report_progress(1, 2, "Exporting project to .vxml...");
         let temp = inst.with_ui("Export Project", |u| {
             u.export_xml(&out)?;
             Ok(u.temp_name().to_owned())
         })?;
-        // La copia de trabajo se llama como el proyecto temporal: el XML lleva el nombre del proyecto.
+        // The working copy uses the temporary project name: the XML carries the real project name.
         let text = reports::decode_text(&std::fs::read(&out).map_err(|e| VijeoError::io(&out, e))?);
         let text = rename_exported_project(&text, &temp, &name);
         std::fs::write(&out, text.as_bytes()).map_err(|e| VijeoError::io(&out, e))?;
         let doc = vxml::parse(&text)?;
         let targets = vxml::targets(&doc);
         let images = std::fs::read_dir(&images_dir).map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().is_file()).count()).unwrap_or(0);
-        report_progress(2, 2, "Exportación completada");
+        report_progress(2, 2, "Export complete");
         Ok(XmlExportResult {
             path: out,
             images_dir: images_dir.is_dir().then_some(images_dir),
@@ -91,7 +91,7 @@ impl ReportOps for Vd63Backend {
 }
 
 impl Vd63Backend {
-    /// Revisa scripts directamente desde un `.SwxCF` (offline o copia de trabajo) en un solo lote `compile_batch`.
+    /// Lints scripts directly from a `.SwxCF` (offline or working copy) in a single `compile_batch`.
     fn lint_cfb_scripts(&self, cfb: &mut Cfb, target: Option<&str>, script: Option<&str>) -> VijeoResult<Vec<ScriptLint>> {
         let (mut db, names) = open_tagdb(cfb)?;
         let wanted: Vec<usize> = match target {
@@ -99,7 +99,7 @@ impl Vd63Backend {
             None => (0..names.len()).collect(),
         };
         if script.is_some() && wanted.len() > 1 {
-            return Err(VijeoError::invalid("target", "el proyecto tiene varios targets: indica contra cuál revisar el script"));
+            return Err(VijeoError::invalid("target", "the project has multiple targets: specify which one to lint the script against"));
         }
         let target_cfgs = swx::read_targets(cfb, None);
 
@@ -159,8 +159,8 @@ impl Vd63Backend {
                         issues.sort_by_key(|x| (x.line, x.column));
                         (check.compiles, check.note)
                     }
-                    Some(Err(e)) => (None, Some(format!("no se pudo usar el compilador de Vijeo: {e}"))),
-                    None => (None, Some("compilador de scripts de Vijeo no disponible en esta instalación (sólo análisis estático)".into())),
+                    Some(Err(e)) => (None, Some(format!("failed to invoke Vijeo script compiler: {e}"))),
+                    None => (None, Some("Vijeo script compiler not available in this installation (static analysis only)".into())),
                 };
                 out.push(ScriptLint {
                     target: w.name.clone(),
@@ -201,32 +201,32 @@ impl VariableOps for Vd63Backend {
             None if targets.len() == 1 => targets.into_iter().next().unwrap(),
             None => {
                 let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
-                return Err(VijeoError::invalid("target", format!("el proyecto tiene {} targets ({}): indica cuál", names.len(), names.join(", "))));
+                return Err(VijeoError::invalid("target", format!("the project has {} targets ({}): specify which one", names.len(), names.join(", "))));
             }
         };
         let mut warnings = Vec::new();
         let mut notes = Vec::new();
         let (csv, expected) = match (&req.csv, &req.variables) {
-            (Some(_), Some(_)) => return Err(VijeoError::invalid("csv", "indica csv o variables, no los dos")),
-            (None, None) => return Err(VijeoError::invalid("variables", "falta csv o variables")),
+            (Some(_), Some(_)) => return Err(VijeoError::invalid("csv", "specify csv or variables, not both")),
+            (None, None) => return Err(VijeoError::invalid("variables", "missing csv or variables")),
             (Some(path), None) => {
                 if req.language.is_some() {
-                    return Err(VijeoError::invalid("language", "sólo con variables"));
+                    return Err(VijeoError::invalid("language", "only valid with variables"));
                 }
                 if !path.is_absolute() || !path.is_file() || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
-                    return Err(VijeoError::invalid("csv", format!("{} no es la ruta absoluta de un .csv que exista", path.display())));
+                    return Err(VijeoError::invalid("csv", format!("{} is not an absolute path to an existing .csv file", path.display())));
                 }
                 (path.clone(), None)
             }
             (None, Some(vars)) => {
-                // El CSV OEM es el único formato probado a importar.
+                // OEM CSV is the only format tested for import.
                 let g = self.generate_csv(vars, req.language.as_deref(), CsvEncoding::Oem, Some((req.project, Some(&t.name))))?;
                 warnings.extend(g.warnings);
                 notes.extend(g.notes);
                 if !g.repeated.is_empty() {
-                    let what = if req.replace_existing { "se reemplazan" } else { "no se tocan (replace_existing=false)" };
+                    let what = if req.replace_existing { "will be replaced" } else { "will be left unchanged (replace_existing=false)" };
                     warnings.push(format!(
-                        "{} variable(s) ya existen en el target y {what}: {}",
+                        "{} variable(s) already exist in the target and {what}: {}",
                         g.repeated.len(),
                         g.repeated.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
                     ));
@@ -239,24 +239,24 @@ impl VariableOps for Vd63Backend {
                 (path, Some(g.variables))
             }
         };
-        report_progress(1, 2, "Importando variables en Vijeo-Designer...");
+        report_progress(1, 2, "Importing variables in Vijeo-Designer...");
         let r = inst.with_ui("Import Variables", |u| u.import_variables(&t.name, &csv, req.replace_existing));
         self.swx_cache.invalidate(&inst.swx_path);
-        // Aunque falle, Vijeo puede haber cambiado algo antes de pararse.
+        // Even if it fails, Vijeo may have modified something before stopping.
         inst.mark_unsaved();
-        // Las líneas de la ventana de salida empiezan con caracteres de control (`\u{1}\u{2}`, `\u{1}\u{c}`).
+        // Output window lines start with control characters (`\u{1}\u{2}`, `\u{1}\u{c}`).
         let feedback: Vec<String> = r?.lines().map(|l| l.trim_start_matches(char::is_control).to_owned()).collect();
-        report_progress(2, 2, "Importación completada");
+        report_progress(2, 2, "Import complete");
         let imported = feedback.iter().find_map(|l| l.strip_suffix(" variables were imported.").or_else(|| l.strip_suffix(" variable was imported.")).and_then(|n| n.trim().parse().ok()));
         if let (Some(n), Some(want)) = (imported, expected) {
             if n != want {
-                warnings.push(format!("se pidieron {want} variables y Vijeo dice haber importado {n}"));
+                warnings.push(format!("requested {want} variables but Vijeo reported importing {n}"));
             }
         }
         if imported.is_none() {
-            warnings.push("Vijeo no dijo cuántas variables importó: compruébalo con vdz_variable_list".into());
+            warnings.push("Vijeo did not report how many variables were imported: check with vdz_variable_list".into());
         }
-        notes.push("el proyecto queda con cambios sin guardar en el .vdz: project_save para conservarlos".into());
+        notes.push("the project has unsaved changes not yet in the .vdz: call project_save to keep them".into());
         Ok(VariableImportResult { target: t.name, csv, imported, feedback, warnings, notes })
     }
 }

@@ -1,11 +1,11 @@
-﻿# Ejecuta Ghidra headless con un entorno aislado (JDK, ajustes, caché y temporales bajo C:\tools).
-# Copia el binario a una ruta sin espacios/paréntesis (los .bat de Ghidra no los soportan) y
-# ejecuta un script de docs/ghidra_scripts como post-script.
+﻿# Runs headless Ghidra in an isolated environment (JDK, settings, cache, and temp files under C:\tools).
+# Copies the binary to a path without spaces/parentheses (Ghidra's .bat scripts do not support them) and
+# runs a script from docs/ghidra_scripts as a post-script.
 #
-# Uso:
-#   ghidra_headless.ps1 -Binary <exe/dll> -Project <nombre> -Out <fichero.c> -ScriptArgs 004F4100,004F73A8
+# Usage:
+#   ghidra_headless.ps1 -Binary <exe/dll> -Project <name> -Out <file.c> -ScriptArgs 004F4100,004F73A8
 #   ghidra_headless.ps1 ... -Script DecompileByString.java -ScriptArgs 'CVJDTarget_Internal::GetPanel'
-#   [-Reuse]  reutiliza el proyecto ya analizado (-process -noanalysis) en vez de reimportar
+#   [-Reuse]  reuses the already-analyzed project (-process -noanalysis) instead of re-importing
 param(
   [Parameter(Mandatory)] [string]$Binary,
   [Parameter(Mandatory)] [string]$Project,
@@ -43,11 +43,11 @@ if ($Reuse) {
 } else {
   $argv = @($ProjectsDir, $Project, '-import', $local, '-overwrite', '-analysisTimeoutPerFile', "$AnalysisTimeout") + $common
 }
-# Start-Process no entrecomilla, y cmd.exe (los .bat de Ghidra) separa argumentos también por = , ;
+# Start-Process does not quote arguments, and cmd.exe (Ghidra's .bat files) also splits on = , ;
 $argv = $argv | ForEach-Object { if ($_ -match '[\s=,;]') { '"' + $_ + '"' } else { $_ } }
 $p = Start-Process -FilePath "$GhidraDir\support\analyzeHeadless.bat" -ArgumentList $argv `
   -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" -PassThru -NoNewWindow -Wait
 "exit: $($p.ExitCode)"
 "log: $log"
 Get-Content "$log.out" | Select-String 'ERROR|Exception|succeeded|took|REPORT' | Select-Object -Last 20 | ForEach-Object { $_.Line }
-if (Test-Path $Out) { "out: $Out ($((Get-Item $Out).Length) bytes)" } else { "out: <no generado>" }
+if (Test-Path $Out) { "out: $Out ($((Get-Item $Out).Length) bytes)" } else { "out: <not generated>" }

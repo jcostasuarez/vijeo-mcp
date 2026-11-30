@@ -1,5 +1,5 @@
-﻿# Pone el contenido de un fichero en el portapapeles con un formato registrado (por defecto el de objetos
-# de Vijeo 6.3). Sustituye el portapapeles del usuario. Uso: clip_set.ps1 -File <bytes> [-Format <nombre>]
+﻿# Places the contents of a file onto the clipboard under a registered format (defaulting to Vijeo 6.3 objects).
+# Replaces the user's clipboard. Usage: clip_set.ps1 -File <bytes> [-Format <name>]
 param([Parameter(Mandatory)][string]$File, [string]$Format = '63INDE_VIJEO_ObjectClipboard')
 Add-Type -TypeDefinition @'
 using System;

@@ -1,6 +1,6 @@
-﻿# Sonda del portapapeles de Vijeo (Win32): lista las ventanas del marco, manda WM_COMMAND al marco de la
-# primera instancia de Vijeo-Frame y vuelca los formatos del portapapeles. No distingue instancias: úsalo con
-# una sola abierta (nunca con la del usuario). Uso: clip_ui.ps1 -Action windows|cmd|dump [-Command 0xC03D] [-OutDir <dir>]
+﻿# Vijeo clipboard probe (Win32): lists frame windows, sends WM_COMMAND to the main frame of the
+# first Vijeo-Frame instance, and dumps clipboard formats. Does not distinguish instances: use with
+# only a single instance open (never with the user's instance). Usage: clip_ui.ps1 -Action windows|cmd|dump [-Command 0xC03D] [-OutDir <dir>]
 param(
   [ValidateSet('copy','dump','cmd','windows')][string]$Action = 'dump',
   [int]$Command = 0,

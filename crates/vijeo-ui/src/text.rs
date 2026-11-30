@@ -1,15 +1,15 @@
-//! Conversión de texto a la página de códigos OEM del sistema, la del «ANSI CSV» que escribe Vijeo
-//! (en un Windows en español, 437 u 850: `ñ` = 0xA4, `ó` = 0xA2).
+//! Text conversion to the system OEM code page, used by Vijeo's "ANSI CSV" format
+//! (on Spanish Windows, CP437 or CP850: `ñ` = 0xA4, `ó` = 0xA2).
 
 use windows::core::{BOOL, PCSTR};
 use windows::Win32::Globalization::{GetOEMCP, WideCharToMultiByte, CP_OEMCP, WC_NO_BEST_FIT_CHARS};
 
-/// Página de códigos OEM del sistema.
+/// System OEM code page.
 pub fn oem_code_page() -> u32 {
     unsafe { GetOEMCP() }
 }
 
-/// `s` en la página OEM. El `bool` dice si algún carácter no existe en ella (sale `?`).
+/// Encodes `s` in the OEM code page. The `bool` indicates whether any character was unrepresentable (replaced with `?`).
 pub fn to_oem(s: &str) -> (Vec<u8>, bool) {
     let wide: Vec<u16> = s.encode_utf16().collect();
     if wide.is_empty() {

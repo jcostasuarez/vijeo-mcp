@@ -1,85 +1,96 @@
 # Changelog
 
-Todos los cambios notables de `vijeo-mcp` se documentan en este fichero.
+All notable changes to `vijeo-mcp` are documented in this file.
+
+## [1.3.0] - 2026-11-30
+
+### Multi-Version Readiness (Vijeo-Designer 6.2 / 6.3 / 6.4+)
+- **Version-agnostic `vijeo-mcp` layer**: decoupled `vijeo-mcp` (MCP server, `--doctor`, `--bench`, and `check`) from `vijeo-backend-vd63` except for backend registration in `main.rs::registry()`. Moved `diff_build_results` (`DiagnosticItem`, `DiagnosticDiff`) into `vijeo-core`, added `Backend::clear_caches()`, `BackendFactory::supports_offline()` / `create_offline()`, `BackendRegistry::create_offline()`, and `--vijeo-version` support in `vijeo-mcp check`.
+- **Direct per-installation `ScriptEngine.dll` loading (`vijeo-script-x86`)**: passes `VIJEO_MCP_FRAME_DIR` from `vijeo-vdz::script` and loads `<frame_dir>\ScriptEngine.dll` directly in-process via `LoadLibraryExW` (`LOAD_WITH_ALTERED_SEARCH_PATH`) + `DllGetClassObject` + `IClassFactory::CreateInstance` (with automatic fallback to `CoCreateInstance`), preventing global COM registry collisions when multiple Vijeo versions are installed side by side.
+- **Parameterized 6.x backend and UI profiles (`Vd6xProfile`, `UiProfile`, `Vd6xFactory`)**: extracted all `Main.ENU` menu command IDs, dialog/wizard control IDs, Navigator labels, and wizard model overrides into `profile.rs` (`VD63_PROFILE` / `VD63_UI_PROFILE`) so future `6.2` and `6.4` backends can reuse the driver by overriding only version deltas. Recognizes `6.2` and `6.4+` installations as `Support::Compatible` with safe read-only capabilities enabled and unverified UI/write operations gated.
+- **`.SwxCF` `/Version` stream decoder and binary schema table (`vijeo_vdz::format`)**: decodes exact `created_version` and `saved_version` from root `/Version` (verified on real `6.2.2.244` and `6.3.0.103` projects), surfaces them in `vdz_overview`, and centralizes expected VD 6.3 class versions in `VD63_SCHEMA`.
+
+### English Localization
+- Translated codebase comments, error messages, diagnostics, CLI help, MCP descriptions, prompts, resources, scripts, README, and CHANGELOG to English.
 
 ## [1.2.1] - 2026-11-29
 
-### CI y empaquetado de releases
-- **Pruebas offline tolerantes a entornos sin corpus local (`GitHub Actions`)**: añadidas guardas `if !path.is_file() { return; }` en 15 pruebas de corpus (`parity_oracle`, `actions`, `swx`, `vdz_validate`, `validator::audit`, `validator::rules::hmi`) para que `CI` y `Release assets` pasen en verde sin `docs/reference/vd-6.3/corpus/` (ignorado en `.gitignore`) y adjunten automáticamente `vijeo-mcp-1.2.1.zip` + `.sha256` al release.
+### CI and Release Packaging
+- **Offline tests tolerant of environments without local corpus (`GitHub Actions`)**: added `if !path.is_file() { return; }` guards in 15 corpus tests (`parity_oracle`, `actions`, `swx`, `vdz_validate`, `validator::audit`, `validator::rules::hmi`) so `CI` and `Release assets` pass without `docs/reference/vd-6.3/corpus/` (ignored in `.gitignore`) and automatically attach `vijeo-mcp-1.2.1.zip` + `.sha256` to the release.
 
 ## [1.2.0] - 2026-11-29
 
-### Validador estático offline con paridad 100 % y herramientas de agente
-- **Motor de validación offline con paridad con `Vijeo-Frame.exe` (`project_validate_offline`)**: reproduce el orden de secciones y formato exacto de la Feedback Zone (`Validating Services`, `Target - <T>`, `<T> - HMI`, `<T> - I/O`, resumen + F4 hint) en `< 150 ms` combinando reglas estáticas (`target`, `tagdb`, `subsystems`, `hmi`, `io`), parser/type-checker completo `ExprMgr` (`4310`, `4313`, `4335`, `4340`, `4401`, `8060`–`8080`), capacidades de modelo (`Models_*.dat`) y compilación real de scripts vía `vijeo-script-x86.exe`.
-- **6 nuevas herramientas offline para agentes** (todas disponibles en `--offline-only`):
-  - `project_validate_diff`: compara diagnósticos antes/después entre dos `.vdz` (`added`, `resolved`, `unchanged_count`, `regression`).
-  - `project_diagnose`: diagnósticos con sugerencias accionables (Levenshtein, `ExprMgr`, capacidades de modelo, I/O y seguridad).
-  - `project_unused_audit`: auditoría rápida de variables, paneles y popups sin usar + mapa compacto de referencias cruzadas.
-  - `target_migrate_check`: simula la migración de un target a otro modelo HMI reportando cambios de capacidades y delta de errores/warnings.
-  - `variable_type_impact`: simula cambiar el tipo de una variable reportando expresiones/acciones afectadas.
-  - `variable_rename_preview`: previsualiza validez del nombre, colisiones y todas las referencias antes de renombrar.
-- **Subcomando CLI headless para CI / Git hooks (`vijeo-mcp check`)**: `vijeo-mcp check <path.vdz> [--target <T>] [--format vijeo|json|sarif] [--fail-on-warnings]` con salida exacta estilo Feedback Zone, JSON de `BuildResult` o **SARIF 2.1.0** válido, y códigos de salida `0` (OK), `1` (validación fallida) y `2` (error CLI/IO).
-- **Endurecimiento de herramientas existentes**:
-  - `vdz_batch`: `validate_after` / `fail_on_validation_errors` ahora ejecutan el validador de paridad 100 % + `ScriptEngine.dll` con rollback atómico ante regresiones y devolución de `validation_diff`.
-  - `project_build` y `target_build`: parámetro opt-in `preflight: true` que valida offline en `< 100 ms` antes de lanzar `Vijeo-Frame.exe`.
-  - `validate: true` opt-in con `validation_diff` en `target_config_set`, `vdz_variable_edit`, `panel_edit`, `panel_insert` y `vdz_action_edit`.
-  - Guardas pre-escritura y pre-portapapeles: palabras reservadas centralizadas (`vijeo_core::validate::RESERVED_WORDS`), orden estricto de límites de alarma (`lolo < lo < hi < hihi`), rechazo de IP `0.0.0.0` (`1125`/`1331`) y nombres inválidos en equipos, y validación `ExprMgr` + capacidades HMI (`2061`, `2630`, `2841`, `4340`) en `panel_insert`, `panel_edit` y `vdz_action_edit`.
+### 100% Parity Offline Static Validator and Agent Tools
+- **Offline validation engine with `Vijeo-Frame.exe` parity (`project_validate_offline`)**: reproduces the exact Feedback Zone section order and formatting (`Validating Services`, `Target - <T>`, `<T> - HMI`, `<T> - I/O`, summary + F4 hint) in `< 150 ms`, combining static rules (`target`, `tagdb`, `subsystems`, `hmi`, `io`), full `ExprMgr` parser/type-checker (`4310`, `4313`, `4335`, `4340`, `4401`, `8060`–`8080`), model capabilities (`Models_*.dat`), and real script compilation via `vijeo-script-x86.exe`.
+- **6 new offline tools for agents** (all available in `--offline-only`):
+  - `project_validate_diff`: compares before/after diagnostics between two `.vdz` files (`added`, `resolved`, `unchanged_count`, `regression`).
+  - `project_diagnose`: diagnostics with actionable suggestions (Levenshtein, `ExprMgr`, model capabilities, I/O, and security).
+  - `project_unused_audit`: fast audit of unused variables, panels, and popups + compact cross-reference map.
+  - `target_migrate_check`: simulates migrating a target to another HMI model, reporting capability changes and error/warning delta.
+  - `variable_type_impact`: simulates changing a variable's data type, reporting affected expressions and actions.
+  - `variable_rename_preview`: previews name validity, collisions, and all references before renaming.
+- **Headless CLI subcommand for CI / Git hooks (`vijeo-mcp check`)**: `vijeo-mcp check <path.vdz> [--target <T>] [--format vijeo|json|sarif] [--fail-on-warnings]` with exact Feedback Zone output, `BuildResult` JSON, or valid **SARIF 2.1.0**, and exit codes `0` (OK), `1` (validation failed), and `2` (CLI/IO error).
+- **Hardening of existing tools**:
+  - `vdz_batch`: `validate_after` / `fail_on_validation_errors` now run the 100% parity validator + `ScriptEngine.dll` with atomic rollback on regressions and return `validation_diff`.
+  - `project_build` and `target_build`: opt-in `preflight: true` parameter that validates offline in `< 100 ms` before launching `Vijeo-Frame.exe`.
+  - Opt-in `validate: true` with `validation_diff` in `target_config_set`, `vdz_variable_edit`, `panel_edit`, `panel_insert`, and `vdz_action_edit`.
+  - Pre-write and pre-clipboard guards: centralized reserved words (`vijeo_core::validate::RESERVED_WORDS`), strict alarm limit ordering (`lolo < lo < hi < hihi`), rejection of IP `0.0.0.0` (`1125`/`1331`) and invalid equipment names, and `ExprMgr` + HMI capability validation (`2061`, `2630`, `2841`, `4340`) in `panel_insert`, `panel_edit`, and `vdz_action_edit`.
 
-### Protocolo MCP y experiencia de agente
-- **Actualización a `rmcp` 3.12** (desde 3.8) y soporte completo de **5 MCP Prompts** (`prompts/list` y `prompts/get` en español: `auditar_proyecto`, `crear_pantalla_hmi`, `clonar_equipo_y_variables`, `documentar_proyecto`, `revisar_alarmas`).
-- **Cancelación cooperativa**: `blocking_with_progress` escucha `ctx.ct.cancelled()` vía `tokio::select!` devolviendo error `[cancelled]` y abortando el reenvío de progreso al cancelarse una llamada.
-- **Perfiles de herramientas (`--profile full|offline|compact`)**: `--profile compact` expone las **19 herramientas troncales** (incluyendo `project_validate_offline` y `project_diagnose`) reduciendo drásticamente el consumo de tokens de esquema (`--offline-only` se mantiene como alias de `--profile offline`).
-- **Resumen ejecutivo en 1 llamada (`vdz_overview`)**: devuelve target/modelo/resolución/red ETH1-ETH2, totales de variables/carpetas/tipos, equipos/grupos de escaneo, resumen de paneles, acciones y subsistemas (`path` o `project`).
-- **Sugerencias *"¿quisiste decir...?"***: `vijeo_core::suggest` con distancia de Levenshtein y coincidencia por subcadena conectado en errores de target, panel, variable, carpeta, grupo de alarmas y grupo de escaneo no encontrados, junto con `recovery_hint` para `VijeoError::InvalidArgument`.
-- **Menor fricción en lecturas y parámetros**: alias `serde` en parámetros frecuentes (`vdz_path`/`file`, `panel_name`, `edits`), ejemplos JSON en docstrings, filtros `kind`/`text` y paginación `limit`/`offset` en `vdz_panel_objects`, `limit`/`offset` en `vdz_action_list`, `summary_only` en `vdz_diff` y errores contextualizados por paso en `vdz_batch`.
+### MCP Protocol and Agent Experience
+- **Upgraded to `rmcp` 3.12** (from 3.8) and full support for **5 MCP Prompts** (`prompts/list` and `prompts/get`: `audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
+- **Cooperative cancellation**: `blocking_with_progress` listens to `ctx.ct.cancelled()` via `tokio::select!`, returning a `[cancelled]` error and aborting progress forwarding when a call is cancelled.
+- **Tool profiles (`--profile full|offline|compact`)**: `--profile compact` exposes the **19 core tools** (including `project_validate_offline` and `project_diagnose`), drastically reducing schema token usage (`--offline-only` remains an alias for `--profile offline`).
+- **One-call executive summary (`vdz_overview`)**: returns target/model/resolution/ETH1-ETH2 network, variable/folder/type counts, equipment/scan groups, panel summary, actions, and subsystems (`path` or `project`).
+- ***"Did you mean...?"* suggestions**: `vijeo_core::suggest` with Levenshtein distance and substring matching wired into not-found errors for targets, panels, variables, folders, alarm groups, and scan groups, along with `recovery_hint` for `VijeoError::InvalidArgument`.
+- **Lower friction for reads and parameters**: `serde` aliases on common parameters (`vdz_path`/`file`, `panel_name`, `edits`), JSON examples in docstrings, `kind`/`text` filters and `limit`/`offset` pagination in `vdz_panel_objects`, `limit`/`offset` in `vdz_action_list`, `summary_only` in `vdz_diff`, and per-step contextualized errors in `vdz_batch`.
 
-### Capacidades offline y renderizado visual
-- **Previsualización visual PNG (`vdz_panel_render`)**: rasterizado SVG → PNG en Rust puro (`resvg` + fuentes del sistema cacheadas con `OnceLock`) con `save_png` y `include_image: true` (devuelve `ContentBlock::image` `image/png` sin duplicar base64 en JSON).
-- **Modo offline puro sin Vijeo-Designer instalado**: si no se detecta ninguna instalación de Vijeo 6.3, `vijeo-mcp` cae automáticamente a `Vd63Factory::create_offline` exponiendo todas las herramientas offline sobre `.vdz`/`.SwxCF`.
-- **Constructor binario offline de `TrendGraph`, `AlarmSummary` y `PanelEditOp::SetMasterPanel`**: `panel_insert` admite `kind: "trend_graph"` (1..=8 canales con resolución de OIDs y registro en `StatusFlags`, roundtrip byte-exacto) y `kind: "alarm_summary"` (`AlarmSummary` v34 con `alarm_group`, colores, botones y títulos en `LangManagerData`); `panel_edit` añade `set_master_panel` para enlazar/desenlazar paneles maestros offline sin clonar.
-- **Seguridad y recetas offline completas desde cero**: `vdz_security_user_edit` añade `add_group`/`remove_group` e inicializa automáticamente seguridad en proyectos con `/Document` corto (`has_user_db == 0`) o sin `SecurityManagerStream`; `vdz_recipes_edit` añade `add_group` para crear nuevos grupos de recetas con `ingredients` incluso cuando `/RecipeGroups` aún no existe.
-- **`VdzSubsystemsResult` fuertemente tipado**: `SecurityReport`, `RecipesReport` y `DataLoggingReport` movidos a `vijeo-core` con `JsonSchema` completo en lugar de `serde_json::Value`.
+### Offline Capabilities and Visual Rendering
+- **Visual PNG preview (`vdz_panel_render`)**: pure-Rust SVG → PNG rasterization (`resvg` + system fonts cached with `OnceLock`) with `save_png` and `include_image: true` (returns `ContentBlock::image` `image/png` without duplicating base64 in JSON).
+- **Pure offline mode without Vijeo-Designer installed**: if no Vijeo 6.3 installation is detected, `vijeo-mcp` automatically falls back to `Vd63Factory::create_offline`, exposing all offline tools for `.vdz`/`.SwxCF`.
+- **Offline binary builders for `TrendGraph`, `AlarmSummary`, and `PanelEditOp::SetMasterPanel`**: `panel_insert` supports `kind: "trend_graph"` (1..=8 channels with OID resolution and `StatusFlags` registration, byte-exact roundtrip) and `kind: "alarm_summary"` (`AlarmSummary` v34 with `alarm_group`, colors, buttons, and titles in `LangManagerData`); `panel_edit` adds `set_master_panel` to link/unlink master panels offline without cloning.
+- **Full offline security and recipes from scratch**: `vdz_security_user_edit` adds `add_group`/`remove_group` and automatically initializes security in projects with a short `/Document` (`has_user_db == 0`) or without `SecurityManagerStream`; `vdz_recipes_edit` adds `add_group` to create new recipe groups with `ingredients` even when `/RecipeGroups` does not yet exist.
+- **Strongly typed `VdzSubsystemsResult`**: `SecurityReport`, `RecipesReport`, and `DataLoggingReport` moved to `vijeo-core` with full `JsonSchema` instead of `serde_json::Value`.
 
-### Arquitectura, higiene de repositorio y calidad
-- **Extracción del motor offline puro en `crates/vijeo-vdz`**: separado el motor binario `.vdz`/`.SwxCF` (24 módulos: variables, pantallas, widgets, acciones, subsistemas, validación, render SVG/PNG, diff y docs) en un crate independiente con **cero dependencias de `vijeo-ui` ni del crate `windows`**, manteniendo re-exportaciones en `vijeo-backend-vd63`.
-- **Modularización de monolitos**: división limpia preservando 100 % de la API pública de `panel_ops.rs` (`panel_ops/`), `subsystems.rs` (`subsystems/`), `swx.rs` (`swx/`) y extracción de `backend/batch.rs` desde `offline_ops.rs`.
-- **CLI, CI y empaquetado**: nuevo flag `-V`/`--version`, `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), `LICENSE` (MIT), `rustfmt.toml`, `tools/README.md`, scripts `.ps1` movidos a `crates/vijeo-backend-vd63/scripts/`, workflow `.github/workflows/ci.yml` y 0 warnings en `cargo clippy --workspace --all-targets -- -D warnings`.
+### Architecture, Repository Hygiene, and Quality
+- **Extracted pure offline engine into `crates/vijeo-vdz`**: separated the `.vdz`/`.SwxCF` binary engine (24 modules: variables, panels, widgets, actions, subsystems, validation, SVG/PNG rendering, diff, and docs) into a standalone crate with **zero dependencies on `vijeo-ui` or the `windows` crate**, keeping re-exports in `vijeo-backend-vd63`.
+- **Monolith modularization**: clean split preserving 100% of the public API for `panel_ops.rs` (`panel_ops/`), `subsystems.rs` (`subsystems/`), `swx.rs` (`swx/`), and extracted `backend/batch.rs` from `offline_ops.rs`.
+- **CLI, CI, and packaging**: new `-V`/`--version` flag, `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), `LICENSE` (MIT), `rustfmt.toml`, `tools/README.md`, `.ps1` scripts moved to `crates/vijeo-backend-vd63/scripts/`, `.github/workflows/ci.yml` workflow, and 0 warnings in `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ## [1.1.0] - 2026-11-29
 
-### Nuevas capacidades offline y mejoras de flujo
-- **Sincronización automática de `vdz_equipment_add` con `TagDatabase`**: al añadir un equipo offline (tanto desde `vdz_equipment_add` como desde `vdz_batch`), su grupo de escaneo se registra automáticamente en el bloque `4010` (`0x4F`) de `TagDatabase`, permitiendo crear variables externas sobre ese equipo de inmediato con `vdz_variable_edit`.
-- **Clonación avanzada de paneles (`vdz_panel_clone` y `vdz_batch`)**: ahora admite `group` (`"Base Panels"`, `"Popup Windows"`, `"Master Panels"`), `panel_id` explícito (`PanelID`/`WindowID`) y `master_panel_id` para enlazar paneles base clonados a un panel maestro en `MasterPanelManagerStream`.
-- **Remapeo offline de `PanelID` en botones (`PanelEditOp::RemapPanelIds`)**: nueva operación `remap_panel_ids` en `panel_edit` y `vdz_batch` que actualiza en lote los `PanelID` de acciones `ChangePanel`, `PopupOpen`, `PopupOpenCentered` y `PopupClose` en todos los `Switch` del panel (incluidos los dentro de grupos y ramas `Decision`).
-- **Panel inicial editable offline (`target_config_set`)**: `props.initial_panel_id` actualiza `InitialPanelID` directamente en `PrimaryTarget\Document` (también en `vdz_batch`).
-- **Clonación de variables (`VariableEdit::Clone`)**: nueva operación `clone` en `vdz_variable_edit` para clonar variables simples preservando todas sus propiedades y sustituyendo opcionalmente `scan_group`, `alarm_group`, `description` y/o `alarm_message`.
-- **Creación offline de grupos de alarmas (`VariableEdit::AddAlarmGroup`)**: nueva operación `add_alarm_group` en `vdz_variable_edit` y `vdz_batch` que actualiza de forma byte-exacta `/Services/NameServer`, `/Services/TagDatabase` (`4010`/`0x4D`), `LangManagerData`, `Alarms/AlarmUnitManager` y `Alarms/AlarmUnits`, permitiendo asignar variables al grupo recién creado en el mismo lote.
-- **Corrección de `vdz_subsystems` para `/Document` corto y seguridad a nivel de target**: maneja proyectos sin base de datos de usuarios (`/Document` de `0x50` bytes con `has_user_db == 0`) y decodifica grupos/usuarios en `SecurityManagerStream` a nivel de target con roundtrip byte-exacto.
-- **`.gitignore`**: se ignora `print/` para galerías locales de previsualización SVG.
+### New Offline Capabilities and Workflow Improvements
+- **Automatic `vdz_equipment_add` sync with `TagDatabase`**: when adding equipment offline (from either `vdz_equipment_add` or `vdz_batch`), its scan group is automatically registered in block `4010` (`0x4F`) of `TagDatabase`, allowing external variables to be created on that equipment immediately with `vdz_variable_edit`.
+- **Advanced panel cloning (`vdz_panel_clone` and `vdz_batch`)**: now supports `group` (`"Base Panels"`, `"Popup Windows"`, `"Master Panels"`), explicit `panel_id` (`PanelID`/`WindowID`), and `master_panel_id` to link cloned base panels to a master panel in `MasterPanelManagerStream`.
+- **Offline `PanelID` remapping on buttons (`PanelEditOp::RemapPanelIds`)**: new `remap_panel_ids` operation in `panel_edit` and `vdz_batch` that batch-updates `PanelID` in `ChangePanel`, `PopupOpen`, `PopupOpenCentered`, and `PopupClose` actions across all `Switch` objects on the panel (including those inside groups and `Decision` branches).
+- **Offline editable initial panel (`target_config_set`)**: `props.initial_panel_id` updates `InitialPanelID` directly in `PrimaryTarget\Document` (also in `vdz_batch`).
+- **Variable cloning (`VariableEdit::Clone`)**: new `clone` operation in `vdz_variable_edit` to clone simple variables while preserving all properties and optionally overriding `scan_group`, `alarm_group`, `description`, and/or `alarm_message`.
+- **Offline alarm group creation (`VariableEdit::AddAlarmGroup`)**: new `add_alarm_group` operation in `vdz_variable_edit` and `vdz_batch` that byte-exactly updates `/Services/NameServer`, `/Services/TagDatabase` (`4010`/`0x4D`), `LangManagerData`, `Alarms/AlarmUnitManager`, and `Alarms/AlarmUnits`, allowing variables to be assigned to the newly created group in the same batch.
+- **Fixed `vdz_subsystems` for short `/Document` and target-level security**: handles projects without a user database (`0x50`-byte `/Document` with `has_user_db == 0`) and decodes target-level `SecurityManagerStream` groups/users with byte-exact roundtrip.
+- **`.gitignore`**: ignores `print/` for local SVG preview galleries.
 
 ## [1.0.0] - 2026-11-28
 
-Primera versión estable lista para producción del servidor MCP en Rust puro (0 % Java) para **Vijeo-Designer 6.3**.
+First production-ready stable release of the pure-Rust (0% Java) MCP server for **Vijeo-Designer 6.3**.
 
-### Arquitectura y rendimiento
-- **Compilador COM nativo de 32 bits en Rust (`vijeo-script-x86.exe`)**: reemplaza el puente PowerShell/.NET para compilar scripts contra `ScriptEngine.dll` directamente vía COM en worker persistente (~118 ms arranque en frío, `< 1 ms` en caliente), manteniendo respaldo automático en PowerShell 32-bit si el binario no está presente.
-- **Cachés multicapa (`SwxCache`, `LazyCatalog`, `ToolchestIndex`)**: arranque instantáneo del servidor con carga diferida de `TargetInfo` y `Toolchest` respaldada en `%LOCALAPPDATA%\vijeo-mcp` (invalidación automática por timestamp/tamaño) y caché LRU en memoria de `.SwxCF` para lecturas offline consecutivas.
-- **Endurecimiento Win32 y UI**: mejoras de rendimiento y robustez en la automatización de `Vijeo-Frame.exe`, gestión segura de memoria/heap, atado de procesos hijos (`JobObject`) sin procesos huérfanos y escrituras atómicas con verificación de roundtrip completo.
+### Architecture and Performance
+- **Native 32-bit Rust COM compiler (`vijeo-script-x86.exe`)**: replaces the PowerShell/.NET bridge to compile scripts directly against `ScriptEngine.dll` via COM in a persistent worker (~118 ms cold start, `< 1 ms` warm), while keeping automatic fallback to 32-bit PowerShell if the binary is absent.
+- **Multi-layer caches (`SwxCache`, `LazyCatalog`, `ToolchestIndex`)**: instant server startup with lazy loading of `TargetInfo` and `Toolchest` backed by `%LOCALAPPDATA%\vijeo-mcp` (automatic invalidation by timestamp/size) and an in-memory LRU cache of `.SwxCF` for consecutive offline reads.
+- **Win32 and UI hardening**: performance and reliability improvements in `Vijeo-Frame.exe` automation, safe memory/heap handling, child process binding (`JobObject`) to prevent orphan processes, and atomic writes with full roundtrip verification.
 
-### Protocolo MCP y catálogo unificado
-- **61 herramientas unificadas** (44 en modo `--offline-only`, ocultando las 17 que requieren `Vijeo-Frame.exe` UI): eliminación de duplicados online/offline, paginación y filtros en `vdz_variable_list` y `vdz_cross_references`, progreso (`notifications/progress`) y errores estructurados `{code, message, hint}`.
-- **3 MCP Resources** bajo demanda (`resources/list` y `resources/read`): `vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts` y `vijeo://guide/panels-and-ui`.
+### MCP Protocol and Unified Catalog
+- **61 unified tools** (44 in `--offline-only` mode, hiding the 17 that require the `Vijeo-Frame.exe` UI): removed online/offline duplicates, added pagination and filters in `vdz_variable_list` and `vdz_cross_references`, progress reporting (`notifications/progress`), and structured `{code, message, hint}` errors.
+- **3 on-demand MCP Resources** (`resources/list` and `resources/read`): `vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, and `vijeo://guide/panels-and-ui`.
 
-### Edición, análisis y visualización offline (`.vdz` / `.SwxCF`)
-- **Motor transaccional `vdz_batch`**: abre el `.SwxCF` una sola vez en memoria, encadena múltiples operaciones (variables, configuración, paneles, objetos, acciones, I/O, seguridad, recetas y registro de datos), valida opcionalmente con `validate_after` y persiste de forma atómica con rollback limpio ante cualquier fallo.
-- **Renderizado SVG offline (`vdz_panel_render`)**: renderiza cualquier panel (base, popup o maestro) a SVG 1.1 en `< 10 ms` con detección de incidencias de diseño (`out_of_bounds`, `overlap`).
-- **Comparación semántica y documentación (`vdz_diff`, `vdz_doc_export`)**: diff estructurado entre dos `.vdz`/`.SwxCF` y exportación de documentación técnica completa en Markdown.
-- **Alarmas numéricas/analógicas**: soporte completo en `vdz_variable_edit` (`lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`, textos multi-idioma en `LangManagerData`), además de UDTs, estructuras e indirectas.
-- **Catálogo ampliado de objetos gráficos**: inspección, edición e inserción offline de `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList` y `TrendGraph` (junto a botones, lámparas, displays, textos, formas, animaciones y smart objects).
-- **CRUD offline de acciones y scripts (`vdz_action_edit`)**: alta, actualización y baja de acciones globales y de panel directamente en `.vdz` compilando scripts con `vijeo-script-x86.exe`.
-- **Gestión I/O y grupos de escaneo offline**: `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` y edición extendida de red/ETH2/drivers en `target_config_set`.
-- **CRUD offline de subsistemas**: lectura (`vdz_subsystems`) y edición de seguridad con hash compatible 6.3 (`vdz_security_user_edit`), recetas (`vdz_recipes_edit`) y registro de datos (`vdz_datalogging_edit`).
+### Offline Editing, Analysis, and Visualization (`.vdz` / `.SwxCF`)
+- **`vdz_batch` transactional engine**: opens `.SwxCF` once in memory, chains multiple operations (variables, configuration, panels, objects, actions, I/O, security, recipes, and data logging), optionally validates with `validate_after`, and persists atomically with clean rollback on any failure.
+- **Offline SVG rendering (`vdz_panel_render`)**: renders any panel (base, popup, or master) to SVG 1.1 in `< 10 ms` with layout issue detection (`out_of_bounds`, `overlap`).
+- **Semantic diff and documentation (`vdz_diff`, `vdz_doc_export`)**: structured diff between two `.vdz`/`.SwxCF` files and complete technical documentation export in Markdown.
+- **Numeric/analog alarms**: full support in `vdz_variable_edit` (`lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`, multi-language texts in `LangManagerData`), plus UDTs, structures, and indirect variables.
+- **Expanded graphic object catalog**: offline inspection, editing, and insertion of `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList`, and `TrendGraph` (alongside buttons, lamps, displays, text, shapes, animations, and smart objects).
+- **Offline actions and scripts CRUD (`vdz_action_edit`)**: add, update, and delete global and panel actions directly in `.vdz`, compiling scripts with `vijeo-script-x86.exe`.
+- **Offline I/O and scan group management**: `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit`, and extended network/ETH2/driver editing in `target_config_set`.
+- **Offline subsystems CRUD**: read (`vdz_subsystems`) and edit security with 6.3-compatible hashing (`vdz_security_user_edit`), recipes (`vdz_recipes_edit`), and data logging (`vdz_datalogging_edit`).
 
-### CLI y calidad
-- **Nuevos modos de diagnóstico y benchmark**: `--doctor` (verificación completa del entorno, compilador 32-bit, catálogos, caché, registro y temporales) y `--bench <ruta.vdz>` (benchmark reproducible frío vs caliente de las operaciones offline y `script_lint`), ambos con soporte `--json`.
-- **Cobertura de pruebas**: más de 217 pruebas automatizadas (unitarias, integración de corpus y smoke tests del servidor MCP) con 0 errores y 0 advertencias en todo el workspace.
+### CLI and Quality
+- **New diagnostic and benchmark modes**: `--doctor` (full check of environment, 32-bit compiler, catalogs, cache, registry, and temp folders) and `--bench <path.vdz>` (reproducible cold vs. warm benchmark of offline operations and `script_lint`), both supporting `--json`.
+- **Test coverage**: over 217 automated tests (unit, corpus integration, and MCP server smoke tests) with 0 errors and 0 warnings across the workspace.

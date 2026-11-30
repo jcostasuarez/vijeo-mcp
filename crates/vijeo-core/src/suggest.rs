@@ -1,8 +1,8 @@
-//! Sugerencias "Did you mean...?" basadas en coincidencia de subcadenas y distancia de Levenshtein.
+//! "Did you mean...?" suggestions based on substring matching and Levenshtein distance.
 
 use std::collections::HashSet;
 
-/// Distancia de edición de Levenshtein (en caracteres Unicode) entre `a` y `b`.
+/// Levenshtein edit distance (in Unicode scalar values) between `a` and `b`.
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -26,8 +26,8 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[n]
 }
 
-/// Devuelve hasta `max` candidatos similares a `query` (insensible a mayúsculas),
-/// priorizando coincidencias de prefijo/subcadena y menor distancia de Levenshtein.
+/// Returns up to `max` candidates similar to `query` (case-insensitive),
+/// prioritizing prefix/substring matches and smaller Levenshtein distance.
 pub fn suggest_similar(query: &str, candidates: impl IntoIterator<Item = impl AsRef<str>>, max: usize) -> Vec<String> {
     let q_trim = query.trim();
     if q_trim.is_empty() || max == 0 {
@@ -81,14 +81,14 @@ pub fn suggest_similar(query: &str, candidates: impl IntoIterator<Item = impl As
     scored.into_iter().take(max).map(|x| x.4).collect()
 }
 
-/// Formatea hasta 3 sugerencias como `"; ¿quisiste decir: 'A', 'B'?"`, o cadena vacía si no hay coincidencias.
+/// Formats up to 3 suggestions as `"; did you mean: 'A', 'B'?"`, or an empty string if there are no matches.
 pub fn format_suggestions(query: &str, candidates: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     let matches = suggest_similar(query, candidates, 3);
     if matches.is_empty() {
         return String::new();
     }
     let list: Vec<String> = matches.into_iter().map(|s| format!("'{s}'")).collect();
-    format!("; ¿quisiste decir: {}?", list.join(", "))
+    format!("; did you mean: {}?", list.join(", "))
 }
 
 #[cfg(test)]
@@ -105,9 +105,9 @@ mod tests {
     }
 
     #[test]
-    fn formats_spanish_did_you_mean() {
+    fn formats_did_you_mean() {
         let panels = ["Principal", "Alarmas", "Ajustes"];
-        assert_eq!(format_suggestions("Alarma", panels), "; ¿quisiste decir: 'Alarmas'?");
+        assert_eq!(format_suggestions("Alarma", panels), "; did you mean: 'Alarmas'?");
         assert_eq!(format_suggestions("nope_xyz_123", panels), "");
     }
 

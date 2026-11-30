@@ -1,6 +1,6 @@
-# Al publicar un release (desde la web o con scripts\release.ps1 -Publish), compila vijeo-mcp para Windows x64
-# con el mismo script de empaquetado y adjunta al release dist\vijeo-mcp-<versión>.zip y su .sha256.
-# A mano (Actions › Release assets › Run workflow) rehace los assets de un tag que ya tenga release.
+# When publishing a release (from the web UI or via scripts\release.ps1 -Publish), builds vijeo-mcp for Windows x64
+# using the same packaging script and attaches dist\vijeo-mcp-<version>.zip and its .sha256 to the release.
+# Manually (Actions > Release assets > Run workflow) rebuilds the assets for a tag that already has a release.
 name: Release assets
 
 on:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag del release (p. ej. v0.1.0)
+        description: Release tag (e.g. v0.1.0)
         required: true
 
 permissions:
@@ -36,18 +36,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Comprobar que el tag coincide con Cargo.toml
+      - name: Verify tag matches Cargo.toml
         shell: pwsh
         run: |
           $m = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $m.Matches[0].Groups[1].Value
-          if ($env:TAG -ne "v$version") { throw "El tag $env:TAG no coincide con la versión de Cargo.toml ($version)." }
+          if ($env:TAG -ne "v$version") { throw "Tag $env:TAG does not match Cargo.toml version ($version)." }
 
-      # Sin -SkipTests: corre las unitarias y las de humo (ninguna necesita Vijeo instalado).
-      - name: Compilar y empaquetar
+      # Without -SkipTests: runs unit and smoke tests (none require Vijeo installed).
+      - name: Build and package
         shell: pwsh
         run: ./scripts/release.ps1
 
-      - name: Adjuntar al release
+      - name: Upload release assets
         shell: pwsh
         run: gh release upload $env:TAG (Get-ChildItem dist/*.zip, dist/*.zip.sha256).FullName --clobber --repo $env:GITHUB_REPOSITORY

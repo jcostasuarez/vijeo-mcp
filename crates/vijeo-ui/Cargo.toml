@@ -1,6 +1,6 @@
 [package]
 name = "vijeo-ui"
-description = "Control de Vijeo-Frame por su interfaz (ventanas, diálogos, Navigator, Feedback Zone) y procesos, sin COM"
+description = "UI automation of Vijeo-Frame (windows, dialogs, Navigator, Feedback Zone) and processes, without COM"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

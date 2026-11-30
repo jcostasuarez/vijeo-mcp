@@ -1,5 +1,5 @@
-//! Pruebas de paridad offline y oráculo diferencial 100% (errores + warnings carácter a carácter)
-//! contra `Vijeo-Frame.exe` (`build_file`).
+//! Offline parity tests and 100% differential oracle (character-for-character errors + warnings)
+//! against `Vijeo-Frame.exe` (`build_file`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,8 +22,8 @@ fn demo_vdz() -> PathBuf {
     repo_root().join("print/demo_planta/PlantaDemo.vdz")
 }
 
-/// Normaliza un `BuildMessage` a tupla ordenable `(severity, code, context, text)` para comparar
-/// paridad exacta carácter a carácter independientemente del orden de iteración de targets.
+/// Normalizes a `BuildMessage` into a sortable tuple `(severity, code, context, text)` to compare
+/// exact character-for-character parity regardless of target iteration order.
 fn msg_key(m: &BuildMessage) -> (u8, Option<u32>, Option<String>, String) {
     let sev = match m.severity {
         MessageSeverity::Error => 0,
@@ -46,34 +46,34 @@ fn offline_validator_corpus_fast_and_feedback_parseable() {
             continue;
         }
         let res = validator::validate_vdz_offline(&path, None, None)
-            .unwrap_or_else(|e| panic!("validate_vdz_offline falló en {}: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("validate_vdz_offline failed on {}: {e}", path.display()));
 
         assert!(
             res.duration_ms < 2_000,
-            "{} tardó {} ms (esperado <2s)",
+            "{} took {} ms (expected <2s)",
             path.display(),
             res.duration_ms
         );
         assert_eq!(
             (res.errors, res.warnings),
             (exp_e, exp_w),
-            "conteo inesperado en {}: {:?}",
+            "unexpected counts in {}: {:?}",
             path.display(),
             res.output
         );
 
-        // La salida generada debe ser 100% parseable por el parser real de la Feedback Zone.
+        // Generated output must be 100% parseable by the real Feedback Zone parser.
         let parsed = feedback::parse(&res.output);
         assert_eq!(
             parsed.messages, res.messages,
-            "desajuste entre BuildResult.messages y feedback::parse(&output) en {}",
+            "mismatch between BuildResult.messages and feedback::parse(&output) in {}",
             path.display()
         );
 
         let sum = feedback::summary(&res.output)
-            .unwrap_or_else(|| panic!("feedback::summary devolvió None en {}: {:?}", path.display(), res.output));
-        assert_eq!(sum.errors, res.errors, "recuento de errores en {}", path.display());
-        assert_eq!(sum.warnings, res.warnings, "recuento de warnings en {}", path.display());
+            .unwrap_or_else(|| panic!("feedback::summary returned None on {}: {:?}", path.display(), res.output));
+        assert_eq!(sum.errors, res.errors, "error count in {}", path.display());
+        assert_eq!(sum.warnings, res.warnings, "warning count in {}", path.display());
 
         let msg_errors = res.messages.iter().filter(|m| m.severity == MessageSeverity::Error).count() as i32;
         let msg_warnings = res.messages.iter().filter(|m| m.severity == MessageSeverity::Warning).count() as i32;
@@ -95,7 +95,7 @@ fn offline_validator_filters_single_target() {
         .output
         .iter()
         .find_map(|l| l.strip_prefix("Target - "))
-        .expect("debe haber al menos una sección Target - <T>")
+        .expect("must have at least one Target - <T> section")
         .to_owned();
 
     let single = validator::validate_vdz_offline(&path, None, Some(&first_target)).unwrap();
@@ -114,7 +114,7 @@ fn synthetic_expression_and_rule_parity_regression() {
     use validator::expr::{validate_expression, ExprType, VarInfo};
     use validator::rules::{io, subsystems, target};
 
-    // 1. Expresiones ExprMgr: 4335 (no definida), 4340 (tipo), 8080 (div/0), 8061 (.X(99))
+    // 1. ExprMgr expressions: 4335 (undefined), 4340 (type mismatch), 8080 (div/0), 8061 (.X(99))
     let mut vars = HashMap::new();
     vars.insert(
         "MotorSpeed".to_owned(),
@@ -126,18 +126,18 @@ fn synthetic_expression_and_rule_parity_regression() {
     );
 
     let e4335 = validate_expression("NoExiste + 1", Some(ExprType::Int), &vars);
-    assert!(e4335.iter().any(|e| e.code == 4335), "esperado 4335: {e4335:?}");
+    assert!(e4335.iter().any(|e| e.code == 4335), "expected 4335: {e4335:?}");
 
     let e4340 = validate_expression("Label", Some(ExprType::Int), &vars);
-    assert!(e4340.iter().any(|e| e.code == 4340), "esperado 4340: {e4340:?}");
+    assert!(e4340.iter().any(|e| e.code == 4340), "expected 4340: {e4340:?}");
 
     let e8080 = validate_expression("MotorSpeed / 0", Some(ExprType::Int), &vars);
-    assert!(e8080.iter().any(|e| e.code == 8080), "esperado 8080: {e8080:?}");
+    assert!(e8080.iter().any(|e| e.code == 8080), "expected 8080: {e8080:?}");
 
     let e8061 = validate_expression("MotorSpeed.X(99)", Some(ExprType::Bool), &vars);
-    assert!(e8061.iter().any(|e| e.code == 8061), "esperado 8061: {e8061:?}");
+    assert!(e8061.iter().any(|e| e.code == 8061), "expected 8061: {e8061:?}");
 
-    // 2. Target IP inválida (Error 1125) + IP vacía (Warning 1125) + Runtime Ethernet Download (Warning 2133)
+    // 2. Invalid target IP (Error 1125) + empty IP (Warning 1125) + Runtime Ethernet Download (Warning 2133)
     let make_target = |ip: Option<&str>| TargetConfig {
         name: "HMI1".to_owned(),
         storage: "Target 1".to_owned(),
@@ -176,43 +176,43 @@ fn synthetic_expression_and_rule_parity_regression() {
     let mut diags: Vec<RawDiagnostic> = Vec::new();
     let t_bad_ip = make_target(Some("999.1.2.3"));
     target::validate_target(&t_bad_ip, &[], false, None, 0, None, &mut diags);
-    assert!(diags.iter().any(|d| d.severity == Severity::Error && d.code == 1125), "esperado Error 1125: {diags:?}");
+    assert!(diags.iter().any(|d| d.severity == Severity::Error && d.code == 1125), "expected Error 1125: {diags:?}");
 
     diags.clear();
     let t_empty_ip = make_target(Some("0.0.0.0"));
     target::validate_target(&t_empty_ip, &[1], false, None, 0, None, &mut diags);
-    assert!(diags.iter().any(|d| d.severity == Severity::Warning && d.code == 1125), "esperado Warning 1125: {diags:?}");
+    assert!(diags.iter().any(|d| d.severity == Severity::Warning && d.code == 1125), "expected Warning 1125: {diags:?}");
 
     diags.clear();
     let t_valid_ip = make_target(Some("192.168.1.10"));
     target::validate_target(&t_valid_ip, &[1], false, None, 0, None, &mut diags);
-    assert!(diags.iter().any(|d| d.severity == Severity::Warning && d.code == 2133), "esperado Warning 2133: {diags:?}");
+    assert!(diags.iter().any(|d| d.severity == Severity::Warning && d.code == 2133), "expected Warning 2133: {diags:?}");
 
-    // 3. I/O equipment sin IP (1331) + Download Security deshabilitada (Warning 2131)
+    // 3. I/O equipment without IP (1331) + Download Security disabled (Warning 2131)
     io::validate_io(&t_valid_ip, &mut diags);
-    assert!(diags.iter().any(|d| d.code == 1331), "esperado 1331: {diags:?}");
+    assert!(diags.iter().any(|d| d.code == 1331), "expected 1331: {diags:?}");
 
     subsystems::validate_subsystems(&t_valid_ip, None, None, None, None, &mut diags);
-    assert!(diags.iter().any(|d| d.severity == Severity::Warning && d.code == 2131), "esperado Warning 2131: {diags:?}");
+    assert!(diags.iter().any(|d| d.severity == Severity::Warning && d.code == 2131), "expected Warning 2131: {diags:?}");
 
-    // 4. Round-trip por render_build_result + feedback::parse
+    // 4. Round-trip through render_build_result + feedback::parse
     let res = validator::render_build_result(true, &["HMI1".to_owned()], &diags, 1, vec![]);
     let parsed = feedback::parse(&res.output);
     assert_eq!(parsed.messages, res.messages);
 }
 
-/// Oráculo diferencial 100% (errores + warnings, códigos, severidades, contextos y texto exacto)
-/// contra `Vijeo-Frame.exe` real (`cargo test -p vijeo-backend-vd63 --test parity_oracle -- --ignored --nocapture`).
+/// 100% differential oracle (errors + warnings, codes, severities, contexts, and exact text)
+/// against real `Vijeo-Frame.exe` (`cargo test -p vijeo-backend-vd63 --test parity_oracle -- --ignored --nocapture`).
 #[test]
 #[ignore]
 fn live_differential_parity_against_vijeo_build() {
     let inst = vijeo_ui::discover_installations()
         .into_iter()
         .find(|i| vijeo_backend_vd63::Vd63Factory.supports(i) == Support::Exact)
-        .expect("no se encontró instalación de Vijeo-Designer 6.3");
+        .expect("Vijeo-Designer 6.3 installation not found");
     let backend = vijeo_backend_vd63::Vd63Factory
         .create(&inst, Support::Exact, &BackendConfig::default())
-        .expect("no se pudo crear Vd63Backend");
+        .expect("failed to create Vd63Backend");
 
     for path in [corpus_vdz("McpAlarmas.vdz"), corpus_vdz("McpCarpetas.vdz"), corpus_vdz("McpDosTargets.vdz")] {
         let offline = backend.config().unwrap().validate_offline(&path, None).unwrap();
@@ -232,7 +232,7 @@ fn live_differential_parity_against_vijeo_build() {
         assert_eq!(
             (offline.errors, offline.warnings),
             (live.errors, live.warnings),
-            "conteo (errors, warnings) difiere en {}",
+            "(errors, warnings) count differs on {}",
             path.display()
         );
 
@@ -242,7 +242,7 @@ fn live_differential_parity_against_vijeo_build() {
         live_msgs.sort();
         assert_eq!(
             off_msgs, live_msgs,
-            "mensajes (severity, code, context, text) difieren en {}",
+            "messages (severity, code, context, text) differ on {}",
             path.display()
         );
     }

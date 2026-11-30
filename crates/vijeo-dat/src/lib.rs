@@ -1,10 +1,10 @@
-//! Descifrado de los ficheros `.dat` de Vijeo-Designer (`TargetInfo\*.dat`, `XML\*.dat`).
+//! Decryption of Vijeo-Designer `.dat` files (`TargetInfo\*.dat`, `XML\*.dat`).
 //!
-//! Formato, obtenido de `INDEXML.dll` 6.3 (`CXMLFileFormatUtility::DecryptBuffer` / `TEAn`):
-//! - TEA en la variante `tean` de Wheeler y Needham, 8 ciclos, clave fija `"InDE eLeCtRoNiCs"`
-//!   (con espacio; Ghidra la muestra como `s_InDE_eLeCtRoNiCs` porque sus etiquetas no admiten espacios).
-//! - Bloques independientes de 8 bytes (ECB); el tamaño se rellena con ceros hasta múltiplo de 8.
-//! - El contenido descifrado es texto UTF-16LE que empieza en el byte 2 y termina en NUL.
+//! Format, obtained from `INDEXML.dll` 6.3 (`CXMLFileFormatUtility::DecryptBuffer` / `TEAn`):
+//! - TEA in Wheeler and Needham's `tean` variant, 8 cycles, fixed key `"InDE eLeCtRoNiCs"`
+//!   (with a space; Ghidra displays it as `s_InDE_eLeCtRoNiCs` because its labels cannot contain spaces).
+//! - Independent 8-byte blocks (ECB); size is zero-padded to a multiple of 8.
+//! - The decrypted payload is UTF-16LE text starting at byte 2 and terminated by NUL.
 
 const DELTA: u32 = 0x9E37_79B9;
 const ROUNDS: u32 = 8;
@@ -52,12 +52,12 @@ fn for_each_block(buf: &mut [u8], f: impl Fn(&mut u32, &mut u32, &[u32; 4])) {
     }
 }
 
-/// Descifra en el sitio los bloques completos de 8 bytes (como `DecryptBuffer`).
+/// Decrypts complete 8-byte blocks in place (like `DecryptBuffer`).
 pub fn decrypt_in_place(buf: &mut [u8]) {
     for_each_block(buf, tean_decode);
 }
 
-/// Cifra en el sitio los bloques completos de 8 bytes (inverso de [`decrypt_in_place`]).
+/// Encrypts complete 8-byte blocks in place (inverse of [`decrypt_in_place`]).
 pub fn encrypt_in_place(buf: &mut [u8]) {
     for_each_block(buf, tean_encode);
 }
@@ -71,15 +71,15 @@ pub enum DatError {
 impl std::fmt::Display for DatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DatError::TooShort => write!(f, "fichero demasiado corto"),
-            DatError::InvalidUtf16 => write!(f, "el contenido descifrado no es UTF-16 válido"),
+            DatError::TooShort => write!(f, "file too short"),
+            DatError::InvalidUtf16 => write!(f, "decrypted content is not valid UTF-16"),
         }
     }
 }
 
 impl std::error::Error for DatError {}
 
-/// Descifra el contenido completo de un `.dat` y devuelve el texto (XML) que contiene.
+/// Decrypts the full contents of a `.dat` file and returns the XML text inside.
 pub fn decrypt_dat(raw: &[u8]) -> Result<String, DatError> {
     if raw.len() < 8 {
         return Err(DatError::TooShort);
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn decrypt_text() {
-        // Construye un .dat como lo haría Vijeo: 2 bytes iniciales + UTF-16LE + NUL, cifrado.
+        // Builds a .dat just as Vijeo does: 2 leading bytes + UTF-16LE + NUL, encrypted.
         let text = "<Targets/>";
         let mut plain = vec![0xFF, 0xFE];
         for u in text.encode_utf16() {

@@ -1,15 +1,16 @@
-//! Datos de clase (lo que va detrás de la cabecera común y la marca 0x1CED50DA) de las formas básicas de
-//! Vijeo-Designer 6.3: Text (TextObject.dll, v11), Rectangle (RoundRect.dll, v2), Line (LineObject.dll, v2) y
-//! Ellipse/Circle (CircObject.dll, v2). Sólo std + `bin.rs` (Reader/Writer). Gramática y fuentes en NOTAS.md.
+//! Class data (following the common header and 0x1CED50DA marker) for basic shapes in
+//! Vijeo-Designer 6.3: Text (`TextObject.dll`, v11), Rectangle (`RoundRect.dll`, v2), Line (`LineObject.dll`, v2),
+//! Ellipse/Circle (`CircObject.dll`, v2), Polyline (`PolyLine.dll`, v3), and Polygon (`Polygon.dll`, v3).
+//! Uses only std + `bin.rs` (Reader/Writer). Grammar and sources in NOTAS.md.
 //!
-//! Todas las structs hacen ida y vuelta exacta (`parse` → `write` da los mismos bytes) y tienen un
-//! constructor `default_*` para crear objetos nuevos, con los valores más comunes del corpus.
+//! All structs roundtrip byte-for-byte (`parse` → `write` produces identical bytes) and provide a
+//! `default_*` constructor for creating new objects with the most common corpus defaults.
 #![allow(dead_code)]
 
 use super::bin::{Reader, Writer, R};
 
 // ---------------------------------------------------------------------------------------------------------
-// GUID de clase (tal como van en el stream, antes de la cabecera común)
+// Class GUIDs (as stored in the stream, before the common header)
 // ---------------------------------------------------------------------------------------------------------
 
 pub const GUID_TEXT: &str = "{CFD4B0CC-678F-4F78-980C-24C14CBE68E1}";
@@ -20,16 +21,16 @@ pub const GUID_POLYLINE: &str = "{8CCD8CE7-3AC7-447A-BF36-C3A7A9FA73F1}";
 pub const GUID_POLYGON: &str = "{8FDB4A8B-C40F-4336-A1EA-BFDA2A4545B7}";
 
 // ---------------------------------------------------------------------------------------------------------
-// Tipos comunes
+// Common types
 // ---------------------------------------------------------------------------------------------------------
 
-/// Bit de transparencia de un color (en el propio COLORREF y, en el XML, `BackColor="08000000"`).
+/// Transparency bit on a color (in the COLORREF itself and in XML, e.g. `BackColor="08000000"`).
 pub const TRANSPARENT_BIT: u32 = 0x0800_0000;
 
-/// Color tal como lo guarda Vijeo: COLORREF de Windows, `0x00BBGGRR` (R en el byte bajo), más banderas en el
-/// byte alto: 0x08 = transparente; 0x02 (PALETTERGB) aparece en los colores de degradado.
-/// El XML lo escribe como hexadecimal del valor (`"A4A09F"` = R 0x9F, G 0xA0, B 0xA4), en mayúsculas y
-/// con un número par de cifras (`"00"`, `"FF00"`, `"0A9902"`, `"08000000"`).
+/// Color as stored by Vijeo: Windows COLORREF `0x00BBGGRR` (R in low byte), plus flags in the
+/// high byte: 0x08 = transparent; 0x02 (PALETTERGB) appears in gradient colors.
+/// XML writes it as uppercase hex (`"A4A09F"` = R 0x9F, G 0xA0, B 0xA4) with an even number of
+/// digits (`"00"`, `"FF00"`, `"0A9902"`, `"08000000"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Color(pub u32);
 
@@ -39,7 +40,7 @@ impl Color {
     pub fn rgb(r: u8, g: u8, b: u8) -> Color {
         Color(r as u32 | (g as u32) << 8 | (b as u32) << 16)
     }
-    /// Color transparente (lo que Vijeo guarda para "sin relleno": `08000000`).
+    /// Transparent color (what Vijeo stores for "no fill": `08000000`).
     pub fn transparent() -> Color {
         Color(TRANSPARENT_BIT)
     }
@@ -55,11 +56,11 @@ impl Color {
     pub fn is_transparent(self) -> bool {
         self.0 & TRANSPARENT_BIT != 0
     }
-    /// Desde el atributo del XML (`"A4A09F"`, `"08000000"`).
+    /// Parses from an XML attribute (`"A4A09F"`, `"08000000"`).
     pub fn from_xml(s: &str) -> R<Color> {
-        u32::from_str_radix(s, 16).map(Color).map_err(|_| format!("color no válido: {s:?}"))
+        u32::from_str_radix(s, 16).map(Color).map_err(|_| format!("invalid color: {s:?}"))
     }
-    /// Como lo escribe el XML de Vijeo (con el bit de transparencia si `trans != 0`).
+    /// Formats as Vijeo XML (with the transparency bit set if `trans != 0`).
     pub fn to_xml(self, trans: u32) -> String {
         let v = if trans != 0 { self.0 | TRANSPARENT_BIT } else { self.0 };
         let s = format!("{v:X}");
@@ -71,7 +72,7 @@ impl Color {
     }
 }
 
-/// Parpadeo (g_blinkMap de HMIManagers): None 0, Fast 1, Mid 2, Slow 3.
+/// Blink mode (`g_blinkMap` in HMIManagers): None 0, Fast 1, Mid 2, Slow 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blink {
     #[default]
@@ -112,9 +113,9 @@ impl Blink {
     }
 }
 
-/// Degradado de un color (relleno, línea o texto): estilo de sombreado (eShadingStyle; 0 = color liso) y los
-/// colores adicionales (el primero de la lista interna es el propio color del objeto y no se guarda).
-/// Se escribe: i16 estilo, u16 n, n × u32 color.
+/// Color gradient (fill, line, or text): shading style (`eShadingStyle`; 0 = solid) and
+/// additional colors (the first entry in the internal list is the object's own color and is not serialized).
+/// Serialized as: i16 style, u16 n, n × u32 color.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Gradient {
     pub style: i16,
@@ -122,8 +123,8 @@ pub struct Gradient {
 }
 
 impl Gradient {
-    /// Lo que Vijeo guarda en un objeto sin degradado: estilo 0 y un color extra (0x02FF0000 en el relleno,
-    /// 0x02FFFFFF en la línea y en el texto).
+    /// What Vijeo writes on an object without a gradient: style 0 and one extra color (0x02FF0000 for fill,
+    /// 0x02FFFFFF for line and text).
     pub fn plain(extra: u32) -> Gradient {
         Gradient { style: 0, colors: vec![Color(extra)] }
     }
@@ -145,7 +146,7 @@ impl Gradient {
     }
 }
 
-/// BSTR que distingue el nulo (u32 0) de la cadena vacía (u32 2 + NUL).
+/// BSTR distinguishing null (u32 0) from the empty string (u32 2 + NUL).
 fn rd_bstr(r: &mut Reader) -> R<Option<String>> {
     let at = r.p;
     let n = r.u32()?;
@@ -165,16 +166,16 @@ fn wr_bstr(w: &mut Writer, s: &Option<String>) {
 
 fn end(r: &Reader, what: &str) -> R<()> {
     if r.left() != 0 {
-        return Err(format!("{what}: sobran {} bytes en {:#x}", r.left(), r.p));
+        return Err(format!("{what}: {} trailing bytes at {:#x}", r.left(), r.p));
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Rectangle (RoundRect.dll, CRoundRectObject, versión 2)
+// Rectangle (RoundRect.dll, CRoundRectObject, version 2)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Forma del rectángulo (g_rectShapeMap): Normal 0, Rounded 1, Cut (chaflán) 2.
+/// Rectangle corner shape (`g_rectShapeMap`): Normal 0, Rounded 1, Cut (chamfer) 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RecShape {
     #[default]
@@ -211,8 +212,8 @@ impl RecShape {
     }
 }
 
-/// Rectángulo (XML `<Rectangle>`, `<Style BackColor BackBlink LineColor LineBlink LineStyle LineWidth ForeColor
-/// ForeBlink Pattern RecShape Corner>`). "Fore" es el relleno; "Back", el color de fondo del patrón.
+/// Rectangle (XML `<Rectangle>`, `<Style BackColor BackBlink LineColor LineBlink LineStyle LineWidth ForeColor
+/// ForeBlink Pattern RecShape Corner>`). "Fore" is the fill; "Back" is the pattern background color.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rectangle {
     pub version: u32,
@@ -222,22 +223,22 @@ pub struct Rectangle {
     pub fore_blink: Blink,
     pub line_blink: Blink,
     pub back_blink: Blink,
-    /// Ancho de línea en píxeles (Vijeo lo guarda como double de un entero).
+    /// Line width in pixels (Vijeo stores an integer value as double).
     pub line_width: f64,
-    /// Estilo de línea (XML LineStyle: 0 continua…).
+    /// Line style (XML LineStyle: 0 = solid, ...).
     pub line_style: u32,
-    /// Patrón de relleno (XML Pattern; 1 = liso).
+    /// Fill pattern (XML Pattern; 1 = solid).
     pub pattern: u16,
-    /// Radio de esquina relativo: Corner (px) = round(lado mayor × ratio), ver [`Rectangle::corner_px`].
+    /// Relative corner radius: Corner (px) = round(longer_side × ratio), see [`Rectangle::corner_px`].
     pub corner_ratio: f64,
-    /// Banderas de transparencia (≠ 0: transparente; el XML lo suma al color como 0x08000000).
+    /// Transparency flags (!= 0: transparent; XML ORs 0x08000000 onto the color).
     pub back_trans: u32,
     pub fore_trans: u32,
     pub line_trans: u32,
     pub shape: RecShape,
-    /// u32 que Vijeo escribe siempre a 0 y al leer ignora.
+    /// u32 that Vijeo always writes as 0 and ignores on read.
     pub reserved: u32,
-    /// Degradados (sólo versión ≥ 2).
+    /// Gradients (version >= 2 only).
     pub fore_gradient: Option<Gradient>,
     pub line_gradient: Option<Gradient>,
 }
@@ -247,7 +248,7 @@ impl Rectangle {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version == 0 || version > 2 {
-            return Err(format!("Rectangle: versión {version} no soportada"));
+            return Err(format!("Rectangle: unsupported version {version}"));
         }
         let fore_color = Color(r.u32()?);
         let line_color = Color(r.u32()?);
@@ -314,8 +315,8 @@ impl Rectangle {
         w.o
     }
 
-    /// Rectángulo nuevo con el estilo más común del corpus: relleno gris A4A09F, borde verde 309500 de 2 px,
-    /// esquinas redondeadas de 3 px (para un objeto de `width` × `height`, como los de la cabecera común).
+    /// New rectangle with the most common corpus style: A4A09F gray fill, 2 px 309500 green border,
+    /// 3 px rounded corners (for an object of size `width` × `height`, as in the common header).
     pub fn default_rectangle(width: i32, height: i32) -> Rectangle {
         let mut r = Rectangle {
             version: 2,
@@ -341,22 +342,22 @@ impl Rectangle {
         r
     }
 
-    /// Radio de esquina en píxeles (atributo Corner del XML) para un objeto de `width` × `height` (ancho y
-    /// alto del XML, `r - l + 1` de la cabecera). Mismo cálculo que RoundRect.dll: con dx = width - 1 y
-    /// dy = height - 1, round(max(dx, dy) × ratio), limitado a la mitad (entera) del lado menor y a 599.
+    /// Corner radius in pixels (XML Corner attribute) for an object of size `width` × `height` (XML width and
+    /// height, `r - l + 1` from the header). Matches RoundRect.dll: with dx = width - 1 and
+    /// dy = height - 1, round(max(dx, dy) × ratio), clamped to half (integer) of the shorter side and to 599.
     pub fn corner_px(&self, width: i32, height: i32) -> i32 {
         corner_px(self.corner_ratio, width, height)
     }
 
-    /// Fija el radio de esquina en píxeles (lo inverso de [`Rectangle::corner_px`]).
+    /// Sets the corner radius in pixels (inverse of [`Rectangle::corner_px`]).
     pub fn set_corner_px(&mut self, px: i32, width: i32, height: i32) {
         let m = (width.max(height) - 1).max(1) as f64;
         self.corner_ratio = px as f64 / m;
     }
 }
 
-/// Corner (px) a partir del ratio guardado (FUN_616465b3 de RoundRect.dll). `w`/`h`: ancho y alto del objeto
-/// (`r - l + 1`, como en el XML); Vijeo calcula con `r - l` y `b - t`.
+/// Corner radius (px) from the stored ratio (`FUN_616465b3` in RoundRect.dll). `w`/`h`: object width and height
+/// (`r - l + 1`, as in XML); Vijeo computes using `r - l` and `b - t`.
 pub fn corner_px(ratio: f64, w: i32, h: i32) -> i32 {
     let (dx, dy) = ((w - 1) as f64, (h - 1) as f64);
     let big = dx.max(dy);
@@ -371,10 +372,10 @@ pub fn corner_px(ratio: f64, w: i32, h: i32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Line (LineObject.dll, CLineLineObject, versión 2)
+// Line (LineObject.dll, CLineLineObject, version 2)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Flechas de la línea (XML Direction): None 0, Start 1, End 2, Both 3.
+/// Line arrowheads (XML Direction): None 0, Start 1, End 2, Both 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Arrows {
     #[default]
@@ -415,27 +416,27 @@ impl Arrows {
     }
 }
 
-/// Línea (XML `<Line>` con `<StartPoint X Y>`, `<EndPoint X Y>` relativos al objeto y `<Style BackColor BackBlink
+/// Line (XML `<Line>` with object-relative `<StartPoint X Y>`, `<EndPoint X Y>` and `<Style BackColor BackBlink
 /// LineColor LineBlink LineStyle LineWidth Direction>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     pub version: u32,
     pub line_color: Color,
-    /// Color de fondo (relleno de las flechas / del patrón de línea).
+    /// Background color (arrowhead fill / line pattern background).
     pub back_color: Color,
     pub line_blink: Blink,
     pub back_blink: Blink,
     pub line_width: f64,
     pub line_style: u32,
-    /// Extremos en coordenadas absolutas del panel (double); la cabecera común lleva su rectángulo envolvente.
+    /// Endpoints in absolute panel coordinates (double); the common header holds the bounding rect.
     pub start: (f64, f64),
     pub end: (f64, f64),
     pub back_trans: u32,
     pub line_trans: u32,
     pub arrows: Arrows,
-    /// u32 siempre 0 (Vijeo lo ignora al leer).
+    /// Always 0 (ignored by Vijeo on read).
     pub reserved: u32,
-    /// Estilo de sombreado de la línea (sólo versión ≥ 2; 0 en todo el corpus).
+    /// Line shading style (version >= 2 only; 0 across the corpus).
     pub shading: Option<i16>,
 }
 
@@ -444,7 +445,7 @@ impl Line {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version == 0 || version > 2 {
-            return Err(format!("Line: versión {version} no soportada"));
+            return Err(format!("Line: unsupported version {version}"));
         }
         let line_color = Color(r.u32()?);
         let back_color = Color(r.u32()?);
@@ -501,9 +502,9 @@ impl Line {
         w.o
     }
 
-    /// Línea nueva de (x1, y1) a (x2, y2) en coordenadas del panel, con el estilo más común del corpus
-    /// (verde 319400 de 2 px, sin flechas). La cabecera común debe llevar el rectángulo
-    /// (min x, min y, max x, max y) — ver [`Line::bounds`].
+    /// New line from (x1, y1) to (x2, y2) in panel coordinates, with the most common corpus style
+    /// (2 px 319400 green, no arrows). The common header must hold the bounding rect
+    /// (min x, min y, max x, max y) — see [`Line::bounds`].
     pub fn default_line(x1: i32, y1: i32, x2: i32, y2: i32) -> Line {
         Line {
             version: 2,
@@ -523,13 +524,13 @@ impl Line {
         }
     }
 
-    /// Rectángulo inclusivo (l, t, r, b) que corresponde a los extremos (el de la cabecera común).
+    /// Inclusive bounding rect `(l, t, r, b)` matching the endpoints (used in the common header).
     pub fn bounds(&self) -> [i32; 4] {
         let (x1, y1, x2, y2) = (self.start.0 as i32, self.start.1 as i32, self.end.0 as i32, self.end.1 as i32);
         [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]
     }
 
-    /// Desplaza los extremos (al mover el objeto hay que mover también la cabecera).
+    /// Shifts both endpoints (when moving the object, the common header must also be shifted).
     pub fn shift(&mut self, dx: f64, dy: f64) {
         self.start = (self.start.0 + dx, self.start.1 + dy);
         self.end = (self.end.0 + dx, self.end.1 + dy);
@@ -537,11 +538,11 @@ impl Line {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Polyline (PolyLine.dll, versión 3) y Polygon (Polygon.dll, versión 3)
+// Polyline (PolyLine.dll, version 3) and Polygon (Polygon.dll, version 3)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Polilínea (XML `<PolyLine>` con `<Point PolyPointX PolyPointY>` y `<Style>`).
-/// Los vértices se guardan en coordenadas absolutas del panel (`f64`), igual que [`Line`].
+/// Polyline (XML `<PolyLine>` with `<Point PolyPointX PolyPointY>` and `<Style>`).
+/// Vertices are stored in absolute panel coordinates (`f64`), just like [`Line`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Polyline {
     pub version: u32,
@@ -554,11 +555,11 @@ pub struct Polyline {
     pub back_trans: u32,
     pub line_trans: u32,
     pub arrows: Arrows,
-    /// Vértices en coordenadas absolutas del panel `(x, y)`.
+    /// Vertices in absolute panel coordinates `(x, y)`.
     pub points: Vec<(f64, f64)>,
-    /// u32 siempre 0.
+    /// Always 0.
     pub reserved: u32,
-    /// Estilo de sombreado de la línea (versión ≥ 2; 0 en el corpus).
+    /// Line shading style (version >= 2; 0 in the corpus).
     pub shading: Option<i16>,
 }
 
@@ -567,7 +568,7 @@ impl Polyline {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version == 0 || version > 3 {
-            return Err(format!("Polyline: versión {version} no soportada"));
+            return Err(format!("Polyline: unsupported version {version}"));
         }
         let line_color = Color(r.u32()?);
         let back_color = Color(r.u32()?);
@@ -580,7 +581,7 @@ impl Polyline {
         let arrows = Arrows::from_u16(r.u16()?);
         let n = r.u32()? as usize;
         if n > 100_000 {
-            return Err(format!("Polyline: número de vértices inválido ({n})"));
+            return Err(format!("Polyline: invalid vertex count ({n})"));
         }
         let mut points = Vec::with_capacity(n);
         for _ in 0..n {
@@ -630,7 +631,7 @@ impl Polyline {
         w.o
     }
 
-    /// Rectángulo envolvente inclusivo `(l, t, r, b)` de los vértices.
+    /// Inclusive bounding rect `(l, t, r, b)` of the vertices.
     pub fn bounds(&self) -> Option<[i32; 4]> {
         let &(x0, y0) = self.points.first()?;
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (x0, y0, x0, y0);
@@ -643,12 +644,12 @@ impl Polyline {
         Some([min_x.floor() as i32, min_y.floor() as i32, max_x.floor() as i32, max_y.floor() as i32])
     }
 
-    /// Desplaza todos los vértices.
+    /// Shifts all vertices.
     pub fn shift(&mut self, dx: f64, dy: f64) {
         self.map_points(|x, y| (x + dx, y + dy));
     }
 
-    /// Aplica una transformación `f` a todos los vértices.
+    /// Applies transformation `f` to all vertices.
     pub fn map_points(&mut self, f: impl Fn(f64, f64) -> (f64, f64)) {
         for p in &mut self.points {
             *p = f(p.0, p.1);
@@ -656,8 +657,8 @@ impl Polyline {
     }
 }
 
-/// Polígono (XML `<Polygon>` con vértices cerrados y `<Style>` con relleno y degradados).
-/// Los vértices se guardan en coordenadas absolutas del panel (`f64`).
+/// Polygon (XML `<Polygon>` with closed vertices and `<Style>` with fill and gradients).
+/// Vertices are stored in absolute panel coordinates (`f64`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Polygon {
     pub version: u32,
@@ -673,9 +674,9 @@ pub struct Polygon {
     pub back_trans: u32,
     pub fore_trans: u32,
     pub line_trans: u32,
-    /// Vértices en coordenadas absolutas del panel `(x, y)` (normalmente el último cierra con el primero).
+    /// Vertices in absolute panel coordinates `(x, y)` (the last usually closes back to the first).
     pub points: Vec<(f64, f64)>,
-    /// u32 siempre 0.
+    /// Always 0.
     pub reserved: u32,
     pub fore_gradient: Option<Gradient>,
     pub line_gradient: Option<Gradient>,
@@ -686,7 +687,7 @@ impl Polygon {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version == 0 || version > 3 {
-            return Err(format!("Polygon: versión {version} no soportada"));
+            return Err(format!("Polygon: unsupported version {version}"));
         }
         let fore_color = Color(r.u32()?);
         let line_color = Color(r.u32()?);
@@ -702,7 +703,7 @@ impl Polygon {
         let line_trans = r.u32()?;
         let n = r.u32()? as usize;
         if n > 100_000 {
-            return Err(format!("Polygon: número de vértices inválido ({n})"));
+            return Err(format!("Polygon: invalid vertex count ({n})"));
         }
         let mut points = Vec::with_capacity(n);
         for _ in 0..n {
@@ -761,7 +762,7 @@ impl Polygon {
         w.o
     }
 
-    /// Rectángulo envolvente inclusivo `(l, t, r, b)` de los vértices.
+    /// Inclusive bounding rect `(l, t, r, b)` of the vertices.
     pub fn bounds(&self) -> Option<[i32; 4]> {
         let &(x0, y0) = self.points.first()?;
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (x0, y0, x0, y0);
@@ -774,12 +775,12 @@ impl Polygon {
         Some([min_x.floor() as i32, min_y.floor() as i32, max_x.floor() as i32, max_y.floor() as i32])
     }
 
-    /// Desplaza todos los vértices.
+    /// Shifts all vertices.
     pub fn shift(&mut self, dx: f64, dy: f64) {
         self.map_points(|x, y| (x + dx, y + dy));
     }
 
-    /// Aplica una transformación `f` a todos los vértices.
+    /// Applies transformation `f` to all vertices.
     pub fn map_points(&mut self, f: impl Fn(f64, f64) -> (f64, f64)) {
         for p in &mut self.points {
             *p = f(p.0, p.1);
@@ -788,11 +789,11 @@ impl Polygon {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Ellipse / Circle (CircObject.dll, CCircleObject, versión 2)
+// Ellipse / Circle (CircObject.dll, CCircleObject, version 2)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Elipse (XML `<Ellipse>`, `<Style BackColor BackBlink LineColor LineBlink LineStyle LineWidth ForeColor
-/// ForeBlink Pattern>`). Ocupa el rectángulo de la cabecera común.
+/// Ellipse (XML `<Ellipse>`, `<Style BackColor BackBlink LineColor LineBlink LineStyle LineWidth ForeColor
+/// ForeBlink Pattern>`). Occupies the common header's bounding rect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ellipse {
     pub version: u32,
@@ -803,13 +804,13 @@ pub struct Ellipse {
     pub line_blink: Blink,
     pub back_blink: Blink,
     pub line_width: f64,
-    /// Estilo de línea (aquí u16, en el rectángulo u32).
+    /// Line style (u16 here, u32 in Rectangle).
     pub line_style: u16,
     pub pattern: u16,
     pub line_trans: u32,
     pub fore_trans: u32,
     pub back_trans: u32,
-    /// u32 que Vijeo pone a 0 antes de escribirlo.
+    /// u32 zeroed by Vijeo before writing.
     pub reserved: u32,
     pub fore_gradient: Option<Gradient>,
     pub line_gradient: Option<Gradient>,
@@ -820,7 +821,7 @@ impl Ellipse {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version == 0 || version > 2 {
-            return Err(format!("Ellipse: versión {version} no soportada"));
+            return Err(format!("Ellipse: unsupported version {version}"));
         }
         let fore_color = Color(r.u32()?);
         let line_color = Color(r.u32()?);
@@ -881,7 +882,7 @@ impl Ellipse {
         w.o
     }
 
-    /// Elipse nueva: relleno naranja 80FF con borde blanco de 1 px (las del corpus).
+    /// New ellipse: 80FF orange fill with 1 px white border (matching corpus samples).
     pub fn default_ellipse() -> Ellipse {
         Ellipse {
             version: 2,
@@ -905,18 +906,18 @@ impl Ellipse {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Fuentes y textos multilingües (HMIManagers.dll: CLanguageFont, CLanguageString, CLanguageDataList)
+// Multilingual fonts and texts (HMIManagers.dll: CLanguageFont, CLanguageString, CLanguageDataList)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Tipo de fuente (XML FontType): GP 0 (fuentes de mapa de bits del terminal), TrueType 1, AGFA 2.
+/// Font type (XML FontType): GP 0 (terminal bitmap fonts), TrueType 1, AGFA 2.
 pub const FONT_GP: u32 = 0;
 pub const FONT_TRUETYPE: u32 = 1;
 pub const FONT_AGFA: u32 = 2;
-/// Estilo (XML FontStyle): Normal 0, Bold 1, 3D 2.
+/// Font style (XML FontStyle): Normal 0, Bold 1, 3D 2.
 pub const STYLE_NORMAL: u32 = 0;
 pub const STYLE_BOLD: u32 = 1;
 pub const STYLE_3D: u32 = 2;
-/// Caras GP (XML FontFace con FontType="GP").
+/// GP faces (XML FontFace when FontType="GP").
 pub const GP_FACES: [&str; 16] = [
     "GPFontSansSerif",
     "GPFontJGothic",
@@ -935,7 +936,7 @@ pub const GP_FACES: [&str; 16] = [
     "GPFontModern28x50",
     "GPFontCyrillic",
 ];
-/// Caras AGFA (XML FontFace con FontType="AGFA").
+/// AGFA faces (XML FontFace when FontType="AGFA").
 pub const AGFA_FACES: [&str; 10] = [
     "AgfaFontJapanese",
     "AgfaFontKorean",
@@ -949,16 +950,16 @@ pub const AGFA_FACES: [&str; 10] = [
     "AgfaFontHebrew",
 ];
 
-/// CLanguageFont (versión 4). Guarda a la vez los datos de los tres tipos de fuente; el XML sólo muestra los
-/// del tipo activo: GP → FontFace=`GP_FACES[gp_face]`, FontWidth=`gp_width`, FontHeightOrSize=`gp_height`;
+/// `CLanguageFont` (version 4). Stores data for all three font types simultaneously; XML only exposes the
+/// active type: GP → FontFace=`GP_FACES[gp_face]`, FontWidth=`gp_width`, FontHeightOrSize=`gp_height`;
 /// TrueType → TrueTypeFontFace=`tt_face`, FontWidth=`tt_width`, FontHeightOrSize=`tt_height`;
-/// AGFA → FontFace=`AGFA_FACES[agfa_face]`, FontSize=puntos(`agfa_size` px).
+/// AGFA → FontFace=`AGFA_FACES[agfa_face]`, FontSize=points(`agfa_size` px).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Font {
     pub version: u32,
     pub font_type: u32,
     pub style: u32,
-    /// TrueType: alto (lfHeight, negativo = alto de carácter) y segundo valor (FontWidth en el XML).
+    /// TrueType: height (`lfHeight`, negative = character height) and second value (`FontWidth` in XML).
     pub tt_height: i32,
     pub tt_width: i32,
     pub tt_face: Option<String>,
@@ -974,7 +975,7 @@ impl Font {
     fn parse(r: &mut Reader) -> R<Font> {
         let version = r.u32()?;
         if version != 4 {
-            return Err(format!("CLanguageFont: versión {version} en {:#x}", r.p - 4));
+            return Err(format!("CLanguageFont: unsupported version {version} at {:#x}", r.p - 4));
         }
         Ok(Font {
             version,
@@ -1012,17 +1013,17 @@ impl Font {
         w.o
     }
 
-    /// Fuente GP propia de un texto, como las del corpus. `face`: índice en [`GP_FACES`]
+    /// GP font for a Text object, matching the corpus. `face`: index into [`GP_FACES`]
     /// (9 = GPFontModern6x10, 10 = GPFontModern8x13, 11 = GPFontModern8x13F, 0 = GPFontSansSerif);
-    /// `bold`: FontStyle Bold. Tamaño: el fijo de la cara ([`gp_size`]).
+    /// `bold`: FontStyle Bold. Size: the face's fixed size ([`gp_size`]).
     pub fn gp(face: u32, bold: bool) -> Font {
         let (w, h) = gp_size(face);
         Font::gp_sized(face, bold, w, h)
     }
 
-    /// Igual que [`Font::gp`] con ancho y alto explícitos (GPFontSansSerif admite 8×8 y 8×16 en el corpus).
-    /// Los campos TrueType/AGFA "a la sombra" llevan lo que Vijeo guarda junto a la fuente GP: Lucida Console
-    /// de -8 (6x10) o -11 (8x13, 8x13F, SansSerif), peso 400/700, y la misma altura en `agfa_size`.
+    /// Same as [`Font::gp`] with explicit width and height (GPFontSansSerif accepts 8×8 and 8×16 in the corpus).
+    /// The shadow TrueType/AGFA fields carry what Vijeo writes alongside GP fonts: Lucida Console
+    /// at -8 (6x10) or -11 (8x13, 8x13F, SansSerif), weight 400/700, and the same height in `agfa_size`.
     pub fn gp_sized(face: u32, bold: bool, width: i32, height: i32) -> Font {
         let tt_h = if face == 9 { -8 } else { -11 };
         Font {
@@ -1041,7 +1042,7 @@ impl Font {
         }
     }
 
-    /// Valores de FontType/FontStyle/FontFace/FontWidth/FontHeightOrSize del XML.
+    /// XML FontType/FontStyle/FontFace/FontWidth/FontHeightOrSize attribute values.
     pub fn xml(&self) -> Vec<(&'static str, String)> {
         let ty = match self.font_type {
             0 => "GP".to_string(),
@@ -1075,8 +1076,8 @@ impl Font {
     }
 }
 
-/// Ancho y alto en píxeles de las caras GP (los de su nombre; SansSerif: 8×16, lo más común de la Toolchest;
-/// las asiáticas y la cirílica no aparecen en el corpus: 8×16 por defecto, sin comprobar).
+/// Width and height in pixels of GP font faces (from their names; SansSerif: 8×16, most common in Toolchest;
+/// Asian and Cyrillic faces do not appear in the corpus: 8×16 default, unverified).
 pub fn gp_size(face: u32) -> (i32, i32) {
     match face {
         9 => (6, 10),
@@ -1087,9 +1088,9 @@ pub fn gp_size(face: u32) -> (i32, i32) {
     }
 }
 
-/// (color, bandera) para un color opcional: `None` = transparente (`08000000` y bandera 1, como guarda
-/// Vijeo: el bit en el color y la bandera van juntos en el 98 % del corpus). Sirve para cualquier pareja
-/// color/`*_trans` de las cuatro clases.
+/// `(color, flag)` pair for an optional color: `None` = transparent (`08000000` and flag 1, matching
+/// Vijeo: the bit in the color and the flag go together in 98% of the corpus). Works for any
+/// color/`*_trans` pair across all shape classes.
 pub fn paint(c: Option<Color>) -> (Color, u32) {
     match c {
         None => (Color::transparent(), 1),
@@ -1097,24 +1098,24 @@ pub fn paint(c: Option<Color>) -> (Color, u32) {
     }
 }
 
-/// Entrada de un idioma en CLanguageDataList.
+/// Per-language entry in `CLanguageDataList`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageEntry {
-    /// Nombre del idioma del proyecto ("Language1").
+    /// Project language name ("Language1").
     pub language: Option<String>,
-    /// Texto. Varias líneas separadas por LF (`\n`, sin CR; en el XML, salto de línea).
+    /// Text. Multiple lines separated by LF (`\n`, no CR; newline in XML).
     pub text: Option<String>,
-    /// Fuente por defecto del idioma (la del proyecto; no sale en el XML).
+    /// Default language font (project-level; not exported to XML).
     pub language_font: Font,
-    /// Fuente propia del texto (la del XML `<Font>`). `None` = usa la del idioma.
+    /// Text's own font (XML `<Font>`). `None` = inherit the language font.
     pub font: Option<Font>,
-    /// UserLanguageID del XML (1 = "L1").
+    /// XML UserLanguageID (1 = "L1").
     pub language_id: u32,
-    /// u32 sin identificar (0 en todo el corpus).
+    /// Unidentified u32 (0 across the corpus).
     pub extra: u32,
 }
 
-/// CLanguageDataList (versión 3): textos por idioma.
+/// `CLanguageDataList` (version 3): per-language texts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageDataList {
     pub version: u32,
@@ -1125,11 +1126,11 @@ impl LanguageDataList {
     fn parse(r: &mut Reader) -> R<LanguageDataList> {
         let version = r.u32()?;
         if version != 3 {
-            return Err(format!("CLanguageDataList: versión {version} en {:#x}", r.p - 4));
+            return Err(format!("CLanguageDataList: unsupported version {version} at {:#x}", r.p - 4));
         }
         let n = r.u32()? as usize;
         if n > 1000 {
-            return Err(format!("CLanguageDataList: {n} idiomas"));
+            return Err(format!("CLanguageDataList: {n} languages"));
         }
         let mut entries = Vec::with_capacity(n);
         for _ in 0..n {
@@ -1140,7 +1141,7 @@ impl LanguageDataList {
             let font = match has {
                 0 => None,
                 1 => Some(Font::parse(r)?),
-                o => return Err(format!("CLanguageDataList: bandera de fuente {o}")),
+                o => return Err(format!("CLanguageDataList: invalid font flag {o}")),
             };
             let language_id = r.u32()?;
             let extra = r.u32()?;
@@ -1168,7 +1169,7 @@ impl LanguageDataList {
     }
 }
 
-/// CLanguageString (versión 2): texto + fuente opcional. En Text sólo aparece si BitmapDisplay está activo.
+/// `CLanguageString` (version 2): text + optional font. In Text, only present when BitmapDisplay is enabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageString {
     pub version: u32,
@@ -1195,21 +1196,21 @@ impl LanguageString {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Text (TextObject.dll, CTextObject, versión 11)
+// Text (TextObject.dll, CTextObject, version 11)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Alineación horizontal (g_horzAlignMap): Left 0, Center 1, Right 2.
+/// Horizontal alignment (`g_horzAlignMap`): Left 0, Center 1, Right 2.
 pub const H_LEFT: u16 = 0;
 pub const H_CENTER: u16 = 1;
 pub const H_RIGHT: u16 = 2;
-/// Alineación vertical (g_vertAlignMap): Top 0, Middle 1, Bottom 2.
+/// Vertical alignment (`g_vertAlignMap`): Top 0, Middle 1, Bottom 2.
 pub const V_TOP: u16 = 0;
 pub const V_MIDDLE: u16 = 1;
 pub const V_BOTTOM: u16 = 2;
 pub const H_ALIGN_XML: [&str; 3] = ["Left", "Center", "Right"];
 pub const V_ALIGN_XML: [&str; 3] = ["Top", "Middle", "Bottom"];
 
-/// Texto (XML `<Text HAlign VAlign>` con `<LanguageString>`, `<Font>` y `<Style BackColor BackBlink LineColor
+/// Text object (XML `<Text HAlign VAlign>` with `<LanguageString>`, `<Font>`, and `<Style BackColor BackBlink LineColor
 /// LineBlink LineStyle LineWidth TextColor TextBlink Color3D Blink3D TextLineSpacing GroupNumber OrderNumber
 /// TextRotation>`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1218,41 +1219,40 @@ pub struct Text {
     pub text_blink: Blink,
     pub back_blink: Blink,
     pub blink_3d: Blink,
-    /// Propiedad CDirection (dirección del texto; no sale en el XML; 0 en todo el corpus).
+    /// CDirection property (text direction; not exported to XML; 0 across the corpus).
     pub direction: u16,
-    /// Interlineado en píxeles (XML TextLineSpacing).
+    /// Line spacing in pixels (XML TextLineSpacing).
     pub line_spacing: u16,
     pub h_align: u16,
     pub v_align: u16,
-    /// Giro en cuartos de vuelta (XML TextRotation = 90 × valor).
+    /// Rotation in quarter-turns (XML TextRotation = 90 × value).
     pub rotation: u32,
     pub text_color: Color,
-    /// Fondo del cuadro de texto (transparente: `Color::transparent()` y `back_trans = 1`).
+    /// Text box background (transparent: `Color::transparent()` and `back_trans = 1`).
     pub back_color: Color,
-    /// Color del relieve 3D (estilo de fuente 3D).
+    /// 3D emboss color (3D font style).
     pub color_3d: Color,
     pub text_trans: u32,
     pub back_trans: u32,
     pub trans_3d: u32,
-    /// Id de la cadena en el gestor de idiomas del proyecto (Vijeo lo reasigna al pegar).
+    /// String ID in the project's language manager (Vijeo reassigns it on paste).
     pub string_id: u32,
-    /// Banderas de guardado: 9 en el portapapeles (bit 0: los textos van incluidos; bit 3: al leer se
-    /// reinician GroupNumber/OrderNumber).
+    /// Save flags: 9 on clipboard (bit 0: texts embedded; bit 3: resets GroupNumber/OrderNumber on load).
     pub save_flags: u32,
-    /// Textos por idioma (presentes si `save_flags & 1`; `None` si Vijeo escribió "no hay lista").
+    /// Per-language texts (present if `save_flags & 1 != 0`; `None` if Vijeo wrote "no list").
     pub languages: Option<LanguageDataList>,
-    /// Borde del cuadro de texto.
+    /// Text box border.
     pub line_color: Color,
     pub line_trans: u32,
     pub line_blink: Blink,
     pub line_width: u32,
     pub line_style: u32,
-    /// BitmapDisplay (bool de Vijeo: 0 / 0xFFFF).
+    /// BitmapDisplay (Vijeo bool: 0 / 0xFFFF).
     pub bitmap_display: u16,
-    /// Grupo y orden de tabulación (XML GroupNumber/OrderNumber; -1/0 = sin grupo).
+    /// Tab group and order (XML GroupNumber/OrderNumber; -1/0 = ungrouped).
     pub group_number: i16,
     pub order_number: i16,
-    /// Texto de mapa de bits (sólo si `bitmap_display != 0`).
+    /// Bitmap text (only if `bitmap_display != 0`).
     pub bitmap_string: Option<LanguageString>,
     pub back_gradient: Gradient,
     pub text_gradient: Gradient,
@@ -1264,7 +1264,7 @@ impl Text {
         let mut r = Reader::new(b);
         let version = r.u32()?;
         if version != 11 {
-            return Err(format!("Text: versión {version} no soportada (sólo 11)"));
+            return Err(format!("Text: unsupported version {version} (only 11 is supported)"));
         }
         let text_blink = Blink::from_u16(r.u16()?);
         let back_blink = Blink::from_u16(r.u16()?);
@@ -1286,7 +1286,7 @@ impl Text {
             match r.u32()? {
                 0 => None,
                 1 => Some(LanguageDataList::parse(&mut r)?),
-                o => return Err(format!("Text: bandera de textos {o}")),
+                o => return Err(format!("Text: invalid text list flag {o}")),
             }
         } else {
             None
@@ -1386,23 +1386,23 @@ impl Text {
         w.o
     }
 
-    /// Texto (de un idioma) en el primer idioma, si lo hay.
+    /// Text of the first language entry, if present.
     pub fn text(&self) -> Option<&str> {
         self.languages.as_ref()?.entries.first()?.text.as_deref()
     }
 
-    /// Cambia el texto del idioma `language_id` (1 = L1). Las líneas se separan con LF (`\n`), como guarda
-    /// Vijeo; un CRLF se convierte en LF.
+    /// Updates the text for `language_id` (1 = L1). Lines are separated by LF (`\n`), matching
+    /// Vijeo; CRLF is normalized to LF.
     pub fn set_text(&mut self, language_id: u32, text: &str) -> R<()> {
         let norm = text.replace("\r\n", "\n");
-        let l = self.languages.as_mut().ok_or("el texto no lleva lista de idiomas")?;
-        let e = l.entries.iter_mut().find(|e| e.language_id == language_id).ok_or("idioma no encontrado")?;
+        let l = self.languages.as_mut().ok_or("text object has no language list")?;
+        let e = l.entries.iter_mut().find(|e| e.language_id == language_id).ok_or("language not found")?;
         e.text = Some(norm);
         Ok(())
     }
 
-    /// Texto nuevo en el idioma 1 ("Language1") con el estilo más común del corpus: negro sobre fondo
-    /// transparente, sin borde, GPFontModern6x10 normal, alineado a la izquierda y centrado en vertical.
+    /// New text in language 1 ("Language1") with the most common corpus style: black on transparent
+    /// background, no border, regular GPFontModern6x10, left-aligned and vertically centered.
     pub fn default_text(text: &str) -> Text {
         let norm = text.replace("\r\n", "\n");
         Text {
@@ -1449,14 +1449,14 @@ impl Text {
         }
     }
 
-    /// Fuente propia del primer idioma (la del XML).
+    /// First language's own font (exported to XML).
     pub fn font_mut(&mut self) -> Option<&mut Font> {
         self.languages.as_mut()?.entries.first_mut()?.font.as_mut()
     }
 }
 
 impl Font {
-    /// Fuente por defecto del idioma "Language1" de los proyectos del corpus (GPFontModern8x13 normal).
+    /// Default font for "Language1" in corpus projects (regular GPFontModern8x13).
     pub fn language_default() -> Font {
         Font {
             version: 4,

@@ -1,9 +1,9 @@
-//! Instancia «normal» de `Vijeo-Frame.exe`: lanzada como ejecutable (`/Import <vdz>`), no por COM.
+//! Regular `Vijeo-Frame.exe` instance: launched as an executable (`/Import <vdz>`), not via COM.
 //!
-//! Las instancias COM arrancan con `-Embedding` y Vijeo se pone en modo SoMachine (MSD), que añade a
-//! cada target una red SoMachine sin dirección (falso `Error 1331`, inventario §12.9). Ésta queda en
-//! modo normal y se maneja como lo haría un usuario: comandos de menú (`WM_COMMAND`) al marco y
-//! `BM_CLICK` en los botones de sus diálogos. Sólo se actúa sobre las ventanas del proceso lanzado.
+//! COM instances start with `-Embedding`, which puts Vijeo into SoMachine (MSD) mode and adds an
+//! unaddressed SoMachine network to every target (spurious `Error 1331`, inventory §12.9). This
+//! instance stays in normal mode and is driven like a user: menu commands (`WM_COMMAND`) to the
+//! main frame and `BM_CLICK` on dialog buttons. Only windows belonging to the launched process are touched.
 
 use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle;
@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dialog::{class_of, describe_with_controls, descendants_of, text_of, top_windows_of, DialogInfo};
 
-/// Un control de un diálogo.
+/// A control inside a dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiControl {
     pub id: i32,
@@ -31,23 +31,23 @@ pub struct UiControl {
     pub text: String,
 }
 
-/// Un diálogo visible (`#32770`) de la instancia.
+/// A visible dialog (`#32770`) of the instance.
 #[derive(Debug, Clone)]
 pub struct UiDialog {
-    /// `HWND` como entero: los `HWND` no son `Send`.
+    /// `HWND` as an integer (`HWND` is not `Send`).
     hwnd: isize,
     pub info: DialogInfo,
     pub controls: Vec<UiControl>,
 }
 
 impl UiDialog {
-    /// Diálogo sin ventana, para probar la lógica que decide qué responder (`click` no hace nada).
+    /// Windowless dialog for unit-testing dialog response logic (`click` is a no-op).
     #[doc(hidden)]
     pub fn for_test(info: DialogInfo, controls: Vec<UiControl>) -> Self {
         Self { hwnd: 0, info, controls }
     }
 
-    /// Ids de sus botones (incluidas casillas).
+    /// Control IDs of its buttons (including checkboxes).
     pub fn button_ids(&self) -> Vec<i32> {
         self.controls.iter().filter(|c| c.class.eq_ignore_ascii_case("Button")).map(|c| c.id).collect()
     }
@@ -56,7 +56,7 @@ impl UiDialog {
         self.controls.iter().any(|c| c.id == id)
     }
 
-    /// Pulsa el botón `id` (`BM_CLICK` asíncrono: un `WM_COMMAND IDOK` no basta en los diálogos de Vijeo).
+    /// Clicks button `id` (async `BM_CLICK`: `WM_COMMAND IDOK` alone is not enough for Vijeo dialogs).
     pub fn click(&self, id: i32) -> bool {
         if self.hwnd == 0 {
             return false;
@@ -76,15 +76,15 @@ impl UiDialog {
             .find(|&c| unsafe { GetDlgCtrlID(c) } == id && class_of(c).eq_ignore_ascii_case(class) && unsafe { IsWindowVisible(c) }.as_bool())
     }
 
-    /// Escribe `text` en el control `id` de clase `class` (`WM_SETTEXT`; Windows copia la cadena al otro proceso).
+    /// Writes `text` to control `id` of class `class` (`WM_SETTEXT`; Windows marshals the string cross-process).
     pub fn set_text(&self, id: i32, class: &str, text: &str) -> bool {
         let Some(c) = self.control(id, class) else { return false };
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         send(c, WM_SETTEXT, 0, wide.as_ptr() as isize).is_some()
     }
 
-    /// Como [`UiDialog::set_text`] y además avisa al diálogo de que el campo perdió el foco
-    /// (`EN_KILLFOCUS`): los asistentes de Vijeo leen ahí el nombre del proyecto o del target.
+    /// Like [`UiDialog::set_text`] and also notifies the dialog that the field lost focus
+    /// (`EN_KILLFOCUS`): Vijeo wizards read project or target names on that notification.
     pub fn enter_text(&self, id: i32, text: &str) -> bool {
         let Some(c) = self.control(id, "Edit") else { return false };
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -92,12 +92,12 @@ impl UiDialog {
         send(c, WM_SETTEXT, 0, wide.as_ptr() as isize).is_some() && send(parent, WM_COMMAND, ((EN_KILLFOCUS as usize) << 16) | (id as u16 as usize), c.0 as isize).is_some()
     }
 
-    /// Texto del control `id` de clase `class`.
+    /// Text of control `id` of class `class`.
     pub fn text_of(&self, id: i32, class: &str) -> Option<String> {
         self.control(id, class).map(text_of)
     }
 
-    /// Elementos del combo `id` (`CB_GETLBTEXT`, que Windows también traduce entre procesos).
+    /// Items of combo box `id` (`CB_GETLBTEXT`, which Windows also marshals cross-process).
     pub fn combo_items(&self, id: i32) -> Vec<String> {
         let Some(c) = self.control(id, "ComboBox") else { return Vec::new() };
         let n = send(c, CB_GETCOUNT, 0, 0).unwrap_or(0).max(0) as usize;
@@ -111,9 +111,9 @@ impl UiDialog {
             .collect()
     }
 
-    /// Elige el elemento `index` del combo `id` como lo haría el usuario. `CB_SETCURSEL` sólo cambia lo que
-    /// se ve: el diálogo actualiza su estado (p.ej. el tipo de fichero de un `Save As`) con las
-    /// notificaciones `CBN_SELENDOK` + `CBN_SELCHANGE` + `CBN_CLOSEUP` (verificado con Export Project).
+    /// Selects item `index` of combo box `id` as a user would. `CB_SETCURSEL` only updates the visual
+    /// selection: the dialog updates its internal state (e.g., file type in a `Save As` dialog) via
+    /// `CBN_SELENDOK` + `CBN_SELCHANGE` + `CBN_CLOSEUP` notifications (verified with Export Project).
     pub fn select(&self, id: i32, index: usize) -> bool {
         let Some(c) = self.control(id, "ComboBox") else { return false };
         let d = hwnd(self.hwnd);
@@ -124,15 +124,15 @@ impl UiDialog {
             && notify(CBN_CLOSEUP).is_some()
     }
 
-    /// Pone la dirección del control de IP `id` (`SysIPAddress32`): `IPM_SETADDRESS` lleva la dirección en el
-    /// propio mensaje, así que funciona entre procesos.
+    /// Sets the IP address of control `id` (`SysIPAddress32`): `IPM_SETADDRESS` carries the address
+    /// directly in the message payload, so it works cross-process.
     pub fn set_ip(&self, id: i32, ip: [u8; 4]) -> bool {
         let Some(c) = self.control(id, "SysIPAddress32") else { return false };
         let packed = u32::from_be_bytes(ip) as isize;
         send(c, IPM_SETADDRESS, 0, packed).is_some()
     }
 
-    /// Elementos de la lista `id` (`LB_GETTEXT`, traducido entre procesos si la lista guarda cadenas).
+    /// Items of list box `id` (`LB_GETTEXT`, marshaled cross-process when the list stores strings).
     pub fn list_items(&self, id: i32) -> Vec<String> {
         let Some(c) = self.control(id, "ListBox") else { return Vec::new() };
         let n = send(c, LB_GETCOUNT, 0, 0).unwrap_or(0).max(0) as usize;
@@ -146,16 +146,16 @@ impl UiDialog {
             .collect()
     }
 
-    /// Elige el elemento `index` de la lista `id` como el usuario: `LB_SETCURSEL` y la notificación
-    /// `LBN_SELCHANGE` al diálogo (sin ella el diálogo no se entera, como con los combos).
+    /// Selects item `index` of list box `id` like a user: `LB_SETCURSEL` plus the `LBN_SELCHANGE`
+    /// notification to the dialog (without it the dialog does not react, same as with combo boxes).
     pub fn list_select(&self, id: i32, index: usize) -> bool {
         let Some(c) = self.control(id, "ListBox") else { return false };
         let d = hwnd(self.hwnd);
         send(c, LB_SETCURSEL, index, 0).is_some_and(|r| r == index as isize) && send(d, WM_COMMAND, ((LBN_SELCHANGE as usize) << 16) | (id as u16 as usize), c.0 as isize).is_some()
     }
 
-    /// Pulsa el botón `id` con `WM_COMMAND BN_CLICKED`. Los diálogos de fichero no atienden `BM_CLICK`
-    /// si no son la ventana activa; los de Vijeo, al revés (ver [`UiDialog::click`]).
+    /// Presses button `id` via `WM_COMMAND BN_CLICKED`. File dialogs ignore `BM_CLICK` when they
+    /// are not the active window; Vijeo's own dialogs do the opposite (see [`UiDialog::click`]).
     pub fn press(&self, id: i32) -> bool {
         let Some(b) = self.control(id, "Button") else { return false };
         unsafe { PostMessageW(Some(hwnd(self.hwnd)), WM_COMMAND, WPARAM(id as u16 as usize), LPARAM(b.0 as isize)) }.is_ok()
@@ -170,7 +170,7 @@ const LB_GETTEXTLEN: u32 = 0x018A;
 const LB_GETCOUNT: u32 = 0x018B;
 const LBN_SELCHANGE: u32 = 1;
 
-/// `SendMessageTimeout` (5 s, sin esperar si el otro hilo está colgado): `None` si no respondió.
+/// `SendMessageTimeout` (5 s, without waiting if the target thread is hung): `None` if unresponsive.
 fn send(h: HWND, msg: u32, w: usize, l: isize) -> Option<isize> {
     let mut result = 0usize;
     let ok = unsafe { SendMessageTimeoutW(h, msg, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, Some(&mut result)) };
@@ -183,12 +183,12 @@ fn hwnd(v: isize) -> HWND {
 
 pub struct UiInstance {
     child: Child,
-    /// `HWND` en caché del marco principal (0 si todavía no se ha localizado o se invalidó).
+    /// Cached main frame `HWND` (0 if not yet located or invalidated).
     frame_hwnd: AtomicIsize,
 }
 
 impl UiInstance {
-    /// Lanza `exe` con `args`, sin heredar la entrada/salida estándar (la del MCP es su canal stdio).
+    /// Launches `exe` with `args` without inheriting stdio (the MCP server owns its stdio channel).
     pub fn launch<I, S>(exe: &Path, args: I) -> VijeoResult<Self>
     where
         I: IntoIterator<Item = S>,
@@ -200,11 +200,11 @@ impl UiInstance {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| VijeoError::Internal(format!("no se pudo lanzar {}: {e}", exe.display())))?;
-        tracing::info!(pid = child.id(), "Vijeo-Frame lanzado como ejecutable");
-        // Que muera con el MCP aunque éste no llegue a cerrarlo (Drop, shutdown).
+            .map_err(|e| VijeoError::Internal(format!("could not launch {}: {e}", exe.display())))?;
+        tracing::info!(pid = child.id(), "Vijeo-Frame launched as executable");
+        // Ensure it exits with the MCP server even on abrupt termination (bypassing Drop/shutdown).
         if !crate::process::tie_to_this_process(HANDLE(child.as_raw_handle())) {
-            tracing::warn!(pid = child.id(), "no se pudo atar Vijeo-Frame al job del MCP: si el MCP muere de golpe, quedará abierto");
+            tracing::warn!(pid = child.id(), "could not bind Vijeo-Frame to MCP job: if MCP crashes, it will remain open");
         }
         Ok(Self { child, frame_hwnd: AtomicIsize::new(0) })
     }
@@ -221,8 +221,8 @@ impl UiInstance {
         top_windows_of(self.pid()).into_iter().filter(|&h| unsafe { IsWindowVisible(h) }.as_bool()).collect()
     }
 
-    /// Marco principal: la primera ventana visible con título que no es un diálogo.
-    /// Se guarda en caché y se valida con `IsWindow`/`IsWindowVisible`/PID antes de recorrer `EnumWindows`.
+    /// Main frame: the first visible titled window that is not a dialog.
+    /// Cached and validated via `IsWindow`/`IsWindowVisible`/PID before scanning `EnumWindows`.
     fn frame(&self) -> Option<HWND> {
         let cached = self.frame_hwnd.load(Ordering::Relaxed);
         if cached != 0 {
@@ -243,12 +243,12 @@ impl UiInstance {
         found
     }
 
-    /// Título del marco principal (`<Proyecto> - Vijeo-Frame - [<target> - <panel>]`).
+    /// Main frame title (`<Project> - Vijeo-Frame - [<target> - <panel>]`).
     pub fn title(&self) -> Option<String> {
         self.frame().map(text_of)
     }
 
-    /// Diálogos visibles de la instancia (un solo `EnumChildWindows` por diálogo).
+    /// Visible dialogs of the instance (a single `EnumChildWindows` traversal per dialog).
     pub fn dialogs(&self) -> Vec<UiDialog> {
         self.visible_tops()
             .into_iter()
@@ -264,9 +264,9 @@ impl UiInstance {
             .collect()
     }
 
-    /// Da el foco al documento activo (el editor del panel abierto), como al hacer clic en él: Copy, Cut y
-    /// Paste van a lo que tiene el foco, y con el Navigator copiarían o pegarían el panel entero.
-    /// `false` si no hay ningún documento abierto.
+    /// Focuses the active document (the open panel editor), as if clicked: Copy, Cut, and Paste
+    /// act on whatever has focus, and with the Navigator focused they would copy/paste the whole panel.
+    /// Returns `false` if no document is open.
     pub fn focus_active_document(&self) -> bool {
         const WM_MDIGETACTIVE: u32 = 0x0229;
         let Some(frame) = self.frame() else { return false };
@@ -277,14 +277,14 @@ impl UiInstance {
         if theirs == 0 || !unsafe { AttachThreadInput(mine, theirs, true) }.as_bool() {
             return false;
         }
-        // El marco hijo MDI pasa el foco a su vista.
+        // The MDI child frame forwards focus to its view.
         let _ = unsafe { SetFocus(Some(hwnd(child))) };
         let _ = unsafe { AttachThreadInput(mine, theirs, false) };
         true
     }
 
-    /// Envía el comando de menú `id` al marco y espera a que Vijeo lo termine (hasta `timeout`). `false` si
-    /// no hay marco o no terminó a tiempo (p.ej. porque el comando abrió un diálogo modal).
+    /// Sends menu command `id` to the main frame and waits for Vijeo to finish (up to `timeout`).
+    /// Returns `false` if there is no frame or it timed out (e.g., because the command opened a modal dialog).
     pub fn command_sync(&self, id: u16, timeout: Duration) -> bool {
         let Some(f) = self.frame() else { return false };
         let mut result = 0usize;
@@ -293,17 +293,17 @@ impl UiInstance {
         ok.0 != 0
     }
 
-    /// El hilo de la interfaz atiende mensajes (no está ocupado en un comando).
+    /// Returns whether the UI thread is processing messages (not blocked in a command).
     pub fn responsive(&self) -> bool {
         self.frame().is_some_and(|f| send(f, 0 /* WM_NULL */, 0, 0).is_some())
     }
 
-    /// Envía el comando de menú `id` al marco principal. `false` si no hay marco.
+    /// Posts menu command `id` to the main frame. Returns `false` if there is no frame.
     pub fn command(&self, id: u16) -> bool {
         self.frame().is_some_and(|f| unsafe { PostMessageW(Some(f), WM_COMMAND, WPARAM(id as usize), LPARAM(0)) }.is_ok())
     }
 
-    /// Pide al marco que se cierre (`WM_CLOSE`) y espera a que el proceso termine.
+    /// Asks the main frame to close (`WM_CLOSE`) and waits for the process to exit.
     pub fn close(&mut self, timeout: Duration) -> bool {
         if let Some(f) = self.frame() {
             let _ = unsafe { PostMessageW(Some(f), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -328,7 +328,7 @@ impl UiInstance {
 
     pub fn kill(&mut self) {
         if self.is_alive() {
-            tracing::warn!(pid = self.pid(), "se termina la instancia normal de Vijeo");
+            tracing::warn!(pid = self.pid(), "terminating regular Vijeo instance");
             let _ = self.child.kill();
             let _ = self.child.wait();
         }

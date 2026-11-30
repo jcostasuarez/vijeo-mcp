@@ -1,21 +1,21 @@
-//! Árbol `Services/NameServer` y sus mutaciones sobre `TagDb`.
+//! `Services/NameServer` tree and its mutations on `TagDb`.
 
 use std::collections::HashMap;
 
 use super::props::{get, Prop};
 use super::{prop, put_u16, put_u32, u16_at, u32_at, utf16, utf16_bytes, TagDb};
 
-/// Nodo de `NameServer`.
+/// Node in `NameServer`.
 #[derive(Debug, Clone)]
 pub struct NsNode {
     pub at: usize,
     pub group: u32,
     pub kind: u16,
-    /// (id, nombre, posición de la entrada, bytes de la entrada).
+    /// (id, name, entry offset, entry byte length).
     pub entries: Vec<(u32, String, usize, usize)>,
-    /// Posición del `u16` con el número de hijos.
+    /// Offset of the `u16` child count.
     pub kids_at: usize,
-    /// Fin del nodo con todos sus hijos.
+    /// End offset of this node including all its children.
     pub end: usize,
     pub parent: Option<usize>,
 }
@@ -24,9 +24,9 @@ pub struct NsNode {
 pub struct NameServer {
     pub nodes: Vec<NsNode>,
     pub counter_at: usize,
-    /// Índice O(1): `entry_id → (índice en nodes, índice en entries)`.
+    /// O(1) index: `entry_id -> (node index, entry index)`.
     id_to_node: HashMap<u32, (usize, usize)>,
-    /// Índice O(1): `group → índice en nodes`.
+    /// O(1) index: `group -> node index`.
     group_to_node: HashMap<u32, usize>,
 }
 
@@ -88,8 +88,8 @@ impl NameServer {
         }
     }
 
-    /// Desplaza los offsets en `NameServer` tras un splice en `pos` con cambio de longitud `delta`,
-    /// actualizando ancestros de `owner_node` y todos los nodos posteriores a `pos`.
+    /// Shifts offsets in `NameServer` after a splice at `pos` with length change `delta`,
+    /// updating ancestors of `owner_node` and all nodes after `pos`.
     fn shift_after(&mut self, owner_node: usize, pos: usize, delta: isize) {
         if delta == 0 {
             return;
@@ -120,19 +120,19 @@ impl NameServer {
         self.nodes.get(ni)?.entries.get(ei).map(|e| e.1.as_str())
     }
 
-    /// Nodo cuyo grupo es `group` (los contenedores de las carpetas).
+    /// Node whose group is `group` (folder containers).
     pub fn node_of_group(&self, group: u32) -> Option<usize> {
         self.group_to_node.get(&group).copied()
     }
 
-    /// Nodo que tiene la entrada `id`.
+    /// Node containing entry `id`.
     pub fn node_with_entry(&self, id: u32) -> Option<usize> {
         self.id_to_node.get(&id).map(|&(ni, _)| ni)
     }
 }
 
 impl TagDb {
-    /// Nodo de NameServer con los nombres de primer nivel (variables y carpetas de la raíz, también las del sistema).
+    /// NameServer node holding top-level names (root variables and folders, including system ones).
     fn root_container(&self) -> Result<usize, String> {
         self.vars
             .iter()
@@ -140,19 +140,19 @@ impl TagDb {
             .filter_map(|v| get(&v.props, prop::NAME).and_then(Prop::int))
             .chain(self.folders.iter().filter(|f| f.parent == 0).map(|f| f.name_id))
             .find_map(|id| self.names.node_with_entry(id))
-            .ok_or_else(|| "no se encontró el nodo de nombres de la raíz en NameServer".into())
+            .ok_or_else(|| "root name node not found in NameServer".into())
     }
 
-    /// Nodo de NameServer donde van los nombres de lo que contiene la carpeta (`0` = raíz).
+    /// NameServer node where names inside `folder` live (`0` = root).
     pub(super) fn container_of(&self, folder: u32) -> Result<usize, String> {
         if folder == 0 {
             return self.root_container();
         }
-        let f = self.folders.iter().find(|f| f.id == folder).ok_or("carpeta inexistente")?;
-        self.names.node_of_group(f.container).ok_or_else(|| format!("no está el nodo {} de la carpeta «{}» en NameServer", f.container, f.path))
+        let f = self.folders.iter().find(|f| f.id == folder).ok_or("folder does not exist")?;
+        self.names.node_of_group(f.container).ok_or_else(|| format!("node {} for folder '{}' not found in NameServer", f.container, f.path))
     }
 
-    /// ¿Hay ya algo llamado `short` (variable o carpeta) en la carpeta?
+    /// Whether something named `short` (variable or folder) already exists in the folder.
     pub(super) fn taken(&self, node: usize, short: &str) -> bool {
         self.names.nodes[node].entries.iter().any(|e| e.1.eq_ignore_ascii_case(short))
     }
@@ -186,7 +186,7 @@ impl TagDb {
     }
 
     pub(super) fn ns_remove_entry(&mut self, id: u32) -> Result<(), String> {
-        let (node, ei) = self.names.id_to_node.remove(&id).ok_or_else(|| format!("el nombre {id} no está en NameServer"))?;
+        let (node, ei) = self.names.id_to_node.remove(&id).ok_or_else(|| format!("name {id} is not in NameServer"))?;
         let at = self.names.nodes[node].at;
         let (_, _, pos, size) = self.names.nodes[node].entries.remove(ei);
         let delta = -(size as isize);
@@ -203,8 +203,7 @@ impl TagDb {
         Ok(())
     }
 
-    /// Nodo contenedor nuevo y vacío para una carpeta: hijo del mismo nodo que los de las demás carpetas (el del target),
-    /// al final.
+    /// New empty container node for a folder: appended as a child of the same parent node as the other folders (the target's).
     pub(super) fn ns_add_container(&mut self, group: u32) -> Result<(), String> {
         let parent = self
             .folders
@@ -215,7 +214,7 @@ impl TagDb {
         let (end, kids_at) = (self.names.nodes[parent].end, self.names.nodes[parent].kids_at);
         let mut node = 1u16.to_le_bytes().to_vec();
         node.extend(group.to_le_bytes());
-        node.extend([0u8; 6]); // tipo 0, 0 nombres, 0 hijos
+        node.extend([0u8; 6]); // kind 0, 0 entries, 0 children
         let delta = node.len() as isize;
         self.ns.splice(end..end, node);
         let kids = u16_at(&self.ns, kids_at).unwrap_or_default() + 1;
@@ -237,10 +236,10 @@ impl TagDb {
     }
 
     pub(super) fn ns_remove_container(&mut self, group: u32) -> Result<(), String> {
-        let i = self.names.node_of_group(group).ok_or_else(|| format!("no está el nodo {group} en NameServer"))?;
+        let i = self.names.node_of_group(group).ok_or_else(|| format!("node {group} not found in NameServer"))?;
         let n = &self.names.nodes[i];
         if !n.entries.is_empty() || n.end != n.kids_at + 2 {
-            return Err(format!("el nodo {group} de NameServer no está vacío"));
+            return Err(format!("NameServer node {group} is not empty"));
         }
         let (at, end, parent) = (n.at, n.end, n.parent);
         self.ns.drain(at..end);
@@ -249,13 +248,13 @@ impl TagDb {
             let kids = u16_at(&self.ns, kids_at).unwrap_or_default() - 1;
             put_u16(&mut self.ns, kids_at, kids);
         }
-        self.names = NameServer::parse(&self.ns).ok_or("NameServer quedó ilegible")?;
+        self.names = NameServer::parse(&self.ns).ok_or("NameServer became unreadable")?;
         Ok(())
     }
 
-    /// Cambia el texto de la entrada `id` de `NameServer` (en su sitio, con el mismo id), actualizando offsets en memoria.
+    /// Updates the text of NameServer entry `id` in place (keeping the same id) and updates in-memory offsets.
     pub(super) fn ns_set_entry(&mut self, id: u32, name: &str) -> Result<(), String> {
-        let &(node, ei) = self.names.id_to_node.get(&id).ok_or_else(|| format!("el nombre {id} no está en NameServer"))?;
+        let &(node, ei) = self.names.id_to_node.get(&id).ok_or_else(|| format!("name {id} is not in NameServer"))?;
         let (_, _, pos, size) = self.names.nodes[node].entries[ei];
         let mut text = utf16_bytes(name);
         text.extend([0, 0]);

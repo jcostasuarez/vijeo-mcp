@@ -1,20 +1,20 @@
-//! CExpression (PFUtility.dll, `CExpression::Save`): referencia a una variable o expresión
-//! tal como la guarda Vijeo-Designer 6.3 dentro de los objetos (portapapeles y .vdz).
+//! CExpression (PFUtility.dll, `CExpression::Save`): variable reference or expression
+//! as serialized by Vijeo-Designer 6.3 inside objects (clipboard and `.vdz`).
 //!
-//! Gramática (todo little-endian):
+//! Grammar (all little-endian):
 //! ```text
-//! u32   0x3F3                      versión / marca
-//! BSTR  raw                        texto fuente: {F,2:2.<id>,Carpeta}.{T,2:2.<id>,Var}, con $..$ si hay placeholder
-//! BSTR  compiled                   expresión compilada (TagDB.X..., o la constante)
-//! BSTR  compiled2                  igual que compiled; en las constantes, la expresión de contexto
-//! u16   kind                       0 en todo el corpus
-//! u32   l24, l28, l2c              atributos de tipo (ver `Use`)
-//! 7×BSTR lists                     listas separadas por '\n': nombres, TagDB.nombres, "", TagDB.nombres, "", "", ""
-//! u32   l30                        tipo de dato del resultado
-//! u8    flags                      6 por defecto; los bits altos (0x10..0x80) varían en el corpus
-//! u32   n + n×(BSTR, BSTR)         placeholders (nombre, valor)
+//! u32   0x3F3                      version / magic
+//! BSTR  raw                        source text: {F,2:2.<id>,Folder}.{T,2:2.<id>,Var}, with $..$ if placeholder
+//! BSTR  compiled                   compiled expression (TagDB.X..., or the constant)
+//! BSTR  compiled2                  same as compiled; for constants, the context expression
+//! u16   kind                       0 across the entire corpus
+//! u32   l24, l28, l2c              type attributes (see `Use`)
+//! 7×BSTR lists                     '\n'-separated lists: names, TagDB.names, "", TagDB.names, "", "", ""
+//! u32   l30                        result data type
+//! u8    flags                      6 by default; high bits (0x10..0x80) vary across the corpus
+//! u32   n + n×(BSTR, BSTR)         placeholders (name, value)
 //! ```
-//! Vijeo vuelve a enlazar por nombre al pegar: los ids de `raw` pueden ir a 0.
+//! Vijeo re-links by name on paste, so ids in `raw` can be set to 0.
 
 use super::bin::{Reader, Writer, R};
 
@@ -35,18 +35,18 @@ pub struct Expr {
     pub placeholders: Vec<(String, String)>,
 }
 
-/// Uso de una referencia, con los atributos (l24, l28, l2c, l30) vistos en el corpus.
+/// Usage of a reference, with the (l24, l28, l2c, l30) attributes observed in the corpus.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Use {
-    /// Condición booleana (lámpara, habilitación, visibilidad): `(TagDB.X.getIntValue(0) != 0)`.
+    /// Boolean condition (lamp, enable, visibility): `(TagDB.X.getIntValue(0) != 0)`.
     Cond,
-    /// Destino de una operación de bit: `TagDB.X`.
+    /// Bit operation destination: `TagDB.X`.
     BitDest,
-    /// Destino de una operación de palabra: `TagDB.X`.
+    /// Word operation destination: `TagDB.X`.
     WordDest,
-    /// Valor entero: `(TagDB.X.getIntValue(0))`.
+    /// Integer value: `(TagDB.X.getIntValue(0))`.
     IntValue,
-    /// Valor real: `(TagDB.X.getFloatValue(0))`.
+    /// Floating-point value: `(TagDB.X.getFloatValue(0))`.
     FloatValue,
 }
 
@@ -62,7 +62,7 @@ impl Use {
     }
 }
 
-/// `Carpeta.Sub.Var` → `{F,2:2.0,Carpeta}.{F,2:2.0,Sub}.{T,2:2.0,Var}` (ids a 0: Vijeo los corrige al pegar).
+/// `Folder.Sub.Var` → `{F,2:2.0,Folder}.{F,2:2.0,Sub}.{T,2:2.0,Var}` (ids set to 0: Vijeo fixes them on paste).
 pub fn raw_ref(path: &str) -> String {
     let parts: Vec<&str> = path.split('.').collect();
     let n = parts.len();
@@ -91,7 +91,7 @@ impl Expr {
         let at = r.p;
         let n = r.u32()?;
         if n > 1024 {
-            return Err(format!("CExpression: {n} placeholders en {at:#x}"));
+            return Err(format!("CExpression: {n} placeholders at {at:#x}"));
         }
         let mut placeholders = Vec::with_capacity(n as usize);
         for _ in 0..n {
@@ -121,7 +121,7 @@ impl Expr {
         }
     }
 
-    /// Referencia a la variable `path` (`Carpeta.Var`) para el uso indicado.
+    /// Reference to variable `path` (`Folder.Var`) for the given usage.
     pub fn var(path: &str, u: Use) -> Expr {
         let tag = format!("TagDB.{path}");
         let c = match u {
@@ -160,8 +160,8 @@ impl Expr {
     pub fn float_value(path: &str) -> Expr {
         Expr::var(path, Use::FloatValue)
     }
-    /// Constante numérica (`"1000"`); `context` es la expresión compilada a la que acompaña
-    /// (p. ej. el destino de la operación) y va en la tercera cadena. Atributos (0x40, 5, 1, 0x40).
+    /// Numeric constant (`"1000"`); `context` is the accompanying compiled expression
+    /// (e.g., the operation destination) and goes into the third string. Attributes (0x40, 5, 1, 0x40).
     pub fn constant(value: &str, context: &str) -> Expr {
         Expr {
             raw: value.to_string(),

@@ -343,8 +343,8 @@ impl NativeList {
 }
 
 fn expr_clean_name(e: &Expr) -> Option<String> {
-    if let Some(first) = e.lists[0].lines().find(|l| !l.trim().is_empty()) {
-        return Some(first.trim().to_owned());
+    if let Some(first) = e.referenced_vars().into_iter().next() {
+        return Some(first);
     }
     let s = e.compiled.trim();
     if s.is_empty() {

@@ -1,7 +1,10 @@
 //! Offline I/O Manager CRUD (Drivers, Equipment, and Scan Groups).
 
 use serde::{Deserialize, Serialize};
-use vijeo_core::{format_suggestions, ConfigChange, IoEquipmentConfig, VijeoError, VijeoResult};
+use vijeo_core::{
+    format_scan_rate, format_suggestions, validate_scan_rate_ms, ConfigChange, IoEquipmentConfig, ScanGroupInfo,
+    VijeoError, VijeoResult,
+};
 
 use super::network::{
     edit_equipment_address, equipment_address, parse_ipv4, protocol_config_profile, versioned_text, with_protocol_text, ProtocolProfile,
@@ -195,12 +198,13 @@ impl DeviceListStream {
 }
 
 /// Stream `<io>/<DriverK>/<EquipmentJ>/<ScanGroupStorage>/DeviceProperties` (12 bytes):
-/// `u32 ver=4`, `u32 scan_rate_ms` (e.g. 250 = Medium), `u32 data_sharing` (0 = None).
+/// `u32 ver=4`, `u32 scan_rate_ms` (50=Fast, 250=Medium, 1000=Slow, 2000..=3600000 whole seconds=UserDefined),
+/// `u32 extra_len` (0 = none; historically called `data_sharing`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DevicePropertiesStream {
     pub(super) version: u32,
-    scan_rate_ms: u32,
-    data_sharing: u32,
+    pub(super) scan_rate_ms: u32,
+    pub(super) data_sharing: u32,
 }
 
 impl DevicePropertiesStream {
@@ -374,7 +378,7 @@ pub struct ScanGroupChanges {
     /// New scan group name (updates `DeviceList` and `/Services/NameServer`).
     #[serde(default)]
     pub new_name: Option<String>,
-    /// New scan rate in milliseconds (`1..=86_400_000`; updates `DeviceProperties`).
+    /// New scan rate in milliseconds (Vijeo 6.3: `50`=Fast, `250`=Medium, `1000`=Slow, or whole seconds `2000..=3_600_000`=UserDefined).
     #[serde(default)]
     pub scan_rate_ms: Option<u32>,
 }
@@ -430,6 +434,118 @@ pub struct OfflineEquipmentRemoveResult {
     pub equipment: String,
     pub storage: String,
     pub removed_scan_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_scan_group_ns_ids: Vec<u32>,
+}
+
+/// Metadata for a single renamed equipment device (used to sync `TagDatabase` block `4010` and warn on scripts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenamedEquipmentInfo {
+    pub driver: String,
+    pub driver_storage: String,
+    pub old_name: String,
+    pub new_name: String,
+    pub storage: String,
+    /// `/Services/NameServer` IDs of the equipment's scan groups (`ns_scan_group_group`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_group_ns_ids: Vec<u32>,
+}
+
+/// Input tuple for [`prepare_equipment_renames`].
+pub(super) struct EquipmentRenameSpec {
+    pub(super) field: String,
+    pub(super) driver: String,
+    pub(super) driver_storage: String,
+    pub(super) storage: String,
+    pub(super) old_name: String,
+    pub(super) new_name: String,
+}
+
+/// Looks up the `/Services/NameServer` ID of a scan group in `target_storage` (case-insensitive).
+pub fn scan_group_ns_id(c: &mut Cfb, target_storage: &str, scan_group_name: &str) -> Option<u32> {
+    let base = format!("/Targets/{target_storage}");
+    let io = io_path(c, &base);
+    let dl = DriverListStream::parse(&stream(c, &format!("{io}/DriverList"))?)?;
+    let mut ns = NameServerTree::parse(&stream(c, "/Services/NameServer")?)?;
+    let node = ns.find_group_mut(dl.ns_scan_group_group)?;
+    let needle = scan_group_name.trim();
+    node.entries.iter().find(|(_, n)| n.eq_ignore_ascii_case(needle)).map(|(id, _)| *id)
+}
+
+/// Staged edit to an equipment's default scan group `DeviceProperties` stream.
+pub(super) struct PreparedScanRateEdit {
+    pub(super) props_path: String,
+    pub(super) bytes: Vec<u8>,
+    pub(super) before_ms: u32,
+    pub(super) info: ScanGroupInfo,
+}
+
+/// Prepares a validated edit to an equipment's single/default scan group `DeviceProperties` stream
+/// without writing yet (used by `edit_target_extended` for atomic multi-stream commits).
+/// Returns `Ok(None)` when the scan rate already equals `scan_rate_ms`.
+pub(super) fn prepare_equipment_default_scan_rate(
+    c: &mut Cfb,
+    io: &str,
+    driver_storage: &str,
+    equipment_name: &str,
+    equipment_storage: &str,
+    scan_rate_ms: u32,
+) -> VijeoResult<Option<PreparedScanRateEdit>> {
+    validate_scan_rate_ms("scan_rate_ms", scan_rate_ms)?;
+    let epath = format!("{io}/{driver_storage}/{equipment_storage}");
+    let dl_path = format!("{epath}/DeviceList");
+    let raw_dl = stream(c, &dl_path).ok_or_else(|| VijeoError::Refused(format!("equipment '{equipment_name}' has no DeviceList")))?;
+    let dl = DeviceListStream::parse(&raw_dl)
+        .ok_or_else(|| VijeoError::Refused(format!("unrecognized binary format in {dl_path}")))?;
+    if dl.entries.len() != 1 {
+        let names: Vec<&str> = dl.entries.iter().map(|e| e.name.as_str()).collect();
+        return Err(VijeoError::invalid(
+            "scan_rate_ms",
+            format!(
+                "equipment '{equipment_name}' has {} scan groups ({}); use vdz_scangroup_edit specifying scan_group",
+                dl.entries.len(),
+                names.join(", ")
+            ),
+        ));
+    }
+    let sg = &dl.entries[0];
+    let props_path = format!("{epath}/{}/DeviceProperties", sg.storage);
+    let raw_props = stream(c, &props_path)
+        .ok_or_else(|| VijeoError::Refused(format!("scan group '{}' has no DeviceProperties", sg.name)))?;
+    let mut props = DevicePropertiesStream::parse(&raw_props)
+        .ok_or_else(|| VijeoError::Refused(format!("unrecognized binary format in {props_path}")))?;
+    if props.scan_rate_ms == scan_rate_ms {
+        return Ok(None);
+    }
+    let before_ms = props.scan_rate_ms;
+    props.scan_rate_ms = scan_rate_ms;
+    let info = ScanGroupInfo::from_raw(sg.name.clone(), sg.storage.clone(), Some(scan_rate_ms), Some(props.data_sharing));
+    Ok(Some(PreparedScanRateEdit { props_path, bytes: props.encode(), before_ms, info }))
+}
+
+/// Edits the scan rate of an equipment's single/default scan group directly in `DeviceProperties`.
+pub fn edit_equipment_default_scan_rate(
+    c: &mut Cfb,
+    target_storage: &str,
+    driver_storage: &str,
+    equipment_name: &str,
+    equipment_storage: &str,
+    scan_rate_ms: u32,
+) -> VijeoResult<Option<ConfigChange>> {
+    let base = format!("/Targets/{target_storage}");
+    let io = io_path(c, &base);
+    let Some(prep) =
+        prepare_equipment_default_scan_rate(c, &io, driver_storage, equipment_name, equipment_storage, scan_rate_ms)?
+    else {
+        return Ok(None);
+    };
+    write_stream(c, &prep.props_path, &prep.bytes)?;
+    Ok(Some(ConfigChange {
+        item: prep.info.name,
+        field: "scan_rate_ms".into(),
+        before: Some(prep.before_ms.to_string()),
+        after: scan_rate_ms.to_string(),
+    }))
 }
 
 /// Reads the scan groups of an equipment device (`DeviceList` + `<sg>/DeviceProperties`).
@@ -473,9 +589,7 @@ pub fn edit_scan_group(
         crate::validate::name("new_name", n)?;
     }
     if let Some(rate) = changes.scan_rate_ms {
-        if !(1..=86_400_000).contains(&rate) {
-            return Err(VijeoError::invalid("scan_rate_ms", "scan_rate_ms out of range (1..=86400000)"));
-        }
+        validate_scan_rate_ms("scan_rate_ms", rate)?;
     }
 
     let base = format!("/Targets/{target_storage}");
@@ -568,9 +682,7 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
     let sg_name = req.scan_group_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_sg);
     crate::validate::identifier("scan_group_name", sg_name)?;
     if let Some(rate) = req.scan_rate_ms {
-        if !(1..=86_400_000).contains(&rate) {
-            return Err(VijeoError::invalid("scan_rate_ms", "scan_rate_ms out of range (1..=86400000)"));
-        }
+        validate_scan_rate_ms("scan_rate_ms", rate)?;
     }
     if req.port == Some(0) {
         return Err(VijeoError::invalid("port", "port cannot be 0"));
@@ -695,9 +807,9 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
                     }
                     if rates.len() > 1 {
                         warnings.push(format!(
-                            "existing equipment in '{}' have differing scan rates ({} ms); inherited scan_rate_ms from '{}' (pass `clone_from` or `scan_rate_ms` to override)",
+                            "existing equipment in '{}' have differing scan rates ({}); inherited scan rate from '{}' (pass `clone_from`, `scan_mode`/`scan_interval`, or `scan_rate_ms` to override)",
                             drv.name,
-                            rates.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
+                            rates.iter().map(|&r| format_scan_rate(r)).collect::<Vec<_>>().join(", "),
                             pl.entries[0].name
                         ));
                     }
@@ -807,6 +919,7 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
         .map(|a| equipment_address(a, Some(VERIFIED_MODBUS_TCP_PROTOCOL_ID)))
         .unwrap_or_default();
 
+    let sg_info = ScanGroupInfo::from_raw(sg_name.to_owned(), sg_storage.clone(), Some(dev_props.scan_rate_ms), Some(dev_props.data_sharing));
     Ok(OfflineEquipmentAddResult {
         driver: drv.name.clone(),
         driver_storage: drv.storage.clone(),
@@ -819,7 +932,7 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
             port,
             unit_id,
             scan_groups: vec![sg_storage.clone()],
-            scan_group_details: Vec::new(),
+            scan_group_details: vec![sg_info],
         },
         scan_group: ScanGroupConfig {
             name: sg_name.to_owned(),
@@ -894,9 +1007,11 @@ pub fn remove_equipment_offline(
 
     ns.remove_entry_by_name(drv_list.ns_equipment_group, &eq_entry.name)
         .map_err(VijeoError::Refused)?;
+    let mut removed_scan_group_ns_ids = Vec::new();
     for sg in &sg_names {
-        ns.remove_entry_by_name(drv_list.ns_scan_group_group, sg)
-            .map_err(VijeoError::Refused)?;
+        if let Some((ns_id, _)) = ns.remove_entry_by_name(drv_list.ns_scan_group_group, sg).map_err(VijeoError::Refused)? {
+            removed_scan_group_ns_ids.push(ns_id);
+        }
     }
     let ns_bytes = ns.encode();
     if parse_name_server(&ns_bytes).is_none() {
@@ -916,7 +1031,277 @@ pub fn remove_equipment_offline(
         equipment: eq_entry.name,
         storage: eq_entry.storage,
         removed_scan_groups: sg_names,
+        removed_scan_group_ns_ids,
     })
+}
+
+/// Prepares validated stream writes for one or more equipment renames within the same target
+/// (`<io>/<DriverK>/ProtocolList` + `/Services/NameServer` equipment group).
+///
+/// Supports batch renames, swaps (`A <-> B`), chains (`A -> B, B -> C`), and case-only renames
+/// without false collisions. Validates identifier rules, target-wide uniqueness in `NameServer`,
+/// and binary roundtrips before returning any writes.
+pub(super) type PreparedEquipmentRenames = (Vec<(String, Vec<u8>)>, Vec<RenamedEquipmentInfo>);
+
+pub(super) fn prepare_equipment_renames(
+    c: &mut Cfb,
+    io: &str,
+    specs: &[EquipmentRenameSpec],
+) -> VijeoResult<PreparedEquipmentRenames> {
+    if specs.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    for sp in specs {
+        crate::validate::identifier(&sp.field, &sp.new_name)?;
+    }
+
+    let dl_path = format!("{io}/DriverList");
+    let raw_dl = stream(c, &dl_path).ok_or_else(|| VijeoError::Refused(format!("target has no {dl_path}")))?;
+    let drv_list = DriverListStream::parse(&raw_dl)
+        .ok_or_else(|| VijeoError::Refused(format!("unrecognized binary format in {dl_path}")))?;
+
+    let raw_ns = stream(c, "/Services/NameServer")
+        .ok_or_else(|| VijeoError::Internal(".SwxCF has no /Services/NameServer".into()))?;
+    let mut ns = NameServerTree::parse(&raw_ns)
+        .ok_or_else(|| VijeoError::Refused("unrecognized format in /Services/NameServer".into()))?;
+
+    // Collect scan group NameServer IDs for each equipment before mutating NameServer.
+    let mut sg_ns_by_eq: Vec<Vec<u32>> = Vec::with_capacity(specs.len());
+    {
+        let sg_entries: Vec<(u32, String)> = ns
+            .find_group_mut(drv_list.ns_scan_group_group)
+            .map(|n| n.entries.clone())
+            .unwrap_or_default();
+        for sp in specs {
+            let dev_path = format!("{io}/{}/{}/DeviceList", sp.driver_storage, sp.storage);
+            let mut ids = Vec::new();
+            if let Some(raw_dev) = stream(c, &dev_path) {
+                if let Some(dev_list) = DeviceListStream::parse(&raw_dev) {
+                    for sg in &dev_list.entries {
+                        if let Some((id, _)) = sg_entries.iter().find(|(_, n)| n.eq_ignore_ascii_case(&sg.name)) {
+                            ids.push(*id);
+                        }
+                    }
+                }
+            }
+            sg_ns_by_eq.push(ids);
+        }
+    }
+
+    // Load and update each affected driver's ProtocolList.
+    let mut pl_by_driver: std::collections::BTreeMap<String, (String, ProtocolListStream)> = std::collections::BTreeMap::new();
+    for sp in specs {
+        let pl_path = format!("{io}/{}/ProtocolList", sp.driver_storage);
+        if !pl_by_driver.contains_key(&sp.driver_storage) {
+            let raw_pl = stream(c, &pl_path)
+                .ok_or_else(|| VijeoError::Refused(format!("driver '{}' has no ProtocolList", sp.driver)))?;
+            let pl = ProtocolListStream::parse(&raw_pl)
+                .ok_or_else(|| VijeoError::Refused(format!("unrecognized binary format in {pl_path}")))?;
+            pl_by_driver.insert(sp.driver_storage.clone(), (pl_path, pl));
+        }
+        let (_, pl) = pl_by_driver.get_mut(&sp.driver_storage).unwrap();
+        let entry = pl
+            .entries
+            .iter_mut()
+            .find(|e| e.storage == sp.storage)
+            .ok_or_else(|| {
+                VijeoError::Refused(format!(
+                    "equipment '{}' ({}) not found in ProtocolList of driver '{}'",
+                    sp.old_name, sp.storage, sp.driver
+                ))
+            })?;
+        entry.name = sp.new_name.clone();
+    }
+
+    // Check post-rename uniqueness inside each affected ProtocolList.
+    for (drv_storage, (_, pl)) in &pl_by_driver {
+        for (i, a) in pl.entries.iter().enumerate() {
+            if let Some(b) = pl.entries[i + 1..].iter().find(|b| a.name.eq_ignore_ascii_case(&b.name)) {
+                return Err(VijeoError::invalid(
+                    "new_name",
+                    format!("equipment '{}' already exists in driver storage '{drv_storage}' (collides with '{}')", a.name, b.name),
+                ));
+            }
+        }
+    }
+
+    // Update NameServer equipment group by entry position (handles swaps/chains atomically).
+    let eq_node = ns
+        .find_group_mut(drv_list.ns_equipment_group)
+        .ok_or_else(|| VijeoError::Refused(format!("equipment group {} not found in /Services/NameServer", drv_list.ns_equipment_group)))?;
+    let mut ns_updates: Vec<(usize, String, String)> = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let pos = eq_node
+            .entries
+            .iter()
+            .position(|(_, existing)| existing.eq_ignore_ascii_case(&sp.old_name))
+            .ok_or_else(|| {
+                VijeoError::Refused(format!(
+                    "equipment '{}' not found in /Services/NameServer group {}",
+                    sp.old_name, drv_list.ns_equipment_group
+                ))
+            })?;
+        ns_updates.push((pos, sp.new_name.clone(), sp.field.clone()));
+    }
+    for (pos, new_name, _) in &ns_updates {
+        eq_node.entries[*pos].1 = new_name.clone();
+    }
+    // Check target-wide equipment uniqueness in NameServer after all renames.
+    for (i, (_, a)) in eq_node.entries.iter().enumerate() {
+        if let Some((_, b)) = eq_node.entries[i + 1..].iter().find(|(_, b)| a.eq_ignore_ascii_case(b)) {
+            let field = ns_updates
+                .iter()
+                .find(|(_, nn, _)| nn.eq_ignore_ascii_case(a))
+                .map(|(_, _, f)| f.as_str())
+                .unwrap_or("new_name");
+            return Err(VijeoError::invalid(
+                field,
+                format!("equipment '{a}' already exists in this target (collides with '{b}')"),
+            ));
+        }
+    }
+
+    let ns_bytes = ns.encode();
+    if parse_name_server(&ns_bytes).is_none() {
+        return Err(VijeoError::Internal("NameServer became unreadable after renaming equipment".into()));
+    }
+
+    let mut writes: Vec<(String, Vec<u8>)> = Vec::with_capacity(pl_by_driver.len() + 1);
+    for (_, (pl_path, pl)) in pl_by_driver {
+        let pl_bytes = pl.encode();
+        if ProtocolListStream::parse(&pl_bytes).is_none() {
+            return Err(VijeoError::Internal(format!("{pl_path} failed roundtrip after renaming equipment")));
+        }
+        writes.push((pl_path, pl_bytes));
+    }
+    writes.push(("/Services/NameServer".into(), ns_bytes));
+
+    let infos: Vec<RenamedEquipmentInfo> = specs
+        .iter()
+        .zip(sg_ns_by_eq)
+        .map(|(sp, scan_group_ns_ids)| RenamedEquipmentInfo {
+            driver: sp.driver.clone(),
+            driver_storage: sp.driver_storage.clone(),
+            old_name: sp.old_name.clone(),
+            new_name: sp.new_name.clone(),
+            storage: sp.storage.clone(),
+            scan_group_ns_ids,
+        })
+        .collect();
+
+    Ok((writes, infos))
+}
+
+/// Renames an equipment device offline in `ProtocolList` and `/Services/NameServer`.
+///
+/// Works for any driver family (Modbus TCP, Modbus RTU, Ethernet/IP, etc.). Callers should also sync
+/// `/Services/TagDatabase` block `4010` via [`crate::tagdb::TagDb::rename_equipment_scan_groups`] using
+/// the returned `scan_group_ns_ids`.
+pub fn rename_equipment_offline(
+    c: &mut Cfb,
+    target_storage: &str,
+    driver_name: Option<&str>,
+    equipment_name: &str,
+    new_name: &str,
+) -> VijeoResult<RenamedEquipmentInfo> {
+    let eq_query = equipment_name.trim();
+    let new_name = new_name.trim();
+    crate::validate::identifier("new_name", new_name)?;
+
+    let base = format!("/Targets/{target_storage}");
+    let io = io_path(c, &base);
+    let dl_path = format!("{io}/DriverList");
+    let raw_dl = stream(c, &dl_path).ok_or_else(|| VijeoError::Refused(format!("target '{target_storage}' has no DriverList")))?;
+    let drv_list = DriverListStream::parse(&raw_dl)
+        .ok_or_else(|| VijeoError::Refused(format!("unrecognized binary format in {dl_path}")))?;
+
+    let drv_filter = driver_name.map(str::trim).filter(|s| !s.is_empty());
+    let mut matches: Vec<(String, String, String, String)> = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
+    for drv in &drv_list.entries {
+        if let Some(df) = drv_filter {
+            if !drv.name.eq_ignore_ascii_case(df) {
+                continue;
+            }
+        }
+        let pl_path = format!("{io}/{}/ProtocolList", drv.storage);
+        let Some(raw_pl) = stream(c, &pl_path) else { continue };
+        let Some(pl) = ProtocolListStream::parse(&raw_pl) else { continue };
+        for eq in &pl.entries {
+            all_names.push(eq.name.clone());
+            if eq.name.eq_ignore_ascii_case(eq_query) {
+                matches.push((drv.name.clone(), drv.storage.clone(), eq.storage.clone(), eq.name.clone()));
+            }
+        }
+    }
+    let (drv_name, drv_storage, eq_storage, old_name) = match matches.len() {
+        1 => matches.remove(0),
+        0 => {
+            if let Some(df) = drv_filter {
+                if !drv_list.entries.iter().any(|d| d.name.eq_ignore_ascii_case(df)) {
+                    let hint = format_suggestions(df, drv_list.entries.iter().map(|d| d.name.as_str()));
+                    return Err(VijeoError::invalid("driver", format!("driver '{df}' does not exist in {target_storage}{hint}")));
+                }
+            }
+            let hint = format_suggestions(eq_query, all_names.iter().map(String::as_str));
+            return Err(VijeoError::invalid("equipment", format!("equipment '{eq_query}' does not exist in {target_storage}{hint}")));
+        }
+        n => {
+            let drvs: Vec<&str> = matches.iter().map(|(d, ..)| d.as_str()).collect();
+            return Err(VijeoError::invalid(
+                "equipment",
+                format!("{n} equipment items named '{eq_query}' found (drivers: {}): specify driver", drvs.join(", ")),
+            ));
+        }
+    };
+
+    if old_name == new_name {
+        // No-op: return info with current scan group NS IDs without modifying the file.
+        let mut sg_ns_ids = Vec::new();
+        if let Some(raw_ns) = stream(c, "/Services/NameServer") {
+            if let Some(mut ns) = NameServerTree::parse(&raw_ns) {
+                if let Some(sg_node) = ns.find_group_mut(drv_list.ns_scan_group_group) {
+                    if let Some(raw_dev) = stream(c, &format!("{io}/{drv_storage}/{eq_storage}/DeviceList")) {
+                        if let Some(dev_list) = DeviceListStream::parse(&raw_dev) {
+                            for sg in &dev_list.entries {
+                                if let Some((id, _)) = sg_node.entries.iter().find(|(_, n)| n.eq_ignore_ascii_case(&sg.name)) {
+                                    sg_ns_ids.push(*id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(RenamedEquipmentInfo {
+            driver: drv_name,
+            driver_storage: drv_storage,
+            old_name,
+            new_name: new_name.to_owned(),
+            storage: eq_storage,
+            scan_group_ns_ids: sg_ns_ids,
+        });
+    }
+
+    let spec = EquipmentRenameSpec {
+        field: "new_name".into(),
+        driver: drv_name,
+        driver_storage: drv_storage,
+        storage: eq_storage,
+        old_name,
+        new_name: new_name.to_owned(),
+    };
+    let (writes, mut infos) = prepare_equipment_renames(c, &io, &[spec])?;
+    for (path, bytes) in writes {
+        write_stream(c, &path, &bytes)?;
+    }
+    Ok(infos.remove(0))
+}
+
+/// Scans extracted scripts in `target_index` (global actions, panel actions, switch scripts) for
+/// identifier references to an equipment name (`LProtocol`, e.g. `SET1_PM3.openConfig(...)`).
+pub fn equipment_script_references(c: &mut Cfb, target_index: usize, equipment_name: &str) -> Vec<String> {
+    crate::screens::popup_window_script_references(c, target_index, equipment_name)
 }
 
 #[cfg(test)]

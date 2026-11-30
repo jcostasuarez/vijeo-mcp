@@ -2,6 +2,22 @@
 
 All notable changes to `vijeo-mcp` are documented in this file.
 
+## [1.5.0] - 2026-11-30
+
+### Offline I/O Equipment Renaming, Scan Rate Modes, and TagDB Sync
+- **Offline I/O equipment renaming (`target_config_set` & `vdz_batch`)**: added `equipment[].new_name` on `target_config_set` and `VdzBatchStep::EquipmentRename` (`step: "equipment_rename"`) on `vdz_batch`, atomically updating `ProtocolList`, `/Services/NameServer` (`ns_equipment_group`), and `/Services/TagDatabase` block `4010` scan-group display names (`<old>` → `<new>` and `<old>.<sg>` → `<new>.<sg>`). Validates identifiers, target-wide uniqueness, multi-equipment swaps/chains, and warns if any script references the old equipment name (`LProtocol`).
+- **All 4 Vijeo-Designer 6.3 scan rate modes (`ScanRateMode`)**: added `fast` (50 ms), `medium` (250 ms), `slow` (1000 ms), and `user_defined` (`MM:SS` in `00:02..=60:00`, default `00:05`) across `target_config` (`scan_mode`, `scan_interval`, `scan_rate_display`), `target_config_set`, `vdz_scangroup_edit` (now targetable directly by `equipment`), `vdz_equipment_add`, `vdz_batch`, and offline I/O validation.
+- **Safer `vdz_equipment_remove`**: refuses removing equipment still referenced by variables (preventing Error 1110) and cleans up `/Services/TagDatabase` block `4010` entries alongside `ProtocolList` and `/Services/NameServer`.
+
+### Numeric Display Formatting & In-Place Widget Variable Rebinding
+- **Numeric display format inspection & editing (`vdz_panel_objects`, `panel_edit`)**:
+  - `vdz_panel_objects` / `panel_objects` now surface `numeric=<Type>/<Format> whole=<W> decimals=<D>` (plus non-default flags `zero_suppress=false`, `display_zero=false`, `digit_grouping=true`) and `length=<N>` in priority `strings` for `DataDisplay` (`NumericDisplay`/`StringDisplay`) and `ValueAnimation` (`Text`).
+  - `panel_edit` (`set_properties`, offline and online) now edits `data_type` (`integer`/`float`, recompiling `variable` expressions between `getIntValue`/`getFloatValue` on type changes), `format` (`dec`/`hex`/`oct`/`bin` for Integer; `fixed`/`auto`/`scientific` for Float), `whole_digits` (`1..=32`), `decimal_digits` (`0..=15`), `zero_suppress`, `display_zero`, `digit_grouping`, `round_off`, and `display_length` (`1..=300`) on `DataDisplay` and `ValueAnimation`.
+- **Direct in-place variable rebinding (`panel_edit` `set_properties`)**: added structured in-place `variable` rebinding (plus `bit0..bit4`, `channel_1..channel_8`, `min`/`max`, `input_enable`, `buzzer`, `input_status`) across `NativeList`, `DataDisplay`, `Lamp`/`NStateLamp`, `BarGraph`, `Meter`, `TrendGraph`, and `ValueAnimation`, preserving layout, styles, and resource lists while syncing OIDs and `StatusFlags`.
+
+### Popup Window Renaming
+- **Multi-panel, 0-panel, and unnamed/corrupt popup window renaming (`panel_rename`)**: `panel_rename` with `kind: "popup"` now resolves and renames popup windows by decoded name, `W<id>`, `UniqueNameK`, or `""` both offline and online while preserving window/panel IDs.
+
 ## [1.4.0] - 2026-11-30
 
 ### Offline Panel Cloning, Multi-Language Integrity, and Folder/Popup Lifecycle

@@ -466,6 +466,12 @@ pub fn set_switch_properties(node: &mut Node, props: &BTreeMap<String, String>) 
                     changes.push(format!("hold_delay = {secs}"));
                 }
             }
+            "variable" | "var" | "tag" => {
+                return Err(format!(
+                    "Switch '{}' has no single 'variable' property; use 'lamp', 'monitor', 'interlock', 'visibility', or op 'set_actions'",
+                    node.name()
+                ));
+            }
             _ => {
                 return Err(format!(
                     "Switch '{}' does not support property '{key}' (supported: interlock, visibility, lamp, monitor, security_group, buzzer, hold_delay)",
@@ -603,5 +609,13 @@ mod tests {
         slot.1 = sw_node;
         let encoded = po.stream();
         crate::objects::PanelObjects::parse(&encoded).unwrap();
+    }
+
+    #[test]
+    fn switch_variable_property_returns_helpful_hint() {
+        let mut node = sample_switch_node();
+        let err = set_switch_properties(&mut node, &[("variable".into(), "SET5_Cmd".into())].into()).unwrap_err();
+        assert!(err.contains("no single 'variable' property"), "err={err}");
+        assert!(err.contains("set_actions"), "err={err}");
     }
 }

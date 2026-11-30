@@ -551,9 +551,9 @@ fn diff_scan_groups(a: &[ScanGroupConfig], b: &[ScanGroupConfig]) -> (Vec<String
                 let mut changes = Vec::new();
                 push_opt_change(
                     &mut changes,
-                    "scan_rate_ms",
-                    &sa.scan_rate_ms.map(|v| v.to_string()),
-                    &sb.scan_rate_ms.map(|v| v.to_string()),
+                    "scan_rate",
+                    &sa.scan_rate_ms.map(vijeo_core::format_scan_rate),
+                    &sb.scan_rate_ms.map(vijeo_core::format_scan_rate),
                 );
                 push_opt_change(
                     &mut changes,
@@ -1414,7 +1414,7 @@ pub fn export_cfb_docs(
                         Ok(list) if !list.is_empty() => list
                             .iter()
                             .map(|sg| match sg.scan_rate_ms {
-                                Some(ms) => format!("{} ({ms} ms)", sg.name),
+                                Some(ms) => format!("{} ({})", sg.name, vijeo_core::format_scan_rate(ms)),
                                 None => sg.name.clone(),
                             })
                             .collect::<Vec<_>>()

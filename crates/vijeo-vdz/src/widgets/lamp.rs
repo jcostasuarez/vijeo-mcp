@@ -19,12 +19,15 @@
 //! ```
 //! Body: Lamp.dll FUN_610b5c80; wrapper (version, save_flags, style): FUN_610c06f0.
 
+use std::collections::BTreeMap;
+
 use super::bin::{Reader, Writer, R};
-use super::expr::Expr;
+use super::expr::{Expr, ValueKind};
 use super::hmi::{
     label_kind, ColorBlock, ColorLibrary, ImageInfo, ImageStorage, LabelInfo, LabelStorage, LanguageData,
     LanguageDataList, LanguageFont, NativePart, PartBody, Row, Widget,
 };
+use crate::objects::Node;
 
 pub const LAMP_VERSION: u32 = 2;
 
@@ -487,5 +490,254 @@ impl Lamp {
             images: images(0x12, n + 1),
             style: native(s.style, control::WORD_BY_VALUE, n as u16),
         }
+    }
+}
+
+/// Updates properties on a `Lamp` / `NStateLamp` node (`variable`, `bit0`..`bit4`, `visibility`, `blink`).
+/// Passing an empty string for `visibility` or `blink` clears it.
+/// Returns `(changes, referenced_variables)`.
+pub fn set_lamp_properties(node: &mut Node, props: &BTreeMap<String, String>) -> R<(Vec<String>, Vec<String>)> {
+    if node.kind() != "Lamp" {
+        return Err(format!("'{}' is a {}, not a Lamp", node.name(), node.kind()));
+    }
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut lm = Lamp::parse(node.class_data())?;
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    let mut push_vars = |e: &Expr| {
+        for var in e.referenced_vars() {
+            if !vars.contains(&var) {
+                vars.push(var);
+            }
+        }
+    };
+    for (key, value) in props {
+        let v = value.trim();
+        let lower = key.to_ascii_lowercase();
+        match lower.as_str() {
+            "variable" | "var" | "tag" => {
+                if v.is_empty() {
+                    return Err(format!("Lamp '{}' property 'variable' cannot be empty", node.name()));
+                }
+                match &mut lm.source {
+                    LampSource::Bits(bits) if bits.len() == 1 => {
+                        let old_flags = bits[0].flags;
+                        let mut e = Expr::parse_cond(v)?;
+                        if old_flags != 0 {
+                            e.flags = old_flags;
+                        }
+                        push_vars(&e);
+                        let ui = e.ui_string();
+                        bits[0] = e;
+                        changes.push(format!("variable = {ui}"));
+                    }
+                    LampSource::Bits(bits) => {
+                        return Err(format!(
+                            "N-state bit Lamp '{}' has {} bit expressions: specify bit0..bit{} instead of 'variable'",
+                            node.name(),
+                            bits.len(),
+                            bits.len() - 1
+                        ));
+                    }
+                    LampSource::Word { expr, .. } => {
+                        let old_l28 = if expr.l28 != 0 { expr.l28 } else { 0x804 };
+                        let old_flags = expr.flags;
+                        let mut e = Expr::parse_value(v, ValueKind::Int, old_l28)?;
+                        if old_flags != 0 {
+                            e.flags = old_flags;
+                        }
+                        push_vars(&e);
+                        let ui = e.ui_string();
+                        *expr = e;
+                        changes.push(format!("variable = {ui}"));
+                    }
+                }
+            }
+            "bit0" | "bit1" | "bit2" | "bit3" | "bit4" | "bit_0" | "bit_1" | "bit_2" | "bit_3" | "bit_4" => {
+                if v.is_empty() {
+                    return Err(format!("Lamp '{}' property '{key}' cannot be empty", node.name()));
+                }
+                let idx = lower.chars().last().unwrap().to_digit(10).unwrap() as usize;
+                let LampSource::Bits(bits) = &mut lm.source else {
+                    return Err(format!(
+                        "Lamp '{}' is word-controlled: use 'variable' instead of '{key}'",
+                        node.name()
+                    ));
+                };
+                if idx >= bits.len() {
+                    return Err(format!(
+                        "Lamp '{}' only has {} bit expression(s) (bit0..bit{}), got '{key}'",
+                        node.name(),
+                        bits.len(),
+                        bits.len() - 1
+                    ));
+                }
+                let old_flags = bits[idx].flags;
+                let mut e = Expr::parse_cond(v)?;
+                if old_flags != 0 {
+                    e.flags = old_flags;
+                }
+                push_vars(&e);
+                let ui = e.ui_string();
+                bits[idx] = e;
+                changes.push(format!("bit{idx} = {ui}"));
+            }
+            "visibility" | "visibility_control" | "visibilitycontrol" => {
+                if v.is_empty() {
+                    lm.visibility = None;
+                    if let Style::Native(p) = &mut lm.style {
+                        p.visibility = 0;
+                    }
+                    changes.push("visibility = (cleared)".into());
+                } else {
+                    let e = Expr::parse_cond(v)?;
+                    push_vars(&e);
+                    let ui = e.ui_string();
+                    lm.visibility = Some(e);
+                    if let Style::Native(p) = &mut lm.style {
+                        p.visibility = 1;
+                    }
+                    changes.push(format!("visibility = {ui}"));
+                }
+            }
+            "blink" | "blink_control" | "blinkcontrol" => {
+                if v.is_empty() {
+                    lm.blink = None;
+                    changes.push("blink = (cleared)".into());
+                } else {
+                    let speed = lm.blink.as_ref().map(|(_, s)| *s).unwrap_or(1);
+                    let e = Expr::parse_cond(v)?;
+                    push_vars(&e);
+                    let ui = e.ui_string();
+                    lm.blink = Some((e, speed));
+                    changes.push(format!("blink = {ui}"));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Lamp '{}' does not support property '{key}' (supported: variable, bit0..bit4, visibility, blink)",
+                    node.name()
+                ));
+            }
+        }
+    }
+    node.set_class_data(&lm.to_bytes())?;
+    Ok((changes, vars))
+}
+
+/// Replaces `old` with `new` inside structured expressions of a `Lamp` (`source`, `visibility`, `blink`),
+/// recompiling matched expressions so `raw`, `compiled`, `compiled2`, and `lists` stay in sync.
+pub fn replace_lamp_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
+    if node.kind() != "Lamp" {
+        return Ok(0);
+    }
+    let Ok(mut lm) = Lamp::parse(node.class_data()) else {
+        return Ok(0);
+    };
+    let mut hits = 0;
+    match &mut lm.source {
+        LampSource::Bits(bits) => {
+            for e in bits {
+                if e.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+        }
+        LampSource::Word { expr, .. } => {
+            if expr.replace_expr(old, new)? {
+                hits += 1;
+            }
+        }
+    }
+    if let Some(e) = &mut lm.visibility {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if let Some((e, _)) = &mut lm.blink {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if hits > 0 {
+        node.set_class_data(&lm.to_bytes())?;
+    }
+    Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::EMPTY_EXTENSION;
+
+    fn sample_bit_lamp() -> Node {
+        let spec = LampSpec::bool("SET3_Run");
+        let lm = Lamp::new_bool(&spec);
+        Node::new_leaf(LAMP_CLSID, "Lamp01", [0, 0, 32, 32], &EMPTY_EXTENSION, &lm.to_bytes()).unwrap()
+    }
+
+    #[test]
+    fn rebind_lamp_variable_visibility_blink_and_nstate() {
+        let mut node = sample_bit_lamp();
+        let props: BTreeMap<String, String> = [
+            ("variable".into(), "SET5_Run".into()),
+            ("visibility".into(), "HMI_Local_SET == 5".into()),
+            ("blink".into(), "SET5_Alarm".into()),
+        ]
+        .into();
+        let (ch, vars) = set_lamp_properties(&mut node, &props).unwrap();
+        assert_eq!(ch.len(), 3);
+        assert!(vars.contains(&"SET5_Run".to_owned()));
+        assert!(vars.contains(&"HMI_Local_SET".to_owned()));
+        assert!(vars.contains(&"SET5_Alarm".to_owned()));
+
+        let lm = Lamp::parse(node.class_data()).unwrap();
+        assert_eq!(lm.to_bytes(), node.class_data());
+        match &lm.source {
+            LampSource::Bits(bits) => {
+                assert_eq!(bits.len(), 1);
+                assert_eq!(bits[0].compiled, "(TagDB.SET5_Run.getIntValue(0) != 0)");
+            }
+            _ => panic!("expected Bits"),
+        }
+        assert_eq!(lm.visibility.as_ref().unwrap().ui_string(), "HMI_Local_SET == 5");
+        if let Style::Native(p) = &lm.style {
+            assert_eq!(p.visibility, 1);
+        }
+        assert!(lm.blink.is_some());
+
+        // Replace expression on lamp updates compiled + raw.
+        assert_eq!(replace_lamp_expressions(&mut node, "SET5_Run", "SET5_Run2").unwrap(), 1);
+        let lm2 = Lamp::parse(node.class_data()).unwrap();
+        let LampSource::Bits(bits) = &lm2.source else { panic!() };
+        assert_eq!(bits[0].compiled, "(TagDB.SET5_Run2.getIntValue(0) != 0)");
+
+        // N-state bit lamp rejects `variable` and accepts `bit0`/`bit1`.
+        let mut nlm = lm2.clone();
+        nlm.n_state = true;
+        nlm.states = 4;
+        nlm.source = LampSource::Bits(vec![Expr::cond("BitA"), Expr::cond("BitB")]);
+        node.set_class_data(&nlm.to_bytes()).unwrap();
+
+        let err = set_lamp_properties(&mut node, &[("variable".into(), "BitC".into())].into()).unwrap_err();
+        assert!(err.contains("bit0..bit1"), "unexpected err: {err}");
+        let (ch2, vars2) = set_lamp_properties(&mut node, &[("bit1".into(), "BitC".into())].into()).unwrap();
+        assert_eq!(ch2, vec!["bit1 = BitC"]);
+        assert_eq!(vars2, vec!["BitC"]);
+
+        // Word lamp accepts `variable`.
+        let mut wlm = nlm.clone();
+        wlm.source = LampSource::Word {
+            control: control::WORD_BY_VALUE,
+            expr: Expr::parse_value("SET3_Mode", ValueKind::Int, 0x804).unwrap(),
+        };
+        node.set_class_data(&wlm.to_bytes()).unwrap();
+        set_lamp_properties(&mut node, &[("variable".into(), "SET5_Mode".into())].into()).unwrap();
+        let wparsed = Lamp::parse(node.class_data()).unwrap();
+        let LampSource::Word { expr, .. } = &wparsed.source else { panic!() };
+        assert_eq!(expr.compiled, "(TagDB.SET5_Mode.getIntValue(0))");
+        assert_eq!(expr.l28, 0x804);
     }
 }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::props::{encode_props, get, initial, set, set_text, Prop};
 use super::{
     class_header, find_all, folder_path, has_alarm_props, is_numeric_type, prop, put_u32, splice,
-    u32_at, utf16_bytes, Folder, NumericAlarmType, TagDb, Var, CLS_FOLDER, CLS_FOLDERS,
+    u32_at, utf16, utf16_bytes, Folder, NumericAlarmType, TagDb, Var, CLS_FOLDER, CLS_FOLDERS,
     CLS_GROUPS, CLS_VAR, MARK,
 };
 
@@ -1376,6 +1376,299 @@ impl TagDb {
         self.groups.entry("scan").or_default().insert(new_id, name.to_owned());
         self.reindex()?;
         Ok(new_id)
+    }
+
+    /// Renames a scan group entry in block `4010` (section `0x4F`) of the active target when an
+    /// entry's stored name matches `old_name` (case-insensitive). Returns `Ok(true)` if an entry was updated.
+    ///
+    /// Note: Vijeo displays the equipment name in block `4010` for single/default scan groups even
+    /// when `DeviceList` stores `<Eq>SG01`; matching by `old_name` ensures renaming a hidden default
+    /// `DeviceList` name does not overwrite the equipment display name, while renaming an explicit
+    /// scan group keeps `TagDatabase` in sync with `DeviceList` and `NameServer`.
+    pub fn rename_scan_group(&mut self, old_name: &str, new_name: &str) -> Result<bool, String> {
+        let old_name = old_name.trim();
+        let new_name = new_name.trim();
+        if new_name.is_empty() || new_name.chars().any(char::is_control) {
+            return Err(format!("invalid scan group name: «{new_name}»"));
+        }
+        if old_name.eq_ignore_ascii_case(new_name) && old_name == new_name {
+            return Ok(false);
+        }
+        let k = self.active;
+        let g0 = *find_all(&self.b, &class_header(CLS_GROUPS)).get(k).ok_or("block 4010 not found")?;
+        let g1 = *find_all(&self.b, &class_header(CLS_FOLDERS)).get(k).ok_or("block 4011 not found")?;
+        if g1 <= g0 + 16 {
+            return Err("invalid 4010/4011 block".into());
+        }
+        let n_sections = u32_at(&self.b, g0 + 12).ok_or("truncated 4010 header")?;
+        let mut p = g0 + 16;
+        let mut target_entry: Option<(u32, usize, usize)> = None;
+        for _ in 0..n_sections {
+            let kind = u32_at(&self.b, p).ok_or("truncated 4010 section")?;
+            let count = u32_at(&self.b, p + 4).ok_or("truncated 4010 section")?;
+            p += 8;
+            for _ in 0..count {
+                let entry_start = p;
+                let id = u32_at(&self.b, p).ok_or("truncated 4010 entry")?;
+                let chars = u32_at(&self.b, p + 8).ok_or("truncated 4010 entry")? as usize;
+                let entry_end = p + 12 + 2 * chars;
+                if entry_end > g1 {
+                    return Err("4010 entry out of bounds".into());
+                }
+                if kind == prop::SCAN_GROUP && id != 0 && chars > 0 {
+                    if let Some(name) = utf16(&self.b[p + 12..entry_end]) {
+                        if name.eq_ignore_ascii_case(old_name) {
+                            target_entry = Some((id, entry_start, entry_end));
+                        }
+                    }
+                }
+                p = entry_end;
+            }
+        }
+        let Some((id, entry_start, entry_end)) = target_entry else {
+            return Ok(false);
+        };
+        if self
+            .groups
+            .get("scan")
+            .is_some_and(|m| m.iter().any(|(&oid, n)| oid != id && n.eq_ignore_ascii_case(new_name)))
+        {
+            return Err(format!("a scan group «{new_name}» already exists in TagDatabase"));
+        }
+        let ns_id = u32_at(&self.b, entry_start + 4).ok_or("truncated 4010 entry")?;
+        let mut repl = Vec::with_capacity(12 + new_name.len() * 2);
+        repl.extend_from_slice(&id.to_le_bytes());
+        repl.extend_from_slice(&ns_id.to_le_bytes());
+        repl.extend_from_slice(&(new_name.encode_utf16().count() as u32).to_le_bytes());
+        repl.extend_from_slice(&utf16_bytes(new_name));
+        let delta = repl.len() as isize - (entry_end - entry_start) as isize;
+        splice(&mut self.b, entry_start, entry_end, &repl);
+        self.shift_b(entry_end, delta);
+        self.groups.entry("scan").or_default().insert(id, new_name.to_owned());
+        self.reindex()?;
+        Ok(true)
+    }
+
+    /// Atomically updates scan group display names in block `4010` (section `0x4F`) of the active target
+    /// after one or more equipment items are renamed (`(old_eq_name, new_eq_name, sg_ns_ids)`).
+    ///
+    /// Vijeo stores `<EquipName>` for an equipment's single/default scan group (and `<EquipName>.<SG>` when
+    /// prefixed by equipment name). Supports batch renames, chains (`A -> B, B -> C`), and swaps (`A <-> B`)
+    /// without false collisions, preserving each entry's `id` and `ns_id` so all variable links stay intact.
+    /// Returns the number of block `4010` entries updated.
+    pub fn rename_equipment_scan_groups(&mut self, renames: &[(String, String, Vec<u32>)]) -> Result<usize, String> {
+        if renames.is_empty() {
+            return Ok(0);
+        }
+        for (_, new_name, _) in renames {
+            let trimmed = new_name.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(format!("invalid equipment name for TagDatabase scan group: «{trimmed}»"));
+            }
+        }
+        let k = self.active;
+        let g0 = *find_all(&self.b, &class_header(CLS_GROUPS)).get(k).ok_or("block 4010 not found")?;
+        let g1 = *find_all(&self.b, &class_header(CLS_FOLDERS)).get(k).ok_or("block 4011 not found")?;
+        if g1 <= g0 + 16 {
+            return Err("invalid 4010/4011 block".into());
+        }
+        let n_sections = u32_at(&self.b, g0 + 12).ok_or("truncated 4010 header")?;
+        let mut p = g0 + 16;
+        // (id, ns_id, cur_name, entry_start, entry_end)
+        let mut entries: Vec<(u32, u32, String, usize, usize)> = Vec::new();
+        for _ in 0..n_sections {
+            let kind = u32_at(&self.b, p).ok_or("truncated 4010 section")?;
+            let count = u32_at(&self.b, p + 4).ok_or("truncated 4010 section")?;
+            p += 8;
+            for _ in 0..count {
+                let entry_start = p;
+                let id = u32_at(&self.b, p).ok_or("truncated 4010 entry")?;
+                let ns_id = u32_at(&self.b, p + 4).ok_or("truncated 4010 entry")?;
+                let chars = u32_at(&self.b, p + 8).ok_or("truncated 4010 entry")? as usize;
+                let entry_end = p + 12 + 2 * chars;
+                if entry_end > g1 {
+                    return Err("4010 entry out of bounds".into());
+                }
+                if kind == prop::SCAN_GROUP && id != 0 && chars > 0 {
+                    if let Some(name) = utf16(&self.b[p + 12..entry_end]) {
+                        entries.push((id, ns_id, name, entry_start, entry_end));
+                    }
+                }
+                p = entry_end;
+            }
+        }
+
+        let mut planned: Vec<(usize, String)> = Vec::new();
+        let mut final_names: Vec<(u32, String)> = Vec::with_capacity(entries.len());
+        for (idx, (id, ns_id, cur_name, _, _)) in entries.iter().enumerate() {
+            let mut next_name: Option<String> = None;
+            for (old_eq, new_eq, sg_ns_ids) in renames {
+                let old_eq = old_eq.trim();
+                let new_eq = new_eq.trim();
+                let ns_ok = sg_ns_ids.is_empty() || *ns_id == 0 || sg_ns_ids.contains(ns_id);
+                if !ns_ok {
+                    continue;
+                }
+                if cur_name.eq_ignore_ascii_case(old_eq) {
+                    next_name = Some(new_eq.to_owned());
+                    break;
+                }
+                if cur_name.len() > old_eq.len() + 1
+                    && cur_name.is_char_boundary(old_eq.len())
+                    && cur_name[..old_eq.len()].eq_ignore_ascii_case(old_eq)
+                    && cur_name.as_bytes()[old_eq.len()] == b'.'
+                {
+                    next_name = Some(format!("{new_eq}{}", &cur_name[old_eq.len()..]));
+                    break;
+                }
+            }
+            match next_name {
+                Some(nn) if nn != *cur_name => {
+                    final_names.push((*id, nn.clone()));
+                    planned.push((idx, nn));
+                }
+                _ => final_names.push((*id, cur_name.clone())),
+            }
+        }
+        if planned.is_empty() {
+            return Ok(0);
+        }
+        // Check post-rename scan group uniqueness (case-insensitive).
+        for (i, (_, a)) in final_names.iter().enumerate() {
+            if let Some((_, b)) = final_names[i + 1..].iter().find(|(_, b)| a.eq_ignore_ascii_case(b)) {
+                return Err(format!("scan group name collision in TagDatabase after equipment rename: «{a}» / «{b}»"));
+            }
+        }
+
+        // Splice back-to-front so earlier byte offsets remain valid.
+        planned.sort_by_key(|(idx, _)| entries[*idx].3);
+        let updated = planned.len();
+        for (idx, new_name) in planned.into_iter().rev() {
+            let (id, ns_id, _, entry_start, entry_end) = &entries[idx];
+            let mut repl = Vec::with_capacity(12 + new_name.len() * 2);
+            repl.extend_from_slice(&id.to_le_bytes());
+            repl.extend_from_slice(&ns_id.to_le_bytes());
+            repl.extend_from_slice(&(new_name.encode_utf16().count() as u32).to_le_bytes());
+            repl.extend_from_slice(&utf16_bytes(&new_name));
+            let delta = repl.len() as isize - (*entry_end - *entry_start) as isize;
+            splice(&mut self.b, *entry_start, *entry_end, &repl);
+            self.shift_b(*entry_end, delta);
+            self.groups.entry("scan").or_default().insert(*id, new_name);
+        }
+        self.reindex()?;
+        Ok(updated)
+    }
+
+    /// Returns all non-system variable names in the active target whose `SCAN_GROUP` property
+    /// references any block `4010` scan group matching `ns_scan_group_ids` or `sg_names`.
+    pub fn variables_using_scan_groups(&self, ns_scan_group_ids: &[u32], sg_names: &[String]) -> Vec<String> {
+        let mut matched_ids = std::collections::BTreeSet::new();
+        let k = self.active;
+        if let (Some(&g0), Some(&g1)) = (
+            find_all(&self.b, &class_header(CLS_GROUPS)).get(k),
+            find_all(&self.b, &class_header(CLS_FOLDERS)).get(k),
+        ) {
+            if g1 > g0 + 16 {
+                let n_sections = u32_at(&self.b, g0 + 12).unwrap_or(0);
+                let mut p = g0 + 16;
+                for _ in 0..n_sections {
+                    let Some(kind) = u32_at(&self.b, p) else { break };
+                    let Some(count) = u32_at(&self.b, p + 4) else { break };
+                    p += 8;
+                    for _ in 0..count {
+                        let Some(id) = u32_at(&self.b, p) else { break };
+                        let Some(ns_id) = u32_at(&self.b, p + 4) else { break };
+                        let Some(chars) = u32_at(&self.b, p + 8).map(|c| c as usize) else { break };
+                        let entry_end = p + 12 + 2 * chars;
+                        if entry_end > g1 {
+                            break;
+                        }
+                        if kind == prop::SCAN_GROUP && id != 0 {
+                            let by_ns = ns_id != 0 && ns_scan_group_ids.contains(&ns_id);
+                            let by_name = chars > 0
+                                && utf16(&self.b[p + 12..entry_end])
+                                    .is_some_and(|n| sg_names.iter().any(|s| s.eq_ignore_ascii_case(&n)));
+                            if by_ns || by_name {
+                                matched_ids.insert(id);
+                            }
+                        }
+                        p = entry_end;
+                    }
+                }
+            }
+        }
+        if matched_ids.is_empty() {
+            return Vec::new();
+        }
+        self.vars
+            .iter()
+            .filter(|v| !v.system)
+            .filter(|v| get(&v.props, prop::SCAN_GROUP).and_then(Prop::int).is_some_and(|sid| matched_ids.contains(&sid)))
+            .map(|v| v.name.clone())
+            .collect()
+    }
+
+    /// Removes scan group entries in block `4010` (section `0x4F`) of the active target whose
+    /// `ns_id` is in `ns_scan_group_ids` or whose name matches `sg_names` (never removes sentinel `id == 0`).
+    /// Returns the removed names.
+    pub fn remove_scan_groups(&mut self, ns_scan_group_ids: &[u32], sg_names: &[String]) -> Result<Vec<String>, String> {
+        let k = self.active;
+        let g0 = *find_all(&self.b, &class_header(CLS_GROUPS)).get(k).ok_or("block 4010 not found")?;
+        let g1 = *find_all(&self.b, &class_header(CLS_FOLDERS)).get(k).ok_or("block 4011 not found")?;
+        if g1 <= g0 + 16 {
+            return Err("invalid 4010/4011 block".into());
+        }
+        let n_sections = u32_at(&self.b, g0 + 12).ok_or("truncated 4010 header")?;
+        let mut p = g0 + 16;
+        let mut count_at: Option<(usize, u32)> = None;
+        let mut to_remove: Vec<(u32, String, usize, usize)> = Vec::new();
+        for _ in 0..n_sections {
+            let kind = u32_at(&self.b, p).ok_or("truncated 4010 section")?;
+            let count = u32_at(&self.b, p + 4).ok_or("truncated 4010 section")?;
+            if kind == prop::SCAN_GROUP {
+                count_at = Some((p + 4, count));
+            }
+            p += 8;
+            for _ in 0..count {
+                let entry_start = p;
+                let id = u32_at(&self.b, p).ok_or("truncated 4010 entry")?;
+                let ns_id = u32_at(&self.b, p + 4).ok_or("truncated 4010 entry")?;
+                let chars = u32_at(&self.b, p + 8).ok_or("truncated 4010 entry")? as usize;
+                let entry_end = p + 12 + 2 * chars;
+                if entry_end > g1 {
+                    return Err("4010 entry out of bounds".into());
+                }
+                if kind == prop::SCAN_GROUP && id != 0 {
+                    let name = if chars > 0 { utf16(&self.b[p + 12..entry_end]).unwrap_or_default() } else { String::new() };
+                    let by_ns = ns_id != 0 && ns_scan_group_ids.contains(&ns_id);
+                    let by_name = !name.is_empty() && sg_names.iter().any(|s| s.eq_ignore_ascii_case(&name));
+                    if by_ns || by_name {
+                        to_remove.push((id, name, entry_start, entry_end));
+                    }
+                }
+                p = entry_end;
+            }
+        }
+        if to_remove.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (cnt_pos, old_cnt) = count_at.ok_or("scan groups section (0x4F) not found in block 4010")?;
+        let removed_count = to_remove.len() as u32;
+        let mut removed_names = Vec::with_capacity(to_remove.len());
+        // Remove back-to-front so earlier offsets remain valid.
+        for (id, name, start, end) in to_remove.into_iter().rev() {
+            let delta = -((end - start) as isize);
+            splice(&mut self.b, start, end, &[]);
+            self.shift_b(end, delta);
+            if let Some(m) = self.groups.get_mut("scan") {
+                m.remove(&id);
+            }
+            removed_names.push(name);
+        }
+        put_u32(&mut self.b, cnt_pos, old_cnt.saturating_sub(removed_count));
+        removed_names.reverse();
+        self.reindex()?;
+        Ok(removed_names)
     }
 
     /// Clones an existing simple variable (`src_name`) under `new_name` (creating folders as needed),

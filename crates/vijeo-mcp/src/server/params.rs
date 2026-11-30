@@ -513,13 +513,16 @@ pub struct PanelRenameParams {
     /// Target (required with `project`; optional with `path` if there is only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// With `project`: `base` (default) or `popup` (popup window).
+    /// `base` (default) or `popup`. With `popup` (both online with `project` and offline with `path`),
+    /// renames the popup window itself when `panel` has no `\`/`/` separator (including multi-panel,
+    /// 0-panel, or unnamed/corrupt windows); pass `Window\Panel` to rename an inner popup panel.
     #[serde(default)]
     pub kind: PanelKind,
     /// With `path`: group (`Base Panels`, `Master Panels`, or `Popup Windows`, optional).
     #[serde(default)]
     pub group: Option<String>,
-    /// Base panel (`BP:\Folder\Panel`, `Folder\Panel`, or unique name) or popup window.
+    /// Base panel (`BP:\Folder\Panel`, `Folder\Panel`, or unique name), inner popup panel (`Window\Panel`),
+    /// or popup window (by display name, `W<window_number>` / `<window_number>`, `UniqueNameK`, or `""` for a unique unnamed window).
     #[serde(alias = "panel_name")]
     pub panel: String,
     /// New name: starts with a letter, followed by letters, digits, or `_` (Vijeo naming convention).

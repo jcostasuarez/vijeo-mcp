@@ -2464,7 +2464,7 @@ mod live {
                 "port": 502,
                 "unit_id": 1,
                 "scan_group_name": "PlcE2eSG",
-                "scan_rate_ms": 500
+                "scan_rate_ms": 5000
             }))
             .unwrap();
             let eq_res = cfg.vdz_equipment_add(&eq_req).unwrap();
@@ -2513,7 +2513,7 @@ mod live {
             "port": 502,
             "unit_id": 1,
             "scan_group_name": "PlcE2eSG",
-            "scan_rate_ms": 500
+            "scan_rate_ms": 5000
         }))
         .unwrap();
         let eq_res = cfg.vdz_equipment_add(&eq_req).unwrap();

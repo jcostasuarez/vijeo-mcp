@@ -119,7 +119,16 @@ pub enum WidgetDetail {
         buzzer: bool,
     },
     DataDisplay {
+        display_kind: &'static str,
         variable: Option<String>,
+        numeric_type: Option<&'static str>,
+        format: Option<&'static str>,
+        whole_digits: Option<u16>,
+        decimal_digits: Option<u16>,
+        zero_suppress: Option<bool>,
+        display_zero: Option<bool>,
+        digit_grouping: Option<bool>,
+        display_length: Option<u16>,
         input_enabled: bool,
         interlock: Option<String>,
         visibility: Option<String>,
@@ -352,8 +361,55 @@ pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
                 }
             }
             let non_empty_ui = |o: Option<&super::expr::Expr>| o.map(|e| e.ui_string()).filter(|s| !s.trim().is_empty());
+            let display_kind = match dd.kind {
+                super::display::kind::NUMERIC => "Numeric",
+                super::display::kind::STRING => "String",
+                super::display::kind::DATE => "Date",
+                super::display::kind::TIME => "Time",
+                _ => "Unknown",
+            };
+            let (numeric_type, format, whole_digits, decimal_digits, zero_suppress, display_zero, digit_grouping) =
+                if let Some(num) = &dd.numeric {
+                    let nt = if num.data_type == super::display::fmt::FLOAT { "Float" } else { "Integer" };
+                    let fmt = if num.data_type == super::display::fmt::FLOAT {
+                        match dd.format {
+                            super::display::fmt::FIXED => "Fixed",
+                            super::display::fmt::AUTO => "Auto",
+                            super::display::fmt::SCIENTIFIC => "Scientific",
+                            _ => "Fixed",
+                        }
+                    } else {
+                        match dd.format {
+                            super::display::fmt::DEC => "Dec",
+                            super::display::fmt::HEX => "Hex",
+                            super::display::fmt::OCT => "Oct",
+                            super::display::fmt::BIN => "Bin",
+                            _ => "Dec",
+                        }
+                    };
+                    (
+                        Some(nt),
+                        Some(fmt),
+                        Some(num.whole_digits),
+                        Some(num.decimal_digits),
+                        Some(num.zero_suppress != 0),
+                        Some(num.display_zero != 0),
+                        Some(num.digit_grouping != 0),
+                    )
+                } else {
+                    (None, None, None, None, None, None, None)
+                };
             WidgetDetail::DataDisplay {
+                display_kind,
                 variable: non_empty_ui(dd.variable.as_ref()),
+                numeric_type,
+                format,
+                whole_digits,
+                decimal_digits,
+                zero_suppress,
+                display_zero,
+                digit_grouping,
+                display_length: dd.display_length,
                 input_enabled: dd.input_enabled != 0,
                 interlock: (dd.interlock.enabled != 0).then(|| non_empty_ui(dd.interlock.expr.as_ref())).flatten(),
                 visibility: (dd.visibility.enabled != 0).then(|| non_empty_ui(dd.visibility.expr.as_ref())).flatten(),
@@ -458,8 +514,35 @@ pub fn summary_strings(node: &Node) -> Vec<String> {
             }
             v
         }
-        Some(WidgetDetail::DataDisplay { interlock, visibility, .. }) => {
+        Some(WidgetDetail::DataDisplay {
+            numeric_type,
+            format,
+            whole_digits,
+            decimal_digits,
+            zero_suppress,
+            display_zero,
+            digit_grouping,
+            display_length,
+            interlock,
+            visibility,
+            ..
+        }) => {
             let mut v = Vec::new();
+            if let (Some(nt), Some(fmt), Some(whole), Some(dec)) = (numeric_type, format, whole_digits, decimal_digits) {
+                let mut s = format!("numeric={nt}/{fmt} whole={whole} decimals={dec}");
+                if zero_suppress == Some(false) {
+                    s.push_str(" zero_suppress=false");
+                }
+                if display_zero == Some(false) {
+                    s.push_str(" display_zero=false");
+                }
+                if digit_grouping == Some(true) {
+                    s.push_str(" digit_grouping=true");
+                }
+                v.push(s);
+            } else if let Some(len) = display_length {
+                v.push(format!("length={len}"));
+            }
             if let Some(il) = interlock {
                 v.push(format!("interlock={il}"));
             }
@@ -479,6 +562,11 @@ pub fn summary_strings(node: &Node) -> Vec<String> {
         }
         None => Vec::new(),
     };
+    if let Some(num) = anim::value_numeric_summary(node) {
+        if !out.contains(&num) {
+            out.push(num);
+        }
+    }
     if let Some(il) = anim::value_interlock(node) {
         let s = format!("interlock={il}");
         if !out.contains(&s) {
@@ -770,6 +858,48 @@ mod tests {
             other => panic!("unexpected detail: {other:?}"),
         }
         assert!(dd_node.strings().iter().any(|s| s == "interlock=HMI_Local_SET == 3"));
+        assert!(dd_node.strings().iter().any(|s| s == "numeric=Integer/Dec whole=4 decimals=0"));
+
+        // Update numeric format and verify summary_strings surfaces the new format + non-default flags.
+        let fmt_props: BTreeMap<String, String> = [
+            ("data_type".into(), "float".into()),
+            ("format".into(), "fixed".into()),
+            ("whole_digits".into(), "1".into()),
+            ("decimal_digits".into(), "2".into()),
+            ("digit_grouping".into(), "true".into()),
+        ]
+        .into();
+        set_data_display_properties(&mut dd_node, &fmt_props).unwrap();
+        match dd_node.inspect().unwrap().detail {
+            WidgetDetail::DataDisplay {
+                display_kind,
+                numeric_type,
+                format,
+                whole_digits,
+                decimal_digits,
+                digit_grouping,
+                ..
+            } => {
+                assert_eq!(display_kind, "Numeric");
+                assert_eq!(numeric_type, Some("Float"));
+                assert_eq!(format, Some("Fixed"));
+                assert_eq!(whole_digits, Some(1));
+                assert_eq!(decimal_digits, Some(2));
+                assert_eq!(digit_grouping, Some(true));
+            }
+            other => panic!("unexpected detail: {other:?}"),
+        }
+        assert!(
+            dd_node
+                .strings()
+                .iter()
+                .any(|s| s == "numeric=Float/Fixed whole=1 decimals=2 digit_grouping=true")
+        );
+
+        // StringDisplay surfaces length=N.
+        let sdd = DataDisplay::string(&DisplaySpec::new("SET5_Msg"), 24);
+        let sdd_node = Node::new_leaf(dd_guid, "Str01", [0, 0, 120, 24], &EMPTY_EXTENSION, &sdd.to_bytes()).unwrap();
+        assert!(sdd_node.strings().iter().any(|s| s == "length=24"));
 
         // AlarmSummary with alarm group.
         let al = AlarmSummary::default_alarm_summary("Alarmas_SET5", LanguageFont::modern_8x13());

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use vijeo_core::{IoDriverConfig, IoEquipmentConfig, TargetConfig, VijeoError, VijeoResult};
+use vijeo_core::{IoDriverConfig, IoEquipmentConfig, ScanGroupInfo, TargetConfig, VijeoError, VijeoResult};
 
 pub use drivers::*;
 pub use network::*;
@@ -158,7 +158,7 @@ pub(super) fn io_path(c: &Cfb, base: &str) -> String {
         .unwrap_or_else(|| format!("{base}/Component 2"))
 }
 
-fn drivers(c: &mut Cfb, base: &str) -> Vec<IoDriverConfig> {
+fn drivers(c: &mut Cfb, target_storage: &str, base: &str) -> Vec<IoDriverConfig> {
     let io = io_path(c, base);
     let list = stream(c, &format!("{io}/DriverList")).map(|b| records(&b, "Driver")).unwrap_or_default();
     let mut out = Vec::new();
@@ -176,6 +176,11 @@ fn drivers(c: &mut Cfb, base: &str) -> Vec<IoDriverConfig> {
             let protocol_id = rec.map(|r| r[r.len() - 2].clone());
             let address = stream(c, &format!("{epath}/ProtocolConfig")).and_then(|b| versioned_text(&b)).filter(|s| !s.is_empty());
             let (ip_address, port, unit_id) = address.as_deref().map(|a| equipment_address(a, protocol_id.as_deref())).unwrap_or_default();
+            let scan_group_details = read_scan_groups(c, target_storage, &storage, &eq)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|sg| ScanGroupInfo::from_raw(sg.name, sg.storage, sg.scan_rate_ms, sg.data_sharing))
+                .collect();
             equipment.push(IoEquipmentConfig {
                 name: rec.map(|r| r[r.len() - 3].clone()).unwrap_or_else(|| eq.clone()),
                 protocol_id,
@@ -185,7 +190,7 @@ fn drivers(c: &mut Cfb, base: &str) -> Vec<IoDriverConfig> {
                 port,
                 unit_id,
                 scan_groups: substorages(c, &epath),
-                scan_group_details: Vec::new(),
+                scan_group_details,
             });
         }
         out.push(IoDriverConfig {
@@ -277,6 +282,7 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
             _ => storage.clone(),
         };
         let props = target_props(&stream(c, &format!("{base}/PrimaryTarget/Document")).unwrap_or_default());
+        let drivers_cfg = drivers(c, storage, &base);
         out.push(TargetConfig {
             name,
             storage: storage.clone(),
@@ -288,7 +294,7 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
             download: props.download,
             splash_file: props.splash_file,
             other_values: props.other_values,
-            drivers: drivers(c, &base),
+            drivers: drivers_cfg,
         });
     }
     out
@@ -835,19 +841,19 @@ mod tests {
         assert_eq!(sgs[0].scan_rate_ms, Some(250));
         assert_eq!(sgs[0].data_sharing, Some(0));
 
-        // Edit scan rate and rename scan group.
+        // Edit scan rate (Fast = 50 ms) and rename scan group.
         let changes = edit_scan_group(
             &mut c,
             &t.storage,
             &drv.storage,
             &eq.storage,
             "ModbusEquipment01SG01",
-            &ScanGroupChanges { new_name: Some("FastPollSG01".into()), scan_rate_ms: Some(100) },
+            &ScanGroupChanges { new_name: Some("FastPollSG01".into()), scan_rate_ms: Some(50) },
         )
         .unwrap();
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].field, "scan_rate_ms");
-        assert_eq!(changes[0].after, "100");
+        assert_eq!(changes[0].after, "50");
         assert_eq!(changes[1].field, "name");
         assert_eq!(changes[1].before.as_deref(), Some("ModbusEquipment01SG01"));
         assert_eq!(changes[1].after, "FastPollSG01");
@@ -857,7 +863,13 @@ mod tests {
         let sgs_after = read_scan_groups(&mut c2, &t.storage, &drv.storage, &eq.storage).unwrap();
         assert_eq!(sgs_after.len(), 1);
         assert_eq!(sgs_after[0].name, "FastPollSG01");
-        assert_eq!(sgs_after[0].scan_rate_ms, Some(100));
+        assert_eq!(sgs_after[0].scan_rate_ms, Some(50));
+
+        // Verify read_targets populates scan_group_details with classified mode/display.
+        let targets_after = read_targets(&mut c2, None);
+        let sg_det = &targets_after[0].drivers[0].equipment[0].scan_group_details[0];
+        assert_eq!(sg_det.scan_mode, Some(vijeo_core::ScanRateMode::Fast));
+        assert_eq!(sg_det.scan_rate_display.as_deref(), Some("Fast (50 ms)"));
 
         // Verify NameServer reflects the renamed scan group.
         let ns = NameServerTree::parse(&stream(&mut c2, "/Services/NameServer").unwrap()).unwrap();
@@ -868,9 +880,20 @@ mod tests {
         assert!(sg_node.entries.iter().any(|(_, n)| n == "FastPollSG01"));
         assert!(!sg_node.entries.iter().any(|(_, n)| n == "ModbusEquipment01SG01"));
 
-        // Invalid scan_rate_ms (0) or empty changes rejected cleanly.
+        // UserDefined whole seconds (00:05 = 5000 ms, 60:00 = 3_600_000 ms) and Slow (1000 ms) succeed.
+        for rate in [1000, 2000, 5000, 90_000, 3_600_000] {
+            let ch = edit_scan_group(&mut c2, &t.storage, &drv.storage, &eq.storage, "FastPollSG01", &ScanGroupChanges { scan_rate_ms: Some(rate), ..Default::default() }).unwrap();
+            assert_eq!(ch.len(), 1);
+        }
+
+        // Invalid scan_rate_ms (0, 100, 500, 1500, 2500, 3_601_000) or empty changes rejected cleanly.
         assert!(edit_scan_group(&mut c2, &t.storage, &drv.storage, &eq.storage, "FastPollSG01", &ScanGroupChanges::default()).is_err());
-        assert!(edit_scan_group(&mut c2, &t.storage, &drv.storage, &eq.storage, "FastPollSG01", &ScanGroupChanges { scan_rate_ms: Some(0), ..Default::default() }).is_err());
+        for bad in [0, 100, 500, 1500, 2500, 3_601_000, 86_400_000] {
+            assert!(
+                edit_scan_group(&mut c2, &t.storage, &drv.storage, &eq.storage, "FastPollSG01", &ScanGroupChanges { scan_rate_ms: Some(bad), ..Default::default() }).is_err(),
+                "expected invalid scan_rate_ms {bad} to fail"
+            );
+        }
     }
 
     #[test]
@@ -883,7 +906,7 @@ mod tests {
         let t_before = read_targets(&mut c, None).remove(0);
         assert_eq!(t_before.drivers[0].equipment.len(), 1);
 
-        // Add cloned equipment under existing ModbusTCP driver.
+        // Add cloned equipment under existing ModbusTCP driver (UserDefined 00:05 = 5000 ms).
         let added = add_equipment_offline(
             &mut c,
             &t_before.storage,
@@ -895,7 +918,7 @@ mod tests {
                 port: Some(5020),
                 unit_id: Some(7),
                 scan_group_name: Some("PLC_Bomba2_SG".into()),
-                scan_rate_ms: Some(500),
+                scan_rate_ms: Some(5000),
             },
         )
         .unwrap();
@@ -905,7 +928,7 @@ mod tests {
         assert_eq!(added.equipment.port, Some(5020));
         assert_eq!(added.equipment.unit_id, Some(7));
         assert_eq!(added.scan_group.name, "PLC_Bomba2_SG");
-        assert_eq!(added.scan_group.scan_rate_ms, Some(500));
+        assert_eq!(added.scan_group.scan_rate_ms, Some(5000));
 
         // Duplicate equipment name rejected without mutating.
         assert!(add_equipment_offline(
@@ -924,7 +947,9 @@ mod tests {
         let sgs2 = read_scan_groups(&mut c2, &t_after.storage, &t_after.drivers[0].storage, &eq2.storage).unwrap();
         assert_eq!(sgs2.len(), 1);
         assert_eq!(sgs2[0].name, "PLC_Bomba2_SG");
-        assert_eq!(sgs2[0].scan_rate_ms, Some(500));
+        assert_eq!(sgs2[0].scan_rate_ms, Some(5000));
+        assert_eq!(eq2.scan_group_details[0].scan_mode, Some(vijeo_core::ScanRateMode::UserDefined));
+        assert_eq!(eq2.scan_group_details[0].scan_interval.as_deref(), Some("00:05"));
 
         // Remove the newly added equipment and verify clean removal + monotonic next_equipment_num.
         let removed = remove_equipment_offline(&mut c2, &t_after.storage, "ModbusTCP", "PLC_Bomba2").unwrap();
@@ -987,5 +1012,233 @@ mod tests {
             let sgs2 = read_scan_groups(&mut c, &t.storage, &drv.storage, &eq.storage).unwrap();
             assert_eq!(sgs2[0].scan_rate_ms, Some(1000));
         }
+    }
+
+    #[test]
+    fn edit_target_extended_edits_equipment_scan_rate_and_validates_non_standard_rates() {
+        let path = corpus_vdz("McpCarpetas.vdz");
+        if !path.is_file() {
+            return;
+        }
+        let mut c = open_vdz(&path).unwrap();
+        let before = read_targets(&mut c, None).remove(0);
+        assert_eq!(before.drivers[0].equipment[0].scan_group_details[0].scan_rate_ms, Some(250));
+
+        // Update equipment scan rate via edit_target_extended to UserDefined 01:30 (90_000 ms).
+        let ch = ExtendedTargetChanges {
+            equipment: vec![ExtendedEquipmentChanges {
+                name: "M221_Controller".into(),
+                scan_rate_ms: Some(90_000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let edit = edit_target_extended(&mut c, &before, &ch, false).unwrap();
+        assert_eq!(edit.changes.len(), 1);
+        assert_eq!(edit.changes[0].field, "scan_rate_ms");
+        assert_eq!(edit.changes[0].before.as_deref(), Some("250"));
+        assert_eq!(edit.changes[0].after, "90000");
+
+        let mut c2 = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
+        let after = read_targets(&mut c2, None).remove(0);
+        assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&edit.expected).unwrap());
+        let sg = &after.drivers[0].equipment[0].scan_group_details[0];
+        assert_eq!(sg.scan_mode, Some(vijeo_core::ScanRateMode::UserDefined));
+        assert_eq!(sg.scan_interval.as_deref(), Some("01:30"));
+        assert_eq!(sg.scan_rate_display.as_deref(), Some("UserDefined (01:30)"));
+
+        // Injecting a non-standard 500 ms directly triggers warnings in both validate_io and vdz_validate.
+        let io = io_path(&c2, &format!("/Targets/{}", after.storage));
+        let dp_path = format!(
+            "{io}/{}/{}/{}/DeviceProperties",
+            after.drivers[0].storage,
+            after.drivers[0].equipment[0].storage,
+            sg.storage
+        );
+        let mut bad_dp = stream(&mut c2, &dp_path).unwrap();
+        bad_dp[4..8].copy_from_slice(&500u32.to_le_bytes());
+        write_stream(&mut c2, &dp_path, &bad_dp).unwrap();
+        let bad_target = read_targets(&mut c2, None).remove(0);
+        let mut io_diags = Vec::new();
+        crate::validator::rules::io::validate_io(&bad_target, &mut io_diags);
+        assert!(
+            io_diags.iter().any(|d| d.line.contains("non-standard scan rate (500 ms)")),
+            "expected validate_io warning on 500 ms, got: {io_diags:?}"
+        );
+        let vdz_rep = crate::vdz_validate::validate_cfb(
+            &mut c2,
+            None,
+            &crate::vdz_validate::ValidateOptions { include_scripts: false, ..Default::default() },
+        )
+        .unwrap();
+        assert!(
+            vdz_rep.diagnostics.iter().any(|d| d.rule == "invalid_scan_rate"),
+            "expected vdz_validate invalid_scan_rate warning, got: {:?}",
+            vdz_rep.diagnostics
+        );
+    }
+
+    #[test]
+    fn ezeiza_set5_in_memory_all_four_scan_modes_roundtrip() {
+        let p = std::path::Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET5_VJD6.3_20261128.vdz");
+        if !p.is_file() {
+            return;
+        }
+        // Read-only into memory (NEVER mutates original .vdz).
+        let mut c = open_vdz(p).unwrap();
+        let before = read_targets(&mut c, None).remove(0);
+        let eqs = &before.drivers[0].equipment;
+        assert!(eqs.len() >= 21, "expected 21 equipment items in EZEIZA_SET5");
+        assert!(eqs.iter().all(|e| e.scan_group_details.len() == 1 && e.scan_group_details[0].scan_rate_ms == Some(250)));
+
+        // Configure 4 different equipment items to Fast (50), Medium (250), Slow (1000), and UserDefined (01:30 = 90_000).
+        let changes = ExtendedTargetChanges {
+            equipment: vec![
+                ExtendedEquipmentChanges { name: "SET5_PLC_MT".into(), scan_rate_ms: Some(50), ..Default::default() },
+                ExtendedEquipmentChanges { name: "SET5_PLC_BT".into(), scan_rate_ms: Some(1000), ..Default::default() },
+                ExtendedEquipmentChanges { name: "SET5_PM3".into(), scan_rate_ms: Some(90_000), ..Default::default() },
+                ExtendedEquipmentChanges { name: "SET1_PLC_MT".into(), scan_rate_ms: Some(3_600_000), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let edit = edit_target_extended(&mut c, &before, &changes, true).unwrap();
+        assert_eq!(edit.changes.len(), 4);
+
+        let mut c2 = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
+        let after = read_targets(&mut c2, None).remove(0);
+        let rate_of = |name: &str| {
+            after.drivers[0]
+                .equipment
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap()
+                .scan_group_details[0]
+                .clone()
+        };
+        assert_eq!(rate_of("SET5_PLC_MT").scan_mode, Some(vijeo_core::ScanRateMode::Fast));
+        assert_eq!(rate_of("SET5_PLC_BT").scan_mode, Some(vijeo_core::ScanRateMode::Slow));
+        assert_eq!(rate_of("SET5_PM3").scan_interval.as_deref(), Some("01:30"));
+        assert_eq!(rate_of("SET1_PLC_MT").scan_interval.as_deref(), Some("60:00"));
+        // Spanish localized storage "Grupo de escaneo1" preserved cleanly on SET1_PLC_MT
+        assert_eq!(rate_of("SET1_PLC_MT").storage, "Grupo de escaneo1");
+    }
+
+    #[test]
+    fn renames_equipment_offline_including_ezeiza_set5_batch_and_swap() {
+        // 1. Single rename + validation on McpCarpetas.vdz
+        let path = corpus_vdz("McpCarpetas.vdz");
+        if path.is_file() {
+            let mut c = open_vdz(&path).unwrap();
+            let before = read_targets(&mut c, None).remove(0);
+            let old_eq = before.drivers[0].equipment[0].name.clone();
+            // Invalid identifier rejected
+            assert!(rename_equipment_offline(&mut c, &before.storage, None, &old_eq, "Bad Name!").is_err());
+            // Rename succeeds
+            let info = rename_equipment_offline(&mut c, &before.storage, None, &old_eq, "M221_Renamed").unwrap();
+            assert_eq!(info.old_name, old_eq);
+            assert_eq!(info.new_name, "M221_Renamed");
+            let mut c2 = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
+            let after = read_targets(&mut c2, None).remove(0);
+            assert_eq!(after.drivers[0].equipment[0].name, "M221_Renamed");
+            // NameServer updated
+            let io = io_path(&c2, &format!("/Targets/{}", after.storage));
+            let dl = DriverListStream::parse(&stream(&mut c2, &format!("{io}/DriverList")).unwrap()).unwrap();
+            let mut ns = NameServerTree::parse(&stream(&mut c2, "/Services/NameServer").unwrap()).unwrap();
+            let eq_entries = &ns.find_group_mut(dl.ns_equipment_group).unwrap().entries;
+            assert!(eq_entries.iter().any(|(_, n)| n == "M221_Renamed"));
+            assert!(!eq_entries.iter().any(|(_, n)| n == &old_eq));
+        }
+
+        // 2. Real EZEIZA_SET5_VJD6.3_20261128.vdz (read-only into memory): rename all 6 SETx_PM3/PM4 -> PM1/PM2 + TagDB sync + swap
+        let p = std::path::Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET5_VJD6.3_20261128.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut c = open_vdz(p).unwrap();
+        let before = read_targets(&mut c, None).remove(0);
+        let pairs = [
+            ("SET1_PM3", "SET1_PM1"),
+            ("SET1_PM4", "SET1_PM2"),
+            ("SET3_PM3", "SET3_PM1"),
+            ("SET3_PM4", "SET3_PM2"),
+            ("SET5_PM3", "SET5_PM1"),
+            ("SET5_PM4", "SET5_PM2"),
+        ];
+        // Collision with existing equipment rejected without mutating
+        let collision = ExtendedTargetChanges {
+            equipment: vec![ExtendedEquipmentChanges {
+                name: "SET1_PM3".into(),
+                new_name: Some("SET1_PM4".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(edit_target_extended(&mut c, &before, &collision, true).is_err());
+
+        // Batch rename all 6 equipment items
+        let changes = ExtendedTargetChanges {
+            equipment: pairs
+                .iter()
+                .map(|(old, new)| ExtendedEquipmentChanges {
+                    name: (*old).into(),
+                    new_name: Some((*new).into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let edit = edit_target_extended(&mut c, &before, &changes, true).unwrap();
+        assert_eq!(edit.renamed_equipment.len(), 6);
+        assert_eq!(edit.changes.len(), 6);
+
+        // Sync TagDatabase scan group labels
+        let raw_db = stream(&mut c, "/Services/TagDatabase").unwrap();
+        let raw_ns = stream(&mut c, "/Services/NameServer").unwrap();
+        let mut db = crate::tagdb::TagDb::parse(raw_db, raw_ns).unwrap();
+        let db_renames: Vec<(String, String, Vec<u32>)> = edit
+            .renamed_equipment
+            .iter()
+            .map(|r| (r.old_name.clone(), r.new_name.clone(), r.scan_group_ns_ids.clone()))
+            .collect();
+        let updated_sgs = db.rename_equipment_scan_groups(&db_renames).unwrap();
+        assert_eq!(updated_sgs, 6);
+        let (db_bytes, _) = db.into_streams();
+        write_stream(&mut c, "/Services/TagDatabase", &db_bytes).unwrap();
+
+        // Roundtrip CFB and verify ProtocolList, NameServer, and TagDatabase variables
+        let mut c2 = cfb::CompoundFile::open(Cursor::new(into_bytes(c).unwrap())).unwrap();
+        let after = read_targets(&mut c2, None).remove(0);
+        let eq_names: Vec<&str> = after.drivers[0].equipment.iter().map(|e| e.name.as_str()).collect();
+        for (old, new) in &pairs {
+            assert!(eq_names.contains(new), "missing renamed equipment {new}");
+            assert!(!eq_names.contains(old), "old equipment {old} still present");
+        }
+        let db2 = crate::tagdb::TagDb::parse(
+            stream(&mut c2, "/Services/TagDatabase").unwrap(),
+            stream(&mut c2, "/Services/NameServer").unwrap(),
+        )
+        .unwrap();
+        let vars = db2.variables(&after.name, false, false);
+        for (old, new) in &pairs {
+            assert!(
+                vars.iter().any(|v| v.extra.get("ScanGroup").map(String::as_str) == Some(*new)),
+                "expected variables with ScanGroup={new}"
+            );
+            assert!(
+                !vars.iter().any(|v| v.extra.get("ScanGroup").map(String::as_str) == Some(*old)),
+                "stale variables still reference ScanGroup={old}"
+            );
+        }
+
+        // Atomic swap SET1_PM1 <-> SET1_PM2 in one edit
+        let swap = ExtendedTargetChanges {
+            equipment: vec![
+                ExtendedEquipmentChanges { name: "SET1_PM1".into(), new_name: Some("SET1_PM2".into()), ..Default::default() },
+                ExtendedEquipmentChanges { name: "SET1_PM2".into(), new_name: Some("SET1_PM1".into()), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let swap_edit = edit_target_extended(&mut c2, &after, &swap, true).unwrap();
+        assert_eq!(swap_edit.renamed_equipment.len(), 2);
     }
 }

@@ -340,39 +340,36 @@ impl Vd63Backend {
         let names = swx::target_names(&mut cfb).unwrap_or_default();
         let k = target_index(&names, Some(target))?;
         let raw = screens::list_screens(&mut cfb, k, false);
+        let popup_windows = screens::list_popup_windows(&mut cfb, k).unwrap_or_default();
         let mut out = Vec::new();
-        let mut popups: BTreeMap<String, vxml::Screen> = BTreeMap::new();
-        for s in raw {
-            match s.group {
-                screens::BASE => {
-                    out.push(vxml::Screen {
-                        popup: false,
-                        path: s.path(),
-                        name: s.name.clone(),
-                        number: s.id,
-                        panel_ids: vec![format!("P{}", s.id)],
-                    });
-                }
-                screens::POPUP => {
-                    if let Some((wname, wid)) = &s.window {
-                        let mut parts = s.folders.clone();
-                        parts.push(wname.clone());
-                        let wpath = parts.join("\\");
-                        let key = wpath.to_ascii_lowercase();
-                        let entry = popups.entry(key).or_insert_with(|| vxml::Screen {
-                            popup: true,
-                            path: wpath,
-                            name: wname.clone(),
-                            number: *wid,
-                            panel_ids: Vec::new(),
-                        });
-                        entry.panel_ids.push(format!("P{}", s.id));
-                    }
-                }
-                _ => {}
+        for s in &raw {
+            if s.group == screens::BASE {
+                out.push(vxml::Screen {
+                    popup: false,
+                    path: s.path(),
+                    name: s.name.clone(),
+                    number: s.id,
+                    panel_ids: vec![format!("P{}", s.id)],
+                });
             }
         }
-        out.extend(popups.into_values());
+        // Build popup window entries directly from `list_popup_windows` so `path` is always the window name
+        // (never prefixed with inner panel folders) and 0-panel or unnamed popup windows are included.
+        for pw in popup_windows {
+            let prefix = format!("{}/", pw.dir);
+            let panel_ids: Vec<String> = raw
+                .iter()
+                .filter(|s| s.group == screens::POPUP && s.dir.starts_with(&prefix))
+                .map(|s| format!("P{}", s.id))
+                .collect();
+            out.push(vxml::Screen {
+                popup: true,
+                path: pw.name.clone(),
+                name: pw.name,
+                number: pw.window_id,
+                panel_ids,
+            });
+        }
         Ok((k, out))
     }
 

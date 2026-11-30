@@ -4,19 +4,20 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::langdb::LangTable;
 use crate::objects::{Node, PanelObjects};
-use crate::tagdb::TagDb;
+use crate::tagdb::{prop, Prop, TagDb};
 use crate::widgets::alarm_summary::{self, AlarmSummary};
 use crate::widgets::anim;
-use crate::widgets::bargraph::BarGraph;
+use crate::widgets::bargraph::{self, BarGraph};
 use crate::widgets::display::{self, DataDisplay};
 use crate::widgets::expr;
 use crate::widgets::hmi::{ImageInfo, LabelStorage};
 use crate::widgets::lamp::{self, Lamp};
-use crate::widgets::meter::Meter;
+use crate::widgets::meter::{self, Meter};
 use crate::widgets::nativelist::NativeList;
 use crate::widgets::shapes;
 use crate::widgets::smartobj::{self, PropInput, PropValue};
 use crate::widgets::switch::{self, Switch};
+use crate::widgets::trend::{self, TrendGraph};
 
 use super::links::{resolve_expr_oid, resolve_node_links, resolve_var_link};
 use super::Cfb;
@@ -530,7 +531,50 @@ fn resolve_alarm_group_name(alarm_groups: &[(u32, String)], query: &str) -> Resu
 pub(super) fn is_anim_property_key(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
-        "interlock" | "interlock_tag" | "interlocktag" | "visibility" | "visibility_control" | "visibilitycontrol"
+        "variable"
+            | "var"
+            | "tag"
+            | "value"
+            | "value_expr"
+            | "valueexpr"
+            | "data_type"
+            | "numeric_type"
+            | "variable_type"
+            | "datatype"
+            | "numerictype"
+            | "type"
+            | "format"
+            | "numeric_format"
+            | "display_format"
+            | "whole_digits"
+            | "digits"
+            | "integer_digits"
+            | "wholedigits"
+            | "integerdigits"
+            | "decimal_digits"
+            | "decimals"
+            | "decimal_places"
+            | "decimaldigits"
+            | "decimalplaces"
+            | "fraction"
+            | "precision"
+            | "zero_suppress"
+            | "zerosuppress"
+            | "suppress_leading_zeros"
+            | "round_off"
+            | "roundoff"
+            | "display_length"
+            | "length"
+            | "displaylength"
+            | "input_status"
+            | "inputstatustag"
+            | "input_status_tag"
+            | "interlock"
+            | "interlock_tag"
+            | "interlocktag"
+            | "visibility"
+            | "visibility_control"
+            | "visibilitycontrol"
     )
 }
 
@@ -551,6 +595,10 @@ pub(super) fn replace_node_structured_and_raw(
     let mut saved_switch = None;
     let mut saved_dd = None;
     let mut saved_nl = None;
+    let mut saved_lamp = None;
+    let mut saved_bg = None;
+    let mut saved_meter = None;
+    let mut saved_trend = None;
     let mut saved_alarm_group = None;
 
     match n.kind().as_str() {
@@ -581,6 +629,46 @@ pub(super) fn replace_node_structured_and_raw(
                 needs_resolve = true;
                 if overlap {
                     saved_nl = NativeList::parse(n.class_data()).ok();
+                }
+            }
+        }
+        "Lamp" => {
+            let lh = lamp::replace_lamp_expressions(n, old, new)?;
+            if lh > 0 {
+                hits += lh;
+                needs_resolve = true;
+                if overlap {
+                    saved_lamp = Lamp::parse(n.class_data()).ok();
+                }
+            }
+        }
+        "BarGraph" => {
+            let bh = bargraph::replace_bargraph_expressions(n, old, new)?;
+            if bh > 0 {
+                hits += bh;
+                needs_resolve = true;
+                if overlap {
+                    saved_bg = BarGraph::parse(n.class_data()).ok();
+                }
+            }
+        }
+        "Meter" => {
+            let mh = meter::replace_meter_expressions(n, old, new)?;
+            if mh > 0 {
+                hits += mh;
+                needs_resolve = true;
+                if overlap {
+                    saved_meter = Meter::parse(n.class_data()).ok();
+                }
+            }
+        }
+        "TrendGraph" => {
+            let th = trend::replace_trend_expressions(n, old, new)?;
+            if th > 0 {
+                hits += th;
+                needs_resolve = true;
+                if overlap {
+                    saved_trend = TrendGraph::parse(n.class_data()).ok();
                 }
             }
         }
@@ -633,6 +721,7 @@ pub(super) fn replace_node_structured_and_raw(
                     dd.hi = dd_saved.hi;
                     dd.lo = dd_saved.lo;
                     dd.lolo = dd_saved.lolo;
+                    dd.input = dd_saved.input;
                     n.set_class_data(&dd.to_bytes())?;
                 }
             } else if let Some(nl_saved) = saved_nl {
@@ -642,6 +731,36 @@ pub(super) fn replace_node_structured_and_raw(
                     nl.visibility = nl_saved.visibility;
                     nl.blink = nl_saved.blink;
                     n.set_class_data(&nl.write())?;
+                }
+            } else if let Some(lamp_saved) = saved_lamp {
+                if let Ok(mut l) = Lamp::parse(n.class_data()) {
+                    l.source = lamp_saved.source;
+                    l.visibility = lamp_saved.visibility;
+                    l.blink = lamp_saved.blink;
+                    n.set_class_data(&l.to_bytes())?;
+                }
+            } else if let Some(bg_saved) = saved_bg {
+                if let Ok(mut bg) = BarGraph::parse(n.class_data()) {
+                    bg.variable = bg_saved.variable;
+                    bg.min_expr = bg_saved.min_expr;
+                    bg.max_expr = bg_saved.max_expr;
+                    bg.scale_expr = bg_saved.scale_expr;
+                    n.set_class_data(&bg.write())?;
+                }
+            } else if let Some(meter_saved) = saved_meter {
+                if let Ok(mut m) = Meter::parse(n.class_data()) {
+                    m.variable = meter_saved.variable;
+                    m.min_expr = meter_saved.min_expr;
+                    m.max_expr = meter_saved.max_expr;
+                    m.scale_expr = meter_saved.scale_expr;
+                    n.set_class_data(&m.write())?;
+                }
+            } else if let Some(trend_saved) = saved_trend {
+                if let Ok(mut tg) = TrendGraph::parse(n.class_data()) {
+                    tg.channels = trend_saved.channels;
+                    tg.trigger_clear = trend_saved.trigger_clear;
+                    tg.enable_trigger_clear = trend_saved.enable_trigger_clear;
+                    n.set_class_data(&tg.write())?;
                 }
             } else if let Some(grp_saved) = saved_alarm_group {
                 if let Ok(mut a) = AlarmSummary::parse(n.class_data()) {
@@ -745,6 +864,109 @@ pub(super) fn load_so_items(cfb: &mut Cfb, comp_dir: &str) -> BTreeMap<String, s
     out
 }
 
+fn var_is_float(db: &TagDb, name: &str) -> Option<bool> {
+    let want = name.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let is_real_type = |ty: &str| matches!(ty.to_ascii_uppercase().as_str(), "REAL" | "FLOAT" | "LREAL");
+    let find_any = |q: &str| db.find_var(q).or_else(|| db.vars.iter().find(|v| v.name.eq_ignore_ascii_case(q)));
+    if let Some(v) = find_any(want) {
+        let code = v.props.iter().find(|p| p.id == prop::TYPE).and_then(Prop::int);
+        return Some(is_real_type(&db.data_type_name(code)));
+    }
+    if let Some((inst, member)) = want.rsplit_once('.') {
+        if let Some(v) = find_any(inst) {
+            let code = v.props.iter().find(|p| p.id == prop::TYPE).and_then(Prop::int);
+            if let Some(ty) = code.and_then(|c| db.data_type(c)) {
+                if let Some((_, _, m_code)) = ty.members.iter().find(|m| m.1.eq_ignore_ascii_case(member)) {
+                    return Some(is_real_type(&db.data_type_name(Some(*m_code))));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_non_expr_property_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "security_group"
+            | "securitygroup"
+            | "buzzer"
+            | "buzzer_on_touch"
+            | "buzzerontouch"
+            | "buzzerontouchenabled"
+            | "input_enable"
+            | "input_enabled"
+            | "inputenable"
+            | "inputmode"
+            | "input_mode"
+            | "input"
+            | "hold_delay"
+            | "holddelay"
+            | "alarm_group"
+            | "alarmgroup"
+            | "description"
+            | "data_type"
+            | "numeric_type"
+            | "variable_type"
+            | "datatype"
+            | "numerictype"
+            | "type"
+            | "format"
+            | "numeric_format"
+            | "display_format"
+            | "whole_digits"
+            | "digits"
+            | "integer_digits"
+            | "wholedigits"
+            | "integerdigits"
+            | "decimal_digits"
+            | "decimals"
+            | "decimal_places"
+            | "decimaldigits"
+            | "decimalplaces"
+            | "fraction"
+            | "precision"
+            | "zero_suppress"
+            | "zerosuppress"
+            | "suppress_leading_zeros"
+            | "display_zero"
+            | "displayzero"
+            | "show_zero"
+            | "digit_grouping"
+            | "digitgrouping"
+            | "thousands_separator"
+            | "grouping"
+            | "round_off"
+            | "roundoff"
+            | "display_length"
+            | "length"
+            | "displaylength"
+    )
+}
+
+/// Canonicalizes variable identifiers in widget expression properties against `TagDb` so compiled
+/// Java expressions (`TagDB.<Var>`) and `lists` always carry exact `TagDb` casing.
+/// Unknown identifiers are preserved verbatim so downstream `resolve_var_link` reports them cleanly.
+fn canonicalize_props_for_widget(props: &BTreeMap<String, String>, db: &TagDb) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in props {
+        let trimmed = v.trim();
+        if is_non_expr_property_key(k) || trimmed.is_empty() || trimmed.parse::<f64>().is_ok() {
+            out.insert(k.clone(), v.clone());
+            continue;
+        }
+        let canon = expr::canonicalize_expr_vars(trimmed, |ident| {
+            Ok(resolve_var_link(db, ident).map(|(_, c, _)| c).unwrap_or_else(|_| ident.to_owned()))
+        })
+        .unwrap_or_else(|_| v.clone());
+        out.insert(k.clone(), canon);
+    }
+    out
+}
+
 pub(super) fn set_properties_offline(
     n: &mut Node,
     props: &BTreeMap<String, String>,
@@ -781,10 +1003,12 @@ pub(super) fn set_properties_offline(
             let input = match &p.value {
                 PropValue::Tag { .. } => {
                     let v = value.trim();
-                    if !v.is_empty() {
-                        resolve_var_link(db, v)?;
-                    }
-                    PropInput::Variable(v.to_owned())
+                    let canonical = if !v.is_empty() {
+                        resolve_var_link(db, v)?.1
+                    } else {
+                        String::new()
+                    };
+                    PropInput::Variable(canonical)
                 }
                 PropValue::Color(_) => PropInput::Color(value.clone()),
                 PropValue::AlarmGroup { .. } => {
@@ -812,54 +1036,35 @@ pub(super) fn set_properties_offline(
         return Err(format!("'{name_owned}' is not a smart object: it has no properties"));
     }
 
-    match kind.as_str() {
-        "AlarmSummary" => alarm_summary::set_alarm_summary_properties(n, props, |q| resolve_alarm_group_name(alarm_groups, q)),
-        "Switch" => {
-            let (done, vars) = switch::set_switch_properties(n, props)?;
-            for v in &vars {
-                resolve_var_link(db, v)?;
-            }
-            if !vars.is_empty() {
-                resolve_node_links(n, db)?;
-            }
-            Ok(done)
-        }
-        "DataDisplay" => {
-            let (done, vars) = expr::set_data_display_properties(n, props)?;
-            for v in &vars {
-                resolve_var_link(db, v)?;
-            }
-            if !vars.is_empty() {
-                resolve_node_links(n, db)?;
-            }
-            Ok(done)
-        }
-        "NativeList" => {
-            let (done, vars) = expr::set_native_list_properties(n, props)?;
-            for v in &vars {
-                resolve_var_link(db, v)?;
-            }
-            if !vars.is_empty() {
-                resolve_node_links(n, db)?;
-            }
-            Ok(done)
-        }
+    if kind == "AlarmSummary" {
+        return alarm_summary::set_alarm_summary_properties(n, props, |q| resolve_alarm_group_name(alarm_groups, q));
+    }
+
+    let canon_props = canonicalize_props_for_widget(props, db);
+    let (done, vars) = match kind.as_str() {
+        "Switch" => switch::set_switch_properties(n, &canon_props)?,
+        "DataDisplay" => expr::set_data_display_properties(n, &canon_props)?,
+        "NativeList" => expr::set_native_list_properties(n, &canon_props)?,
+        "Lamp" => lamp::set_lamp_properties(n, &canon_props)?,
+        "BarGraph" => bargraph::set_bargraph_properties_with(n, &canon_props, |name| var_is_float(db, name))?,
+        "Meter" => meter::set_meter_properties_with(n, &canon_props, |name| var_is_float(db, name))?,
+        "TrendGraph" => trend::set_trend_properties(n, &canon_props)?,
         _ => {
-            if let Some(bad_key) = props.keys().find(|k| !is_anim_property_key(k)) {
+            if let Some(bad_key) = canon_props.keys().find(|k| !is_anim_property_key(k)) {
                 return Err(format!(
-                    "'{name_owned}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: interlock, visibility)"
+                    "'{name_owned}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: variable, data_type, format, whole_digits, decimal_digits, zero_suppress, round_off, display_length, input_status, interlock, visibility)"
                 ));
             }
-            let (done, vars) = anim::set_node_anim_properties(n, props)?;
-            for v in &vars {
-                resolve_var_link(db, v)?;
-            }
-            if !vars.is_empty() {
-                resolve_node_links(n, db)?;
-            }
-            Ok(done)
+            anim::set_node_anim_properties(n, &canon_props)?
         }
+    };
+    for v in &vars {
+        resolve_var_link(db, v)?;
     }
+    if !vars.is_empty() {
+        resolve_node_links(n, db)?;
+    }
+    Ok(done)
 }
 
 #[cfg(test)]

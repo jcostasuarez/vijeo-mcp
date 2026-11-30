@@ -235,15 +235,18 @@ pub enum PanelEditOp {
         #[serde(default)]
         off: Option<String>,
     },
-    /// Updates object properties (`{id: value}`):
+    /// Updates object properties (`{id: value}`), including direct variable rebinding in-place (preserving position, size, styles, text/color resource lists, and updating OIDs + `StatusFlags`):
     /// - SmartObjects (IDs and options from `panel_objects`): variables (`Folder.Var`, empty to clear), `alarm_group`
     ///   (group name or ID), `RRGGBB` colors, combos by value or label, numbers, booleans (`true`/`false`), chars, strings.
-    /// - `AlarmSummary`: `alarm_group`, `show_buttons`, `show_column_titles`, `double_line`.
+    /// - `NativeList` (TextDisplay / MessageDisplay / ImageDisplay): `variable` (aliases `var`, `tag`, `index_variable`), `interlock`, `visibility`, `blink`, `security_group`.
+    /// - `DataDisplay` (NumericDisplay / StringDisplay): `variable` (aliases `var`, `tag`), numeric formatting (`data_type` `integer`/`float`, `format` `dec`/`hex`/`oct`/`bin` for Integer or `fixed`/`auto`/`scientific` for Float, `whole_digits` `1..=32`, `decimal_digits` `0..=15`, `zero_suppress`, `display_zero`, `digit_grouping`), string `display_length` (`1..=300`), `interlock`, `visibility`, `blink`, `security_group`, `buzzer`, `input_enable`.
+    /// - `Lamp` / `NStateLamp`: `variable` (2-state bit or word lamp) or `bit0`..`bit4` (N-state bit lamp), `visibility`, `blink`.
+    /// - `BarGraph` / `Meter`: `variable`, `min`, `max`, `security_group`, `interlock`, `visibility`.
+    /// - `TrendGraph`: `channel_1`..`channel_8` (empty disables), `variable` (when 1 active channel), `trigger_clear`, `description`, `interlock`, `visibility`.
     /// - `Switch`: `interlock`, `visibility`, `lamp`, `monitor` (variable or condition expression like `HMI_Local_SET == 5`,
-    ///   empty to clear), `security_group`, `buzzer`, `hold_delay`.
-    /// - `DataDisplay`: `interlock`, `visibility`, `security_group`, `buzzer`, `input_enable`.
-    /// - `NativeList`: `interlock`, `visibility`, `security_group`.
-    /// - Other leaf widgets with animations: `interlock` (`ValueAnimation`), `visibility` (`VisibilityAnimation`).
+    ///   empty to clear), `security_group`, `buzzer`, `hold_delay` (for touch actions use `set_actions`).
+    /// - `AlarmSummary`: `alarm_group`, `show_buttons`, `show_column_titles`, `double_line`.
+    /// - Other leaf widgets with animations (e.g. `Text` with `ValueAnimation`): `variable`, numeric formatting (`data_type` `discrete`/`integer`/`real`/`string`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `round_off`, `display_length`), `input_status`, `interlock`, `visibility`.
     SetProperties { object: String, properties: std::collections::BTreeMap<String, String> },
     /// Remaps `PanelID` values in `ChangePanel`, `PopupOpen`, `PopupOpenCentered`, and `PopupClose` actions
     /// across all buttons (`Switch`) on the panel (including inside groups). Useful after cloning panels.
@@ -1088,6 +1091,10 @@ pub struct VdzPanelRenameRequest {
     pub path: PathBuf,
     #[serde(default)]
     pub target: Option<String>,
+    /// Optional kind (`base` or `popup`). When `Some(PanelKind::Popup)` and `panel` has no `\`/`/` separator,
+    /// explicitly renames the popup window itself (including multi-panel, 0-panel, or unnamed/corrupt windows).
+    #[serde(default)]
+    pub kind: Option<PanelKind>,
     /// `Base Panels`, `Master Panels`, or `Popup Windows` (optional).
     #[serde(default)]
     pub group: Option<String>,

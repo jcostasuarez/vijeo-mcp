@@ -6,8 +6,9 @@ use crate::{actions, panel_ops, screens, subsystems, swx, validator};
 
 use super::offline_ops::{
     apply_initial_panel_id, apply_variables_on_cfb, clone_panel_dispatch, map_action_edit_op, map_datalog_edit_op,
-    map_recipe_edit_op, resolve_scan_group_location, select_single_target,
-    swx_changes_from_extended, sync_scan_group_to_tagdb, target_index,
+    map_recipe_edit_op, resolve_scan_group_location, select_single_target, swx_changes_from_extended,
+    sync_equipment_remove_in_tagdb, sync_equipment_renames_in_tagdb, sync_scan_group_rename_in_tagdb,
+    sync_scan_group_to_tagdb, target_index,
 };
 use super::{check_vdz_input, Cfb, Vd63Backend};
 
@@ -26,6 +27,7 @@ fn batch_step_kind(step: &VdzBatchStep) -> &'static str {
         VdzBatchStep::Actions { .. } => "actions",
         VdzBatchStep::EquipmentAdd { .. } => "equipment_add",
         VdzBatchStep::EquipmentRemove { .. } => "equipment_remove",
+        VdzBatchStep::EquipmentRename { .. } => "equipment_rename",
         VdzBatchStep::ScanGroupEdit { .. } => "scan_group_edit",
         VdzBatchStep::SecurityUsers { .. } => "security_users",
         VdzBatchStep::Recipes { .. } => "recipes",
@@ -192,8 +194,11 @@ impl Vd63Backend {
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
                 let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
-                let swx_changes = swx_changes_from_extended(changes);
+                let swx_changes = swx_changes_from_extended(changes)?;
                 let mut edit = swx::edit_target_extended(cfb, &t, &swx_changes, dual)?;
+                if !edit.renamed_equipment.is_empty() {
+                    sync_equipment_renames_in_tagdb(cfb, k, &edit.expected.name, &edit.renamed_equipment, warnings)?;
+                }
                 if let Some(ch) = apply_initial_panel_id(cfb, &t, changes)? {
                     edit.changes.push(ch);
                 }
@@ -255,8 +260,20 @@ impl Vd63Backend {
                 };
                 Ok(format!("panel_clone: {disp} (id={})", created.id))
             }
-            VdzBatchStep::PanelRename { group, panel, new_name } => {
-                let renamed = screens::rename_panel(cfb, k, group.as_deref(), panel, new_name).map_err(|e| VijeoError::invalid(&step_field, e))?;
+            VdzBatchStep::PanelRename { kind, group, panel, new_name } => {
+                let popup_window = *kind == Some(PanelKind::Popup) && !panel.contains('\\') && !panel.contains('/');
+                let renamed = screens::rename_panel_with_kind(cfb, k, group.as_deref(), popup_window, panel, new_name)
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                if renamed.group == screens::POPUP && !renamed.path.contains('\\') && !renamed.old_path.is_empty() {
+                    let script_hits = screens::popup_window_script_references(cfb, k, &renamed.old_path);
+                    if !script_hits.is_empty() {
+                        warnings.push(format!(
+                            "{step_field}: script(s) still reference old popup window «{}» (LPopupWindow, not rewritten): {}",
+                            renamed.old_path,
+                            script_hits.join("; ")
+                        ));
+                    }
+                }
                 Ok(format!("panel_rename: {} → {}", renamed.old_path, renamed.path))
             }
             VdzBatchStep::PanelDelete { group, panel, force } => {
@@ -326,10 +343,13 @@ impl Vd63Backend {
                 ip,
                 port,
                 unit_id,
+                scan_mode,
+                scan_interval,
                 scan_rate_ms,
             } => {
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
+                let resolved_rate = resolve_scan_rate_ms(*scan_mode, scan_interval.as_deref(), *scan_rate_ms)?;
                 let swx_req = swx::OfflineEquipmentAdd {
                     driver: driver.clone(),
                     name: name.clone(),
@@ -338,39 +358,78 @@ impl Vd63Backend {
                     port: *port,
                     unit_id: *unit_id,
                     scan_group_name: None,
-                    scan_rate_ms: *scan_rate_ms,
+                    scan_rate_ms: resolved_rate,
                 };
                 let added = swx::add_equipment_offline(cfb, &t.storage, &swx_req)?;
-                sync_scan_group_to_tagdb(cfb, &t.name, added.ns_scan_group_id, &added.scan_group.name)?;
+                sync_scan_group_to_tagdb(cfb, &t.name, added.ns_scan_group_id, &added.equipment.name)?;
                 warnings.extend(added.warnings);
                 let tpl = added
                     .cloned_from
                     .as_deref()
                     .map(|s| format!(", cloned_from={s}"))
                     .unwrap_or_default();
-                Ok(format!("equipment_add: {}/{} (SG {}{tpl})", added.driver, added.equipment.name, added.scan_group.name))
+                let rate_txt = added
+                    .scan_group
+                    .scan_rate_ms
+                    .map(|ms| format!(", {}", format_scan_rate(ms)))
+                    .unwrap_or_default();
+                Ok(format!(
+                    "equipment_add: {}/{} (SG {}{rate_txt}{tpl})",
+                    added.driver, added.equipment.name, added.scan_group.name
+                ))
             }
             VdzBatchStep::EquipmentRemove { driver, name } => {
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
                 let removed = swx::remove_equipment_offline(cfb, &t.storage, driver, name)?;
+                sync_equipment_remove_in_tagdb(
+                    cfb,
+                    &t.name,
+                    &removed.equipment,
+                    &removed.removed_scan_groups,
+                    &removed.removed_scan_group_ns_ids,
+                )?;
                 Ok(format!("equipment_remove: {}/{}", removed.driver, removed.equipment))
+            }
+            VdzBatchStep::EquipmentRename { driver, name, new_name } => {
+                let targets = swx::read_targets(cfb, None);
+                let t = select_single_target(targets, Some(target_name.as_str()))?;
+                let renamed = swx::rename_equipment_offline(cfb, &t.storage, driver.as_deref(), name, new_name)?;
+                if renamed.old_name != renamed.new_name {
+                    sync_equipment_renames_in_tagdb(cfb, k, &t.name, std::slice::from_ref(&renamed), warnings)?;
+                }
+                Ok(format!(
+                    "equipment_rename: {}/{} → {}",
+                    renamed.driver, renamed.old_name, renamed.new_name
+                ))
             }
             VdzBatchStep::ScanGroupEdit {
                 driver,
                 equipment,
                 scan_group,
+                scan_mode,
+                scan_interval,
                 scan_rate_ms,
                 new_name,
             } => {
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
-                let sg_needle = scan_group.trim();
-                let (_, drv_storage, _, eq_storage) =
-                    resolve_scan_group_location(cfb, &t, driver.as_deref(), equipment.as_deref(), sg_needle)?;
-                let swx_changes = swx::ScanGroupChanges { new_name: new_name.clone(), scan_rate_ms: *scan_rate_ms };
-                let changes = swx::edit_scan_group(cfb, &t.storage, &drv_storage, &eq_storage, sg_needle, &swx_changes)?;
-                Ok(format!("scan_group_edit ({sg_needle}): {} change(s)", changes.len()))
+                let resolved_rate = resolve_scan_rate_ms(*scan_mode, scan_interval.as_deref(), *scan_rate_ms)?;
+                let (_, drv_storage, eq_name, eq_storage, resolved_sg) = resolve_scan_group_location(
+                    cfb,
+                    &t,
+                    driver.as_deref(),
+                    equipment.as_deref(),
+                    scan_group.as_deref(),
+                )?;
+                let swx_changes = swx::ScanGroupChanges { new_name: new_name.clone(), scan_rate_ms: resolved_rate };
+                let changes = swx::edit_scan_group(cfb, &t.storage, &drv_storage, &eq_storage, &resolved_sg, &swx_changes)?;
+                if let Some(nn) = new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !resolved_sg.eq_ignore_ascii_case(nn) || resolved_sg != nn {
+                        sync_scan_group_rename_in_tagdb(cfb, &t.name, &resolved_sg, nn)?;
+                    }
+                }
+                Ok(format!("scan_group_edit ({eq_name}/{resolved_sg}): {} change(s)", changes.len()))
             }
             VdzBatchStep::SecurityUsers { operations } => {
                 if operations.is_empty() {
@@ -708,6 +767,240 @@ mod tests {
         assert!(screens.iter().any(|s| s.group == "Popup Windows" && s.window.as_deref() == Some("PopupDirect")));
         assert!(screens.iter().any(|s| s.group == "Popup Windows" && s.window.as_deref() == Some("PopupBatch")));
         assert!(screens.iter().any(|s| s.group == "Base Panels" && s.path == "CarpetaRenombrada\\Panel5"));
+
+        // 4. Make PopupDirect a multi-panel popup window, test dry_run + direct vdz_panel_rename + batch panel_rename with kind="popup".
+        cfg.vdz_panel_clone(&VdzPanelCloneRequest {
+            path: work.clone(),
+            target: None,
+            group: Some("Popup Windows".into()),
+            source_panel: "PopupDirect\\Panel1".into(),
+            new_name: "Panel2".into(),
+            dest_folder: None,
+            empty: false,
+            panel_id: None,
+            master_panel_id: None,
+            save_as: None,
+            overwrite: true,
+            dry_run: false,
+        })
+        .unwrap();
+
+        let dry = cfg
+            .vdz_panel_rename(&VdzPanelRenameRequest {
+                path: work.clone(),
+                target: None,
+                kind: Some(PanelKind::Popup),
+                group: Some("Popup Windows".into()),
+                panel: "PopupDirect".into(),
+                new_name: "PopupDryRun".into(),
+                save_as: None,
+                overwrite: true,
+                dry_run: true,
+            })
+            .unwrap();
+        assert!(!dry.written);
+        assert_eq!(dry.old_path, "PopupDirect");
+        assert_eq!(dry.name, "PopupDryRun");
+
+        let direct_ren = cfg
+            .vdz_panel_rename(&VdzPanelRenameRequest {
+                path: work.clone(),
+                target: None,
+                kind: Some(PanelKind::Popup),
+                group: Some("Popup Windows".into()),
+                panel: "PopupDirect".into(),
+                new_name: "PopupDirectRenamed".into(),
+                save_as: None,
+                overwrite: true,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(direct_ren.written);
+        assert_eq!(direct_ren.old_path, "PopupDirect");
+        assert_eq!(direct_ren.panel_path, "PopupDirectRenamed");
+        assert_eq!(direct_ren.name, "PopupDirectRenamed");
+
+        let batch_ren_steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
+            { "step": "panel_rename", "kind": "popup", "panel": format!("W{}", direct_ren.id), "new_name": "PopupBatchRenamed" },
+            { "step": "panel_rename", "kind": "popup", "panel": "PopupBatchRenamed\\Panel2", "new_name": "Panel2Renamed" }
+        ]))
+        .unwrap();
+        let batch_ren = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps: batch_ren_steps,
+                save_as: None,
+                overwrite: true,
+                validate_after: true,
+                fail_on_validation_errors: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(batch_ren.written);
+        assert_eq!(batch_ren.steps_executed, 2);
+        let screens_after = cfg.file_screens(&work, None).unwrap();
+        assert_eq!(
+            screens_after
+                .iter()
+                .filter(|s| s.group == "Popup Windows" && s.window.as_deref() == Some("PopupBatchRenamed"))
+                .count(),
+            2
+        );
+        assert!(screens_after
+            .iter()
+            .any(|s| s.group == "Popup Windows" && s.path == "PopupBatchRenamed\\Panel2Renamed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_modes_equipment_targeting_target_config_set_and_tagdb_sync() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !src.is_file() {
+            return;
+        }
+        let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
+        let cfg = backend.config().unwrap();
+        let dir = std::env::temp_dir().join("vijeo-mcp-test-scan-modes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("scan_modes.vdz");
+        std::fs::copy(&src, &work).unwrap();
+
+        // 1. vdz_scangroup_edit targeting by equipment alone (omitting scan_group) + UserDefined MM:SS + dry_run.
+        let dry: VdzScanGroupEditRequest = serde_json::from_value(serde_json::json!({
+            "path": work,
+            "equipment": "M221_Controller",
+            "scan_mode": "user_defined",
+            "scan_interval": "01:30",
+            "dry_run": true
+        }))
+        .unwrap();
+        let dry_res = cfg.vdz_scangroup_edit(&dry).unwrap();
+        assert!(!dry_res.written);
+        assert_eq!(dry_res.scan_group.scan_rate_ms, Some(90_000));
+        assert_eq!(dry_res.scan_group.scan_mode, Some(ScanRateMode::UserDefined));
+        assert_eq!(dry_res.scan_group.scan_interval.as_deref(), Some("01:30"));
+
+        // 2. Write UserDefined 00:10 via equipment-only targeting (even passing equipment name as scan_group fallback!).
+        let edit_req: VdzScanGroupEditRequest = serde_json::from_value(serde_json::json!({
+            "path": work,
+            "scan_group": "M221_Controller",
+            "scan_interval": "00:10"
+        }))
+        .unwrap();
+        let edit_res = cfg.vdz_scangroup_edit(&edit_req).unwrap();
+        assert!(edit_res.written);
+        assert_eq!(edit_res.scan_group.scan_rate_ms, Some(10_000));
+        assert_eq!(edit_res.scan_group.scan_rate_display.as_deref(), Some("UserDefined (00:10)"));
+
+        // 3. target_config_set updates equipment scan rate to Fast (50 ms) with re-read verification.
+        let cfg_changes: ExtendedTargetConfigChanges = serde_json::from_value(serde_json::json!({
+            "equipment": [{ "name": "M221_Controller", "scan_mode": "fast" }]
+        }))
+        .unwrap();
+        let cfg_res = cfg.edit_file_config_extended(&work, None, &cfg_changes, None, true, false).unwrap();
+        assert!(cfg_res.written);
+        assert_eq!(cfg_res.target.drivers[0].equipment[0].scan_group_details[0].scan_rate_ms, Some(50));
+        assert_eq!(cfg_res.target.drivers[0].equipment[0].scan_group_details[0].scan_mode, Some(ScanRateMode::Fast));
+
+        // 4. vdz_overview reports real scan group name and formatted scan rate (not raw "ScanGroup1").
+        let ov = cfg.overview_file(&work, None).unwrap();
+        assert_eq!(ov.targets[0].equipment[0].scan_groups, vec!["ModbusEquipment01SG01"]);
+        assert_eq!(ov.targets[0].equipment[0].scan_rate.as_deref(), Some("Fast (50 ms)"));
+
+        // 5. vdz_batch: equipment_add (registers equipment name in TagDB!) + external variable using equipment name
+        //    + scan_group_edit by equipment name to Slow (1000 ms), with validate_after=true.
+        let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
+            {
+                "step": "equipment_add",
+                "driver": "ModbusTCP",
+                "name": "SET5_PLC_MT",
+                "ip": "10.0.5.10",
+                "port": 502,
+                "unit_id": 1,
+                "scan_mode": "user_defined"
+            },
+            {
+                "step": "variables",
+                "operations": [{
+                    "op": "add",
+                    "name": "SET5_Status",
+                    "data_type": "BOOL",
+                    "source": "External",
+                    "scan_group": "SET5_PLC_MT",
+                    "address": "%M10"
+                }]
+            },
+            {
+                "step": "scan_group_edit",
+                "equipment": "SET5_PLC_MT",
+                "scan_mode": "slow"
+            }
+        ]))
+        .unwrap();
+        let batch_res = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps,
+                save_as: None,
+                overwrite: true,
+                validate_after: true,
+                fail_on_validation_errors: true,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(batch_res.written, "{batch_res:?}");
+        assert_eq!(batch_res.steps_executed, 3);
+
+        // 6. vdz_equipment_remove refuses while SET5_Status still references SET5_PLC_MT (prevents Error 1110).
+        let rem_err = cfg
+            .vdz_equipment_remove(&VdzEquipmentRemoveRequest {
+                path: work.clone(),
+                target: None,
+                driver: "ModbusTCP".into(),
+                equipment: "SET5_PLC_MT".into(),
+                save_as: None,
+                overwrite: true,
+                dry_run: false,
+            })
+            .unwrap_err();
+        assert!(rem_err.to_string().contains("SET5_Status"), "expected variable guard error, got: {rem_err}");
+
+        // 7. After deleting SET5_Status, vdz_equipment_remove succeeds and cleans up TagDatabase block 4010.
+        let del_req: VariablesEditRequest = serde_json::from_value(serde_json::json!({
+            "path": work,
+            "edits": [{ "op": "delete", "name": "SET5_Status", "force": true }]
+        }))
+        .unwrap();
+        cfg.edit_file_variables(&del_req).unwrap();
+        let rem_ok = cfg
+            .vdz_equipment_remove(&VdzEquipmentRemoveRequest {
+                path: work.clone(),
+                target: None,
+                driver: "ModbusTCP".into(),
+                equipment: "SET5_PLC_MT".into(),
+                save_as: None,
+                overwrite: true,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(rem_ok.written);
+
+        // Confirm TagDatabase no longer lists SET5_PLC_MT in scan groups.
+        let mut cfb = swx::open_vdz(&work).unwrap();
+        let db = crate::tagdb::TagDb::parse(
+            swx::stream(&mut cfb, "/Services/TagDatabase").unwrap(),
+            swx::stream(&mut cfb, "/Services/NameServer").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !db.groups.get("scan").is_some_and(|g| g.values().any(|n| n == "SET5_PLC_MT")),
+            "TagDatabase still contains removed equipment scan group: {:?}",
+            db.groups.get("scan")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

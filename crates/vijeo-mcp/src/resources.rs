@@ -33,10 +33,10 @@ They refuse to write to files currently open in the MCP (`project_save` + `proje
 - `vdz_subsystems`: reads security (groups, users, password policy), recipes (groups, ingredients, recipes), and data logging (`data_logging`) with `section` filter.
 - `vdz_cross_references`: where each variable is used, unused variables (`only_unused`), and broken links (`only_broken`), with `limit`/`offset` pagination.
 - `vdz_validate`: pre-build static validation (broken links, actions, variables, scripts with `include_scripts`, unused with `include_unused`).
-- `target_config`: drivers, equipment (with `scan_group_details`: name, storage, `scan_rate_ms`, `data_sharing`), IP/mask/gateway, and download properties.
+- `target_config`: drivers, equipment (with `scan_group_details`: name, storage, `scan_mode`, `scan_interval`, `scan_rate_display`, `scan_rate_ms`, `data_sharing`), IP/mask/gateway, and download properties.
 
 ## Multi-step transactional batch (`vdz_batch`)
-- `vdz_batch`: opens the `.vdz`/`.SwxCF` once in memory, sequentially executes `variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_folder_rename`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, and `data_logging` steps, optionally validates with `validate_after` (`fail_on_validation_errors: true` by default), and writes the `.vdz` atomically once (clean rollback if any step or validation fails).
+- `vdz_batch`: opens the `.vdz`/`.SwxCF` once in memory, sequentially executes `variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_folder_rename`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_rename`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, and `data_logging` steps, optionally validates with `validate_after` (`fail_on_validation_errors: true` by default), and writes the `.vdz` atomically once (clean rollback if any step or validation fails).
 
 ## Offline actions, security, recipes, and data logging
 - `vdz_action_edit`: creates, updates, or deletes global and panel actions (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`), resolving OIDs from `TagDb` and compiling scripts via `vijeo-script-x86.exe` (`save_as`, `overwrite`, `dry_run`).
@@ -45,19 +45,19 @@ They refuse to write to files currently open in the MCP (`project_save` + `proje
 - `vdz_datalogging_edit`: creates, modifies, or deletes data logging groups and changes the schedule (`add_group`, `set_group`, `delete_group`, `set_schedule`) directly in `.vdz`.
 
 ## Offline I/O (equipment and scan groups)
-- `vdz_equipment_add`: adds/clones a Modbus TCP equipment (`Schneider_Modbus_PDL_TCP`) under an existing driver with its initial scan group (`save_as`, `overwrite`, `dry_run`). Pass `clone_from` to choose the template equipment (required when existing equipment under the driver have differing Modbus `ProtocolConfig` profiles; also supported on `vdz_batch` `equipment_add` steps).
-- `vdz_equipment_remove`: removes an equipment and its scan groups from `ProtocolList` and `NameServer` (`save_as`, `overwrite`, `dry_run`).
-- `vdz_scangroup_edit`: changes `scan_rate_ms` and/or renames a scan group in `DeviceProperties`, `DeviceList`, and `NameServer` (`save_as`, `overwrite`, `dry_run`).
+- `vdz_equipment_add`: adds/clones a Modbus TCP equipment (`Schneider_Modbus_PDL_TCP`) under an existing driver with its initial scan group (`scan_mode`/`scan_interval`/`scan_rate_ms`, `save_as`, `overwrite`, `dry_run`). Pass `clone_from` to choose the template equipment (required when existing equipment under the driver have differing Modbus `ProtocolConfig` profiles; also supported on `vdz_batch` `equipment_add` steps).
+- `vdz_equipment_remove`: removes an equipment and its scan groups from `ProtocolList`, `NameServer`, and `TagDatabase` (refusing if variables still reference its scan groups; `save_as`, `overwrite`, `dry_run`).
+- `vdz_scangroup_edit`: configures equipment/scan-group scan rate across all 4 Vijeo 6.3 modes (`scan_mode`: `"fast"`=50 ms, `"medium"`=250 ms, `"slow"`=1000 ms, `"user_defined"` with `scan_interval` `MM:SS` in `00:02..=60:00`, default `00:05`, or validated `scan_rate_ms`) and/or renames a scan group in `DeviceProperties`, `DeviceList`, `NameServer`, and `TagDatabase`. Target directly by `equipment` (omitting `scan_group` when the equipment has a single scan group) or by `scan_group` (`save_as`, `overwrite`, `dry_run`).
 
 ## Offline file and panel lifecycle
 - `vdz_copy` / `vdz_rename` / `vdz_delete` (moves to Recycle Bin; confirm with the user first).
 - `panel_create` (`path` or `project`): creates an empty base panel (`kind: "base"`, optionally in `folder`) or a new popup window (`kind: "popup"`, with empty inner `Panel1`).
 - `vdz_panel_clone`: clones an existing panel (with `empty: true` clears it); supports `group` (`"Base Panels"`, `"Popup Windows"`, `"Master Panels"`), explicit `panel_id` (`PanelID`/`WindowID`), and `master_panel_id` to link base panels to a master panel.
-- `panel_rename` (`path` or `project`): renames a panel or popup while preserving its ID.
+- `panel_rename` (`path` or `project`): renames a base/master/inner popup panel or a popup window (including multi-panel, 0-panel, and unnamed/corrupt windows via `kind: "popup"` and name, `W<id>`, `UniqueNameK`, or `""`) while preserving its ID.
 - `panel_delete` (`path` or `project`): deletes a panel or popup (refuses if references exist unless `force: true`).
 - `vdz_panel_folder_create`: creates a base panel folder.
 - `vdz_panel_folder_rename`: renames (or repairs a corrupt/empty name on) a base, master, or popup panel folder by decoded name or storage name (`Folder0`).
-- `panel_edit` / `panel_insert` (`path` or `project`): edits (including `remap_panel_ids` to batch-update `PanelID` in `Switch` `ChangePanel`/`PopupOpen`/`PopupOpenCentered`/`PopupClose` actions, and `set_master_panel` to link/unlink a base panel to a master panel offline) or inserts objects (`create`: `switch`, `lamp`, `numeric_display`, `string_display`, `text`, `rectangle`, `ellipse`, `line`, `bar_graph`, `meter`, `arc`, `polyline`, `polygon`, `trend_graph`, `alarm_summary`; or `from_panel`) in base, master, or popup panels directly in the `.vdz` with `path` (with `dry_run` and `return_objects: false`; `toolchest` parts require `project`).
+- `panel_edit` / `panel_insert` (`path` or `project`): edits (including `set_properties` to directly rebind `variable` in-place on `NativeList` [MessageDisplay/TextDisplay], `DataDisplay`, `Lamp`/`NStateLamp` [`variable`/`bit0..bit4`], `BarGraph`, `Meter`, `TrendGraph` [`channel_1..channel_8`], `ValueAnimation`, and SmartObjects while preserving layout, styles, and resource lists, as well as changing numeric display formatting [`data_type`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `display_zero`, `digit_grouping`, `display_length`] on `DataDisplay` and `ValueAnimation`; `remap_panel_ids` to batch-update `PanelID` in `Switch` `ChangePanel`/`PopupOpen`/`PopupOpenCentered`/`PopupClose` actions; and `set_master_panel` to link/unlink a base panel to a master panel offline) or inserts objects (`create`: `switch`, `lamp`, `numeric_display`, `string_display`, `text`, `rectangle`, `ellipse`, `line`, `bar_graph`, `meter`, `arc`, `polyline`, `polygon`, `trend_graph`, `alarm_summary`; or `from_panel`) in base, master, or popup panels directly in the `.vdz` with `path` (with `dry_run` and `return_objects: false`; `toolchest` parts require `project`).
 
 ## Extended configuration (`target_config_set`)
 Modifies without opening Vijeo:
@@ -65,7 +65,7 @@ Modifies without opening Vijeo:
 - `eth2`: second Ethernet IP, subnet mask, and gateway (HMIG2U/G3U/G3X).
 - `props`: `description`, `download_path`, `serial_port`, `baud_rate`, `initial_panel_id` (`InitialPanelID`), `new_name` (rename target).
 - `drivers`: key/value settings in `DriverConfig` (`null` deletes the key).
-- `equipment`: IP, port, `unit_id`, `transport`, `secondary_ip`, `frame_length`, `uses_iec_syntax`, `word_order`, `byte_order`, `iec_address_mode`, `slave_address`.
+- `equipment`: rename (`new_name`, updating `ProtocolList`, `NameServer`, and `TagDatabase` scan group labels), IP, port, `unit_id`, `transport`, `secondary_ip`, `frame_length`, `uses_iec_syntax`, `word_order`, `byte_order`, `iec_address_mode`, `slave_address`, plus equipment scan rate (`scan_mode`, `scan_interval` `MM:SS`, or `scan_rate_ms`).
 Use `dry_run: true` to preview changes before writing.
 "#,
     },

@@ -114,6 +114,22 @@ pub struct CreatedFolder {
     pub storage_dir: String,
 }
 
+/// Popup window metadata read directly from `PopupWindowList/PopupWindows` and each `PageListProperties`
+/// (including 0-panel and empty/corrupt-named windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupWindowInfo {
+    /// CFB storage name under `PopupWindowList` (e.g. `"UniqueName7"`).
+    pub storage: String,
+    /// Full CFB storage path (`…/PopupWindowList/UniqueName7`).
+    pub dir: String,
+    /// Decoded popup window display name (may be empty `""` if unnamed or corrupt).
+    pub name: String,
+    /// Entry ID in `/Services/NameServer` (`PageListProperties` `+4..8`).
+    pub name_id: u32,
+    /// `WindowID` (`PageListProperties` `+8..12`).
+    pub window_id: u32,
+}
+
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
 }
@@ -186,8 +202,29 @@ fn parse_page_list_props(b: &[u8]) -> Option<(u32, u32, String, usize, usize)> {
     }
     let name_id = u32_at(b, 4)?;
     let window_id = u32_at(b, 8)?;
-    // The name is stored in a BSTR near the end (preceded by u32 len1 == len2 in 6.3).
-    for o in 48..b.len().saturating_sub(6) {
+    // Canonical Vijeo 6.3 layout: +46 u32 flags (0 or 4), +50 u32 len1, +54 BSTR (len2 + UTF-16LE + NUL),
+    // followed by 0..=4 trailing bytes (typically 1 byte that must be preserved).
+    if b.len() >= 58 {
+        if let Some((name, end)) = bstr_at(b, 54) {
+            if end <= b.len() && b.len() - end <= 4 {
+                return Some((name_id, window_id, name, 54, end));
+            }
+        }
+        if let Some(raw_len) = u32_at(b, 54).map(|v| v as usize) {
+            if raw_len == 0 && b.len() - 58 <= 4 {
+                return Some((name_id, window_id, String::new(), 54, 58));
+            }
+            if raw_len >= 2 && raw_len.is_multiple_of(2) {
+                if let Some(end) = 58usize.checked_add(raw_len) {
+                    if end <= b.len() && b.len() - end <= 4 {
+                        return Some((name_id, window_id, String::new(), 54, end));
+                    }
+                }
+            }
+        }
+    }
+    // Fallback scan for non-standard offsets, strictly starting after +54 (never +46/+48/+50).
+    for o in 55..b.len().saturating_sub(5) {
         if let Some((name, end)) = bstr_at(b, o) {
             if !name.is_empty() && end <= b.len() && b.len() - end <= 4 {
                 return Some((name_id, window_id, name, o, end));
@@ -205,11 +242,52 @@ fn rewrite_page_list_props(b: &[u8], name_id: u32, window_id: u32, new_name: &st
     let mut out = b.to_vec();
     put_u32(&mut out, 4, name_id);
     put_u32(&mut out, 8, window_id);
-    // In 6.3 there are two consecutive u32 byte-length fields (len_at - 4 and len_at).
-    if len_at >= 4 && u32_at(&out, len_at - 4) == Some(old_len) {
+    // In 6.3 there are two consecutive u32 byte-length fields (+50 len1 and +54 len2).
+    // At canonical offset +54, always update +50 to repair any prior len1/len2 mismatch.
+    if len_at == 54 || (len_at >= 4 && u32_at(&out, len_at - 4) == Some(old_len)) {
         put_u32(&mut out, len_at - 4, new_len);
     }
     out.splice(len_at..end, enc);
+    let Some((rt_nid, rt_wid, rt_name, _, rt_end)) = parse_page_list_props(&out) else {
+        return Err("internal error: rewritten PageListProperties failed round-trip".into());
+    };
+    if rt_nid != name_id || rt_wid != window_id || rt_name != new_name || out[rt_end..] != b[end..] {
+        return Err("internal error: rewritten PageListProperties round-trip mismatch".into());
+    }
+    Ok(out)
+}
+
+/// Extracts `…/PopupWindowList/UniqueNameK` from any path inside a popup window (including panels in subfolders).
+fn popup_window_storage_dir(dir: &str) -> Option<String> {
+    let (prefix, rest) = dir.split_once("/PopupWindowList/")?;
+    let storage = rest.split('/').next()?;
+    if storage.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}/PopupWindowList/{storage}"))
+}
+
+/// Lists all popup windows of `target_index` directly from `PopupWindowList/PopupWindows` and each
+/// `PageListProperties` (including 0-panel and empty/corrupt-named windows).
+pub fn list_popup_windows(cfb: &mut Cfb, target_index: usize) -> Result<Vec<PopupWindowInfo>, String> {
+    let comp = target_component_dir(cfb, target_index)?;
+    let popups_dir = format!("{comp}/PopupWindowList");
+    let Some(pw_raw) = crate::swx::stream(cfb, &format!("{popups_dir}/PopupWindows")) else {
+        return Ok(Vec::new());
+    };
+    let (_, items, _) = parse_popup_list(&pw_raw)?;
+    let mut out = Vec::with_capacity(items.len());
+    for storage in items {
+        let dir = format!("{popups_dir}/{storage}");
+        let Some(props) = crate::swx::stream(cfb, &format!("{dir}/PageListProperties")) else {
+            continue;
+        };
+        let (name_id, window_id, name) = match parse_page_list_props(&props) {
+            Some((nid, wid, n, _, _)) => (nid, wid, n),
+            None => (u32_at(&props, 4).unwrap_or(0), u32_at(&props, 8).unwrap_or(0), String::new()),
+        };
+        out.push(PopupWindowInfo { storage, dir, name, name_id, window_id });
+    }
     Ok(out)
 }
 
@@ -236,7 +314,13 @@ fn walk(
     }
     for folder in list("FolderList") {
         let fdir = format!("{dir}/{folder}");
-        let name = first_string_ref(streams, &format!("{fdir}/WindowEditorProperties")).unwrap_or_else(|| folder.clone());
+        let wep_path = format!("{fdir}/WindowEditorProperties");
+        let name = streams
+            .get(&wep_path)
+            .and_then(|b| bstr_at(b, 58).map(|(s, _)| s))
+            .filter(|s| !s.is_empty())
+            .or_else(|| first_string_ref(streams, &wep_path))
+            .unwrap_or_else(|| folder.clone());
         let mut inner = folders.to_vec();
         inner.push(name);
         walk(streams, &fdir, group, &inner, window, count_objects, out);
@@ -253,8 +337,11 @@ fn collect_screens(streams: &BTreeMap<String, &[u8]>, count_objects: bool) -> Ve
     for w in streams.get(&format!("{popups}/PopupWindows")).map(|b| strings_in(b, 0)).unwrap_or_default() {
         let wdir = format!("{popups}/{w}");
         let Some(props) = streams.get(&format!("{wdir}/PageListProperties")) else { continue };
-        let name = strings_in(props, 0).into_iter().next().unwrap_or_else(|| w.clone());
-        let window = (name, u32_at(props, 8).unwrap_or_default());
+        let (name, wid) = match parse_page_list_props(props) {
+            Some((_, wid, n, _, _)) => (n, wid),
+            None => (w.clone(), u32_at(props, 8).unwrap_or_default()),
+        };
+        let window = (name, wid);
         walk(streams, &wdir, POPUP, &[], Some(&window), count_objects, &mut out);
     }
     out
@@ -423,15 +510,24 @@ fn resolved_class_texts(n: &Node, lang: Option<&LangTable>) -> Vec<String> {
 }
 
 /// Extracts variables and clean text strings from an object's own strings (prepending resolved texts from
-/// `LangManagerData`).
+/// `LangManagerData`). Handles both compiled `TagDB.<Var>` lists and uncompiled `{F,...}.{T,...}` raw links.
 fn classify_offline(resolved: Vec<String>, raw_strings: Vec<String>) -> (Vec<String>, Vec<String>) {
     let mut vars: Vec<String> = Vec::new();
+    let mut push_var = |v: &str| {
+        let v = v.trim();
+        if !v.is_empty() && !v.contains('(') && !v.contains(' ') && !vars.iter().any(|x| x == v) {
+            vars.push(v.to_owned());
+        }
+    };
     for s in &raw_strings {
-        if let Some(v) = s.strip_prefix("TagDB.") {
-            let clean = v.split(['.', '(', ' ', ')', ';', '=', '!', '<', '>', '+', '-', '*', '/']).next();
-            let _ = clean;
-            if !vars.iter().any(|x| x == v) {
-                vars.push(v.to_owned());
+        for line in s.lines() {
+            if let Some(v) = line.trim().strip_prefix("TagDB.") {
+                push_var(v);
+            }
+        }
+        if s.contains("{T,") || s.contains("{F,") {
+            for v in crate::widgets::expr::extract_raw_vars(s) {
+                push_var(&v);
             }
         }
     }
@@ -444,9 +540,15 @@ fn classify_offline(resolved: Vec<String>, raw_strings: Vec<String>) -> (Vec<Str
     let mut priority: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
     for s in raw_strings {
-        let internal = s.starts_with("TagDB.") || s.contains("{T,") || s.contains("{F,") || vars.contains(&s);
-        if !internal && !s.trim().is_empty() && !texts.contains(&s) {
-            if s.starts_with("interlock=")
+        let trimmed = s.trim();
+        let internal = trimmed.starts_with("TagDB.")
+            || s.contains("{T,")
+            || s.contains("{F,")
+            || vars.iter().any(|v| v == trimmed);
+        if !internal && !trimmed.is_empty() && !texts.contains(&s) {
+            if s.starts_with("numeric=")
+                || s.starts_with("length=")
+                || s.starts_with("interlock=")
                 || s.starts_with("visibility=")
                 || s.starts_with("alarm_group=")
                 || s.starts_with("touch=")
@@ -730,6 +832,28 @@ impl NsTree {
         None
     }
 
+    fn entry_name(&self, id: u32) -> Option<&str> {
+        fn go(n: &NsNode, id: u32) -> Option<&str> {
+            for (eid, name) in &n.entries {
+                if *eid == id {
+                    return Some(name.as_str());
+                }
+            }
+            for c in &n.children {
+                if let Some(hit) = go(c, id) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        for r in &self.roots {
+            if let Some(hit) = go(r, id) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     fn rename_entry(&mut self, id: u32, new_name: &str) -> bool {
         fn go(n: &mut NsNode, id: u32, new_name: &str) -> bool {
             for (eid, name) in &mut n.entries {
@@ -948,6 +1072,144 @@ fn check_screen_identifier(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+/// Validates a new popup window name against Vijeo-Designer 6.3 naming convention (Error 2003):
+/// non-empty, <=64 chars, printable ASCII, starts with an ASCII letter, only ASCII letters/digits/`_`,
+/// no leading/trailing whitespace, and not a reserved word (`LPopupWindow` script namespace).
+fn check_popup_window_identifier(name: &str) -> Result<&str, String> {
+    crate::validate::identifier("new_name", name).map_err(|e| e.to_string())?;
+    if vijeo_core::validate::is_reserved_word(name) {
+        return Err(format!("invalid popup window name «{name}»: it is a Vijeo-Designer reserved word (Error 2003)"));
+    }
+    Ok(name)
+}
+
+fn format_popup_window_list(windows: &[PopupWindowInfo]) -> String {
+    windows
+        .iter()
+        .map(|w| {
+            if w.name.is_empty() {
+                format!("W{} (empty) [{}]", w.window_id, w.storage)
+            } else {
+                format!("W{} {} [{}]", w.window_id, w.name, w.storage)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolves a popup window query in priority order:
+/// 1. Exact display name (case-insensitive; `""` matches a unique empty/whitespace-named window),
+/// 2. `W<id>` / `w<id>` or bare `<id>` matching `window_id`,
+/// 3. Exact CFB storage name (case-insensitive, e.g. `UniqueName7`).
+///
+/// Returns `Ok(Some(info))` on unique match, `Ok(None)` if no window matches, or `Err(...)` if ambiguous.
+fn match_popup_window<'a>(windows: &'a [PopupWindowInfo], query: &str) -> Result<Option<&'a PopupWindowInfo>, String> {
+    let q = query.trim();
+
+    // 1. Display name (or empty/corrupt name when query is empty/whitespace).
+    if q.is_empty() {
+        let hits: Vec<&PopupWindowInfo> = windows.iter().filter(|w| w.name.trim().is_empty()).collect();
+        return match hits.as_slice() {
+            [w] => Ok(Some(*w)),
+            [] => Ok(None),
+            many => Err(format!(
+                "multiple unnamed popup windows exist; specify by WindowID (e.g. W{}) or storage name: {}",
+                many[0].window_id,
+                format_popup_window_list(&many.iter().copied().cloned().collect::<Vec<_>>())
+            )),
+        };
+    }
+
+    let by_name: Vec<&PopupWindowInfo> = windows
+        .iter()
+        .filter(|w| !w.name.is_empty() && w.name.eq_ignore_ascii_case(q))
+        .collect();
+    if by_name.len() == 1 {
+        return Ok(Some(by_name[0]));
+    }
+    if by_name.len() > 1 {
+        return Err(format!(
+            "multiple popup windows named «{query}» exist; specify by WindowID (e.g. W{}) or storage name: {}",
+            by_name[0].window_id,
+            format_popup_window_list(&by_name.iter().copied().cloned().collect::<Vec<_>>())
+        ));
+    }
+
+    // 2. W<id> / w<id> / <id>
+    let num_part = q.strip_prefix(['W', 'w']).unwrap_or(q);
+    if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(id) = num_part.parse::<u32>() {
+            let by_id: Vec<&PopupWindowInfo> = windows.iter().filter(|w| w.window_id == id).collect();
+            if by_id.len() == 1 {
+                return Ok(Some(by_id[0]));
+            }
+            if by_id.len() > 1 {
+                return Err(format!(
+                    "multiple popup windows have WindowID {id}; specify by storage name: {}",
+                    format_popup_window_list(&by_id.iter().copied().cloned().collect::<Vec<_>>())
+                ));
+            }
+        }
+    }
+
+    // 3. Exact CFB storage name (e.g. UniqueName7).
+    let by_storage: Vec<&PopupWindowInfo> = windows.iter().filter(|w| w.storage.eq_ignore_ascii_case(q)).collect();
+    if by_storage.len() == 1 {
+        return Ok(Some(by_storage[0]));
+    }
+
+    Ok(None)
+}
+
+fn contains_identifier(src: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0;
+    while let Some(pos) = src[start..].find(ident) {
+        let abs = start + pos;
+        let end = abs + ident.len();
+        let left_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+        let right_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Scans extracted scripts in `target_index` (global actions, panel actions, switch scripts) for
+/// identifier references to a popup window name (`LPopupWindow`, e.g. `Modo.open()`).
+pub fn popup_window_script_references(cfb: &mut Cfb, target_index: usize, window_name: &str) -> Vec<String> {
+    let window_name = window_name.trim();
+    if window_name.is_empty() {
+        return Vec::new();
+    }
+    let streams: BTreeMap<String, Vec<u8>> = crate::vdz::target_streams_matching(cfb, target_index, |p| {
+        p.ends_with("/ActionsManagerStream")
+            || p.ends_with("/GraphicalObject")
+            || p.ends_with("/WindowList")
+            || p.ends_with("/FolderList")
+            || p.ends_with("/WindowObject")
+            || p.ends_with("/WindowEditorProperties")
+            || p.ends_with("/PopupWindows")
+            || p.ends_with("/PageListProperties")
+    })
+    .into_iter()
+    .collect();
+    let mut hits: Vec<String> = crate::actions::extract_scripts(&streams)
+        .into_iter()
+        .filter(|s| contains_identifier(&s.source, window_name))
+        .map(|s| s.location)
+        .collect();
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
 /// Searches offline for references to any of `panel_ids` across the target's screens (`ChangePanel`,
 /// `PopupOpen`, `PopupOpenCentered`, `PopupClose` actions on switches) and `ActionsManagerStream`.
 pub fn panel_id_references(cfb: &mut Cfb, target_index: usize, panel_ids: &[u32]) -> Vec<String> {
@@ -994,44 +1256,187 @@ pub fn panel_id_references(cfb: &mut Cfb, target_index: usize, panel_ids: &[u32]
     refs
 }
 
+/// Renames (or repairs an empty/corrupt name on) a popup window directly in `.SwxCF`, without opening Vijeo.
+/// Supports multi-panel, 0-panel, subfolder-containing, and empty/corrupt-named popup windows.
+/// `window` may be the display name, `W<window_id>` / `<window_id>`, CFB storage name (`UniqueNameK`),
+/// or `""` when a unique unnamed popup window exists. `WindowID` and inner `PanelID`s remain unchanged.
+pub fn rename_popup_window(
+    cfb: &mut Cfb,
+    target_index: usize,
+    window: &str,
+    new_name: &str,
+) -> Result<RenamedScreen, String> {
+    let new_name = check_popup_window_identifier(new_name)?;
+    let windows = list_popup_windows(cfb, target_index)?;
+    let target = match match_popup_window(&windows, window)? {
+        Some(w) => w.clone(),
+        None => {
+            if windows.is_empty() {
+                return Err(format!("popup window «{window}» does not exist: the target has no popup windows"));
+            }
+            let hint = vijeo_core::format_suggestions(
+                window.trim(),
+                windows.iter().filter(|w| !w.name.is_empty()).map(|w| w.name.clone()),
+            );
+            return Err(format!(
+                "popup window «{window}» not found (available: {}){hint}",
+                format_popup_window_list(&windows)
+            ));
+        }
+    };
+
+    if windows
+        .iter()
+        .any(|w| w.storage != target.storage && !w.name.is_empty() && w.name.eq_ignore_ascii_case(new_name))
+    {
+        return Err(format!("a popup window named «{new_name}» already exists"));
+    }
+
+    let props_path = format!("{}/PageListProperties", target.dir);
+    let raw = crate::swx::stream(cfb, &props_path).ok_or("missing PageListProperties for popup window")?;
+    let (orig_name_id, win_id, parsed_name, len_at, _) =
+        parse_page_list_props(&raw).ok_or("unrecognized PageListProperties")?;
+    let mut ns = load_ns(cfb)?;
+
+    let len1_ok = len_at != 54 || u32_at(&raw, 50) == u32_at(&raw, 54);
+    let bstr_ok = bstr_at(&raw, len_at).is_some();
+    let ns_ok = orig_name_id != 0 && ns.entry_name(orig_name_id) == Some(new_name);
+    if parsed_name == new_name && len1_ok && bstr_ok && ns_ok {
+        return Err(format!("popup window «{new_name}» is already named that"));
+    }
+
+    let final_name_id = if orig_name_id == 0 {
+        let comp = target_component_dir(cfb, target_index)?;
+        let pwp_path = format!("{comp}/PopupWindowList/PopupWindowsProperties");
+        let pwp = crate::swx::stream(cfb, &pwp_path).ok_or_else(|| format!("missing {pwp_path}"))?;
+        let popup_ns_group = u32_at(&pwp, 0).ok_or("PopupWindowsProperties missing NameServer group")?;
+        ns.add_entry(popup_ns_group, new_name)?
+    } else {
+        if !ns.rename_entry(orig_name_id, new_name) {
+            let label = if target.name.is_empty() {
+                target.storage.as_str()
+            } else {
+                target.name.as_str()
+            };
+            return Err(format!("NameServer does not contain entry {orig_name_id} for popup window «{label}»"));
+        }
+        orig_name_id
+    };
+
+    let updated = rewrite_page_list_props(&raw, final_name_id, win_id, new_name)?;
+    crate::swx::write_stream(cfb, &props_path, &updated).map_err(|e| e.to_string())?;
+    save_ns(cfb, &ns)?;
+
+    let old_path = if target.name.is_empty() {
+        target.storage
+    } else {
+        target.name
+    };
+    Ok(RenamedScreen {
+        group: POPUP.to_owned(),
+        old_path,
+        path: new_name.to_owned(),
+        name: new_name.to_owned(),
+        id: win_id,
+    })
+}
+
 /// Renames a base panel, master panel, or popup window (or inner popup panel) directly in `.SwxCF`,
 /// without opening Vijeo. `PanelID`/`WindowID` stays unchanged, so actions opening it remain valid.
-pub fn rename_panel(cfb: &mut Cfb, target_index: usize, group: Option<&str>, panel: &str, new_name: &str) -> Result<RenamedScreen, String> {
-    let new_name = check_screen_identifier(new_name)?;
-    let all = list_screens(cfb, target_index, false);
-    let target = find_screen(&all, group, panel)?.clone();
+pub fn rename_panel(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel: &str,
+    new_name: &str,
+) -> Result<RenamedScreen, String> {
+    rename_panel_with_kind(cfb, target_index, group, false, panel, new_name)
+}
 
-    // If this is a popup and the user passed the popup window name (not `Window\Panel`), rename the window.
-    let renaming_popup_window = target.group == POPUP
-        && target.window.as_ref().is_some_and(|(wn, _)| wn.eq_ignore_ascii_case(panel.trim()));
-
-    if renaming_popup_window {
-        let (old_win, win_id) = target.window.clone().unwrap();
-        if old_win == new_name {
-            return Err(format!("popup window «{old_win}» is already named that"));
-        }
-        if all.iter().any(|s| s.group == POPUP && s.window.as_ref().is_some_and(|(wn, id)| *id != win_id && wn.eq_ignore_ascii_case(new_name))) {
-            return Err(format!("a popup window named «{new_name}» already exists"));
-        }
-        let wdir = target.dir.rsplit_once('/').map(|(p, _)| p).ok_or("invalid popup path")?;
-        let props_path = format!("{wdir}/PageListProperties");
-        let raw = crate::swx::stream(cfb, &props_path).ok_or("missing PageListProperties for popup window")?;
-        let (name_id, _, _, _, _) = parse_page_list_props(&raw).ok_or("unrecognized PageListProperties")?;
-        let updated = rewrite_page_list_props(&raw, name_id, win_id, new_name)?;
-        let mut ns = load_ns(cfb)?;
-        if !ns.rename_entry(name_id, new_name) {
-            return Err(format!("NameServer does not contain entry {name_id} for «{old_win}»"));
-        }
-        crate::swx::write_stream(cfb, &props_path, &updated).map_err(|e| e.to_string())?;
-        save_ns(cfb, &ns)?;
-        return Ok(RenamedScreen {
-            group: POPUP.to_owned(),
-            old_path: old_win,
-            path: new_name.to_owned(),
-            name: new_name.to_owned(),
-            id: win_id,
-        });
+/// Like [`rename_panel`], with an explicit `popup_window` flag (e.g. from `kind: "popup"`).
+/// When `popup_window` is `true` and `panel` has no `\`/`/` separator, dispatches directly to
+/// [`rename_popup_window`]. When `panel` contains `\`/`/`, renames the inner popup panel.
+pub fn rename_panel_with_kind(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    popup_window: bool,
+    panel: &str,
+    new_name: &str,
+) -> Result<RenamedScreen, String> {
+    let has_sep = panel.contains('\\') || panel.contains('/');
+    if popup_window && !has_sep {
+        return rename_popup_window(cfb, target_index, panel, new_name);
     }
+
+    let g_filter = match group {
+        Some(g) => Some(norm_group(g).ok_or_else(|| format!("invalid group «{g}» (base, master, or popup)"))?),
+        None => None,
+    };
+
+    let all = list_screens(cfb, target_index, false);
+
+    if !has_sep && matches!(g_filter, Some(POPUP) | None) {
+        let windows = list_popup_windows(cfb, target_index)?;
+        if let Some(pw) = match_popup_window(&windows, panel)? {
+            if g_filter == Some(POPUP) {
+                return rename_popup_window(cfb, target_index, panel, new_name);
+            }
+            let colliding_panels: Vec<&ScreenFile> = all
+                .iter()
+                .filter(|s| !panel.trim().is_empty() && s.name.eq_ignore_ascii_case(panel.trim()))
+                .collect();
+            if colliding_panels.is_empty() {
+                return rename_popup_window(cfb, target_index, panel, new_name);
+            }
+            let win_label = if pw.name.is_empty() {
+                format!("W{} [{}]", pw.window_id, pw.storage)
+            } else {
+                format!("«{}» (W{})", pw.name, pw.window_id)
+            };
+            let panel_list: Vec<String> = colliding_panels.iter().map(|s| format!("{} ({})", s.path(), s.group)).collect();
+            return Err(format!(
+                "«{panel}» matches both popup window {win_label} and panel(s) {}; pass kind=\"popup\" (or group=\"Popup Windows\") to rename the popup window, or specify the full panel path / group to rename the panel",
+                panel_list.join(", ")
+            ));
+        }
+    }
+
+    let new_name = check_screen_identifier(new_name)?;
+    let target = match find_screen(&all, group, panel) {
+        Ok(s) => s.clone(),
+        Err(orig_err) if has_sep && matches!(g_filter, Some(POPUP) | None) => {
+            // Allow addressing inner popup panels by `W<id>\Panel` or `UniqueNameK\Panel` (useful when window is unnamed).
+            let norm = panel.trim().replace('/', "\\");
+            let norm = norm.trim_matches('\\');
+            if let Some((win_q, rest)) = norm.split_once('\\') {
+                let windows = list_popup_windows(cfb, target_index)?;
+                if let Some(pw) = match_popup_window(&windows, win_q)? {
+                    let prefix = format!("{}/", pw.dir);
+                    let in_win: Vec<&ScreenFile> = all.iter().filter(|s| s.group == POPUP && s.dir.starts_with(&prefix)).collect();
+                    let by_rel: Vec<&ScreenFile> = in_win
+                        .iter()
+                        .copied()
+                        .filter(|s| {
+                            let mut parts = s.folders.clone();
+                            parts.push(s.name.clone());
+                            parts.join("\\").eq_ignore_ascii_case(rest) || s.name.eq_ignore_ascii_case(rest)
+                        })
+                        .collect();
+                    if by_rel.len() == 1 {
+                        by_rel[0].clone()
+                    } else {
+                        return Err(orig_err);
+                    }
+                } else {
+                    return Err(orig_err);
+                }
+            } else {
+                return Err(orig_err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
 
     if target.name == new_name {
         return Err(format!("«{}» is already named that", target.path()));
@@ -1065,10 +1470,76 @@ pub fn rename_panel(cfb: &mut Cfb, target_index: usize, group: Option<&str>, pan
 /// Refuses if any button action targets its `PanelID`, unless `force = true`.
 pub fn delete_panel(cfb: &mut Cfb, target_index: usize, group: Option<&str>, panel: &str, force: bool) -> Result<DeletedScreen, String> {
     let all = list_screens(cfb, target_index, false);
+    let has_sep = panel.contains('\\') || panel.contains('/');
+    let g_filter = match group {
+        Some(g) => Some(norm_group(g).ok_or_else(|| format!("invalid group «{g}» (base, master, or popup)"))?),
+        None => None,
+    };
+
+    // Resolve popup window deletion directly via `list_popup_windows` (handles multi-panel, 0-panel, and subfolder-containing windows).
+    if !has_sep && matches!(g_filter, Some(POPUP) | None) {
+        let windows = list_popup_windows(cfb, target_index)?;
+        if let Some(pw) = match_popup_window(&windows, panel)? {
+            let panel_collision = g_filter.is_none()
+                && all.iter().any(|s| !panel.trim().is_empty() && s.name.eq_ignore_ascii_case(panel.trim()));
+            if !panel_collision {
+                let prefix = format!("{}/", pw.dir);
+                let check_ids: Vec<u32> = all
+                    .iter()
+                    .filter(|s| s.group == POPUP && s.dir.starts_with(&prefix))
+                    .map(|s| s.id)
+                    .collect();
+                let refs = panel_id_references(cfb, target_index, &check_ids);
+                let win_label = if pw.name.is_empty() { pw.storage.clone() } else { pw.name.clone() };
+                if !refs.is_empty() && !force {
+                    return Err(format!(
+                        "«{win_label}» is referenced in {} location(s): {} (pass force=true to delete anyway)",
+                        refs.len(),
+                        refs.join("; ")
+                    ));
+                }
+                let mut ns = load_ns(cfb)?;
+                let (popups_dir, storage_name) = pw.dir.rsplit_once('/').ok_or("invalid PopupWindowList path")?;
+                if let Some(props) = crate::swx::stream(cfb, &format!("{}/PageListProperties", pw.dir)) {
+                    if let Some((nid, _, _, _, _)) = parse_page_list_props(&props) {
+                        ns.remove_entry(nid);
+                    }
+                }
+                if let Some(wep) = crate::swx::stream(cfb, &format!("{}/WindowEditorProperties", pw.dir)) {
+                    if let Some(grp) = u32_at(&wep, 0) {
+                        ns.remove_group(grp);
+                    }
+                }
+                for s in all.iter().filter(|s| s.dir.starts_with(&prefix)) {
+                    if let Some(wo) = crate::swx::stream(cfb, &format!("{}/WindowObject", s.dir)) {
+                        if let Some((nid, _, _, _)) = parse_window_object(&wo) {
+                            ns.remove_entry(nid);
+                        }
+                    }
+                }
+                let pw_path = format!("{popups_dir}/PopupWindows");
+                let pw_raw = crate::swx::stream(cfb, &pw_path).ok_or("missing PopupWindows")?;
+                let (pw_prefix, mut items, tail) = parse_popup_list(&pw_raw)?;
+                items.retain(|x| x != storage_name);
+                crate::swx::write_stream(cfb, &pw_path, &encode_popup_list(pw_prefix, &items, &tail))
+                    .map_err(|e| e.to_string())?;
+                cfb.remove_storage_all(&pw.dir).map_err(|e| format!("failed to remove {}: {e}", pw.dir))?;
+                save_ns(cfb, &ns)?;
+                return Ok(DeletedScreen {
+                    group: POPUP.to_owned(),
+                    path: win_label.clone(),
+                    name: win_label,
+                    id: pw.window_id,
+                    dangling_references: refs,
+                });
+            }
+        }
+    }
+
     let target = find_screen(&all, group, panel)?.clone();
 
     let deleting_popup_window = target.group == POPUP
-        && target.window.as_ref().is_some_and(|(wn, _)| wn.eq_ignore_ascii_case(panel.trim()));
+        && target.window.as_ref().is_some_and(|(wn, _)| !wn.is_empty() && wn.eq_ignore_ascii_case(panel.trim()));
 
     if target.group == BASE && all.iter().filter(|s| s.group == BASE).count() <= 1 {
         return Err(format!("«{}» is the only base panel in the target", target.path()));
@@ -1089,7 +1560,7 @@ pub fn delete_panel(cfb: &mut Cfb, target_index: usize, group: Option<&str>, pan
     let mut ns = load_ns(cfb)?;
     if deleting_popup_window {
         let (win_name, win_id) = target.window.clone().unwrap();
-        let wdir = target.dir.rsplit_once('/').map(|(p, _)| p.to_owned()).ok_or("invalid popup path")?;
+        let wdir = popup_window_storage_dir(&target.dir).ok_or("invalid popup path")?;
         let (popups_dir, storage_name) = wdir.rsplit_once('/').ok_or("invalid PopupWindowList path")?;
         if let Some(props) = crate::swx::stream(cfb, &format!("{wdir}/PageListProperties")) {
             if let Some((nid, _, _, _, _)) = parse_page_list_props(&props) {
@@ -1244,9 +1715,16 @@ pub fn rename_folder(
             for w in wins {
                 let wdir = format!("{popups_dir}/{w}");
                 if let Some(props) = crate::swx::stream(cfb, &format!("{wdir}/PageListProperties")) {
-                    let wname = strings_in(&props, 0).into_iter().next().unwrap_or_else(|| w.clone());
-                    if wname.eq_ignore_ascii_case(segs[0]) || w.eq_ignore_ascii_case(segs[0]) {
-                        matched = Some((wdir, wname));
+                    let (wname, wid) = match parse_page_list_props(&props) {
+                        Some((_, wid, n, _, _)) => (n, wid),
+                        None => (w.clone(), u32_at(&props, 8).unwrap_or_default()),
+                    };
+                    let wid_match = segs[0]
+                        .strip_prefix(['W', 'w'])
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|id| id == wid);
+                    if (!wname.is_empty() && wname.eq_ignore_ascii_case(segs[0])) || w.eq_ignore_ascii_case(segs[0]) || wid_match {
+                        matched = Some((wdir, if wname.is_empty() { w.clone() } else { wname }));
                         break;
                     }
                 }
@@ -1774,7 +2252,7 @@ fn build_page_list_props(name_id: u32, window_id: u32, name: &str, width: u32, h
     out.extend_from_slice(&height.to_le_bytes()); // +30: WindowHeight
     out.extend_from_slice(&1u32.to_le_bytes()); // +34
     out.extend_from_slice(&[0u8; 8]); // +38..46
-    out.extend_from_slice(&4u32.to_le_bytes()); // +46
+    out.extend_from_slice(&0u32.to_le_bytes()); // +46: flags (0 default)
     out.extend_from_slice(&len_bytes.to_le_bytes()); // +50: len1
     out.extend_from_slice(&enc); // +54: len2 + UTF-16LE + NUL
     out.push(0); // trailing byte
@@ -1794,9 +2272,10 @@ pub fn create_panel(cfb: &mut Cfb, target_index: usize, name: &str, folder: Opti
 pub fn create_popup_window(cfb: &mut Cfb, target_index: usize, name: &str) -> Result<CreatedScreen, String> {
     let name = check_screen_identifier(name)?;
     let all = list_screens(cfb, target_index, false);
-    if all
+    let existing_windows = list_popup_windows(cfb, target_index)?;
+    if existing_windows
         .iter()
-        .any(|s| s.group == POPUP && s.window.as_ref().is_some_and(|(w, _)| w.eq_ignore_ascii_case(name)))
+        .any(|w| !w.name.is_empty() && w.name.eq_ignore_ascii_case(name))
     {
         return Err(format!("a popup window named «{name}» already exists"));
     }
@@ -1832,14 +2311,14 @@ pub fn create_popup_window(cfb: &mut Cfb, target_index: usize, name: &str) -> Re
     let template_tab = crate::swx::stream(cfb, &format!("{}/TabGroup", template.dir))
         .unwrap_or_else(|| vec![1, 0, 0, 0, 0, 0, 0]);
 
-    // Default popup dimensions: inherit from an existing popup if present, else 120x60 (safe on all HMI resolutions).
-    let (width, height) = all
+    // Default popup dimensions: inherit from an existing popup window if present, else 120x60 (safe on all HMI resolutions).
+    let (width, height) = existing_windows
         .iter()
-        .find(|s| s.group == POPUP)
-        .and_then(|s| s.dir.rsplit_once('/').map(|(wdir, _)| wdir))
-        .and_then(|wdir| crate::swx::stream(cfb, &format!("{wdir}/PageListProperties")))
-        .and_then(|raw| Some((u32_at(&raw, 26)?, u32_at(&raw, 30)?)))
-        .filter(|&(w, h)| w >= 32 && h >= 32)
+        .find_map(|w| {
+            let raw = crate::swx::stream(cfb, &format!("{}/PageListProperties", w.dir))?;
+            let (w, h) = (u32_at(&raw, 26)?, u32_at(&raw, 30)?);
+            (w >= 32 && h >= 32).then_some((w, h))
+        })
         .unwrap_or((120, 60));
 
     let mut storage_num = u32_at(&pwp, 25).unwrap_or(0);
@@ -1849,10 +2328,9 @@ pub fn create_popup_window(cfb: &mut Cfb, target_index: usize, name: &str) -> Re
     let unique_name = format!("UniqueName{storage_num}");
     put_u32(&mut pwp, 25, storage_num + 1);
 
-    let new_window_id = all
+    let new_window_id = existing_windows
         .iter()
-        .filter(|s| s.group == POPUP)
-        .filter_map(|s| s.window.as_ref().map(|(_, wid)| *wid))
+        .map(|w| w.window_id)
         .max()
         .unwrap_or(0)
         + 1;
@@ -2359,5 +2837,230 @@ mod tests {
             assert_eq!(del.name, "Confirmar");
             assert_eq!(list_screens(&mut reopened, 0, false).into_iter().filter(|s| s.group == POPUP).count(), before_popups);
         }
+    }
+
+    #[test]
+    fn page_list_props_decodes_flags_4_with_4char_and_15char_names_and_preserves_trailing_byte() {
+        // Construct PageListProperties with +46 == 4 and 4-char ("Modo", len=10=0x0A -> '\n' under old bug!)
+        // and 15-char ("PopupWindowName", len=32=0x20 -> ' ' under old bug!), plus non-zero trailing byte 0x64.
+        for (name, trailing) in [("Modo", 0x64u8), ("PopupWindowName", 0x2eu8), ("A", 0x53u8)] {
+            let mut raw = build_page_list_props(4980, 3, name, 486, 455);
+            // Default build_page_list_props must write 0u32 at +46.
+            assert_eq!(u32_at(&raw, 46), Some(0));
+            // Simulate Vijeo setting +46 = 4 and a distinct trailing byte.
+            put_u32(&mut raw, 46, 4);
+            *raw.last_mut().unwrap() = trailing;
+
+            let (nid, wid, decoded, len_at, end) = parse_page_list_props(&raw).expect("parse_page_list_props");
+            assert_eq!((nid, wid, decoded.as_str(), len_at), (4980, 3, name, 54));
+            assert_eq!(&raw[end..], &[trailing]);
+
+            // Rewriting must update len1 & len2 and preserve the exact trailing byte.
+            let rewritten = rewrite_page_list_props(&raw, 4980, 3, "RenamedWin").unwrap();
+            let (nid2, wid2, decoded2, _, end2) = parse_page_list_props(&rewritten).unwrap();
+            assert_eq!((nid2, wid2, decoded2.as_str()), (4980, 3, "RenamedWin"));
+            assert_eq!(u32_at(&rewritten, 50), u32_at(&rewritten, 54));
+            assert_eq!(&rewritten[end2..], &[trailing]);
+        }
+
+        // Verify collect_screens decodes "Modo" (not "\n") when +46 == 4 in a stream map.
+        let mut raw_modo = build_page_list_props(4980, 3, "Modo", 486, 455);
+        put_u32(&mut raw_modo, 46, 4);
+        *raw_modo.last_mut().unwrap() = 0x64;
+        let pw_list = encode_popup_list(1, &["UniqueName7".to_owned()], &[0; 5]);
+        let wl = encode_name_list(&["Panel0".to_owned()], &[0]);
+        let mut wo = Vec::new();
+        wo.extend_from_slice(&0x0Bu32.to_le_bytes());
+        wo.extend_from_slice(&5000u32.to_le_bytes());
+        wo.extend_from_slice(&bstr_bytes("MODO_AUTO_SET1"));
+        wo.extend_from_slice(&11301u32.to_le_bytes());
+        let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        map.insert("/Targets/Target 1/Component 1/WindowList/BasePanelsList/WindowList".into(), encode_name_list(&[], &[0]));
+        map.insert("/Targets/Target 1/Component 1/PopupWindowList/PopupWindows".into(), pw_list);
+        map.insert("/Targets/Target 1/Component 1/PopupWindowList/UniqueName7/PageListProperties".into(), raw_modo);
+        map.insert("/Targets/Target 1/Component 1/PopupWindowList/UniqueName7/WindowList".into(), wl);
+        map.insert("/Targets/Target 1/Component 1/PopupWindowList/UniqueName7/Panel0/WindowObject".into(), wo);
+        let got = screens(&map);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].window, Some(("Modo".to_owned(), 3)));
+        assert_eq!(got[0].path(), "Modo\\MODO_AUTO_SET1");
+    }
+
+    #[test]
+    fn renames_multi_panel_subfolder_0panel_and_empty_corrupt_popup_windows() {
+        let p = std::path::Path::new(CORPUS).join("../McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+
+        // Capture original trailing byte of ComErrorCodes (UniqueName0, W1).
+        let orig_wins = list_popup_windows(&mut cfb, 0).unwrap();
+        assert_eq!(orig_wins.len(), 1);
+        let orig_win = orig_wins[0].clone();
+        let orig_props_path = format!("{}/PageListProperties", orig_win.dir);
+        let orig_raw = crate::swx::stream(&mut cfb, &orig_props_path).unwrap();
+        let orig_trailing = *orig_raw.last().unwrap();
+
+        // 1. Add a second panel AND a panel inside a subfolder under the existing popup window (multi-panel + subfolder).
+        let orig_pop = list_screens(&mut cfb, 0, false).into_iter().find(|s| s.group == POPUP).unwrap();
+        clone_popup_panel(&mut cfb, 0, &orig_win.name, &orig_pop.name, "Panel2", None).unwrap();
+
+        let win_wep = crate::swx::stream(&mut cfb, &format!("{}/WindowEditorProperties", orig_win.dir)).unwrap();
+        let parent_ns_group = u32_at(&win_wep, 0).unwrap();
+        let mut ns = load_ns(&mut cfb).unwrap();
+        let (child_group, folder_name_id) = ns.add_child_group(parent_ns_group, "SubA").unwrap();
+        let folder_dir = format!("{}/Folder0", orig_win.dir);
+        cfb.create_storage(&folder_dir).unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{folder_dir}/Version"), &12u32.to_le_bytes()).unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{folder_dir}/WindowList"), &encode_name_list(&[], &[0])).unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{folder_dir}/FolderList"), &encode_name_list(&[], &[0])).unwrap();
+        crate::swx::write_stream(
+            &mut cfb,
+            &format!("{folder_dir}/WindowEditorProperties"),
+            &build_folder_wep(child_group, parent_ns_group, "SubA", folder_name_id),
+        )
+        .unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{}/FolderList", orig_win.dir), &encode_name_list(&["Folder0".into()], &[0])).unwrap();
+        save_ns(&mut cfb, &ns).unwrap();
+        clone_panel_into_dir(&mut cfb, 0, &orig_pop.dir, &folder_dir, true, "PanelSub", 10_550, false).unwrap();
+
+        // Rename the multi-panel + subfolder popup window by name via rename_panel (must NOT fail with "has multiple panels"!).
+        let ren1 = rename_panel(&mut cfb, 0, Some("popup"), &orig_win.name, "Modo").unwrap();
+        assert_eq!((ren1.group.as_str(), ren1.name.as_str(), ren1.id), (POPUP, "Modo", orig_win.window_id));
+        let after_raw = crate::swx::stream(&mut cfb, &orig_props_path).unwrap();
+        assert_eq!(*after_raw.last().unwrap(), orig_trailing, "trailing byte must be preserved");
+        assert_eq!(load_ns(&mut cfb).unwrap().entry_name(orig_win.name_id), Some("Modo"));
+        assert!(list_screens(&mut cfb, 0, false)
+            .iter()
+            .filter(|s| s.group == POPUP)
+            .all(|s| s.window == Some(("Modo".to_owned(), orig_win.window_id))));
+
+        // Rename an inner popup panel via `Window\Panel` without changing the popup window name.
+        let ren_inner = rename_panel_with_kind(&mut cfb, 0, Some("popup"), true, "Modo\\Panel2", "Panel2Renamed").unwrap();
+        assert_eq!(ren_inner.name, "Panel2Renamed");
+        assert_eq!(list_popup_windows(&mut cfb, 0).unwrap()[0].name, "Modo");
+
+        // 2. Reject invalid, reserved, whitespace, and duplicate names.
+        for bad in ["", " ", " Modo", "Modo ", "Bad Name", "_Motor", "1Modo", "Bad-Name", "while", "HMI", "int", "Sys"] {
+            assert!(rename_popup_window(&mut cfb, 0, "Modo", bad).is_err(), "expected error for bad name {bad:?}");
+        }
+        // Reject exact no-op when already healthy.
+        assert!(rename_popup_window(&mut cfb, 0, "Modo", "Modo").is_err());
+
+        // Create a second popup window and verify duplicate name rejection.
+        create_popup_window(&mut cfb, 0, "SecondWin").unwrap();
+        assert!(rename_popup_window(&mut cfb, 0, "Modo", "secondwin").is_err());
+
+        // 3. Test 0-panel popup window rename (remove inner panel from SecondWin).
+        let sec_win = list_popup_windows(&mut cfb, 0).unwrap().into_iter().find(|w| w.name == "SecondWin").unwrap();
+        delete_panel(&mut cfb, 0, Some("popup"), "SecondWin\\Panel1", true).unwrap();
+        assert!(list_screens(&mut cfb, 0, false).iter().all(|s| s.window.as_ref().map(|(n, _)| n.as_str()) != Some("SecondWin")));
+        let ren_zero = rename_popup_window(&mut cfb, 0, "SecondWin", "ZeroPanelWin").unwrap();
+        assert_eq!((ren_zero.name.as_str(), ren_zero.id), ("ZeroPanelWin", sec_win.window_id));
+
+        // 4. Test empty-named (len=2 `[0,0]`) repair via `""`, then `len=0` repair via `W<id>`,
+        //    then corrupt BSTR + mismatched len1 repair via `UniqueNameK`.
+        // 4a. Empty BSTR (len=2, [0,0]) -> rename via `""`.
+        let mut empty_bstr = crate::swx::stream(&mut cfb, &orig_props_path).unwrap();
+        let (_, _, _, _, end_e) = parse_page_list_props(&empty_bstr).unwrap();
+        let tail_e = empty_bstr[end_e..].to_vec();
+        empty_bstr.truncate(50);
+        empty_bstr.extend_from_slice(&2u32.to_le_bytes()); // len1 = 2
+        empty_bstr.extend_from_slice(&2u32.to_le_bytes()); // len2 = 2
+        empty_bstr.extend_from_slice(&[0, 0]);
+        empty_bstr.extend_from_slice(&tail_e);
+        crate::swx::write_stream(&mut cfb, &orig_props_path, &empty_bstr).unwrap();
+        assert_eq!(list_popup_windows(&mut cfb, 0).unwrap()[0].name, "");
+        let rep1 = rename_popup_window(&mut cfb, 0, "", "RepairedEmpty").unwrap();
+        assert_eq!((rep1.old_path.as_str(), rep1.name.as_str(), rep1.id), (orig_win.storage.as_str(), "RepairedEmpty", orig_win.window_id));
+        assert_eq!(*crate::swx::stream(&mut cfb, &orig_props_path).unwrap().last().unwrap(), orig_trailing);
+
+        // 4b. len == 0 at +54 -> rename via `W<id>`.
+        let mut zero_len = crate::swx::stream(&mut cfb, &orig_props_path).unwrap();
+        let (_, _, _, _, end_z) = parse_page_list_props(&zero_len).unwrap();
+        let tail_z = zero_len[end_z..].to_vec();
+        zero_len.truncate(50);
+        zero_len.extend_from_slice(&0u32.to_le_bytes()); // len1 = 0
+        zero_len.extend_from_slice(&0u32.to_le_bytes()); // len2 = 0
+        zero_len.extend_from_slice(&tail_z);
+        crate::swx::write_stream(&mut cfb, &orig_props_path, &zero_len).unwrap();
+        let rep2 = rename_popup_window(&mut cfb, 0, &format!("W{}", orig_win.window_id), "RepairedZeroLen").unwrap();
+        assert_eq!(rep2.name, "RepairedZeroLen");
+        assert_eq!(*crate::swx::stream(&mut cfb, &orig_props_path).unwrap().last().unwrap(), orig_trailing);
+
+        // 4c. Corrupt BSTR payload (missing NUL) + mismatched len1 -> rename via `UniqueNameK`.
+        let mut corrupt = crate::swx::stream(&mut cfb, &orig_props_path).unwrap();
+        put_u32(&mut corrupt, 50, 999); // mismatched len1
+        let (_, _, _, _, end_c) = parse_page_list_props(&corrupt).unwrap();
+        corrupt[end_c - 2] = 0x41; // overwrite NUL terminator
+        corrupt[end_c - 1] = 0x00;
+        crate::swx::write_stream(&mut cfb, &orig_props_path, &corrupt).unwrap();
+        let rep3 = rename_popup_window(&mut cfb, 0, &orig_win.storage, "ModoFinal").unwrap();
+        assert_eq!(rep3.name, "ModoFinal");
+        let fixed_raw = crate::swx::stream(&mut cfb, &orig_props_path).unwrap();
+        assert_eq!(u32_at(&fixed_raw, 50), u32_at(&fixed_raw, 54), "len1 mismatch must be repaired");
+        assert_eq!(*fixed_raw.last().unwrap(), orig_trailing);
+
+        // 4d. Mismatched len1 with same name must be allowed to repair.
+        let mut mismatch = fixed_raw.clone();
+        put_u32(&mut mismatch, 50, 0);
+        crate::swx::write_stream(&mut cfb, &orig_props_path, &mismatch).unwrap();
+        let rep4 = rename_popup_window(&mut cfb, 0, "ModoFinal", "ModoFinal").unwrap();
+        assert_eq!(rep4.name, "ModoFinal");
+        let repaired_same = crate::swx::stream(&mut cfb, &orig_props_path).unwrap();
+        assert_eq!(u32_at(&repaired_same, 50), u32_at(&repaired_same, 54));
+
+        // 5. Reopen CFB and verify 0 new validation errors.
+        let bytes = crate::swx::into_bytes(cfb).unwrap();
+        let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+        let wins_after = list_popup_windows(&mut reopened, 0).unwrap();
+        assert!(wins_after.iter().any(|w| w.name == "ModoFinal" && w.window_id == orig_win.window_id));
+        assert!(wins_after.iter().any(|w| w.name == "ZeroPanelWin" && w.window_id == sec_win.window_id));
+        let after_val = crate::vdz_validate::validate_cfb(&mut reopened, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert_eq!(after_val.errors, before_val.errors, "new validation errors: {:?}", after_val.diagnostics);
+    }
+
+    #[test]
+    fn ezeiza_modo_popup_window_regression_read_only_in_memory() {
+        let candidates = [
+            std::path::Path::new(r"C:\Trend\BKs\HMI\EZEIZA_SET3_VJD6.3_20261026.vdz"),
+            std::path::Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET5_VJD6.3_20261128.vdz"),
+        ];
+        let mut checked = 0usize;
+        for path in candidates {
+            if !path.is_file() {
+                continue;
+            }
+            checked += 1;
+            // open_vdz reads into an in-memory Cursor<Vec<u8>>; original .vdz on disk is never modified.
+            let mut cfb = crate::swx::open_vdz(path).unwrap();
+            let screens_before = list_screens(&mut cfb, 0, false);
+            assert!(
+                !screens_before.iter().any(|s| s.window.as_ref().is_some_and(|(w, _)| w == "\n")),
+                "{}: regression: popup window decoded as '\\n'",
+                path.display()
+            );
+            let wins = list_popup_windows(&mut cfb, 0).unwrap();
+            let modo = wins.iter().find(|w| w.name == "Modo").expect("expected popup window Modo");
+            assert_eq!(modo.window_id, 3);
+            assert_eq!(modo.storage, "UniqueName7");
+            let orig_raw = crate::swx::stream(&mut cfb, &format!("{}/PageListProperties", modo.dir)).unwrap();
+            let orig_trailing = *orig_raw.last().unwrap();
+
+            // Rename multi-panel popup window Modo in memory and verify round-trip + trailing byte + NameServer.
+            let ren = rename_panel_with_kind(&mut cfb, 0, Some("popup"), true, "Modo", "ModoRenombrado").unwrap();
+            assert_eq!((ren.old_path.as_str(), ren.name.as_str(), ren.id), ("Modo", "ModoRenombrado", 3));
+            let after_raw = crate::swx::stream(&mut cfb, &format!("{}/PageListProperties", modo.dir)).unwrap();
+            assert_eq!(*after_raw.last().unwrap(), orig_trailing);
+            assert_eq!(load_ns(&mut cfb).unwrap().entry_name(modo.name_id), Some("ModoRenombrado"));
+
+            let bytes = crate::swx::into_bytes(cfb).unwrap();
+            let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+            let screens_after = list_screens(&mut reopened, 0, false);
+            assert!(screens_after.iter().filter(|s| s.window == Some(("ModoRenombrado".to_owned(), 3))).count() > 1);
+        }
+        let _ = checked;
     }
 }

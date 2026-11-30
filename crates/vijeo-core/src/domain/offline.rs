@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    default_true, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, SwitchAction, ValidationReport,
-    VariableEdit,
+    default_true, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, ScanRateMode, SwitchAction,
+    ValidationReport, VariableEdit,
 };
 
 /// Deserializes `Option<Option<T>>` so that an omitted field yields `None` (unchanged),
@@ -816,8 +816,10 @@ pub enum VdzBatchStep {
         #[serde(default)]
         master_panel_id: Option<u32>,
     },
-    /// Renames a base, master, or popup panel.
+    /// Renames a base, master, or popup panel — or a popup window itself (when `kind: "popup"` or `group: "popup"` without `\`/`/`).
     PanelRename {
+        #[serde(default)]
+        kind: Option<PanelKind>,
         #[serde(default)]
         group: Option<String>,
         panel: String,
@@ -876,6 +878,10 @@ pub enum VdzBatchStep {
         #[serde(default)]
         unit_id: Option<u8>,
         #[serde(default)]
+        scan_mode: Option<ScanRateMode>,
+        #[serde(default, alias = "user_defined_interval", alias = "interval")]
+        scan_interval: Option<String>,
+        #[serde(default)]
         scan_rate_ms: Option<u32>,
     },
     /// Removes an equipment item from a driver.
@@ -884,13 +890,30 @@ pub enum VdzBatchStep {
         #[serde(alias = "equipment")]
         name: String,
     },
-    /// Edits the scan rate (`scan_rate_ms`) and/or renames a scan group.
+    /// Renames an equipment item under a driver (updates `ProtocolList`, `/Services/NameServer`, and `/Services/TagDatabase` block `4010`).
+    EquipmentRename {
+        /// Driver name (optional if the equipment name is unique in the target).
+        #[serde(default)]
+        driver: Option<String>,
+        /// Current equipment name (case-insensitive).
+        #[serde(alias = "equipment")]
+        name: String,
+        /// New equipment name (Vijeo identifier: starts with a letter, followed by letters, digits, or `_`).
+        new_name: String,
+    },
+    /// Edits the scan rate (`scan_mode` / `scan_interval` / `scan_rate_ms`) and/or renames a scan group.
+    /// When `scan_group` is omitted, targets the single/default scan group of `equipment`.
     ScanGroupEdit {
         #[serde(default)]
         driver: Option<String>,
         #[serde(default)]
         equipment: Option<String>,
-        scan_group: String,
+        #[serde(default)]
+        scan_group: Option<String>,
+        #[serde(default)]
+        scan_mode: Option<ScanRateMode>,
+        #[serde(default, alias = "user_defined_interval", alias = "interval")]
+        scan_interval: Option<String>,
         #[serde(default)]
         scan_rate_ms: Option<u32>,
         #[serde(default)]
@@ -989,6 +1012,9 @@ pub struct OverviewEquipment {
     pub ip_address: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scan_groups: Vec<String>,
+    /// Formatted scan rate summary (e.g. `"Medium (250 ms)"`, `"UserDefined (00:05)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_rate: Option<String>,
 }
 
 /// Subsystem counters for a target in `vdz_overview`.

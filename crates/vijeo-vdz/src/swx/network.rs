@@ -7,6 +7,9 @@ use vijeo_core::{
     format_suggestions, ConfigChange, DownloadChanges, EquipmentChanges, TargetConfig, TargetConfigChanges, TargetDownload, VijeoError, VijeoResult,
 };
 
+use super::drivers::{
+    prepare_equipment_default_scan_rate, prepare_equipment_renames, EquipmentRenameSpec, RenamedEquipmentInfo,
+};
 use super::{io_path, lp_at, parse_name_server, settings, stream, target_names, u16_at, u32_at, utf16, write_stream, Cfb};
 
 /// `u32 version + u32 bytes + UTF-16`.
@@ -361,6 +364,12 @@ pub struct ExtendedEquipmentChanges {
     /// Slave address for serial equipment (`[N]S:<slave>:...`, e.g. Modbus RTU).
     #[serde(default)]
     pub slave_address: Option<u8>,
+    /// Scan rate in milliseconds for the equipment's single/default scan group (`50`, `250`, `1000`, or whole seconds `2000..=3_600_000`).
+    #[serde(default)]
+    pub scan_rate_ms: Option<u32>,
+    /// New equipment name (updates `ProtocolList`, `/Services/NameServer`, and `/Services/TagDatabase` block `4010`).
+    #[serde(default)]
+    pub new_name: Option<String>,
 }
 
 /// Extended target configuration edit request (for Wave 2).
@@ -806,10 +815,12 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
         }
     }
 
-    // Extended equipment ProtocolConfig changes.
+    // Extended equipment ProtocolConfig, scan rate, and rename changes.
     let mut seen_eq = Vec::new();
+    let mut eq_renames: Vec<(usize, usize, EquipmentRenameSpec)> = Vec::new();
     for (k, e) in changes.equipment.iter().enumerate() {
         let field = |f: &str| format!("equipment[{k}].{f}");
+        let rename_to = e.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let any_str = e.ip_address.is_some()
             || e.port.is_some()
             || e.unit_id.is_some()
@@ -820,7 +831,7 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
             || e.word_order.is_some()
             || e.byte_order.is_some()
             || e.slave_address.is_some();
-        if !any_str && e.iec_address_mode.is_none() {
+        if !any_str && e.iec_address_mode.is_none() && e.scan_rate_ms.is_none() && rename_to.is_none() {
             return Err(VijeoError::invalid(field("name"), "no changes specified"));
         }
         let eq_key = EquipmentChanges { name: e.name.clone(), driver: e.driver.clone(), ip_address: None, port: None, unit_id: None };
@@ -830,35 +841,97 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
         }
         seen_eq.push((di, ei));
         let (drv, eq) = (&t.drivers[di], &t.drivers[di].equipment[ei]);
-        let path = format!("{io}/{}/{}/ProtocolConfig", drv.storage, eq.storage);
-        let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no ProtocolConfig", eq.name)))?;
-        let mut bytes = raw.clone();
-        let mut changed = false;
 
-        if any_str {
-            let address = versioned_text(&bytes).filter(|s| !s.is_empty()).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no stored address", eq.name)))?;
-            let new = edit_equipment_address_extended(&address, eq.protocol_id.as_deref(), e).map_err(|r| VijeoError::invalid(format!("equipment[{k}]"), r))?;
-            if new != address {
-                bytes = with_protocol_text(&bytes, &new).ok_or_else(|| VijeoError::Refused(format!("unrecognized ProtocolConfig format for '{}'", eq.name)))?;
+        if any_str || e.iec_address_mode.is_some() {
+            let path = format!("{io}/{}/{}/ProtocolConfig", drv.storage, eq.storage);
+            let raw = stream(c, &path).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no ProtocolConfig", eq.name)))?;
+            let mut bytes = raw.clone();
+            let mut changed = false;
+
+            if any_str {
+                let address = versioned_text(&bytes).filter(|s| !s.is_empty()).ok_or_else(|| VijeoError::Refused(format!("equipment '{}' has no stored address", eq.name)))?;
+                let new = edit_equipment_address_extended(&address, eq.protocol_id.as_deref(), e).map_err(|r| VijeoError::invalid(format!("equipment[{k}]"), r))?;
+                if new != address {
+                    bytes = with_protocol_text(&bytes, &new).ok_or_else(|| VijeoError::Refused(format!("unrecognized ProtocolConfig format for '{}'", eq.name)))?;
+                    let x = &mut expected.drivers[di].equipment[ei];
+                    (x.ip_address, x.port, x.unit_id) = equipment_address(&new, x.protocol_id.as_deref());
+                    x.address = Some(new.clone());
+                    out.push(ConfigChange { item: format!("{}/{}", drv.name, eq.name), field: "address".into(), before: Some(address), after: new });
+                    changed = true;
+                }
+            }
+            if let Some(mode) = e.iec_address_mode {
+                let old_mode = read_protocol_iec_mode(&bytes).ok_or_else(|| VijeoError::Refused(format!("ProtocolConfig for '{}' has no IEC mode", eq.name)))?;
+                if old_mode != mode {
+                    bytes = with_protocol_iec_mode(&bytes, mode).ok_or_else(|| VijeoError::Refused(format!("failed to write IEC mode for '{}'", eq.name)))?;
+                    out.push(ConfigChange { item: format!("{}/{}", drv.name, eq.name), field: "iec_address_mode".into(), before: Some(old_mode.to_string()), after: mode.to_string() });
+                    changed = true;
+                }
+            }
+            if changed {
+                writes.push((path, bytes));
+            }
+        }
+
+        if let Some(rate) = e.scan_rate_ms {
+            if let Some(prep) =
+                prepare_equipment_default_scan_rate(c, &io, &drv.storage, &eq.name, &eq.storage, rate)?
+            {
+                writes.push((prep.props_path, prep.bytes));
                 let x = &mut expected.drivers[di].equipment[ei];
-                (x.ip_address, x.port, x.unit_id) = equipment_address(&new, x.protocol_id.as_deref());
-                x.address = Some(new.clone());
-                out.push(ConfigChange { item: format!("{}/{}", drv.name, eq.name), field: "address".into(), before: Some(address), after: new });
-                changed = true;
+                x.scan_group_details = vec![prep.info];
+                out.push(ConfigChange {
+                    item: format!("{}/{}", drv.name, eq.name),
+                    field: "scan_rate_ms".into(),
+                    before: Some(prep.before_ms.to_string()),
+                    after: rate.to_string(),
+                });
             }
         }
-        if let Some(mode) = e.iec_address_mode {
-            let old_mode = read_protocol_iec_mode(&bytes).ok_or_else(|| VijeoError::Refused(format!("ProtocolConfig for '{}' has no IEC mode", eq.name)))?;
-            if old_mode != mode {
-                bytes = with_protocol_iec_mode(&bytes, mode).ok_or_else(|| VijeoError::Refused(format!("failed to write IEC mode for '{}'", eq.name)))?;
-                out.push(ConfigChange { item: format!("{}/{}", drv.name, eq.name), field: "iec_address_mode".into(), before: Some(old_mode.to_string()), after: mode.to_string() });
-                changed = true;
+
+        if let Some(nn) = rename_to {
+            crate::validate::identifier(&field("new_name"), nn)?;
+            if nn != eq.name {
+                eq_renames.push((
+                    di,
+                    ei,
+                    EquipmentRenameSpec {
+                        field: field("new_name"),
+                        driver: drv.name.clone(),
+                        driver_storage: drv.storage.clone(),
+                        storage: eq.storage.clone(),
+                        old_name: eq.name.clone(),
+                        new_name: nn.to_owned(),
+                    },
+                ));
             }
-        }
-        if changed {
-            writes.push((path, bytes));
         }
     }
+
+    let renamed_equipment = if !eq_renames.is_empty() {
+        let specs: Vec<EquipmentRenameSpec> = eq_renames.iter().map(|(_, _, s)| EquipmentRenameSpec {
+            field: s.field.clone(),
+            driver: s.driver.clone(),
+            driver_storage: s.driver_storage.clone(),
+            storage: s.storage.clone(),
+            old_name: s.old_name.clone(),
+            new_name: s.new_name.clone(),
+        }).collect();
+        let (rename_writes, infos) = prepare_equipment_renames(c, &io, &specs)?;
+        writes.extend(rename_writes);
+        for ((di, ei, _), info) in eq_renames.iter().zip(&infos) {
+            expected.drivers[*di].equipment[*ei].name = info.new_name.clone();
+            out.push(ConfigChange {
+                item: format!("{}/{}", info.driver, info.old_name),
+                field: "name".into(),
+                before: Some(info.old_name.clone()),
+                after: info.new_name.clone(),
+            });
+        }
+        infos
+    } else {
+        Vec::new()
+    };
 
     // Rename target in NameServer (validate before writing anything).
     let rename = changes.props.as_ref().and_then(|p| p.new_name.as_deref()).map(str::trim).filter(|n| !n.is_empty());
@@ -884,7 +957,7 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
         }
     }
 
-    Ok(TargetEdit { changes: out, expected })
+    Ok(TargetEdit { changes: out, expected, renamed_equipment })
 }
 
 /// Result of [`edit_target`].
@@ -892,6 +965,8 @@ pub struct TargetEdit {
     pub changes: Vec<ConfigChange>,
     /// The target as it should be read back from the file once written.
     pub expected: TargetConfig,
+    /// Equipment items renamed by this edit (for syncing `TagDatabase` block `4010` and script warnings).
+    pub renamed_equipment: Vec<RenamedEquipmentInfo>,
 }
 
 /// Applies `changes` to target `t` in `c` (in memory): download IP settings in strings 4 through 6
@@ -1009,7 +1084,7 @@ pub fn edit_target(c: &mut Cfb, t: &TargetConfig, changes: &TargetConfigChanges,
         let mut s = c.create_stream(&path).map_err(|e| VijeoError::Internal(format!("failed to write {path}: {e}")))?;
         s.write_all(&bytes).map_err(|e| VijeoError::Internal(format!("failed to write {path}: {e}")))?;
     }
-    Ok(TargetEdit { changes: out, expected })
+    Ok(TargetEdit { changes: out, expected, renamed_equipment: Vec::new() })
 }
 
 /// Finds `(driver_index, equipment_index)` in the target matching `e` by name (and driver, if specified).

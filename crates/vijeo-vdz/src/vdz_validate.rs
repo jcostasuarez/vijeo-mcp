@@ -763,6 +763,25 @@ fn check_network_and_io(
                     );
                 }
             }
+            for sg in &eq.scan_group_details {
+                if let Some(ms) = sg.scan_rate_ms {
+                    if !vijeo_core::is_valid_vijeo_scan_rate_ms(ms) {
+                        push_diag(
+                            out,
+                            DiagnosticSeverity::Warning,
+                            Some(1110),
+                            "invalid_scan_rate",
+                            target,
+                            &loc,
+                            format!(
+                                "scan group '{}' has non-standard scan rate {ms} ms (Vijeo 6.3 supports Fast=50 ms, Medium=250 ms, Slow=1000 ms, or UserDefined 00:02..=60:00 in whole seconds)",
+                                sg.name
+                            ),
+                            Some("Set a valid scan mode/interval with vdz_scangroup_edit or target_config_set.".to_owned()),
+                        );
+                    }
+                }
+            }
         }
     }
 }

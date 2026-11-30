@@ -10,12 +10,233 @@ use vijeo_ui::tree::{RemoteTree, TreeItem};
 use vijeo_ui::ui::UiDialog;
 
 use crate::objects;
+use crate::profile::UiProfile;
 
 use super::dialogs::{sorted_buttons, wait_items_update, Backoff};
 use super::{
     NewTarget, UiProject, DIALOG_TIMEOUT, EDIT_COMMAND_WAIT, IDCANCEL, IDNO, IDOK, IDYES,
     NAVIGATOR_FILL, OPEN_PANEL_TIMEOUT,
 };
+
+/// Panel group under `Graphical Panels` in Vijeo Designer's Navigator tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PanelGroup {
+    Base,
+    Master,
+    Popup,
+}
+
+/// Localized Navigator labels for `Base Panels` across Vijeo-Designer 6.3 language packs (`Main.*` ID 3257).
+const BASE_PANEL_NODES: &[&str] = &[
+    "Base Panels",
+    "Paneles base",
+    "Ecrans de base",
+    "Basis-Bildschirme",
+    "Pannelli di base",
+    "Telas Base",
+    "基本画面",
+    "基本畫面",
+];
+
+/// Localized Navigator labels for `Master Panels` across Vijeo-Designer 6.3 language packs (`Main.*` ID 16700).
+const MASTER_PANEL_NODES: &[&str] = &[
+    "Master Panels",
+    "Paneles principales",
+    "Ecrans modèles",
+    "Master-Bildschirme",
+    "Pannelli principali",
+    "Telas Mestre",
+    "主画面",
+    "主畫面",
+];
+
+/// Localized Navigator labels for `Popup Windows` across Vijeo-Designer 6.3 language packs (`Main.*` IDs 3667 / 6611).
+const POPUP_WINDOW_NODES: &[&str] = &[
+    "Popup Windows",
+    "Ventanas emergentes",
+    "Ventana emergente",
+    "Fenêtres popup",
+    "Popup-Fenster",
+    "Finestre popup",
+    "Finestra popup",
+    "Janelas de Popup",
+    "弹出式窗口",
+    "彈跳視窗",
+];
+
+/// Clipboard formats written by Vijeo when copying an entire panel/window in the Navigator
+/// (as opposed to objects inside the panel editor).
+const NAVIGATOR_PANEL_CLIPBOARD_FORMATS: &[&str] = &[
+    objects::PANEL_CLIPBOARD_FORMAT,
+    "63INDE_VIJEO_PopupWindowClipboardCopy",
+    "63INDE_VIJEO_Master Panel Indicator Format",
+];
+
+impl PanelGroup {
+    /// Canonical English group name (matches `vijeo_vdz::screens::{BASE, MASTER, POPUP}`).
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Base => "Base Panels",
+            Self::Master => "Master Panels",
+            Self::Popup => "Popup Windows",
+        }
+    }
+
+    /// Parses a group name or alias (`base`, `master`, `model`, `template`, `popup`, or localized Navigator labels).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let l = raw.trim().to_ascii_lowercase();
+        if l.is_empty() {
+            return None;
+        }
+        match l.as_str() {
+            "base" | "bp" | "base panel" | "base panels" | "paneles base" | "panel base" | "ecrans de base" | "basis-bildschirme" | "pannelli di base" | "telas base" => {
+                Some(Self::Base)
+            }
+            "master"
+            | "mp"
+            | "master panel"
+            | "master panels"
+            | "model"
+            | "models"
+            | "modelo"
+            | "modelos"
+            | "model panel"
+            | "model panels"
+            | "paneles modelo"
+            | "panel modelo"
+            | "template"
+            | "templates"
+            | "template panel"
+            | "template panels"
+            | "paneles principales"
+            | "panel principal"
+            | "ecrans modèles"
+            | "ecrans modeles"
+            | "master-bildschirme"
+            | "pannelli principali"
+            | "telas mestre" => Some(Self::Master),
+            "popup"
+            | "popups"
+            | "pw"
+            | "popup window"
+            | "popup windows"
+            | "popup panel"
+            | "popup panels"
+            | "ventana emergente"
+            | "ventanas emergentes"
+            | "fenêtres popup"
+            | "fenetres popup"
+            | "popup-fenster"
+            | "finestra popup"
+            | "finestre popup"
+            | "janelas de popup" => Some(Self::Popup),
+            _ if BASE_PANEL_NODES.iter().any(|n| n.eq_ignore_ascii_case(raw.trim())) => Some(Self::Base),
+            _ if MASTER_PANEL_NODES.iter().any(|n| n.eq_ignore_ascii_case(raw.trim())) => Some(Self::Master),
+            _ if POPUP_WINDOW_NODES.iter().any(|n| n.eq_ignore_ascii_case(raw.trim())) => Some(Self::Popup),
+            _ => None,
+        }
+    }
+
+    /// Candidate Navigator tree node labels for this group (profile's configured node first, then localized names).
+    pub fn navigator_nodes(self, profile: &UiProfile) -> Vec<&'static str> {
+        let (primary, fallbacks): (Option<&'static str>, &[&'static str]) = match self {
+            Self::Base => (Some(profile.base_panels_node), BASE_PANEL_NODES),
+            Self::Master => (None, MASTER_PANEL_NODES),
+            Self::Popup => (Some(profile.popup_windows_node), POPUP_WINDOW_NODES),
+        };
+        let mut out = Vec::with_capacity(fallbacks.len() + 1);
+        if let Some(p) = primary {
+            out.push(p);
+        }
+        for &n in fallbacks {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+                out.push(n);
+            }
+        }
+        out
+    }
+}
+
+/// Fully resolved panel location in Vijeo Designer's Navigator tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelTarget {
+    pub group: PanelGroup,
+    /// Enclosing popup window `(name, window_id)` for [`PanelGroup::Popup`], `None` otherwise.
+    pub window: Option<(String, u32)>,
+    /// Nested folder names (under `Base Panels` / `Master Panels`, or inside the popup window).
+    pub folders: Vec<String>,
+    /// Leaf panel name (e.g. `Start`, `Standard`, `Panel1`).
+    pub name: String,
+    /// Optional PanelID (`1`.. for base, `10001`.. for popup, `1000001`.. for master) for exact Navigator matching.
+    pub panel_id: Option<u32>,
+}
+
+/// Identity key for tracking the currently active MDI panel in `UiProject`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OpenPanelKey {
+    target: String,
+    group: PanelGroup,
+    window: Option<(String, u32)>,
+    folders: Vec<String>,
+    name: String,
+    panel_id: Option<u32>,
+}
+
+impl PanelTarget {
+    /// Navigator tree path segments under the group node (`Base Panels`, `Master Panels`, or `Popup Windows`),
+    /// each paired with its optional numeric prefix ID (`WindowID` or `PanelID`).
+    pub fn navigator_segments(&self) -> Vec<(String, Option<u32>)> {
+        let mut segs = Vec::with_capacity(self.folders.len() + 2);
+        if let Some((win, wid)) = &self.window {
+            segs.push((win.clone(), (*wid != 0).then_some(*wid)));
+        }
+        for f in &self.folders {
+            segs.push((f.clone(), None));
+        }
+        segs.push((self.name.clone(), self.panel_id));
+        segs
+    }
+
+    /// Canonical display path returned by MCP tools:
+    /// - Base panels: `BP:\Folder\Panel`
+    /// - Master panels: `Folder\Panel` (or `Panel`)
+    /// - Popup panels: `Window\Folder\Panel` (or `Window\Panel`)
+    pub fn display_path(&self) -> String {
+        let mut parts = Vec::with_capacity(self.folders.len() + 2);
+        if let Some((win, _)) = &self.window {
+            parts.push(win.as_str());
+        }
+        for f in &self.folders {
+            parts.push(f.as_str());
+        }
+        parts.push(self.name.as_str());
+        let joined = parts.join("\\");
+        match self.group {
+            PanelGroup::Base => format!("BP:\\{joined}"),
+            PanelGroup::Master | PanelGroup::Popup => joined,
+        }
+    }
+
+    /// Human-readable description for error messages (includes group and path).
+    pub fn describe(&self) -> String {
+        match self.group {
+            PanelGroup::Base => self.display_path(),
+            PanelGroup::Master => format!("Master Panels\\{}", self.display_path()),
+            PanelGroup::Popup => format!("Popup Windows\\{}", self.display_path()),
+        }
+    }
+
+    pub(super) fn active_key(&self, target: &str) -> OpenPanelKey {
+        OpenPanelKey {
+            target: target.to_ascii_lowercase(),
+            group: self.group,
+            window: self.window.as_ref().map(|(w, id)| (w.to_ascii_lowercase(), *id)),
+            folders: self.folders.iter().map(|f| f.to_ascii_lowercase()).collect(),
+            name: self.name.to_ascii_lowercase(),
+            panel_id: self.panel_id,
+        }
+    }
+}
 
 impl UiProject {
     /// Fills out the target page of the wizard (New Project / New Target) and clicks Finish.
@@ -219,14 +440,16 @@ impl UiProject {
         let ui = self.profile;
         let tree = self.tree()?;
         let titem = self.target_item(target)?;
-        let group = if popup { ui.popup_windows_node } else { ui.base_panels_node };
-        let bp = self.group_item(&tree, titem, group).ok_or_else(|| VijeoError::Internal(format!("\"{group}\" not found under \"{target}\" in the Navigator")))?;
+        let kind = if popup { PanelGroup::Popup } else { PanelGroup::Base };
+        let group = kind.canonical_name();
+        let bp = self.group_item_for(&tree, titem, kind).ok_or_else(|| VijeoError::Internal(format!("\"{group}\" not found under \"{target}\" in the Navigator")))?;
         tree.expand(bp);
         let before: Vec<TreeItem> = tree.children(bp);
         if !tree.focus(bp) {
             return Err(VijeoError::Internal(format!("failed to select \"{target} › {group}\" in the Navigator")));
         }
         std::thread::sleep(Duration::from_millis(100));
+        self.active_panel = None;
         self.sync_command("create panel", if popup { ui.cmd_insert } else { ui.cmd_new_panel })?;
         let (item, label) = self
             .wait_until("create panel", self.t.call, |p| {
@@ -268,8 +491,9 @@ impl UiProject {
     fn screen_item(&self, target: &str, popup: bool, path: &str) -> VijeoResult<TreeItem> {
         let tree = self.tree()?;
         let titem = self.target_item(target)?;
-        let group = if popup { self.profile.popup_windows_node } else { self.profile.base_panels_node };
-        let mut item = self.group_item(&tree, titem, group).ok_or_else(|| VijeoError::Internal(format!("\"{group}\" not found under \"{target}\" in the Navigator")))?;
+        let kind = if popup { PanelGroup::Popup } else { PanelGroup::Base };
+        let group = kind.canonical_name();
+        let mut item = self.group_item_for(&tree, titem, kind).ok_or_else(|| VijeoError::Internal(format!("\"{group}\" not found under \"{target}\" in the Navigator")))?;
         for seg in path.split('\\') {
             tree.expand(item);
             item = tree
@@ -286,6 +510,7 @@ impl UiProject {
     pub fn rename_screen(&mut self, target: &str, popup: bool, path: &str, new: &str) -> VijeoResult<String> {
         let item = self.screen_item(target, popup, path)?;
         let tree = self.tree()?;
+        self.active_panel = None;
         let ok = tree.rename(item, new);
         if let Some(d) = self.wait_after_rename(&tree, item, |l| parse_panel_label(l).is_some_and(|(_, n)| n == new)) {
             let text = d.info.text.clone();
@@ -305,6 +530,7 @@ impl UiProject {
     pub fn delete_screen(&mut self, target: &str, popup: bool, path: &str) -> VijeoResult<()> {
         let item = self.screen_item(target, popup, path)?;
         let name = path.rsplit('\\').next().unwrap_or(path).to_owned();
+        self.active_panel = None;
         self.delete_panel_item(item, &name)?;
         self.save()
     }
@@ -398,20 +624,22 @@ impl UiProject {
         self.wait_until("delete", self.t.call, |p| p.tree().ok().filter(|t| t.text(item).is_none()).map(|_| ()))
     }
 
-    /// Navigator node grouping the target's base panels.
-    fn base_panels_item(&self, tree: &RemoteTree, target: TreeItem) -> Option<TreeItem> {
-        self.group_item(tree, target, self.profile.base_panels_node)
+    /// Navigator node for a panel group (`Base Panels`, `Master Panels`, `Popup Windows`), matching both
+    /// the configured profile label and localized Vijeo Designer UI labels.
+    fn group_item_for(&self, tree: &RemoteTree, target: TreeItem, group: PanelGroup) -> Option<TreeItem> {
+        let candidates = group.navigator_nodes(self.profile);
+        self.group_item_any(tree, target, &candidates)
     }
 
-    /// Navigator `group` node (`Base Panels`, `Popup Windows`) within the first three levels under the target.
-    fn group_item(&self, tree: &RemoteTree, target: TreeItem, group: &str) -> Option<TreeItem> {
+    /// Navigator group node matching any of `candidates` within the first three levels under `target`.
+    fn group_item_any(&self, tree: &RemoteTree, target: TreeItem, candidates: &[&str]) -> Option<TreeItem> {
         let mut level = vec![target];
         for _ in 0..3 {
             let mut next = Vec::new();
             for item in level {
                 tree.expand(item);
                 for c in tree.children(item) {
-                    if tree.text(c).is_some_and(|t| t.eq_ignore_ascii_case(group)) {
+                    if tree.text(c).is_some_and(|t| candidates.iter().any(|g| t.trim().eq_ignore_ascii_case(g))) {
                         return Some(c);
                     }
                     next.push(c);
@@ -422,39 +650,100 @@ impl UiProject {
         None
     }
 
-    /// Opens base panel `path` (`Folder\Panel`) of the target via Enter in the Navigator (equivalent to double-click).
-    /// Finishes when the frame title shows the active panel (`… - [<target> - <panel> - <language>]`).
-    pub fn open_panel(&mut self, target: &str, path: &str) -> VijeoResult<()> {
-        let tree = self.tree()?;
+    /// Locates a panel item in the Navigator under its group node (`Base Panels`, `Master Panels`, or `Popup Windows`),
+    /// walking nested folders (and popup window node) with optional numeric ID disambiguation.
+    ///
+    /// If a folder segment cannot be matched directly (e.g. a corrupt/empty folder label under a popup window),
+    /// falls back to a bounded subtree search under the deepest matched container (`window` or group node)
+    /// using the exact `panel_id` (or unique leaf panel name).
+    fn locate_panel_item(&self, tree: &RemoteTree, target: &str, panel: &PanelTarget) -> VijeoResult<TreeItem> {
         let titem = self.target_item(target)?;
-        let mut item = self.base_panels_item(&tree, titem).ok_or_else(|| VijeoError::Internal(format!("base panels node not found under \"{target}\" in the Navigator")))?;
-        for seg in path.split('\\') {
+        let group_name = panel.group.canonical_name();
+        let group_root = self
+            .group_item_for(tree, titem, panel.group)
+            .ok_or_else(|| VijeoError::Internal(format!("\"{group_name}\" node not found under \"{target}\" in the Navigator")))?;
+
+        let segs = panel.navigator_segments();
+        let mut item = group_root;
+        let mut fallback_root = group_root;
+        let mut walk_err: Option<String> = None;
+
+        for (idx, (seg, expected_id)) in segs.iter().enumerate() {
             tree.expand(item);
-            item = tree
+            let children: Vec<(TreeItem, String)> = tree
                 .children(item)
                 .into_iter()
-                .find(|&c| tree.text(c).is_some_and(|t| navigator_label_is(&t, seg)))
-                .ok_or_else(|| VijeoError::Internal(format!("\"{seg}\" of \"{path}\" was not found in the Navigator")))?;
+                .filter_map(|c| tree.text(c).map(|t| (c, t)))
+                .collect();
+            if let Some(found) = pick_navigator_child(&children, seg, *expected_id) {
+                item = found;
+                // For Popup Windows, once the window node is matched (index 0), constrain any fallback search to that window.
+                if panel.group == PanelGroup::Popup && idx == 0 {
+                    fallback_root = item;
+                }
+            } else {
+                walk_err = Some(format!("\"{seg}\" of \"{}\" was not found in the Navigator", panel.describe()));
+                break;
+            }
         }
-        let panel = path.rsplit('\\').next().unwrap_or(path);
-        let active = format!("[{target} - {panel}").to_lowercase();
+
+        if walk_err.is_none() {
+            return Ok(item);
+        }
+
+        // Subtree fallback (e.g. corrupt/empty folder name or unexpected intermediate container).
+        if let Some(found) = find_panel_in_subtree(tree, fallback_root, &panel.name, panel.panel_id, 6) {
+            return Ok(found);
+        }
+
+        Err(VijeoError::Internal(walk_err.unwrap()))
+    }
+
+    /// Opens any panel (`Base Panels`, `Master Panels`, or `Popup Windows`, including nested folders) of the target
+    /// via Enter in the Navigator (equivalent to double-clicking).
+    /// Finishes when the main frame title reflects the active panel.
+    pub fn open_panel_target(&mut self, target: &str, panel: &PanelTarget) -> VijeoResult<()> {
+        let tree = self.tree()?;
+        let item = self.locate_panel_item(&tree, target, panel)?;
+        let key = panel.active_key(target);
+        let win_name = panel.window.as_ref().map(|(w, _)| w.as_str());
         let shown = |p: &Self| {
-            p.ui.title().is_some_and(|t| {
-                let t = t.to_lowercase();
-                t.contains(&format!("{active} - ")) || t.contains(&format!("{active}]"))
-            })
+            p.ui.title()
+                .is_some_and(|t| title_matches_panel(&t, target, panel.group, win_name, &panel.name, panel.panel_id))
         };
-        if shown(self) {
+        if self.active_panel.as_ref() == Some(&key) && shown(self) {
             return Ok(());
         }
+        let matched_before = shown(self);
         if !tree.press_enter(item) {
-            return Err(VijeoError::Internal(format!("failed to select \"{path}\" in the Navigator")));
+            return Err(VijeoError::Internal(format!("failed to select \"{}\" in the Navigator", panel.describe())));
         }
-        let r = self.wait_until("open panel", OPEN_PANEL_TIMEOUT, |p| shown(p).then_some(()));
-        r.map_err(|e| match e {
-            VijeoError::Timeout { .. } => VijeoError::Internal(format!("Vijeo did not open \"{path}\" (window title: {:?})", self.ui.title().unwrap_or_default())),
-            e => e,
-        })
+        if matched_before {
+            // Switching between two panels with the same leaf name (e.g. `PopupA\Panel1` -> `PopupB\Panel1`)
+            // when Vijeo omits the window name from the title: wait briefly for MDI activation to complete.
+            std::thread::sleep(Duration::from_millis(200));
+            let r = self.wait_until("open panel", OPEN_PANEL_TIMEOUT, |p| (p.ui.responsive() && shown(p)).then_some(()));
+            r.map_err(|e| match e {
+                VijeoError::Timeout { .. } => VijeoError::Internal(format!(
+                    "Vijeo did not open \"{}\" (window title: {:?})",
+                    panel.describe(),
+                    self.ui.title().unwrap_or_default()
+                )),
+                e => e,
+            })?;
+        } else {
+            let r = self.wait_until("open panel", OPEN_PANEL_TIMEOUT, |p| shown(p).then_some(()));
+            r.map_err(|e| match e {
+                VijeoError::Timeout { .. } => VijeoError::Internal(format!(
+                    "Vijeo did not open \"{}\" (window title: {:?})",
+                    panel.describe(),
+                    self.ui.title().unwrap_or_default()
+                )),
+                e => e,
+            })?;
+        }
+        self.active_panel = Some(key);
+        Ok(())
     }
 
     /// Sends a menu command and waits for Vijeo to finish it. If it does not return within [`EDIT_COMMAND_WAIT`]
@@ -476,11 +765,11 @@ impl UiProject {
         }
     }
 
-    /// Opens the panel and copies (or cuts, if `cut` is true) all of its objects: Select All + Copy/Cut with
-    /// focus in the editor. Returns the object clipboard payload, or `None` if the panel has no objects.
-    /// Leaves the clipboard holding that payload; the caller saves and restores the user's clipboard.
-    pub fn copy_objects(&mut self, target: &str, path: &str, cut: bool) -> VijeoResult<Option<Vec<u8>>> {
-        self.open_panel(target, path)?;
+    /// Opens `panel` (base, master, or popup) and copies (or cuts, if `cut` is true) all of its objects:
+    /// Select All + Copy/Cut with focus in the editor. Returns the object clipboard payload, or `None` if the
+    /// panel has no objects. Leaves the clipboard holding that payload; the caller saves and restores the user's clipboard.
+    pub fn copy_objects_for(&mut self, target: &str, panel: &PanelTarget, cut: bool) -> VijeoResult<Option<Vec<u8>>> {
+        self.open_panel_target(target, panel)?;
         self.focus_document()?;
         let fmt = clipboard::format(objects::CLIPBOARD_FORMAT);
         clipboard::clear().map_err(VijeoError::Internal)?;
@@ -488,7 +777,7 @@ impl UiProject {
         self.sync_command("select objects", ui.cmd_select_all)?;
         let (op, cmd) = if cut { ("cut objects", ui.cmd_cut) } else { ("copy objects", ui.cmd_copy) };
         self.sync_command(op, cmd)?;
-        if clipboard::has_format(clipboard::format(objects::PANEL_CLIPBOARD_FORMAT)) {
+        if NAVIGATOR_PANEL_CLIPBOARD_FORMATS.iter().any(|f| clipboard::has_format(clipboard::format(f))) {
             return Err(VijeoError::Internal("Vijeo copied the entire panel instead of its objects (focus was in the Navigator)".into()));
         }
         if !clipboard::has_format(fmt) {
@@ -509,6 +798,7 @@ impl UiProject {
     pub fn rename_target(&mut self, old: &str, new: &str) -> VijeoResult<String> {
         let item = self.target_item(old)?;
         let tree = self.tree()?;
+        self.active_panel = None;
         if !tree.rename(item, new) {
             return Err(VijeoError::Internal(format!("failed to edit name of \"{old}\" in the Navigator")));
         }
@@ -526,6 +816,7 @@ impl UiProject {
     /// Deletes the target: Delete key in the Navigator and Yes on "Delete Target".
     pub fn delete_target(&mut self, name: &str) -> VijeoResult<()> {
         let item = self.target_item(name)?;
+        self.active_panel = None;
         if !self.tree()?.press_delete(item) {
             return Err(VijeoError::Internal(format!("failed to select \"{name}\" in the Navigator")));
         }
@@ -535,6 +826,136 @@ impl UiProject {
         d.click(IDYES);
         self.wait_until("delete target", self.t.call, |p| p.target_items().ok().filter(|ts| !ts.iter().any(|(_, t)| t.eq_ignore_ascii_case(name))).map(|_| ()))?;
         self.save()
+    }
+}
+
+/// Picks the best child matching `(seg, expected_id)` from `(item, label)` pairs in the Navigator.
+/// Prefers an exact `(id, name)` match, then exact `id` match, then bare name match.
+pub(super) fn pick_navigator_child<T: Copy>(children: &[(T, String)], seg: &str, expected_id: Option<u32>) -> Option<T> {
+    if let Some(want_id) = expected_id {
+        if let Some((item, _)) = children
+            .iter()
+            .find(|(_, label)| parse_panel_label(label).is_some_and(|(id, name)| id == want_id && name.eq_ignore_ascii_case(seg.trim())))
+        {
+            return Some(*item);
+        }
+        if let Some((item, _)) = children
+            .iter()
+            .find(|(_, label)| parse_panel_label(label).is_some_and(|(id, _)| id == want_id))
+        {
+            return Some(*item);
+        }
+    }
+    children.iter().find(|(_, label)| navigator_label_is(label, seg)).map(|(item, _)| *item)
+}
+
+/// Bounded BFS under `root` to locate a panel leaf by `panel_id` (or unique bare name if `panel_id` is absent).
+fn find_panel_in_subtree(tree: &RemoteTree, root: TreeItem, panel_name: &str, panel_id: Option<u32>, max_depth: usize) -> Option<TreeItem> {
+    let mut level = vec![root];
+    let mut name_hits = Vec::new();
+    for _ in 0..max_depth {
+        let mut next = Vec::new();
+        for item in level {
+            tree.expand(item);
+            for c in tree.children(item) {
+                if let Some(label) = tree.text(c) {
+                    if let Some(want_id) = panel_id {
+                        if parse_panel_label(&label).is_some_and(|(id, name)| id == want_id && name.eq_ignore_ascii_case(panel_name.trim())) {
+                            return Some(c);
+                        }
+                    }
+                    if navigator_label_is(&label, panel_name) {
+                        name_hits.push(c);
+                    }
+                }
+                next.push(c);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    if panel_id.is_some() {
+        // Also allow ID-only match if the label had unexpected whitespace/formatting.
+        let mut level = vec![root];
+        for _ in 0..max_depth {
+            let mut next = Vec::new();
+            for item in level {
+                for c in tree.children(item) {
+                    if let Some(label) = tree.text(c) {
+                        if parse_panel_label(&label).is_some_and(|(id, _)| Some(id) == panel_id) {
+                            return Some(c);
+                        }
+                    }
+                    next.push(c);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+    }
+    (name_hits.len() == 1).then(|| name_hits[0])
+}
+
+/// Checks whether Vijeo's main frame title (`<Project> - Vijeo-Frame - [<inner>]`) matches `panel`
+/// of `target` (optionally enclosed in popup `window`).
+pub(super) fn title_matches_panel(
+    title: &str,
+    target: &str,
+    group: PanelGroup,
+    window: Option<&str>,
+    panel: &str,
+    panel_id: Option<u32>,
+) -> bool {
+    let Some(start) = title.rfind('[') else { return false };
+    let rest = &title[start + 1..];
+    let Some(end) = rest.find(']') else { return false };
+    let inner = rest[..end].trim().trim_end_matches('*').trim();
+    let segs: Vec<&str> = inner.split(" - ").map(str::trim).collect();
+    if segs.len() < 2 || !segs[0].eq_ignore_ascii_case(target.trim()) {
+        return false;
+    }
+    let seg_matches_panel = |s: &str| {
+        let s = s.trim_end_matches('*').trim();
+        navigator_label_is(s, panel)
+            || panel_id.is_some_and(|id| parse_panel_label(s).is_some_and(|(got_id, got_name)| got_id == id && got_name.eq_ignore_ascii_case(panel.trim())))
+    };
+    match group {
+        PanelGroup::Base => seg_matches_panel(segs[1]),
+        PanelGroup::Master => {
+            seg_matches_panel(segs[1])
+                || (segs.len() >= 3
+                    && PanelGroup::parse(segs[1]) == Some(PanelGroup::Master)
+                    && seg_matches_panel(segs[2]))
+        }
+        PanelGroup::Popup => {
+            if segs.len() >= 3 && PanelGroup::parse(segs[1]) == Some(PanelGroup::Popup) && seg_matches_panel(segs[2]) {
+                return true;
+            }
+            if let Some(win) = window {
+                // Format A: `[Target - Window - Panel - Lang]` or `[Target - Window - Panel]`
+                if segs.len() >= 3 && navigator_label_is(segs[1], win) && seg_matches_panel(segs[2]) {
+                    return true;
+                }
+                // Format B: `[Target - Window:Panel - Lang]` or `[Target - Window\Panel - Lang]`
+                for sep in [":", "\\", "/"] {
+                    if let Some((lhs, rhs)) = segs[1].split_once(sep) {
+                        if navigator_label_is(lhs, win) && seg_matches_panel(rhs) {
+                            return true;
+                        }
+                    }
+                }
+                // Reject if another popup window name explicitly sits at segs[1] before segs[2] == panel.
+                if segs.len() >= 3 && seg_matches_panel(segs[2]) && !navigator_label_is(segs[1], win) {
+                    return false;
+                }
+            }
+            // Format C: `[Target - Panel - Lang]` or `[Target - Panel]` (default CEditorDocument title)
+            seg_matches_panel(segs[1])
+        }
     }
 }
 
@@ -557,19 +978,23 @@ pub(super) fn node_name(label: &str) -> String {
     label.split(" [").next().unwrap_or(label).trim().to_owned()
 }
 
-/// PanelID and name from a base panel label in the Navigator (`5: Panel5` → `(5, "Panel5")`).
+/// PanelID/WindowID and name from a Navigator label (`5: Panel5`, `10001: Panel1`, `1000001: Standard`, or `21 : RFID_1`).
 pub(super) fn parse_panel_label(label: &str) -> Option<(u32, String)> {
-    let (id, name) = label.split_once(": ")?;
-    Some((id.trim().parse().ok()?, name.trim().to_owned())).filter(|(_, n)| !n.is_empty())
+    let (id, name) = label.split_once(':')?;
+    let id = id.trim();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((id.parse().ok()?, name.trim().to_owned())).filter(|(_, n)| !n.is_empty())
 }
 
-/// Checks whether a Navigator node label matches `name`: base panels are prefixed with their number (`1: Start`).
+/// Checks whether a Navigator node label matches `name`: panels and popup windows are prefixed with their number (`1: Start`, `10001: Panel1`, `1000001: Standard`).
 pub(super) fn navigator_label_is(label: &str, name: &str) -> bool {
-    let bare = match label.split_once(": ") {
-        Some((id, rest)) if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) => rest,
-        _ => label,
+    let bare = match parse_panel_label(label) {
+        Some((_, rest)) => rest,
+        None => label.trim().to_owned(),
     };
-    bare.trim().eq_ignore_ascii_case(name.trim())
+    bare.eq_ignore_ascii_case(name.trim())
 }
 
 /// Finds an item in a wizard combo: exact match, or otherwise the unique `want (…)` prefix match

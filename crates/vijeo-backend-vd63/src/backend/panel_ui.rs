@@ -5,15 +5,231 @@ use std::sync::{Arc, Mutex};
 
 use vijeo_core::*;
 
+use crate::ui_project::{PanelGroup, PanelTarget};
 use crate::widgets::build::{self, RefKind};
 use crate::{objects, panel_ops, probe, script, screens, swx, toolchest, vxml};
 
 use super::offline_ops::{read_tagdb, target_index};
 use super::{select_target, Instance, Vd63Backend};
 
-/// Base panel path without `BP:\` (`Folder\Panel`), as used in the Navigator.
-pub(super) fn panel_path(r: &PanelRef) -> String {
-    r.path.trim_start_matches("BP:\\").to_owned()
+/// Resolved online panel target (base, master/model, or popup window panel).
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedPanel {
+    pub target: PanelTarget,
+    pub panel_ref: PanelRef,
+    pub group: PanelGroup,
+}
+
+impl ResolvedPanel {
+    fn from_screen(s: &screens::ScreenFile) -> Self {
+        let group = PanelGroup::parse(s.group).unwrap_or(PanelGroup::Base);
+        let target = PanelTarget {
+            group,
+            window: s.window.clone(),
+            folders: s.folders.clone(),
+            name: s.name.clone(),
+            panel_id: Some(s.id),
+        };
+        let panel_ref = PanelRef { path: target.display_path() };
+        Self { target, panel_ref, group }
+    }
+}
+
+/// Parses an optional explicit group prefix on `query` (`BP:\`, `MP:\`, `PW:\`, `Master Panels\`, `Popup Windows\`, etc.)
+/// and validates it against an optional `group` argument. Returns `(effective_group, normalized_query)`.
+fn parse_panel_query(group: Option<&str>, query: &str, field: &str) -> VijeoResult<(Option<PanelGroup>, String)> {
+    let explicit_group = match group.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(g) => Some(PanelGroup::parse(g).ok_or_else(|| {
+            VijeoError::invalid("group", format!("invalid panel group \"{g}\" (use \"base\", \"master\"/\"model\"/\"template\", or \"popup\")"))
+        })?),
+        None => None,
+    };
+
+    let raw = query.trim().replace('/', "\\");
+    let mut prefix_group: Option<PanelGroup> = None;
+    let mut rest = raw.as_str();
+
+    // 1. Colon prefixes: `BP:\...`, `MP:\...`, `PW:\...`, `Base:...`, `Master:...`, `Model:...`, `Template:...`, `Popup:...`
+    if let Some((lhs, rhs)) = rest.split_once(':') {
+        if let Some(g) = PanelGroup::parse(lhs) {
+            prefix_group = Some(g);
+            rest = rhs;
+        }
+    } else if let Some((first, tail)) = rest.split_once('\\') {
+        // 2. Group-name path prefixes: `Base Panels\...`, `Master Panels\...`, `Popup Windows\...`, `Model Panels\...`, etc.
+        if let Some(g) = PanelGroup::parse(first) {
+            // Only treat as a group prefix if it's a multi-word or canonical group label (avoid hijacking a folder named e.g. `Base` or `Popup` unless full group name).
+            let fl = first.trim().to_ascii_lowercase();
+            let is_group_prefix = matches!(
+                fl.as_str(),
+                "base panels"
+                    | "paneles base"
+                    | "master panels"
+                    | "paneles principales"
+                    | "model panels"
+                    | "paneles modelo"
+                    | "template panels"
+                    | "popup windows"
+                    | "popup panels"
+                    | "ventanas emergentes"
+                    | "ventana emergente"
+            );
+            if is_group_prefix {
+                prefix_group = Some(g);
+                rest = tail;
+            }
+        }
+    }
+
+    if let (Some(eg), Some(pg)) = (explicit_group, prefix_group) {
+        if eg != pg {
+            return Err(VijeoError::invalid(
+                field,
+                format!("panel \"{query}\" has prefix for {} which conflicts with group \"{}\"", pg.canonical_name(), eg.canonical_name()),
+            ));
+        }
+    }
+
+    let effective_group = explicit_group.or(prefix_group);
+    let cleaned = rest.trim_matches('\\').to_owned();
+    Ok((effective_group, cleaned))
+}
+
+/// Parses a PanelID token (`P10001`, `p10001`, `10001`, `P1000001`, `21`).
+fn parse_panel_id(s: &str) -> Option<u32> {
+    let t = s.trim();
+    let digits = t.strip_prefix('P').or_else(|| t.strip_prefix('p')).unwrap_or(t);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Navigator-order path within the group (`Window\Folder\Panel` for popups with folders; `Folder\Panel` otherwise).
+fn navigator_path_of(s: &screens::ScreenFile) -> String {
+    let mut parts = Vec::with_capacity(s.folders.len() + 2);
+    if let Some((w, _)) = &s.window {
+        parts.push(w.as_str());
+    }
+    for f in &s.folders {
+        parts.push(f.as_str());
+    }
+    parts.push(s.name.as_str());
+    parts.join("\\")
+}
+
+/// Formats a screen with its group and PanelID for disambiguation / error messages.
+fn describe_screen(s: &screens::ScreenFile) -> String {
+    let path = navigator_path_of(s);
+    match PanelGroup::parse(s.group) {
+        Some(PanelGroup::Base) => format!("BP:\\{path} (Base Panels, P{})", s.id),
+        Some(PanelGroup::Master) => format!("MP:\\{path} (Master Panels, P{})", s.id),
+        Some(PanelGroup::Popup) => format!("PW:\\{path} (Popup Windows, P{})", s.id),
+        None => format!("{path} ({}, P{})", s.group, s.id),
+    }
+}
+
+/// Resolves a panel across Base Panels, Master Panels (Model/Template), and Popup Windows by:
+/// 1. Exact path (`Folder\Panel`, `Window\Panel`, `Window\Folder\Panel`, or `Folder\Window\Panel`)
+/// 2. Unique panel name (checked before PanelID so panels literally named `P1`/`P2` resolve by name first)
+/// 3. Exact PanelID (`P10001`, `10001`, `P1000001`, `21`)
+/// 4. Popup window name or `W<id>` (when that popup window has a single panel)
+fn resolve_screen_file<'a>(
+    all: &'a [screens::ScreenFile],
+    group: Option<&str>,
+    query: &str,
+    target: &str,
+    field: &str,
+) -> VijeoResult<&'a screens::ScreenFile> {
+    let (group_filter, want) = parse_panel_query(group, query, field)?;
+    if want.is_empty() {
+        return Err(VijeoError::invalid(field, "panel name cannot be empty"));
+    }
+    let candidates: Vec<&screens::ScreenFile> = all
+        .iter()
+        .filter(|s| group_filter.is_none_or(|g| PanelGroup::parse(s.group) == Some(g)))
+        .collect();
+
+    if candidates.is_empty() {
+        let what = group_filter.map(PanelGroup::canonical_name).unwrap_or("any panel group");
+        return Err(VijeoError::invalid(field, format!("\"{query}\" not found: target \"{target}\" has no screens in {what}")));
+    }
+
+    // 1. Exact path match within group (accepting both Navigator order `Window\Folder\Panel` and `ScreenFile::path()`).
+    let exact: Vec<&screens::ScreenFile> = candidates
+        .iter()
+        .copied()
+        .filter(|s| s.path().eq_ignore_ascii_case(&want) || navigator_path_of(s).eq_ignore_ascii_case(&want))
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        let list: Vec<String> = exact.iter().map(|s| describe_screen(s)).collect();
+        return Err(VijeoError::invalid(
+            field,
+            format!("\"{query}\" is ambiguous across panel groups; specify `group` (\"base\", \"master\", \"popup\") or a prefix/PanelID: {}", list.join(", ")),
+        ));
+    }
+
+    // 2. Unique panel leaf name.
+    let by_name: Vec<&screens::ScreenFile> = candidates.iter().copied().filter(|s| s.name.eq_ignore_ascii_case(&want)).collect();
+    if by_name.len() == 1 {
+        return Ok(by_name[0]);
+    }
+    if by_name.len() > 1 {
+        let list: Vec<String> = by_name.iter().map(|s| describe_screen(s)).collect();
+        return Err(VijeoError::invalid(
+            field,
+            format!("\"{query}\" is ambiguous; specify the full path, `group`, or PanelID: {}", list.join(", ")),
+        ));
+    }
+
+    // 3. Exact PanelID match (`P10001`, `10001`, `P1000001`, `21`).
+    if let Some(want_id) = parse_panel_id(&want) {
+        let by_id: Vec<&screens::ScreenFile> = candidates.iter().copied().filter(|s| s.id == want_id).collect();
+        if by_id.len() == 1 {
+            return Ok(by_id[0]);
+        }
+    }
+
+    // 4. Popup window name (or `W<window_id>`), if that popup window contains a single panel.
+    let win_id_query = want
+        .strip_prefix('W')
+        .or_else(|| want.strip_prefix('w'))
+        .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|d| d.parse::<u32>().ok());
+    let by_win: Vec<&screens::ScreenFile> = candidates
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.window
+                .as_ref()
+                .is_some_and(|(wn, wid)| wn.eq_ignore_ascii_case(&want) || win_id_query.is_some_and(|q| *wid == q))
+        })
+        .collect();
+    if by_win.len() == 1 {
+        return Ok(by_win[0]);
+    }
+    if by_win.len() > 1 {
+        let list: Vec<String> = by_win.iter().map(|s| describe_screen(s)).collect();
+        return Err(VijeoError::invalid(
+            field,
+            format!("popup window \"{query}\" contains multiple panels; specify the panel path or PanelID: {}", list.join(", ")),
+        ));
+    }
+
+    // 5. Not found.
+    let avail: Vec<String> = candidates.iter().take(30).map(|s| describe_screen(s)).collect();
+    let hint = vijeo_core::format_suggestions(&want, candidates.iter().map(|s| navigator_path_of(s)));
+    let scope = match group_filter {
+        Some(g) => format!(" in {}", g.canonical_name()),
+        None => String::new(),
+    };
+    Err(VijeoError::invalid(
+        field,
+        format!("\"{query}\" was not found{scope} of \"{target}\" (available: {}){hint}", avail.join(", ")),
+    ))
 }
 
 /// PanelID as text (`P2` → `2`, `P10001` → `10001`) of a base panel ("change panel") or a popup window
@@ -201,28 +417,27 @@ impl Vd63Backend {
         Ok(db.variables(target, true, true).into_iter().map(|v| v.name).collect())
     }
 
-    /// Resolves the project, canonical target name, and base panel (read from `.SwxCF`, without Export Project).
+    /// Resolves the project, canonical target name, and panel (`Base Panels`, `Master Panels`, or `Popup Windows`)
+    /// directly from `.SwxCF`, without Export Project.
     /// `field` is the argument name providing the panel, used in error messages.
-    pub(super) fn resolve_panel(&self, p: ProjectId, target: &str, panel: &str, field: &str) -> VijeoResult<(Arc<Instance>, String, PanelRef)> {
+    pub(super) fn resolve_panel_in_group(
+        &self,
+        p: ProjectId,
+        target: &str,
+        group: Option<&str>,
+        panel: &str,
+        field: &str,
+    ) -> VijeoResult<(Arc<Instance>, String, ResolvedPanel)> {
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0);
-        let want = panel.trim().trim_start_matches("BP:").trim_start_matches("bp:").trim_matches('\\').to_lowercase();
-        let (_, all_screens) = self.swx_screens_of_target(&inst, &t.name)?;
-        let panels: Vec<PanelRef> = all_screens
-            .into_iter()
-            .filter(|s| !s.popup)
-            .map(|s| PanelRef { path: format!("BP:\\{}", s.path) })
-            .collect();
-        let found = panels.iter().find(|r| r.path.trim_start_matches("BP:\\").eq_ignore_ascii_case(&want)).or_else(|| {
-            // Bare name only, if no other folder has a panel with the same name.
-            let by_name: Vec<&PanelRef> = panels.iter().filter(|r| r.path.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(&want))).collect();
-            (by_name.len() == 1).then(|| by_name[0])
-        });
-        let Some(found) = found.cloned() else {
-            let all: Vec<&str> = panels.iter().map(|r| r.path.as_str()).collect();
-            return Err(VijeoError::invalid(field, format!("\"{panel}\" is not a base panel of \"{}\" (available: {})", t.name, all.join(", "))));
+        let all = {
+            let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+            let names = swx::target_names(&mut cfb).unwrap_or_default();
+            let k = target_index(&names, Some(&t.name))?;
+            screens::list_screens(&mut cfb, k, false)
         };
-        Ok((inst, t.name, found))
+        let screen = resolve_screen_file(&all, group, panel, &t.name, field)?;
+        Ok((inst, t.name, ResolvedPanel::from_screen(screen)))
     }
 
     /// Checks against the project's `.SwxCF` that `vars` exist and returns panels (for "change panel") if
@@ -309,11 +524,10 @@ impl Vd63Backend {
     /// like `panel_objects`.
     #[doc(hidden)]
     pub fn copy_panel_raw(&self, p: ProjectId, target: &str, panel: &str) -> VijeoResult<Option<Vec<u8>>> {
-        let (inst, t, found) = self.resolve_panel(p, target, panel, "panel")?;
-        let path = panel_path(&found);
+        let (inst, t, found) = self.resolve_panel_in_group(p, target, None, panel, "panel")?;
         let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
         let mut backup = vijeo_ui::clipboard::TextBackup::take();
-        let raw = inst.with_ui("copy panel objects", |u| u.copy_objects(&t, &path, false));
+        let raw = inst.with_ui("copy panel objects", |u| u.copy_objects_for(&t, &found.target, false));
         backup.restore();
         raw
     }
@@ -322,12 +536,11 @@ impl Vd63Backend {
 impl PanelOps for Vd63Backend {
     fn objects(&self, p: ProjectId, target: &str, panel: &str) -> VijeoResult<PanelObjectsResult> {
         self.require(Capability::PanelObjects)?;
-        let (inst, t, found) = self.resolve_panel(p, target, panel, "panel")?;
-        let path = panel_path(&found);
+        let (inst, t, found) = self.resolve_panel_in_group(p, target, None, panel, "panel")?;
         let raw = {
             let _one = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
             let mut backup = vijeo_ui::clipboard::TextBackup::take();
-            let r = inst.with_ui("copy panel objects", |u| u.copy_objects(&t, &path, false));
+            let r = inst.with_ui("copy panel objects", |u| u.copy_objects_for(&t, &found.target, false));
             backup.restore();
             r
         };
@@ -336,7 +549,7 @@ impl PanelOps for Vd63Backend {
         if objects.is_empty() {
             notes.push("the panel has no objects".into());
         }
-        Ok(PanelObjectsResult { target: t, panel: found.path, count: panel_ops::count(&objects), objects, notes })
+        Ok(PanelObjectsResult { target: t, panel: found.panel_ref.path, count: panel_ops::count(&objects), objects, notes })
     }
 
     fn edit(&self, req: &PanelEditRequest) -> VijeoResult<PanelChangeResult> {
@@ -344,8 +557,7 @@ impl PanelOps for Vd63Backend {
         if req.operations.is_empty() {
             return Err(VijeoError::invalid("operations", "no operations specified"));
         }
-        let (inst, t, found) = self.resolve_panel(req.project, &req.target, &req.panel, "panel")?;
-        let path = panel_path(&found);
+        let (inst, t, found) = self.resolve_panel_in_group(req.project, &req.target, req.group.as_deref(), &req.panel, "panel")?;
         let need_panels = req.operations.iter().any(|op| match op {
             PanelEditOp::SetActions { on_touch, on_release, while_pressed, .. } => {
                 [on_touch, on_release, while_pressed].into_iter().flatten().any(|l| uses_change_panel(l))
@@ -375,7 +587,7 @@ impl PanelOps for Vd63Backend {
             let mut backup = vijeo_ui::clipboard::TextBackup::take();
             let res = inst.with_ui("edit panel objects", |u| {
                 // 1. Copy once, validate, and apply operations in memory (single apply).
-                let orig_bytes = u.copy_objects(&t, &path, false)?.ok_or_else(|| VijeoError::invalid("panel", "the panel has no objects"))?;
+                let orig_bytes = u.copy_objects_for(&t, &found.target, false)?.ok_or_else(|| VijeoError::invalid("panel", "the panel has no objects"))?;
                 let mut edited = objects::Clip::from_bytes(&orig_bytes).map_err(clip_error)?;
                 if let Some(known) = &known {
                     check_variables(known, &panel_ops::edit_property_variables(&edited, &req.operations)?, &t)?;
@@ -383,7 +595,7 @@ impl PanelOps for Vd63Backend {
                 let changes = panel_ops::apply(&mut edited, &req.operations, &lookup)?;
                 if let Some((ref db, ref caps)) = preflight_ctx {
                     for node in &edited.objects {
-                        vijeo_vdz::validator::rules::hmi::preflight_widget_node(&found.path, node, db, caps)
+                        vijeo_vdz::validator::rules::hmi::preflight_widget_node(&found.panel_ref.path, node, db, caps)
                             .map_err(|e| VijeoError::invalid("preflight", e))?;
                     }
                 }
@@ -394,11 +606,11 @@ impl PanelOps for Vd63Backend {
                 let edited_cfb = edited.to_cfb().map_err(clip_error)?;
                 // 2. Cut everything and paste the edited Clip directly (no second apply/parse).
                 touched = true;
-                let cut = u.copy_objects(&t, &path, true)?;
+                let cut = u.copy_objects_for(&t, &found.target, true)?;
                 let rollback = cut.as_deref().unwrap_or(&orig_bytes);
                 let pasted = u.paste_objects(&edited_cfb);
                 // 3. Verify what remains; if the panel ended up empty, paste back the original.
-                let after = u.copy_objects(&t, &path, false)?;
+                let after = u.copy_objects_for(&t, &found.target, false)?;
                 let Some(after) = after.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()? else {
                     let _ = u.paste_objects(rollback);
                     return Err(pasted.err().unwrap_or_else(|| VijeoError::Internal("Vijeo did not paste the edited objects: restored the original panel contents".into())));
@@ -431,7 +643,16 @@ impl PanelOps for Vd63Backend {
                 notes.push("the project has unsaved changes not yet in the .vdz: call project_save to keep them".into());
             }
         }
-        Ok(PanelChangeResult { target: t, panel: found.path, applied, changes, objects, warnings, notes })
+        Ok(PanelChangeResult {
+            target: t,
+            group: Some(found.group.canonical_name().to_owned()),
+            panel: found.panel_ref.path,
+            applied,
+            changes,
+            objects,
+            warnings,
+            notes,
+        })
     }
 
     fn insert(&self, req: &PanelInsertRequest) -> VijeoResult<PanelChangeResult> {
@@ -439,12 +660,11 @@ impl PanelOps for Vd63Backend {
         if req.items.is_empty() {
             return Err(VijeoError::invalid("items", "nothing to insert"));
         }
-        let (inst, t, found) = self.resolve_panel(req.project, &req.target, &req.panel, "panel")?;
-        let path = panel_path(&found);
-        // Resolve everything that does not need Vijeo upfront: Toolchest parts and source panel paths.
+        let (inst, t, found) = self.resolve_panel_in_group(req.project, &req.target, req.group.as_deref(), &req.panel, "panel")?;
+        // Resolve everything that does not need Vijeo upfront: Toolchest parts and source panel targets.
         enum Source {
             Part(String, objects::Clip),
-            Panel(String, String),
+            Panel(PanelTarget, String),
             New,
         }
         let mut sources = Vec::new();
@@ -471,8 +691,8 @@ impl PanelOps for Vd63Backend {
                     Source::Part(d.id, clip)
                 }
                 (None, None, Some(panel), Some(object)) => {
-                    let (_, _, src) = self.resolve_panel(req.project, &t, panel, &format!("{field}.from_panel"))?;
-                    Source::Panel(panel_path(&src), object.clone())
+                    let (_, _, src) = self.resolve_panel_in_group(req.project, &t, None, panel, &format!("{field}.from_panel"))?;
+                    Source::Panel(src.target, object.clone())
                 }
                 _ => return Err(VijeoError::invalid(&field, "specify `create`, `toolchest`, or `from_panel` and `object`")),
             };
@@ -506,7 +726,7 @@ impl PanelOps for Vd63Backend {
             let res = inst.with_ui("insert objects into panel", |u| {
                 let mut slots: Vec<Option<objects::Clip>> = Vec::new();
                 let mut changes: Vec<Option<String>> = Vec::new();
-                let mut copied: Vec<(String, objects::Clip)> = Vec::new();
+                let mut copied: Vec<(PanelTarget, objects::Clip)> = Vec::new();
                 for (i, (item, src)) in req.items.iter().zip(sources).enumerate() {
                     let field = format!("items[{i}]");
                     let (nodes, tags, what) = match src {
@@ -516,14 +736,14 @@ impl PanelOps for Vd63Backend {
                             continue;
                         }
                         Source::Part(id, clip) => (clip.objects, clip.tags, format!("part {id}")),
-                        Source::Panel(src_path, object) => {
-                            if !copied.iter().any(|(p, _)| *p == src_path) {
-                                let c = read_clip(u.copy_objects(&t, &src_path, false)?)?.ok_or_else(|| VijeoError::invalid(format!("{field}.from_panel"), "the panel has no objects"))?;
-                                copied.push((src_path.clone(), c));
+                        Source::Panel(src_target, object) => {
+                            if !copied.iter().any(|(p, _)| *p == src_target) {
+                                let c = read_clip(u.copy_objects_for(&t, &src_target, false)?)?.ok_or_else(|| VijeoError::invalid(format!("{field}.from_panel"), "the panel has no objects"))?;
+                                copied.push((src_target.clone(), c));
                             }
-                            let c = &copied.iter().find(|(p, _)| *p == src_path).unwrap().1;
+                            let c = &copied.iter().find(|(p, _)| *p == src_target).unwrap().1;
                             let at = c.resolve(&object).map_err(|e| VijeoError::invalid(format!("{field}.object"), e))?;
-                            (vec![c.node(&at).clone()], c.tags.clone(), format!("\"{object}\" from {src_path}"))
+                            (vec![c.node(&at).clone()], c.tags.clone(), format!("\"{object}\" from {}", src_target.display_path()))
                         }
                     };
                     let clip = panel_ops::prepare_insert(nodes, tags, item, &field)?;
@@ -532,7 +752,7 @@ impl PanelOps for Vd63Backend {
                     slots.push(Some(clip));
                 }
                 // Existing objects in the panel (copied last so the destination panel stays active for pasting).
-                let current = read_clip(u.copy_objects(&t, &path, false)?)?;
+                let current = read_clip(u.copy_objects_for(&t, &found.target, false)?)?;
                 let before = current.as_ref().map(|c| c.objects.len()).unwrap_or(0);
                 let mut taken: Vec<String> = current.as_ref().map(|c| c.walk().into_iter().map(|(_, p)| p.rsplit('/').next().unwrap_or(&p).to_owned()).collect()).unwrap_or_default();
                 for (i, item) in req.items.iter().enumerate() {
@@ -548,7 +768,7 @@ impl PanelOps for Vd63Backend {
                 if let Some((ref db, ref caps)) = preflight_ctx {
                     for clip in &prepared {
                         for node in &clip.objects {
-                            vijeo_vdz::validator::rules::hmi::preflight_widget_node(&found.path, node, db, caps)
+                            vijeo_vdz::validator::rules::hmi::preflight_widget_node(&found.panel_ref.path, node, db, caps)
                                 .map_err(|e| VijeoError::invalid("preflight", e))?;
                         }
                     }
@@ -566,17 +786,17 @@ impl PanelOps for Vd63Backend {
                     }
                 }
                 let want: Vec<objects::Node> = prepared.iter().flat_map(|c| c.objects.iter().cloned()).collect();
-                let mut after = u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.ok_or_else(|| VijeoError::Internal("panel has no objects after pasting".into()))?;
+                let mut after = u.copy_objects_for(&t, &found.target, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.ok_or_else(|| VijeoError::Internal("panel has no objects after pasting".into()))?;
                 let mut notes = Vec::new();
                 if after.objects.len() >= before && !panel_ops::differences(&want, &after.objects[before..]).is_empty() {
                     // If anything is still misaligned: cut all, realign, and paste once (after a Cut, the
                     // first Paste is not shifted).
-                    let cut = u.copy_objects(&t, &path, true)?.ok_or_else(|| VijeoError::Internal("Vijeo did not cut the panel objects".into()))?;
+                    let cut = u.copy_objects_for(&t, &found.target, true)?.ok_or_else(|| VijeoError::Internal("Vijeo did not cut the panel objects".into()))?;
                     let mut fixed = objects::Clip::from_bytes(&cut).map_err(clip_error)?;
                     if panel_ops::realign(&mut fixed, before, &want)? {
                         notes.push("Vijeo shifted the pasted objects; they were realigned (by cutting and re-pasting the panel)".to_string());
                         let pasted = fixed.to_cfb().map_err(clip_error).and_then(|b| u.paste_objects(&b));
-                        match u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()? {
+                        match u.copy_objects_for(&t, &found.target, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()? {
                             Some(c) => after = c,
                             None => {
                                 u.paste_objects(&cut)?;
@@ -586,7 +806,7 @@ impl PanelOps for Vd63Backend {
                         pasted?;
                     } else {
                         u.paste_objects(&cut)?;
-                        after = u.copy_objects(&t, &path, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.unwrap_or(fixed);
+                        after = u.copy_objects_for(&t, &found.target, false)?.map(|b| objects::Clip::from_bytes_fast(&b).map_err(clip_error)).transpose()?.unwrap_or(fixed);
                     }
                 }
                 let warnings = if after.objects.len() >= before { panel_ops::differences(&want, &after.objects[before..]) } else { vec!["the panel has fewer objects than before pasting".into()] };
@@ -621,7 +841,16 @@ impl PanelOps for Vd63Backend {
         } else {
             notes.push("the project has unsaved changes not yet in the .vdz: call project_save to keep them".into());
         }
-        Ok(PanelChangeResult { target: t, panel: found.path, applied: true, changes, objects, warnings, notes })
+        Ok(PanelChangeResult {
+            target: t,
+            group: Some(found.group.canonical_name().to_owned()),
+            panel: found.panel_ref.path,
+            applied: true,
+            changes,
+            objects,
+            warnings,
+            notes,
+        })
     }
 
     fn toolchest(&self, f: &ToolchestFilter) -> VijeoResult<ToolchestResult> {
@@ -647,5 +876,177 @@ impl PanelOps for Vd63Backend {
             notes.push(format!("found {} parts: showing the first {MAX_TOOLCHEST_PARTS} (narrow with library or text)", res.total_matching));
         }
         Ok(ToolchestResult { libraries: Vec::new(), parts: res.parts, notes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base(id: u32, folders: &[&str], name: &str) -> screens::ScreenFile {
+        screens::ScreenFile {
+            group: screens::BASE,
+            folders: folders.iter().map(|s| (*s).to_owned()).collect(),
+            name: name.to_owned(),
+            id,
+            window: None,
+            dir: format!("/Targets/Target 1/Component 1/WindowList/BasePanelsList/Panel{id}"),
+            objects: 0,
+        }
+    }
+
+    fn master(id: u32, folders: &[&str], name: &str) -> screens::ScreenFile {
+        screens::ScreenFile {
+            group: screens::MASTER,
+            folders: folders.iter().map(|s| (*s).to_owned()).collect(),
+            name: name.to_owned(),
+            id,
+            window: None,
+            dir: format!("/Targets/Target 1/Component 1/WindowList/MasterPanelsNodeStorage/Panel{id}"),
+            objects: 0,
+        }
+    }
+
+    fn popup(id: u32, win: &str, wid: u32, folders: &[&str], name: &str) -> screens::ScreenFile {
+        screens::ScreenFile {
+            group: screens::POPUP,
+            folders: folders.iter().map(|s| (*s).to_owned()).collect(),
+            name: name.to_owned(),
+            id,
+            window: Some((win.to_owned(), wid)),
+            dir: format!("/Targets/Target 1/Component 1/PopupWindowList/UniqueName{wid}/Panel{id}"),
+            objects: 0,
+        }
+    }
+
+    fn sample_screens() -> Vec<screens::ScreenFile> {
+        vec![
+            base(1, &[], "Start"),
+            base(2, &["SET5", "MT"], "Unifilar_SET5"),
+            base(3, &[], "Banner"),
+            base(4, &[], "Shared"),
+            master(1_000_001, &[], "Modelo_Gral_SET5"),
+            master(1_000_002, &["Banners"], "Banner"),
+            master(1_000_003, &[], "Shared"),
+            popup(10_001, "Consola_1", 1, &[], "Panel1"),
+            popup(10_002, "Consola_2", 2, &[], "Panel1"),
+            popup(10_003, "Consola_3", 3, &["Modo"], "ModoPanel"),
+            popup(10_004, "MultiWin", 4, &[], "PageA"),
+            popup(10_005, "MultiWin", 4, &[], "PageB"),
+        ]
+    }
+
+    #[test]
+    fn resolves_base_master_and_popup_panels_across_queries() {
+        let all = sample_screens();
+
+        // Base panel by BP:\ path, folder path, bare name, and PanelID.
+        for q in [r"BP:\Start", "Start", "P1", "1", r"Base Panels\Start"] {
+            let s = resolve_screen_file(&all, None, q, "HMI", "panel").unwrap();
+            assert_eq!((s.group, s.id), (screens::BASE, 1), "query={q}");
+        }
+        let nested = resolve_screen_file(&all, None, r"SET5/MT/Unifilar_SET5", "HMI", "panel").unwrap();
+        assert_eq!(nested.id, 2);
+
+        // Master / Model / Template panels by bare name, prefix, group alias, nested folder, and PanelID.
+        for (grp, q) in [
+            (None, "Modelo_Gral_SET5"),
+            (None, r"MP:\Modelo_Gral_SET5"),
+            (None, r"Master Panels\Modelo_Gral_SET5"),
+            (None, r"Model:\Modelo_Gral_SET5"),
+            (Some("master"), "Modelo_Gral_SET5"),
+            (Some("model"), "Modelo_Gral_SET5"),
+            (Some("template"), "Modelo_Gral_SET5"),
+            (Some("modelos"), "Modelo_Gral_SET5"),
+            (None, "P1000001"),
+            (None, "1000001"),
+        ] {
+            let s = resolve_screen_file(&all, grp, q, "HMI", "panel").unwrap();
+            assert_eq!((s.group, s.id), (screens::MASTER, 1_000_001), "grp={grp:?} q={q}");
+            let rp = ResolvedPanel::from_screen(s);
+            assert_eq!(rp.group, PanelGroup::Master);
+            assert_eq!(rp.panel_ref.path, "Modelo_Gral_SET5");
+        }
+
+        // Master panel inside nested folder.
+        let nested_master = resolve_screen_file(&all, None, r"MP:\Banners\Banner", "HMI", "panel").unwrap();
+        assert_eq!(nested_master.id, 1_000_002);
+        let rp = ResolvedPanel::from_screen(nested_master);
+        assert_eq!(rp.target.navigator_segments(), vec![("Banners".into(), None), ("Banner".into(), Some(1_000_002))]);
+
+        // Popup panel by window name (when single-panel window), Window\Panel, PW:\ prefix, and PanelID.
+        for (grp, q) in [
+            (None, "Consola_1"),
+            (Some("popup"), "Consola_1"),
+            (None, r"Consola_1\Panel1"),
+            (None, r"PW:\Consola_1\Panel1"),
+            (None, r"Popup Windows\Consola_1\Panel1"),
+            (None, "P10001"),
+            (None, "10001"),
+            (Some("popup"), "W1"),
+        ] {
+            let s = resolve_screen_file(&all, grp, q, "HMI", "panel").unwrap();
+            assert_eq!((s.group, s.id), (screens::POPUP, 10_001), "grp={grp:?} q={q}");
+            let rp = ResolvedPanel::from_screen(s);
+            assert_eq!(rp.group, PanelGroup::Popup);
+            assert_eq!(rp.panel_ref.path, r"Consola_1\Panel1");
+            assert_eq!(rp.target.navigator_segments(), vec![("Consola_1".into(), Some(1)), ("Panel1".into(), Some(10_001))]);
+        }
+
+        // Popup panel inside nested folder (`Consola_3\Modo\ModoPanel` AND `ScreenFile::path()` order `Modo\Consola_3\ModoPanel`).
+        for q in [r"Consola_3\Modo\ModoPanel", r"Modo\Consola_3\ModoPanel", "Consola_3", "ModoPanel", "P10003"] {
+            let s = resolve_screen_file(&all, None, q, "HMI", "panel").unwrap();
+            assert_eq!(s.id, 10_003, "query={q}");
+            let rp = ResolvedPanel::from_screen(s);
+            assert_eq!(
+                rp.target.navigator_segments(),
+                vec![("Consola_3".into(), Some(3)), ("Modo".into(), None), ("ModoPanel".into(), Some(10_003))]
+            );
+        }
+    }
+
+    #[test]
+    fn disambiguates_and_rejects_conflicts_cleanly() {
+        let all = sample_screens();
+
+        // Exact root path ("Banner") takes precedence over nested ("Banners\\Banner"), matching `screens::find_screen`.
+        assert_eq!(resolve_screen_file(&all, None, "Banner", "HMI", "panel").unwrap().id, 3);
+        assert_eq!(resolve_screen_file(&all, None, r"Banners\Banner", "HMI", "panel").unwrap().id, 1_000_002);
+        assert_eq!(resolve_screen_file(&all, Some("master"), "Banner", "HMI", "panel").unwrap().id, 1_000_002);
+
+        // Ambiguous exact path across Base and Master (`Shared` at root in both groups).
+        let err = resolve_screen_file(&all, None, "Shared", "HMI", "panel").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "{msg}");
+        assert!(msg.contains("BP:\\Shared") && msg.contains("MP:\\Shared"), "{msg}");
+        // Disambiguated by group, prefix, or PanelID.
+        assert_eq!(resolve_screen_file(&all, Some("base"), "Shared", "HMI", "panel").unwrap().id, 4);
+        assert_eq!(resolve_screen_file(&all, Some("master"), "Shared", "HMI", "panel").unwrap().id, 1_000_003);
+        assert_eq!(resolve_screen_file(&all, None, r"MP:\Shared", "HMI", "panel").unwrap().id, 1_000_003);
+        assert_eq!(resolve_screen_file(&all, None, "P1000003", "HMI", "panel").unwrap().id, 1_000_003);
+
+        // Ambiguous bare leaf name across two popup windows (`Panel1`).
+        let err = resolve_screen_file(&all, Some("popup"), "Panel1", "HMI", "panel").unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+        assert_eq!(resolve_screen_file(&all, Some("popup"), r"Consola_2\Panel1", "HMI", "panel").unwrap().id, 10_002);
+
+        // Multi-panel popup window requires panel path or PanelID.
+        let err = resolve_screen_file(&all, None, "MultiWin", "HMI", "panel").unwrap_err();
+        assert!(err.to_string().contains("multiple panels"), "{err}");
+        assert_eq!(resolve_screen_file(&all, None, r"MultiWin\PageB", "HMI", "panel").unwrap().id, 10_005);
+
+        // Conflicting group argument and prefix.
+        let err = resolve_screen_file(&all, Some("popup"), r"BP:\Start", "HMI", "panel").unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
+
+        // Invalid group argument.
+        let err = resolve_screen_file(&all, Some("bogus"), "Start", "HMI", "panel").unwrap_err();
+        assert!(err.to_string().contains("invalid panel group"), "{err}");
+
+        // Exact panel name literally matching a PanelID token (`P1`) wins over PanelID `1` (`Start`).
+        let mut with_p1 = sample_screens();
+        with_p1.push(base(5, &[], "P1"));
+        assert_eq!(resolve_screen_file(&with_p1, None, "P1", "HMI", "panel").unwrap().id, 5);
+        assert_eq!(resolve_screen_file(&with_p1, None, "1", "HMI", "panel").unwrap().id, 1);
     }
 }

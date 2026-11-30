@@ -5,9 +5,10 @@
 .DESCRIPTION
   1. Reads the version from Cargo.toml ([workspace.package]).
   2. cargo test (unless -SkipTests): unit and smoke tests, no Vijeo or Schneider data required.
-  3. cargo build --release -p vijeo-mcp and cargo build --release --target i686-pc-windows-msvc -p vijeo-script-x86.
-     If target\release\vijeo-mcp.exe is in use (MCP server running), renames it first to vijeo-mcp.run-HHMMSS.exe,
-     which can be deleted once the MCP server restarts.
+  3. cargo build --release -p vijeo-mcp and cargo build --release --target i686-pc-windows-msvc -p vijeo-script-x86,
+     also syncing vijeo-script-x86.exe into target\release\ so MCP clients pointed at target\release\vijeo-mcp.exe
+     never load a stale sibling bridge binary. If either binary in target\release\ is in use (MCP server running),
+     renames it first to <name>.run-HHMMSS.exe, which can be deleted once the MCP server restarts.
   4. Assembles dist\vijeo-mcp\ (vijeo-mcp.exe + vijeo-script-x86.exe + README.md) and dist\vijeo-mcp-<version>.zip + .sha256.
   5. With -Publish: requires a clean working tree synced with origin and creates tag v<version> and the release via gh,
      without assets. Assets are attached by .github\workflows\release.yml, which runs this same script in GitHub Actions
@@ -103,6 +104,18 @@ $BridgeExe = Join-Path $Root "target\i686-pc-windows-msvc\release\$BridgeName.ex
 Step "Building x86 ($BridgeName)"
 Invoke-Native cargo @('build', '--release', '--target', 'i686-pc-windows-msvc', '-p', $BridgeName)
 if (-not (Test-Path $BridgeExe)) { throw "$BridgeExe was not generated" }
+
+$SiblingBridge = Join-Path $Root "target\release\$BridgeName.exe"
+if (Test-Path $SiblingBridge) {
+    try {
+        [IO.File]::Open($SiblingBridge, 'Open', 'ReadWrite', 'None').Dispose()
+    } catch {
+        $old = "$BridgeName.run-$(Get-Date -Format HHmmss).exe"
+        Write-Host "$BridgeName.exe is in use (script worker running): renaming to $old" -ForegroundColor DarkGray
+        Rename-Item $SiblingBridge $old
+    }
+}
+Copy-Item $BridgeExe $SiblingBridge -Force
 
 # --- Package ---
 Step 'Assembling dist\'

@@ -511,6 +511,24 @@ impl Node {
                     out.push(s);
                 }
             }
+            if self.kind() == "Switch" {
+                if let Ok(sw) = crate::widgets::switch::Switch::parse(self.class_data()) {
+                    for list in [&sw.on_touch, &sw.on_release, &sw.while_pressed] {
+                        for s in crate::widgets::action::panel_action_summary_strings(list) {
+                            if !out.contains(&s) {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Ok(touch)) = crate::widgets::action::touch::TouchAnimation::from_node(self) {
+            for s in touch.summary_strings() {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
         }
         out
     }
@@ -535,8 +553,17 @@ impl Node {
     }
 
     fn edit_strings(&mut self, f: &dyn Fn(&str) -> Option<String>) -> Result<usize, String> {
-        let start = self.data_start();
-        let mut n = edit_strings_in(self.own_mut(), start, f)?;
+        let mut n = 0;
+        // Edit strings inside the animation extension per-entry so each animation's `u32 byte_len`
+        // prefix is updated when string lengths change (avoiding extension corruption).
+        if let Some(ext) = self.extension().map(|b| b.to_vec()) {
+            if let Some((new_ext, ext_hits)) = edit_extension_strings(&ext, f)? {
+                self.set_extension(&new_ext)?;
+                n += ext_hits;
+            }
+        }
+        let (_, class_start) = self.layout();
+        n += edit_strings_in(self.own_mut(), class_start, f)?;
         if let Node::Group { tail, .. } = self {
             n += edit_strings_in(tail, 0, f)?;
         }
@@ -544,8 +571,51 @@ impl Node {
     }
 }
 
+/// Edits strings inside each animation block of an `AnimationMgrObject` extension, recalculating
+/// each block's `u32 byte_len` header when strings change length.
+fn edit_extension_strings(ext: &[u8], f: &dyn Fn(&str) -> Option<String>) -> Result<Option<(Vec<u8>, usize)>, String> {
+    if rd_u32(ext, 0) != Some(3) {
+        return Ok(None);
+    }
+    let mut pos = 4;
+    let mut blocks: Vec<([u8; 16], Vec<u8>)> = Vec::new();
+    let mut hits = 0;
+    loop {
+        let Some(len) = rd_u32(ext, pos).map(|v| v as usize) else {
+            return Ok(None);
+        };
+        pos += 4;
+        if len == 0 {
+            if pos != ext.len() {
+                return Ok(None);
+            }
+            break;
+        }
+        if pos + 16 + len > ext.len() {
+            return Ok(None);
+        }
+        let guid: [u8; 16] = ext[pos..pos + 16].try_into().unwrap();
+        let mut payload = ext[pos + 16..pos + 16 + len].to_vec();
+        pos += 16 + len;
+        hits += edit_strings_in(&mut payload, 0, f)?;
+        blocks.push((guid, payload));
+    }
+    if hits == 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(ext.len() + 32);
+    out.extend_from_slice(&3u32.to_le_bytes());
+    for (guid, payload) in blocks {
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&guid);
+        out.extend_from_slice(&payload);
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    Ok(Some((out, hits)))
+}
+
 /// Reads a string starting at `i`: `(chars_start, end_offset, text, is_cstring)`.
-/// Formats: `u32` byte length (including NUL) + UTF-16 + NUL, and MFC CString (`FF FE FF` + `u8` char length + UTF-16).
+/// Formats: `u32` byte length (including NUL) + UTF-16 + NUL, and MFC CString (`FF FE FF` + `u8` or `FF <u16>` char length + UTF-16).
 fn string_at(v: &[u8], i: usize) -> Option<(usize, usize, String, bool)> {
     let printable = |u: u16| u >= 0x20 || u == 0x09 || u == 0x0A || u == 0x0D;
     if let Some(n) = rd_u32(v, i).map(|n| n as usize) {
@@ -557,11 +627,22 @@ fn string_at(v: &[u8], i: usize) -> Option<(usize, usize, String, bool)> {
         }
     }
     if v.get(i..i + 3) == Some(&[0xFF, 0xFE, 0xFF]) {
-        let n = *v.get(i + 3)? as usize;
-        if n > 0 && n < 0xFF && i + 4 + 2 * n <= v.len() {
-            let units: Vec<u16> = v[i + 4..i + 4 + 2 * n].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let b3 = *v.get(i + 3)?;
+        let (hdr, n) = if b3 < 0xFF {
+            (4usize, b3 as usize)
+        } else {
+            let lo = *v.get(i + 4)?;
+            let hi = *v.get(i + 5)?;
+            let n16 = u16::from_le_bytes([lo, hi]) as usize;
+            if n16 == 0xFFFF {
+                return None;
+            }
+            (6usize, n16)
+        };
+        if n > 0 && n <= 0x2000 && i + hdr + 2 * n <= v.len() {
+            let units: Vec<u16> = v[i + hdr..i + hdr + 2 * n].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             if units.iter().all(|&u| printable(u)) {
-                return Some((i + 4, i + 4 + 2 * n, String::from_utf16_lossy(&units), true));
+                return Some((i + hdr, i + hdr + 2 * n, String::from_utf16_lossy(&units), true));
             }
         }
     }
@@ -587,10 +668,16 @@ fn encode_string(s: &str, cstring: bool) -> Result<Vec<u8>, String> {
     let units = utf16(s);
     if cstring {
         let n = units.len() / 2;
-        if n == 0 || n >= 0xFF {
-            return Err(format!("string «{s}» must be between 1 and 254 characters long"));
+        if n == 0 || n >= 0xFFFF {
+            return Err(format!("string «{s}» must be between 1 and 65534 characters long"));
         }
-        let mut out = vec![0xFF, 0xFE, 0xFF, n as u8];
+        let mut out = vec![0xFF, 0xFE, 0xFF];
+        if n < 0xFF {
+            out.push(n as u8);
+        } else {
+            out.push(0xFF);
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+        }
         out.extend_from_slice(&units);
         Ok(out)
     } else {
@@ -1200,5 +1287,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn edit_strings_updates_animation_extension_length_prefix() {
+        use crate::widgets::action::touch::{TouchAnimation, TouchOp, TouchRow, VERSION as TOUCH_VERSION};
+        use crate::widgets::anim::{self, Extent};
+        use crate::widgets::image::{Image, ImagePayload, GUID_IMAGE};
+        use crate::widgets::shapes::Color;
+
+        let img = Image {
+            version: 15,
+            original_path: "SET3_icon.bmp".into(),
+            trans_flags: 0,
+            mode_flags: 0x18,
+            format_flags: 0x84,
+            extra_flags: 0x0C,
+            reserved: 0,
+            color_depth: 8,
+            transparent_color: Color(0),
+            save_flags: 0,
+            payload: ImagePayload::None,
+            tail_flags: 0,
+            tail_byte: 0,
+            emf_transparent_color: Color(0),
+        };
+        let mut node =
+            Node::new_leaf(guid_bytes(GUID_IMAGE).unwrap(), "ImgBtn", [0, 0, 40, 40], &EMPTY_EXTENSION, &img.write())
+                .unwrap();
+
+        let ta = TouchAnimation {
+            version: TOUCH_VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: vec![TouchRow {
+                always_condition: 0,
+                condition: None,
+                op: TouchOp::Bit { op: 0, dest: anim::Expr::var("SET3.Cmd", anim::Use::Cond) },
+                internal_id: 1,
+            }],
+        };
+        ta.set_on_node(&mut node).unwrap();
+
+        // Replace with a LONGER string ("SET3" -> "SET100") so CString lengths grow inside the extension!
+        let hits = node.replace("SET3", "SET100").unwrap();
+        assert!(hits >= 2, "should edit strings in both extension and class_data, got {hits}");
+
+        // Extension framing (u32 byte_len) must remain valid and TouchAnimation must parse cleanly.
+        let ext = node.extension().unwrap();
+        assert!(anim::parse_ext(ext).is_ok(), "extension must parse cleanly after length-changing replace");
+        let ta_after = TouchAnimation::from_node(&node).unwrap().unwrap();
+        match &ta_after.rows[0].op {
+            TouchOp::Bit { dest, .. } => assert!(dest.raw.contains("SET100"), "raw was {}", dest.raw),
+            other => panic!("unexpected op: {other:?}"),
+        }
+        let img_after = Image::parse(node.class_data()).unwrap();
+        assert_eq!(img_after.original_path, "SET100_icon.bmp");
+    }
+
+    #[test]
+    fn long_cstring_over_255_chars_roundtrips() {
+        let long_s = format!("SET3_{}", "A".repeat(300));
+        let mut buf = encode_string(&long_s, true).unwrap();
+        assert_eq!(&buf[..4], &[0xFF, 0xFE, 0xFF, 0xFF]);
+        assert_eq!(strings_in(&buf, 0), vec![long_s.clone()]);
+        let hits = edit_strings_in(&mut buf, 0, &|s| Some(s.replace("SET3_", "SET55_"))).unwrap();
+        assert_eq!(hits, 1);
+        assert_eq!(strings_in(&buf, 0), vec![format!("SET55_{}", "A".repeat(300))]);
     }
 }

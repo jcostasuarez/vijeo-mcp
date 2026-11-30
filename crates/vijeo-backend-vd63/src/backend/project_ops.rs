@@ -10,7 +10,6 @@ use vijeo_core::*;
 use crate::ui_project::{self, NewEquipment, UiProject};
 use crate::{drivers, probe, screens, swx, validate, vxml};
 
-use super::panel_ui::panel_path;
 use super::{build_result, check_vdz_input, select_target, temp_dir, Instance, Vd63Backend};
 
 impl Vd63Backend {
@@ -292,11 +291,14 @@ impl TargetOps for Vd63Backend {
     }
 
     fn open_panel(&self, p: ProjectId, target: &str, panel: &str) -> VijeoResult<PanelRef> {
+        self.open_panel_in_group(p, target, None, panel)
+    }
+
+    fn open_panel_in_group(&self, p: ProjectId, target: &str, group: Option<&str>, panel: &str) -> VijeoResult<PanelRef> {
         self.require(Capability::PanelOpen)?;
-        let (inst, t, found) = self.resolve_panel(p, target, panel, "panel")?;
-        let path = panel_path(&found);
-        inst.with_ui("open panel", |u| u.open_panel(&t, &path))?;
-        Ok(found)
+        let (inst, t, found) = self.resolve_panel_in_group(p, target, group, panel, "panel")?;
+        inst.with_ui("open panel", |u| u.open_panel_target(&t, &found.target))?;
+        Ok(found.panel_ref)
     }
 
     fn create_panel(&self, p: ProjectId, target: &str, kind: PanelKind, name: Option<&str>) -> VijeoResult<CreatedPanel> {

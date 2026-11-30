@@ -20,6 +20,7 @@ fn batch_step_kind(step: &VdzBatchStep) -> &'static str {
         VdzBatchStep::PanelRename { .. } => "panel_rename",
         VdzBatchStep::PanelDelete { .. } => "panel_delete",
         VdzBatchStep::PanelFolderCreate { .. } => "panel_folder_create",
+        VdzBatchStep::PanelFolderRename { .. } => "panel_folder_rename",
         VdzBatchStep::PanelEdit { .. } => "panel_edit",
         VdzBatchStep::PanelInsert { .. } => "panel_insert",
         VdzBatchStep::Actions { .. } => "actions",
@@ -204,9 +205,27 @@ impl Vd63Backend {
                 }
                 Ok(format!("config: {} change(s)", edit.changes.len()))
             }
-            VdzBatchStep::PanelCreate { name, folder } => {
-                let created = screens::create_panel(cfb, k, name, folder.as_deref()).map_err(|e| VijeoError::invalid(&step_field, e))?;
-                Ok(format!("panel_create: BP:\\{} (id={})", created.path, created.id))
+            VdzBatchStep::PanelCreate { kind, name, folder } => {
+                let created = match kind {
+                    PanelKind::Base => screens::create_panel(cfb, k, name, folder.as_deref())
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?,
+                    PanelKind::Popup => {
+                        if folder.as_deref().is_some_and(|f| !f.trim().is_empty()) {
+                            return Err(VijeoError::invalid(
+                                &step_field,
+                                "folder is only supported when creating base panels (not popup windows)",
+                            ));
+                        }
+                        screens::create_popup_window(cfb, k, name)
+                            .map_err(|e| VijeoError::invalid(&step_field, e))?
+                    }
+                };
+                let disp = if created.group == screens::BASE {
+                    format!("BP:\\{}", created.path)
+                } else {
+                    created.path
+                };
+                Ok(format!("panel_create: {disp} (id={})", created.id))
             }
             VdzBatchStep::PanelClone {
                 group,
@@ -250,6 +269,11 @@ impl Vd63Backend {
             VdzBatchStep::PanelFolderCreate { path } => {
                 let created = screens::create_folder(cfb, k, path).map_err(|e| VijeoError::invalid(&step_field, e))?;
                 Ok(format!("panel_folder_create: {}", created.path))
+            }
+            VdzBatchStep::PanelFolderRename { group, path, new_name } => {
+                let renamed = screens::rename_folder(cfb, k, group.as_deref(), path, new_name)
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                Ok(format!("panel_folder_rename: {} → {}", path, renamed.path))
             }
             VdzBatchStep::PanelEdit { group, panel, operations } => {
                 if operations.is_empty() {
@@ -298,6 +322,7 @@ impl Vd63Backend {
             VdzBatchStep::EquipmentAdd {
                 driver,
                 name,
+                clone_from,
                 ip,
                 port,
                 unit_id,
@@ -308,7 +333,7 @@ impl Vd63Backend {
                 let swx_req = swx::OfflineEquipmentAdd {
                     driver: driver.clone(),
                     name: name.clone(),
-                    clone_from: None,
+                    clone_from: clone_from.clone(),
                     ip_address: ip.clone(),
                     port: *port,
                     unit_id: *unit_id,
@@ -317,7 +342,13 @@ impl Vd63Backend {
                 };
                 let added = swx::add_equipment_offline(cfb, &t.storage, &swx_req)?;
                 sync_scan_group_to_tagdb(cfb, &t.name, added.ns_scan_group_id, &added.scan_group.name)?;
-                Ok(format!("equipment_add: {}/{} (SG {})", added.driver, added.equipment.name, added.scan_group.name))
+                warnings.extend(added.warnings);
+                let tpl = added
+                    .cloned_from
+                    .as_deref()
+                    .map(|s| format!(", cloned_from={s}"))
+                    .unwrap_or_default();
+                Ok(format!("equipment_add: {}/{} (SG {}{tpl})", added.driver, added.equipment.name, added.scan_group.name))
             }
             VdzBatchStep::EquipmentRemove { driver, name } => {
                 let targets = swx::read_targets(cfb, None);
@@ -462,6 +493,221 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("nothing was written") && msg.contains("new error(s)"), "{msg}");
         assert_eq!(std::fs::read(&work).unwrap(), before_bytes, "the .vdz must not be modified after rollback");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdz_batch_equipment_add_wires_clone_from_and_rejects_heterogeneous_omission() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !corpus.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("vijeo-batch-equip-clone-from");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work.vdz");
+        std::fs::copy(&corpus, &work).unwrap();
+
+        let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
+        let cfg = backend.config().unwrap();
+
+        // 1. Add SET3_PLC_MT and give it a different word_order (4 vs 6) via ExtendedTargetConfigChanges.
+        let step_add_set3: VdzBatchStep = serde_json::from_value(serde_json::json!({
+            "step": "equipment_add",
+            "driver": "ModbusTCP",
+            "name": "SET3_PLC_MT",
+            "ip": "10.0.3.10",
+            "port": 502,
+            "unit_id": 1
+        }))
+        .unwrap();
+        let step_edit_set3: VdzBatchStep = serde_json::from_value(serde_json::json!({
+            "step": "config",
+            "changes": {
+                "equipment": [{
+                    "name": "SET3_PLC_MT",
+                    "word_order": 4
+                }]
+            }
+        }))
+        .unwrap();
+        let res1 = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps: vec![step_add_set3, step_edit_set3],
+                save_as: None,
+                overwrite: true,
+                validate_after: false,
+                fail_on_validation_errors: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(res1.written);
+
+        // 2. Omitting `clone_from` now fails cleanly in vdz_batch.
+        let step_ambiguous: VdzBatchStep = serde_json::from_value(serde_json::json!({
+            "step": "equipment_add",
+            "driver": "ModbusTCP",
+            "name": "SET5_PLC_MT",
+            "ip": "10.0.5.10"
+        }))
+        .unwrap();
+        let err = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps: vec![step_ambiguous],
+                save_as: None,
+                overwrite: true,
+                validate_after: false,
+                fail_on_validation_errors: false,
+                dry_run: true,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("clone_from"), "{err}");
+
+        // 3. Passing `clone_from: "SET3_PLC_MT"` succeeds and copies SET3's word_order=4 profile.
+        let step_cloned: VdzBatchStep = serde_json::from_value(serde_json::json!({
+            "step": "equipment_add",
+            "driver": "ModbusTCP",
+            "name": "SET5_PLC_MT",
+            "clone_from": "SET3_PLC_MT",
+            "ip": "10.0.5.10",
+            "unit_id": 2
+        }))
+        .unwrap();
+        let res2 = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps: vec![step_cloned],
+                save_as: None,
+                overwrite: true,
+                validate_after: false,
+                fail_on_validation_errors: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(res2.written);
+        assert!(res2.step_summaries[0].contains("cloned_from=SET3_PLC_MT"), "{:?}", res2.step_summaries);
+
+        let after = cfg.file_config(&work, None).unwrap();
+        let set5 = after.targets[0].drivers[0]
+            .equipment
+            .iter()
+            .find(|e| e.name == "SET5_PLC_MT")
+            .unwrap();
+        let set3 = after.targets[0].drivers[0]
+            .equipment
+            .iter()
+            .find(|e| e.name == "SET3_PLC_MT")
+            .unwrap();
+        assert!(set5.address.as_deref().unwrap().contains(":1:4:3:"), "{:?}", set5.address);
+        assert_eq!(set5.ip_address.as_deref(), Some("10.0.5.10"));
+        assert_eq!(set5.unit_id, Some(2));
+        assert!(set3.address.as_deref().unwrap().contains(":1:4:3:"), "{:?}", set3.address);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdz_batch_and_offline_ops_create_popup_and_rename_panel_folders() {
+        let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(r"..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz");
+        if !corpus.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vijeo-batch-popup-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work.vdz");
+        std::fs::copy(&corpus, &work).unwrap();
+
+        let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
+        let cfg = backend.config().unwrap();
+
+        // 1. Direct offline `vdz_panel_create` with kind = Popup (and verify folder rejection).
+        let err = cfg
+            .vdz_panel_create(&VdzPanelCreateRequest {
+                path: work.clone(),
+                target: None,
+                kind: PanelKind::Popup,
+                name: "BadPopup".into(),
+                folder: Some("SomeFolder".into()),
+                save_as: None,
+                overwrite: true,
+                dry_run: true,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("folder"), "{err}");
+
+        let pop_res = cfg
+            .vdz_panel_create(&VdzPanelCreateRequest {
+                path: work.clone(),
+                target: None,
+                kind: PanelKind::Popup,
+                name: "PopupDirect".into(),
+                folder: None,
+                save_as: None,
+                overwrite: true,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(pop_res.written);
+        assert_eq!(pop_res.group, "Popup Windows");
+        assert_eq!(pop_res.name, "PopupDirect");
+        assert_eq!(pop_res.panel_path, "PopupDirect\\Panel1");
+        assert!(pop_res.id >= 10_001);
+
+        // 2. Direct offline `vdz_panel_folder_rename` targeting existing `Folder1` by storage name `Folder0`.
+        let ren_res = cfg
+            .vdz_panel_folder_rename(&VdzPanelFolderRenameRequest {
+                path: work.clone(),
+                target: None,
+                group: Some("base".into()),
+                folder: "Folder0".into(),
+                new_name: "CarpetaRenombrada".into(),
+                save_as: None,
+                overwrite: true,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(ren_res.written);
+        assert_eq!(ren_res.group.as_deref(), Some("Base Panels"));
+        assert_eq!(ren_res.old_folder.as_deref(), Some("Folder0"));
+        assert_eq!(ren_res.folder, "CarpetaRenombrada");
+        assert_eq!(ren_res.name, "CarpetaRenombrada");
+
+        // 3. Batch step `panel_create` (popup) + `panel_folder_create` + `panel_folder_rename` + `validate_after`.
+        let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
+            { "step": "panel_create", "kind": "popup", "name": "PopupBatch" },
+            { "step": "panel_folder_create", "path": "TempDir" },
+            { "step": "panel_folder_rename", "group": "base", "path": "TempDir", "new_name": "DirFinal" }
+        ]))
+        .unwrap();
+        let batch_res = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps,
+                save_as: None,
+                overwrite: true,
+                validate_after: true,
+                fail_on_validation_errors: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(batch_res.written);
+        assert_eq!(batch_res.steps_executed, 3);
+        assert!(batch_res.step_summaries[0].contains("PopupBatch\\Panel1"), "{:?}", batch_res.step_summaries);
+        assert!(batch_res.step_summaries[2].contains("DirFinal"), "{:?}", batch_res.step_summaries);
+
+        let screens = cfg.file_screens(&work, None).unwrap();
+        assert!(screens.iter().any(|s| s.group == "Popup Windows" && s.window.as_deref() == Some("PopupDirect")));
+        assert!(screens.iter().any(|s| s.group == "Popup Windows" && s.window.as_deref() == Some("PopupBatch")));
+        assert!(screens.iter().any(|s| s.group == "Base Panels" && s.path == "CarpetaRenombrada\\Panel5"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

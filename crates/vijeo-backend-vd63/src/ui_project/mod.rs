@@ -14,6 +14,7 @@ mod equipment;
 mod navigator;
 
 pub use equipment::NewEquipment;
+pub use navigator::{PanelGroup, PanelTarget};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -79,6 +80,8 @@ pub struct UiProject {
     unknown_since: Option<Instant>,
     /// Deduplicated notes for known dialogs answered by the MCP.
     notes: Vec<String>,
+    /// Last panel opened via Navigator, used to avoid skipping `Enter` when two panels share a leaf name.
+    active_panel: Option<navigator::OpenPanelKey>,
 }
 
 impl UiProject {
@@ -130,7 +133,7 @@ impl UiProject {
     }
 
     fn new(ui: UiInstance, profile: &'static UiProfile, workspace: &Path, temp: &str, t: Timeouts) -> Self {
-        Self { ui, profile, temp: temp.to_owned(), workspace: workspace.to_path_buf(), t, unknown_since: None, notes: Vec::new() }
+        Self { ui, profile, temp: temp.to_owned(), workspace: workspace.to_path_buf(), t, unknown_since: None, notes: Vec::new(), active_panel: None }
     }
 
     pub fn pid(&self) -> u32 {
@@ -363,7 +366,9 @@ pub fn build_copy(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, t
 #[cfg(test)]
 mod tests {
     use super::dialogs::{classify, Answer};
-    use super::navigator::{find_family, navigator_label_is, node_name, parse_panel_label, pick};
+    use super::navigator::{
+        find_family, navigator_label_is, node_name, parse_panel_label, pick, pick_navigator_child, title_matches_panel,
+    };
     use super::*;
     use vijeo_ui::dialog::DialogInfo;
     use vijeo_ui::ui::UiControl;
@@ -440,5 +445,122 @@ mod tests {
         assert!(matches!(classify(p, &revision), Answer::Fill(id, REVISION_TEXT, IDYES, _) if id == p.revision_comment));
         // Arbitrary Yes/No dialogs are not answered automatically.
         assert_eq!(classify(p, &dialog("Delete everything?", true, &[(6, "Button"), (7, "Button"), (0xFFFF, "Static")])), Answer::Unknown);
+    }
+
+    #[test]
+    fn panel_group_parsing_and_localized_navigator_nodes() {
+        let p = &crate::profile::VD63_UI_PROFILE;
+        assert_eq!(PanelGroup::parse("base"), Some(PanelGroup::Base));
+        assert_eq!(PanelGroup::parse("Base Panels"), Some(PanelGroup::Base));
+        assert_eq!(PanelGroup::parse("Paneles base"), Some(PanelGroup::Base));
+        assert_eq!(PanelGroup::parse("popup"), Some(PanelGroup::Popup));
+        assert_eq!(PanelGroup::parse("Popup Windows"), Some(PanelGroup::Popup));
+        assert_eq!(PanelGroup::parse("Ventanas emergentes"), Some(PanelGroup::Popup));
+        assert_eq!(PanelGroup::parse("master"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("Master Panels"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("model"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("Model Panels"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("template"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("Template Panels"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("Paneles principales"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("modelos"), Some(PanelGroup::Master));
+        assert_eq!(PanelGroup::parse("unknown"), None);
+
+        let base_nodes = PanelGroup::Base.navigator_nodes(p);
+        assert_eq!(base_nodes[0], "Base Panels");
+        assert!(base_nodes.contains(&"Paneles base"));
+
+        let master_nodes = PanelGroup::Master.navigator_nodes(p);
+        assert_eq!(master_nodes[0], "Master Panels");
+        assert!(master_nodes.contains(&"Paneles principales"));
+        assert!(master_nodes.contains(&"Ecrans modèles"));
+
+        let popup_nodes = PanelGroup::Popup.navigator_nodes(p);
+        assert_eq!(popup_nodes[0], "Popup Windows");
+        assert!(popup_nodes.contains(&"Ventanas emergentes"));
+        assert!(popup_nodes.contains(&"Ventana emergente"));
+    }
+
+    #[test]
+    fn panel_target_navigator_segments_and_display_paths() {
+        let base = PanelTarget {
+            group: PanelGroup::Base,
+            window: None,
+            folders: vec!["SET5".into(), "MT".into()],
+            name: "Unifilar_SET5".into(),
+            panel_id: Some(42),
+        };
+        assert_eq!(
+            base.navigator_segments(),
+            vec![("SET5".into(), None), ("MT".into(), None), ("Unifilar_SET5".into(), Some(42))]
+        );
+        assert_eq!(base.display_path(), r"BP:\SET5\MT\Unifilar_SET5");
+
+        let master = PanelTarget {
+            group: PanelGroup::Master,
+            window: None,
+            folders: vec!["Banners".into()],
+            name: "Modelo_Gral_SET5".into(),
+            panel_id: Some(1_000_005),
+        };
+        assert_eq!(
+            master.navigator_segments(),
+            vec![("Banners".into(), None), ("Modelo_Gral_SET5".into(), Some(1_000_005))]
+        );
+        assert_eq!(master.display_path(), r"Banners\Modelo_Gral_SET5");
+
+        let popup = PanelTarget {
+            group: PanelGroup::Popup,
+            window: Some(("Consola_SET5".into(), 4)),
+            folders: vec!["Modo".into()],
+            name: "Panel1".into(),
+            panel_id: Some(10_004),
+        };
+        assert_eq!(
+            popup.navigator_segments(),
+            vec![("Consola_SET5".into(), Some(4)), ("Modo".into(), None), ("Panel1".into(), Some(10_004))]
+        );
+        assert_eq!(popup.display_path(), r"Consola_SET5\Modo\Panel1");
+    }
+
+    #[test]
+    fn navigator_child_matching_prefers_exact_id() {
+        let children = vec![
+            (10isize, "10001: Panel1".to_owned()),
+            (20isize, "10002: Panel1".to_owned()),
+            (30isize, "1000001 : Modelo_Gral".to_owned()),
+            (40isize, "Standard".to_owned()),
+        ];
+        assert_eq!(pick_navigator_child(&children, "Panel1", Some(10_002)), Some(20));
+        assert_eq!(pick_navigator_child(&children, "Panel1", Some(10_001)), Some(10));
+        assert_eq!(pick_navigator_child(&children, "Modelo_Gral", Some(1_000_001)), Some(30));
+        assert_eq!(pick_navigator_child(&children, "Standard", Some(1_000_002)), Some(40));
+        assert_eq!(parse_panel_label("1000001 : Modelo_Gral"), Some((1_000_001, "Modelo_Gral".into())));
+    }
+
+    #[test]
+    fn mdi_title_matching_across_base_master_and_popup_panels() {
+        // Base panels
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Start - Language1]", "Target1", PanelGroup::Base, None, "Start", Some(1)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Start]", "Target1", PanelGroup::Base, None, "Start", Some(1)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Start - Language1 *]", "Target1", PanelGroup::Base, None, "Start", Some(1)));
+        assert!(!title_matches_panel("Proj - Vijeo-Frame - [Target1 - Start1 - Language1]", "Target1", PanelGroup::Base, None, "Start", Some(1)));
+        assert!(!title_matches_panel("Proj - Vijeo-Frame - [Target2 - Start - Language1]", "Target1", PanelGroup::Base, None, "Start", Some(1)));
+
+        // Master / Model panels
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Modelo_Gral_SET5 - Spanish]", "Target1", PanelGroup::Master, None, "Modelo_Gral_SET5", Some(1_000_005)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - 1000005: Modelo_Gral_SET5 - Spanish]", "Target1", PanelGroup::Master, None, "Modelo_Gral_SET5", Some(1_000_005)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Master Panels - Modelo_Gral_SET5 - Spanish]", "Target1", PanelGroup::Master, None, "Modelo_Gral_SET5", Some(1_000_005)));
+
+        // Popup window panels (all possible Vijeo title formats)
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Panel1 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Popup Windows - Panel1 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Ventanas emergentes - Panel1 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Consola1 - Panel1 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Consola1:Panel1 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
+        assert!(title_matches_panel("Proj - Vijeo-Frame - [Target1 - Consola1\\Panel1 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
+        // Reject another popup window with the same leaf panel name when window appears in title
+        assert!(!title_matches_panel("Proj - Vijeo-Frame - [Target1 - Consola2 - Panel1 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
+        assert!(!title_matches_panel("Proj - Vijeo-Frame - [Target1 - Panel10 - Spanish]", "Target1", PanelGroup::Popup, Some("Consola1"), "Panel1", Some(10_001)));
     }
 }

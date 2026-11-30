@@ -391,7 +391,20 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
         let k = target_index(&names, req.target.as_deref())?;
-        let created = screens::create_panel(&mut cfb, k, &req.name, req.folder.as_deref()).map_err(|e| VijeoError::invalid("name", e))?;
+        let created = match req.kind {
+            PanelKind::Base => screens::create_panel(&mut cfb, k, &req.name, req.folder.as_deref())
+                .map_err(|e| VijeoError::invalid("name", e))?,
+            PanelKind::Popup => {
+                if req.folder.as_deref().is_some_and(|f| !f.trim().is_empty()) {
+                    return Err(VijeoError::invalid(
+                        "folder",
+                        "folder is only supported when creating base panels (not popup windows)",
+                    ));
+                }
+                screens::create_popup_window(&mut cfb, k, &req.name)
+                    .map_err(|e| VijeoError::invalid("name", e))?
+            }
+        };
         let written = if req.dry_run {
             notes.push("dry_run: nothing was written".into());
             false
@@ -400,12 +413,17 @@ impl ConfigOps for Vd63Backend {
             notes.push("build it with project_build (path) to verify that Vijeo accepts it".into());
             true
         };
+        let panel_path = if created.group == screens::BASE {
+            format!("BP:\\{}", created.path)
+        } else {
+            created.path
+        };
         Ok(VdzPanelCreateResult {
             path: dest,
             written,
             target: names[k].clone(),
             group: created.group,
-            panel_path: format!("BP:\\{}", created.path),
+            panel_path,
             name: created.name,
             id: created.id,
             notes,
@@ -535,8 +553,43 @@ impl ConfigOps for Vd63Backend {
             path: dest,
             written,
             target: names[k].clone(),
+            group: Some(screens::BASE.to_owned()),
+            old_folder: None,
             folder: created.path,
             name: created.name,
+            notes,
+        })
+    }
+
+    fn vdz_panel_folder_rename(&self, req: &VdzPanelFolderRenameRequest) -> VijeoResult<VdzPanelFolderResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let renamed = screens::rename_folder(&mut cfb, k, req.group.as_deref(), &req.folder, &req.new_name)
+            .map_err(|e| VijeoError::invalid("folder", e))?;
+        let group = match req.group.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).as_deref() {
+            Some(g) if g.starts_with("master") => screens::MASTER,
+            Some(g) if g.starts_with("popup") => screens::POPUP,
+            _ => screens::BASE,
+        };
+        let written = if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            true
+        };
+        Ok(VdzPanelFolderResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: Some(group.to_owned()),
+            old_folder: Some(req.folder.trim().replace('/', "\\")),
+            folder: renamed.path,
+            name: renamed.name,
             notes,
         })
     }
@@ -733,6 +786,16 @@ impl ConfigOps for Vd63Backend {
         };
         let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
         sync_scan_group_to_tagdb(&mut cfb, &t.name, added.ns_scan_group_id, &added.scan_group.name)?;
+        if let Some(tpl) = &added.cloned_from {
+            let addr_note = added
+                .equipment
+                .address
+                .as_deref()
+                .map(|a| format!(" (address={a})"))
+                .unwrap_or_default();
+            notes.push(format!("cloned ProtocolConfig from '{tpl}'{addr_note}"));
+        }
+        notes.extend(added.warnings);
         let scan_group = map_scan_group(added.scan_group);
         let mut equipment = added.equipment;
         equipment.scan_group_details = vec![scan_group.clone()];

@@ -167,9 +167,14 @@ pub trait TargetOps: Send + Sync {
     fn add(&self, p: ProjectId, name: &str, model: &ModelSelector) -> VijeoResult<TargetInfo>;
     fn delete(&self, p: ProjectId, target: &str) -> VijeoResult<()>;
     fn rename(&self, p: ProjectId, target: &str, new_name: &str) -> VijeoResult<TargetInfo>;
-    /// Opens the panel in the Vijeo window, like double-clicking it in the Navigator. `panel` is the path from
-    /// `vdz_panel_list` (`BP:\Folder\Panel`) or the path without `BP:\`.
+    /// Opens the panel (base, popup, or master/model) in the Vijeo window, like double-clicking it in the Navigator.
+    /// `panel` may be a path (`BP:\Folder\Panel`, `Window\Panel`, `MP:\Panel`, `PW:\Window\Panel`), unique name,
+    /// single-panel popup window name, or PanelID (`P10001` / `10001`).
     fn open_panel(&self, p: ProjectId, target: &str, panel: &str) -> VijeoResult<PanelRef>;
+    /// Like [`Self::open_panel`], with an optional `group` (`base`, `master`/`model`/`template`, or `popup`) for disambiguation.
+    fn open_panel_in_group(&self, p: ProjectId, target: &str, _group: Option<&str>, panel: &str) -> VijeoResult<PanelRef> {
+        self.open_panel(p, target, panel)
+    }
     /// Creates an empty base panel in the target (using `name`, or Vijeo's default `Panel<n>`) and leaves it open.
     /// With `kind` set to popup, creates a new popup window (`Window<n>`, with its inner panel).
     fn create_panel(&self, p: ProjectId, target: &str, kind: PanelKind, name: Option<&str>) -> VijeoResult<CreatedPanel>;
@@ -318,7 +323,7 @@ pub trait ConfigOps: Send + Sync {
     fn preview_variable_rename(&self, _vdz: &Path, _old_name: &str, _new_name: &str) -> VijeoResult<serde_json::Value> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "preview_variable_rename not supported".into() })
     }
-    /// Creates an empty base panel in a `.vdz` without opening Vijeo.
+    /// Creates an empty base panel or popup window in a `.vdz` without opening Vijeo.
     fn vdz_panel_create(&self, _req: &VdzPanelCreateRequest) -> VijeoResult<VdzPanelCreateResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_create not supported".into() })
     }
@@ -337,6 +342,10 @@ pub trait ConfigOps: Send + Sync {
     /// Creates a base panel folder in a `.vdz` without opening Vijeo.
     fn vdz_panel_folder_create(&self, _req: &VdzPanelFolderCreateRequest) -> VijeoResult<VdzPanelFolderResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_folder_create not supported".into() })
+    }
+    /// Renames (or repairs a corrupt/empty name on) a panel folder in a `.vdz` without opening Vijeo.
+    fn vdz_panel_folder_rename(&self, _req: &VdzPanelFolderRenameRequest) -> VijeoResult<VdzPanelFolderResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_folder_rename not supported".into() })
     }
     /// Bulk-imports variables from CSV or a structured list directly into a `.vdz`, without opening Vijeo.
     fn vdz_variables_import(&self, _req: &VdzVariablesImportRequest) -> VijeoResult<VdzVariablesImportResult> {
@@ -452,13 +461,13 @@ pub trait FileOps: Send + Sync {
     fn delete_vdz(&self, path: &Path) -> VijeoResult<VdzFileResult>;
 }
 
-/// Objects in base panels of an open project (via Vijeo's clipboard) and Toolchest parts.
+/// Objects in panels (base, popup, or master/model) of an open project (via Vijeo's clipboard) and Toolchest parts.
 pub trait PanelOps: Send + Sync {
-    /// Objects in a base panel, including groups and their contents.
+    /// Objects in a panel (base, popup, or master/model), including groups and their contents.
     fn objects(&self, p: ProjectId, target: &str, panel: &str) -> VijeoResult<PanelObjectsResult>;
-    /// Applies operations (rename, move, change text or variables, delete) to objects in a base panel.
+    /// Applies operations (rename, move, change text or variables, delete, set_properties...) to objects in a panel.
     fn edit(&self, req: &PanelEditRequest) -> VijeoResult<PanelChangeResult>;
-    /// Adds Toolchest parts or objects copied from another panel to a base panel.
+    /// Adds Toolchest parts, newly created objects, or objects copied from another panel to a panel.
     fn insert(&self, req: &PanelInsertRequest) -> VijeoResult<PanelChangeResult>;
     /// Toolchest libraries from the installation or, when filtered, their parts.
     fn toolchest(&self, filter: &ToolchestFilter) -> VijeoResult<ToolchestResult>;

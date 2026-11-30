@@ -57,6 +57,14 @@ fn bstr_bytes(s: &str) -> Vec<u8> {
     out
 }
 
+fn bstr_bytes_opt(s: &str, text_null: bool) -> Vec<u8> {
+    if text_null && s.is_empty() {
+        0u32.to_le_bytes().to_vec()
+    } else {
+        bstr_bytes(s)
+    }
+}
+
 /// End offset of a CLanguageFont v4 starting at `i`.
 fn font_end(b: &[u8], i: usize) -> Option<usize> {
     if u32_at(b, i)? != 4 {
@@ -99,6 +107,8 @@ pub struct Entry {
     pub text_end: usize,
     pub end: usize,
     pub text: String,
+    /// `true` when the original BSTR was null (`u32 0`) rather than empty (`u32 2 | 0x0000`).
+    pub text_null: bool,
 }
 
 /// Text block for an additional language (`languages > 1`), using the same format as the primary one.
@@ -118,6 +128,7 @@ pub struct LanguageBlock {
 struct BatchEntry {
     id: u32,
     text: String,
+    text_null: bool,
     /// `[0]` without a per-entry font, or `[1, CLanguageFont...]` when preserving a per-entry font.
     font_tail: Vec<u8>,
 }
@@ -178,6 +189,7 @@ fn parse_block(b: &[u8], start: usize) -> Result<LanguageBlock, String> {
             return Err(bad("text entry"));
         }
         let text_at = p + 8;
+        let text_null = u32_at(b, text_at) == Some(0);
         let (text, text_end) = bstr(b, text_at).ok_or_else(|| bad("text entry"))?;
         let end = match b.get(text_end) {
             Some(0) => text_end + 1,
@@ -185,22 +197,26 @@ fn parse_block(b: &[u8], start: usize) -> Result<LanguageBlock, String> {
             _ => return Err(bad("text entry")),
         };
         id_index.insert(id, idx);
-        entries.push(Entry { id, at: p, text_at, text_end, end, text });
+        entries.push(Entry { id, at: p, text_at, text_end, end, text, text_null });
         p = end;
     }
     Ok(LanguageBlock { start, language, count_at, entries, entries_end: p, id_index })
 }
 
-fn encode_entry(id: u32, text: &str, font_tail: &[u8], out: &mut Vec<u8>) -> Entry {
+fn encode_entry_opt(id: u32, text: &str, text_null: bool, font_tail: &[u8], out: &mut Vec<u8>) -> Entry {
     let at = out.len();
     out.extend(id.to_le_bytes());
     out.extend(2u32.to_le_bytes());
     let text_at = out.len();
-    out.extend(bstr_bytes(text));
+    out.extend(bstr_bytes_opt(text, text_null));
     let text_end = out.len();
     out.extend_from_slice(font_tail);
     let end = out.len();
-    Entry { id, at, text_at, text_end, end, text: text.to_owned() }
+    Entry { id, at, text_at, text_end, end, text: text.to_owned(), text_null: text_null && text.is_empty() }
+}
+
+fn encode_entry(id: u32, text: &str, font_tail: &[u8], out: &mut Vec<u8>) -> Entry {
+    encode_entry_opt(id, text, false, font_tail, out)
 }
 
 fn shift_offset(off: usize, delta: isize) -> usize {
@@ -283,7 +299,7 @@ impl LangTable {
     }
 
     pub fn has(&self, id: u32) -> bool {
-        self.text(id).is_some()
+        (0..self.languages as usize).any(|i| self.text_for_language(i, id).is_some())
     }
 
     /// `id → text` map for the primary language.
@@ -318,7 +334,12 @@ impl LangTable {
                 let mut idx = HashMap::with_capacity(entries.len());
                 for (i, e) in entries.iter().enumerate() {
                     idx.insert(e.id, i);
-                    be.push(Some(BatchEntry { id: e.id, text: e.text.clone(), font_tail: b[e.text_end..e.end].to_vec() }));
+                    be.push(Some(BatchEntry {
+                        id: e.id,
+                        text: e.text.clone(),
+                        text_null: e.text_null,
+                        font_tail: b[e.text_end..e.end].to_vec(),
+                    }));
                 }
                 BatchBlock { prefix, live_count: entries.len(), entries: be, id_index: idx }
             };
@@ -376,7 +397,7 @@ impl LangTable {
             for item in blk.entries.into_iter().flatten() {
                 let idx = entries.len();
                 id_index.insert(item.id, idx);
-                entries.push(encode_entry(item.id, &item.text, &item.font_tail, &mut out));
+                entries.push(encode_entry_opt(item.id, &item.text, item.text_null, &item.font_tail, &mut out));
             }
             let entries_end = out.len();
             if bi == 0 {
@@ -492,7 +513,7 @@ impl LangTable {
             for (blk, &txt) in st.blocks.iter_mut().zip(texts) {
                 let idx = blk.entries.len();
                 blk.id_index.insert(id, idx);
-                blk.entries.push(Some(BatchEntry { id, text: txt.to_owned(), font_tail: font_tail.clone() }));
+                blk.entries.push(Some(BatchEntry { id, text: txt.to_owned(), text_null: false, font_tail: font_tail.clone() }));
                 blk.live_count += 1;
             }
             return Ok(id);
@@ -541,44 +562,115 @@ impl LangTable {
     }
 
     /// Duplicates an existing entry (text and per-entry font across all languages) under a new id.
+    /// Preserves each language's own text, null-BSTR encoding, and per-entry `CLanguageFont`.
     pub fn clone_entry(&mut self, id: u32) -> Result<u32, String> {
         self.editable()?;
         if let Some(st) = self.batch_state.as_mut() {
-            let mut cloned = Vec::with_capacity(st.blocks.len());
+            let mut cloned: Vec<Option<(String, bool, Vec<u8>)>> = Vec::with_capacity(st.blocks.len());
+            let mut found = false;
             for blk in &st.blocks {
-                let &idx = blk.id_index.get(&id).ok_or_else(|| format!("no text entry with id {id}"))?;
-                let e = blk.entries[idx].as_ref().ok_or_else(|| format!("no text entry with id {id}"))?;
-                cloned.push((e.text.clone(), e.font_tail.clone()));
+                if let Some(&idx) = blk.id_index.get(&id) {
+                    if let Some(e) = blk.entries[idx].as_ref() {
+                        cloned.push(Some((e.text.clone(), e.text_null, e.font_tail.clone())));
+                        found = true;
+                        continue;
+                    }
+                }
+                cloned.push(None);
+            }
+            if !found {
+                return Err(format!("no text entry with id {id}"));
             }
             let new_id = st.next_id;
             st.next_id += 1;
-            for (blk, (text, font_tail)) in st.blocks.iter_mut().zip(cloned) {
-                let idx = blk.entries.len();
-                blk.id_index.insert(new_id, idx);
-                blk.entries.push(Some(BatchEntry { id: new_id, text, font_tail }));
-                blk.live_count += 1;
+            for (blk, item) in st.blocks.iter_mut().zip(cloned) {
+                if let Some((text, text_null, font_tail)) = item {
+                    let idx = blk.entries.len();
+                    blk.id_index.insert(new_id, idx);
+                    blk.entries.push(Some(BatchEntry { id: new_id, text, text_null, font_tail }));
+                    blk.live_count += 1;
+                }
             }
             return Ok(new_id);
         }
-        let &idx0 = self.id_index.get(&id).ok_or_else(|| format!("no text entry with id {id}"))?;
-        let e0 = &self.entries[idx0];
-        let mut texts = Vec::with_capacity(self.languages as usize);
-        texts.push(e0.text.clone());
-        let font_tail = self.b[e0.text_end..e0.end].to_vec();
-        for blk in &self.extra_languages {
-            let &idx = blk.id_index.get(&id).ok_or_else(|| format!("no text entry with id {id}"))?;
-            texts.push(blk.entries[idx].text.clone());
+        let mut items: Vec<Option<(String, bool, Vec<u8>)>> = Vec::with_capacity(self.languages as usize);
+        let mut found = false;
+        if let Some(&idx0) = self.id_index.get(&id) {
+            let e0 = &self.entries[idx0];
+            items.push(Some((e0.text.clone(), e0.text_null, self.b[e0.text_end..e0.end].to_vec())));
+            found = true;
+        } else {
+            items.push(None);
         }
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let font = if font_tail.first() == Some(&1) { Some(&font_tail[1..]) } else { None };
-        self.add_localized_with_font(&refs, font)
+        for blk in &self.extra_languages {
+            if let Some(&idx) = blk.id_index.get(&id) {
+                let e = &blk.entries[idx];
+                items.push(Some((e.text.clone(), e.text_null, self.b[e.text_end..e.end].to_vec())));
+                found = true;
+            } else {
+                items.push(None);
+            }
+        }
+        if !found {
+            return Err(format!("no text entry with id {id}"));
+        }
+        let new_id = u32_at(&self.b, NEXT_ID_AT).unwrap_or_default();
+        put_u32(&mut self.b, NEXT_ID_AT, new_id + 1);
+        if let Some((text, text_null, font_tail)) = &items[0] {
+            let mut raw = Vec::new();
+            let mut entry = encode_entry_opt(new_id, text, *text_null, font_tail, &mut raw);
+            let at = self.entries_end;
+            entry.at += at;
+            entry.text_at += at;
+            entry.text_end += at;
+            entry.end += at;
+            let delta = raw.len() as isize;
+            self.b.splice(at..at, raw);
+            let n = self.entries.len() as u32 + 1;
+            put_u32(&mut self.b, self.count_at, n);
+            let idx = self.entries.len();
+            self.id_index.insert(new_id, idx);
+            self.entries.push(entry);
+            self.entries_end = shift_offset(self.entries_end, delta);
+            self.shift_blocks_after(0, delta);
+        }
+        for bi in 0..self.extra_languages.len() {
+            if let Some((text, text_null, font_tail)) = &items[bi + 1] {
+                let mut raw = Vec::new();
+                let mut entry = encode_entry_opt(new_id, text, *text_null, font_tail, &mut raw);
+                let at = self.extra_languages[bi].entries_end;
+                let count_at = self.extra_languages[bi].count_at;
+                entry.at += at;
+                entry.text_at += at;
+                entry.text_end += at;
+                entry.end += at;
+                let delta = raw.len() as isize;
+                self.b.splice(at..at, raw);
+                let blk = &mut self.extra_languages[bi];
+                let n = blk.entries.len() as u32 + 1;
+                put_u32(&mut self.b, count_at, n);
+                let idx = blk.entries.len();
+                blk.id_index.insert(new_id, idx);
+                blk.entries.push(entry);
+                blk.entries_end = shift_offset(blk.entries_end, delta);
+                self.shift_blocks_after(bi + 1, delta);
+            }
+        }
+        Ok(new_id)
     }
 
-    /// Updates text `id` across all languages (preserving its font).
+    /// Updates text `id` across all languages where it exists (preserving each language's font).
     pub fn set(&mut self, id: u32, text: &str) -> Result<(), String> {
         self.editable()?;
+        let mut updated = 0;
         for lang_idx in 0..self.languages as usize {
-            self.set_for_language(lang_idx, id, text)?;
+            if self.text_for_language(lang_idx, id).is_some() {
+                self.set_for_language(lang_idx, id, text)?;
+                updated += 1;
+            }
+        }
+        if updated == 0 {
+            return Err(format!("no text entry with id {id}"));
         }
         Ok(())
     }
@@ -594,6 +686,7 @@ impl LangTable {
             let &idx = blk.id_index.get(&id).ok_or_else(|| format!("no text entry with id {id}"))?;
             let e = blk.entries[idx].as_mut().ok_or_else(|| format!("no text entry with id {id}"))?;
             e.text = text.to_owned();
+            e.text_null = false;
             return Ok(());
         }
         let encoded = bstr_bytes(text);
@@ -615,6 +708,7 @@ impl LangTable {
             e.text_end = shift_offset(e.text_end, delta);
             e.end = shift_offset(e.end, delta);
             e.text = text.to_owned();
+            e.text_null = false;
             if delta != 0 {
                 for e in &mut self.entries[idx + 1..] {
                     e.at = shift_offset(e.at, delta);
@@ -632,6 +726,7 @@ impl LangTable {
             e.text_end = shift_offset(e.text_end, delta);
             e.end = shift_offset(e.end, delta);
             e.text = text.to_owned();
+            e.text_null = false;
             if delta != 0 {
                 for e in &mut blk.entries[idx + 1..] {
                     e.at = shift_offset(e.at, delta);
@@ -646,61 +741,61 @@ impl LangTable {
         Ok(())
     }
 
-    /// Removes text `id` from all languages (the counter does not decrement, matching Vijeo).
+    /// Removes text `id` from all languages where it exists (the counter does not decrement, matching Vijeo).
     pub fn remove(&mut self, id: u32) -> Result<(), String> {
         self.editable()?;
         if let Some(st) = self.batch_state.as_mut() {
-            // Validate existence before mutating.
-            for blk in &st.blocks {
-                if !blk.id_index.contains_key(&id) {
-                    return Err(format!("no text entry with id {id}"));
-                }
+            if !st.blocks.iter().any(|blk| blk.id_index.contains_key(&id)) {
+                return Err(format!("no text entry with id {id}"));
             }
             for blk in &mut st.blocks {
-                let idx = blk.id_index.remove(&id).unwrap();
-                blk.entries[idx] = None;
-                blk.live_count -= 1;
+                if let Some(idx) = blk.id_index.remove(&id) {
+                    blk.entries[idx] = None;
+                    blk.live_count -= 1;
+                }
             }
             return Ok(());
         }
-        if !self.id_index.contains_key(&id) || self.extra_languages.iter().any(|l| !l.id_index.contains_key(&id)) {
+        if !self.id_index.contains_key(&id) && !self.extra_languages.iter().any(|l| l.id_index.contains_key(&id)) {
             return Err(format!("no text entry with id {id}"));
         }
-        // Remove from the primary language.
-        let idx = self.id_index.remove(&id).unwrap();
-        let e = self.entries.remove(idx);
-        let delta = -((e.end - e.at) as isize);
-        self.b.drain(e.at..e.end);
-        let n = self.entries.len() as u32;
-        put_u32(&mut self.b, self.count_at, n);
-        for (i, entry) in self.entries.iter_mut().enumerate().skip(idx) {
-            entry.at = shift_offset(entry.at, delta);
-            entry.text_at = shift_offset(entry.text_at, delta);
-            entry.text_end = shift_offset(entry.text_end, delta);
-            entry.end = shift_offset(entry.end, delta);
-            self.id_index.insert(entry.id, i);
-        }
-        self.entries_end = shift_offset(self.entries_end, delta);
-        self.shift_blocks_after(0, delta);
-        // Remove from additional languages.
-        for bi in 0..self.extra_languages.len() {
-            let blk = &mut self.extra_languages[bi];
-            let idx = blk.id_index.remove(&id).unwrap();
-            let e = blk.entries.remove(idx);
+        // Remove from the primary language if present.
+        if let Some(idx) = self.id_index.remove(&id) {
+            let e = self.entries.remove(idx);
             let delta = -((e.end - e.at) as isize);
-            let count_at = blk.count_at;
             self.b.drain(e.at..e.end);
-            let n = blk.entries.len() as u32;
-            put_u32(&mut self.b, count_at, n);
-            for (i, entry) in blk.entries.iter_mut().enumerate().skip(idx) {
+            let n = self.entries.len() as u32;
+            put_u32(&mut self.b, self.count_at, n);
+            for (i, entry) in self.entries.iter_mut().enumerate().skip(idx) {
                 entry.at = shift_offset(entry.at, delta);
                 entry.text_at = shift_offset(entry.text_at, delta);
                 entry.text_end = shift_offset(entry.text_end, delta);
                 entry.end = shift_offset(entry.end, delta);
-                blk.id_index.insert(entry.id, i);
+                self.id_index.insert(entry.id, i);
             }
-            blk.entries_end = shift_offset(blk.entries_end, delta);
-            self.shift_blocks_after(bi + 1, delta);
+            self.entries_end = shift_offset(self.entries_end, delta);
+            self.shift_blocks_after(0, delta);
+        }
+        // Remove from additional languages where present.
+        for bi in 0..self.extra_languages.len() {
+            if let Some(idx) = self.extra_languages[bi].id_index.remove(&id) {
+                let blk = &mut self.extra_languages[bi];
+                let e = blk.entries.remove(idx);
+                let delta = -((e.end - e.at) as isize);
+                let count_at = blk.count_at;
+                self.b.drain(e.at..e.end);
+                let n = blk.entries.len() as u32;
+                put_u32(&mut self.b, count_at, n);
+                for (i, entry) in blk.entries.iter_mut().enumerate().skip(idx) {
+                    entry.at = shift_offset(entry.at, delta);
+                    entry.text_at = shift_offset(entry.text_at, delta);
+                    entry.text_end = shift_offset(entry.text_end, delta);
+                    entry.end = shift_offset(entry.end, delta);
+                    blk.id_index.insert(entry.id, i);
+                }
+                blk.entries_end = shift_offset(blk.entries_end, delta);
+                self.shift_blocks_after(bi + 1, delta);
+            }
         }
         Ok(())
     }
@@ -857,5 +952,110 @@ mod tests {
         assert_eq!(again.text_for_language(0, id2), Some("Common"));
         assert_eq!(again.text_for_language(1, id2), Some("Common"));
         assert!(again.b.ends_with(&[0xAA, 0xBB, 0xCC, 0xDD]));
+    }
+
+    /// Multi-language `clone_entry` preserves distinct per-language texts, distinct per-entry fonts,
+    /// null BSTRs, and sparse entries in both non-batch and batch modes without mutating originals.
+    #[test]
+    fn multi_language_clone_entry_preserves_fonts_nulls_sparse_and_isolation() {
+        let mut header = vec![0u8; FONT_AT];
+        put_u32(&mut header, 0, 4);
+        put_u32(&mut header, 8, 2); // 2 languages
+        put_u32(&mut header, 12, 1);
+        put_u32(&mut header, 16, 2);
+        put_u32(&mut header, NEXT_ID_AT, 20);
+
+        let make_font = |face: &str| {
+            let mut f = 4u32.to_le_bytes().to_vec();
+            f.extend([0u8; 16]);
+            f.extend(bstr_bytes(face));
+            f.extend([0u8; 21]);
+            f
+        };
+        let font_en = make_font("Arial");
+        let font_es = make_font("Verdana");
+        let mut tail_en = vec![1u8];
+        tail_en.extend_from_slice(&font_en);
+        let mut tail_es = vec![1u8];
+        tail_es.extend_from_slice(&font_es);
+
+        let mut b = header;
+        // Language 0: English (entries 1 and 2; entry 3 absent -> sparse)
+        b.extend(make_font("Arial"));
+        b.extend(bstr_bytes("English"));
+        b.extend(BEFORE_COUNT);
+        b.extend(2u32.to_le_bytes());
+        encode_entry_opt(1, "SET 3 Title", false, &tail_en, &mut b);
+        encode_entry_opt(2, "", true, &tail_en, &mut b);
+        // Language 1: Spanish (entries 1, 2, and sparse entry 3)
+        b.extend(make_font("Verdana"));
+        b.extend(bstr_bytes("Spanish"));
+        b.extend(BEFORE_COUNT);
+        b.extend(3u32.to_le_bytes());
+        encode_entry_opt(1, "Título SET 3", false, &tail_es, &mut b);
+        encode_entry_opt(2, "", true, &tail_es, &mut b);
+        encode_entry_opt(3, "Solo Español", false, &[0], &mut b);
+        b.extend([0xDE, 0xAD]);
+
+        let mut t = LangTable::parse(b).unwrap();
+        assert!(t.has(1) && t.has(2) && t.has(3));
+
+        // 1. Non-batch clone preserves distinct per-language fonts & texts + null BSTR + sparse entry.
+        let c1 = t.clone_entry(1).unwrap();
+        let c2 = t.clone_entry(2).unwrap();
+        let c3 = t.clone_entry(3).unwrap();
+        assert_ne!(c1, 1);
+        assert_ne!(c2, 2);
+        assert_ne!(c3, 3);
+
+        // Edit cloned entries and verify originals are untouched.
+        t.set_for_language(0, c1, "SET 5 Title").unwrap();
+        t.set_for_language(1, c1, "Título SET 5").unwrap();
+        t.set(c3, "Solo Español Editado").unwrap();
+        assert_eq!(t.text_for_language(0, 1), Some("SET 3 Title"));
+        assert_eq!(t.text_for_language(1, 1), Some("Título SET 3"));
+        assert_eq!(t.text_for_language(1, 3), Some("Solo Español"));
+
+        // 2. Batch clone + remove cloned entry; originals remain untouched.
+        let (b1, b2, b3) = t
+            .batch(|tb| {
+                let b1 = tb.clone_entry(1)?;
+                let b2 = tb.clone_entry(2)?;
+                let b3 = tb.clone_entry(3)?;
+                tb.set_for_language(1, b1, "Batch SET 5")?;
+                tb.remove(c3)?;
+                Ok((b1, b2, b3))
+            })
+            .unwrap();
+
+        let reparsed = LangTable::parse(t.b.clone()).unwrap();
+        // Verify distinct per-language fonts survived on BOTH non-batch (c1) and batch (b1) clones.
+        for id in [1, c1, b1] {
+            let e0 = reparsed.entries.iter().find(|e| e.id == id).unwrap();
+            assert_eq!(&reparsed.b[e0.text_end..e0.end], tail_en.as_slice());
+            let e1 = reparsed.extra_languages[0].entries.iter().find(|e| e.id == id).unwrap();
+            assert_eq!(&reparsed.b[e1.text_end..e1.end], tail_es.as_slice());
+        }
+        // Verify null BSTR survived on cloned entries c2 and b2.
+        for id in [2, c2, b2] {
+            let e0 = reparsed.entries.iter().find(|e| e.id == id).unwrap();
+            assert!(e0.text_null);
+            assert_eq!(e0.text_end - e0.text_at, 4);
+            let e1 = reparsed.extra_languages[0].entries.iter().find(|e| e.id == id).unwrap();
+            assert!(e1.text_null);
+            assert_eq!(e1.text_end - e1.text_at, 4);
+        }
+        // Verify sparse entry b3 exists only in Spanish, and original 3 survived c3 removal.
+        assert_eq!(reparsed.text_for_language(0, b3), None);
+        assert_eq!(reparsed.text_for_language(1, b3), Some("Solo Español"));
+        assert!(!reparsed.has(c3));
+        assert_eq!(reparsed.text_for_language(1, 3), Some("Solo Español"));
+        // Originals untouched across all edits.
+        assert_eq!(reparsed.text_for_language(0, 1), Some("SET 3 Title"));
+        assert_eq!(reparsed.text_for_language(1, 1), Some("Título SET 3"));
+        assert_eq!(reparsed.text_for_language(0, c1), Some("SET 5 Title"));
+        assert_eq!(reparsed.text_for_language(1, c1), Some("Título SET 5"));
+        assert_eq!(reparsed.text_for_language(1, b1), Some("Batch SET 5"));
+        assert!(reparsed.b.ends_with(&[0xDE, 0xAD]));
     }
 }

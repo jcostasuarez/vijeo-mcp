@@ -216,3 +216,147 @@ impl Image {
         self.original_path.rsplit(['\\', '/']).next().unwrap_or(&self.original_path)
     }
 }
+
+/// Reads the `TouchAnimation` attached to an `Image` (or any graphical object) via its header extension.
+pub fn touch_animation(node: &crate::objects::Node) -> Option<R<super::action::touch::TouchAnimation>> {
+    super::action::touch::TouchAnimation::from_node(node)
+}
+
+/// Returns all panel/popup navigation targets attached to an `Image` (or any graphical object) via `TouchAnimation`.
+pub fn touch_panel_refs(node: &crate::objects::Node) -> Vec<super::action::touch::TouchPanelRef> {
+    match touch_animation(node) {
+        Some(Ok(ta)) => ta.panel_refs(),
+        _ => Vec::new(),
+    }
+}
+
+/// Remaps `ChangePanel` / `PopupPanel` target PanelIDs inside an `Image`'s (or any object's) `TouchAnimation`.
+/// Returns the number of remapped touch rows (0 if no `TouchAnimation` or no matching IDs).
+pub fn remap_touch_panel_ids(
+    node: &mut crate::objects::Node,
+    mapping: &std::collections::BTreeMap<u32, u32>,
+) -> R<usize> {
+    let Some(res) = touch_animation(node) else {
+        return Ok(0);
+    };
+    let mut ta = res?;
+    let n = ta.remap_panel_ids(mapping)?;
+    if n > 0 {
+        ta.set_on_node(node)?;
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::{Clip, Node};
+    use crate::widgets::action::touch::{
+        popup_action, popup_position, TouchAnimation, TouchOp, TouchPanelRef, TouchPopupPosition, TouchPopupTarget,
+        TouchRow, TouchSpecial, VERSION as TOUCH_VERSION,
+    };
+    use crate::widgets::anim::Extent;
+
+    fn first_image(nodes: &[Node]) -> Option<&Node> {
+        for n in nodes {
+            if n.kind() == "Image" {
+                return Some(n);
+            }
+            for (_, c) in n.children() {
+                if let Some(found) = first_image(std::slice::from_ref(c)) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn image_with_touch_animation_exposes_and_remaps_popup_and_panel_targets() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/clips/Energy.bin");
+        let mut img_node = if path.exists() {
+            let clip = Clip::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+            first_image(&clip.objects).expect("Energy.bin should contain an Image").clone()
+        } else {
+            let g = crate::objects::guid_bytes(GUID_IMAGE).unwrap();
+            let img = Image {
+                version: 15,
+                original_path: "mode_icon.bmp".into(),
+                trans_flags: 0,
+                mode_flags: 0x18,
+                format_flags: 0x84,
+                extra_flags: 0x0C,
+                reserved: 0,
+                color_depth: 8,
+                transparent_color: Color(0),
+                save_flags: 0,
+                payload: ImagePayload::None,
+                tail_flags: 0,
+                tail_byte: 0,
+                emf_transparent_color: Color(0),
+            };
+            Node::new_leaf(g, "ImgModo", [10, 10, 48, 48], &crate::objects::EMPTY_EXTENSION, &img.write()).unwrap()
+        };
+
+        // Attach a TouchAnimation that opens popup P10031 (centered) AND changes to panel P12.
+        let ta = TouchAnimation {
+            version: TOUCH_VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: vec![
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::OPEN,
+                        target: TouchPopupTarget::ByPanelId(10031),
+                        position: Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                    },
+                    internal_id: 1,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Special(TouchSpecial::ChangePanel(12)),
+                    internal_id: 2,
+                },
+            ],
+        };
+        ta.set_on_node(&mut img_node).unwrap();
+
+        // Image class data stays byte-exact and parseable.
+        let parsed_img = Image::parse(img_node.class_data()).unwrap();
+        assert_eq!(parsed_img.write(), img_node.class_data());
+
+        // Inspection exposes both targets via touch_panel_refs AND Node::strings().
+        assert_eq!(
+            touch_panel_refs(&img_node),
+            vec![
+                TouchPanelRef { kind: "PopupOpenCentered", panel_id: 10031, is_popup: true },
+                TouchPanelRef { kind: "ChangePanel", panel_id: 12, is_popup: false },
+            ]
+        );
+        let strs = img_node.strings();
+        assert!(strs.iter().any(|s| s == "touch=PopupOpen(P10031, Centered)"), "got {strs:?}");
+        assert!(strs.iter().any(|s| s == "touch=ChangePanel(P12)"), "got {strs:?}");
+
+        // Remap SET3 popup/panel IDs -> SET5 IDs.
+        let mapping = std::collections::BTreeMap::from([(10031u32, 10051u32), (12, 52)]);
+        assert_eq!(remap_touch_panel_ids(&mut img_node, &mapping).unwrap(), 2);
+        assert_eq!(
+            touch_panel_refs(&img_node),
+            vec![
+                TouchPanelRef { kind: "PopupOpenCentered", panel_id: 10051, is_popup: true },
+                TouchPanelRef { kind: "ChangePanel", panel_id: 52, is_popup: false },
+            ]
+        );
+        let strs_after = img_node.strings();
+        assert!(strs_after.iter().any(|s| s == "touch=PopupOpen(P10051, Centered)"));
+        assert!(strs_after.iter().any(|s| s == "touch=ChangePanel(P52)"));
+    }
+}

@@ -6,13 +6,16 @@
 
 use crate::objects::Node;
 
+use super::alarm_summary::AlarmSummary;
 use super::anim;
 use super::arc::Arc;
 use super::bargraph::BarGraph;
+use super::display::DataDisplay;
 use super::image::Image;
 use super::meter::Meter;
 use super::nativelist::NativeList;
 use super::shapes::{Polygon, Polyline};
+use super::switch::{self, Switch};
 use super::trend::TrendGraph;
 
 /// Summary of an active `TrendGraph` channel.
@@ -58,6 +61,8 @@ pub enum WidgetDetail {
         num_states: u16,
         color_resource_id: String,
         text_resource_id: String,
+        interlock: Option<String>,
+        visibility: Option<String>,
         security_group: String,
     },
     TrendGraph {
@@ -104,6 +109,29 @@ pub enum WidgetDetail {
         start_angle_deg: f64,
         end_angle_deg: f64,
         sweep_angle_deg: f64,
+    },
+    Switch {
+        interlock: Option<String>,
+        visibility: Option<String>,
+        lamp: Option<String>,
+        monitor: Option<String>,
+        security_group: String,
+        buzzer: bool,
+    },
+    DataDisplay {
+        variable: Option<String>,
+        input_enabled: bool,
+        interlock: Option<String>,
+        visibility: Option<String>,
+        security_group: String,
+    },
+    AlarmSummary {
+        alarm_group: String,
+        alarm_list: &'static str,
+        visible_columns: usize,
+        custom_buttons: usize,
+        show_buttons: bool,
+        double_line: bool,
     },
 }
 
@@ -187,12 +215,24 @@ pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
                     variables.push(v.clone());
                 }
             }
+            for e in [&nl.interlock, &nl.visibility].into_iter().flatten() {
+                for v in e.referenced_vars() {
+                    if !variables.contains(&v) {
+                        variables.push(v);
+                    }
+                }
+            }
+            let non_empty_ui = |o: &Option<super::expr::Expr>| {
+                o.as_ref().map(|e| e.ui_string()).filter(|s| !s.trim().is_empty())
+            };
             WidgetDetail::NativeList {
                 style_name: nl.part.style_name,
                 variable: var,
                 num_states: nl.num_states,
                 color_resource_id: nl.color_resource_id,
                 text_resource_id: nl.text_resource_id,
+                interlock: non_empty_ui(&nl.interlock),
+                visibility: non_empty_ui(&nl.visibility),
                 security_group: nl.security_group,
             }
         }
@@ -281,6 +321,56 @@ pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
                 sweep_angle_deg: a.sweep_angle_deg(),
             }
         }
+        "Switch" => {
+            let sw = Switch::parse(data).ok()?;
+            for e in [&sw.interlock, &sw.visibility, &sw.lamp, &sw.monitor].into_iter().flatten() {
+                for v in e.referenced_vars() {
+                    if !variables.contains(&v) {
+                        variables.push(v);
+                    }
+                }
+            }
+            let non_empty_ui = |o: &Option<super::expr::Expr>| {
+                o.as_ref().map(|e| e.ui_string()).filter(|s| !s.trim().is_empty())
+            };
+            WidgetDetail::Switch {
+                interlock: non_empty_ui(&sw.interlock),
+                visibility: non_empty_ui(&sw.visibility),
+                lamp: non_empty_ui(&sw.lamp),
+                monitor: non_empty_ui(&sw.monitor),
+                security_group: sw.security_group,
+                buzzer: sw.mask & switch::mask::BUZZER != 0,
+            }
+        }
+        "DataDisplay" => {
+            let dd = DataDisplay::parse(data).ok()?;
+            for e in [dd.variable.as_ref(), dd.interlock.expr.as_ref(), dd.visibility.expr.as_ref()].into_iter().flatten() {
+                for v in e.referenced_vars() {
+                    if !variables.contains(&v) {
+                        variables.push(v);
+                    }
+                }
+            }
+            let non_empty_ui = |o: Option<&super::expr::Expr>| o.map(|e| e.ui_string()).filter(|s| !s.trim().is_empty());
+            WidgetDetail::DataDisplay {
+                variable: non_empty_ui(dd.variable.as_ref()),
+                input_enabled: dd.input_enabled != 0,
+                interlock: (dd.interlock.enabled != 0).then(|| non_empty_ui(dd.interlock.expr.as_ref())).flatten(),
+                visibility: (dd.visibility.enabled != 0).then(|| non_empty_ui(dd.visibility.expr.as_ref())).flatten(),
+                security_group: dd.security_group,
+            }
+        }
+        "AlarmSummary" => {
+            let a = AlarmSummary::parse(data).ok()?;
+            WidgetDetail::AlarmSummary {
+                alarm_group: a.alarm_group_name.clone(),
+                alarm_list: a.alarm_list_kind(),
+                visible_columns: a.columns.iter().filter(|c| c.visible != 0).count(),
+                custom_buttons: a.buttons.len(),
+                show_buttons: a.show_buttons != 0,
+                double_line: a.display_mode != 0,
+            }
+        }
         _ => return None,
     };
 
@@ -289,66 +379,113 @@ pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
 
 /// Compact summary strings used to enrich `Node::strings()` (`vdz_panel_objects`).
 pub fn summary_strings(node: &Node) -> Vec<String> {
-    let Some(info) = inspect_node(node) else {
-        return Vec::new();
-    };
-    match info.detail {
-        WidgetDetail::Polyline { points, line_color, line_width, .. } => {
+    let mut out = match inspect_node(node).map(|info| info.detail) {
+        Some(WidgetDetail::Polyline { points, line_color, line_width, .. }) => {
             vec![format!("points={}", points.len()), format!("line={line_color:06X} {line_width}px")]
         }
-        WidgetDetail::Polygon { points, fore_color, line_color, line_width, .. } => {
+        Some(WidgetDetail::Polygon { points, fore_color, line_color, line_width, .. }) => {
             vec![
                 format!("points={}", points.len()),
                 format!("fill={fore_color:06X}"),
                 format!("line={line_color:06X} {line_width}px"),
             ]
         }
-        WidgetDetail::Image { format, byte_len, display_mode, transparency, transparent_color, .. } => {
-            let mut out = vec![format!("format={format} ({byte_len} B)"), format!("mode={display_mode}")];
+        Some(WidgetDetail::Image { format, byte_len, display_mode, transparency, transparent_color, .. }) => {
+            let mut v = vec![format!("format={format} ({byte_len} B)"), format!("mode={display_mode}")];
             if transparency {
-                out.push(format!("transparent={transparent_color:06X}"));
+                v.push(format!("transparent={transparent_color:06X}"));
             }
-            out
+            v
         }
-        WidgetDetail::NativeList { num_states, .. } => {
-            vec![format!("states={num_states}")]
+        Some(WidgetDetail::NativeList { num_states, interlock, visibility, .. }) => {
+            let mut v = vec![format!("states={num_states}")];
+            if let Some(il) = interlock {
+                v.push(format!("interlock={il}"));
+            }
+            if let Some(vis) = visibility {
+                v.push(format!("visibility={vis}"));
+            }
+            v
         }
-        WidgetDetail::TrendGraph { num_samples, value_range, active_channels, .. } => {
+        Some(WidgetDetail::TrendGraph { num_samples, value_range, active_channels, .. }) => {
             vec![
                 format!("samples={num_samples}"),
                 format!("range={}..{}", value_range.0, value_range.1),
                 format!("channels={active_channels}/{}", super::trend::CHANNEL_COUNT),
             ]
         }
-        WidgetDetail::BarGraph { min, max, direction, major_divisions, bar_color, .. } => {
-            let mut out = vec![
+        Some(WidgetDetail::BarGraph { min, max, direction, major_divisions, bar_color, .. }) => {
+            let mut v = vec![
                 format!("range={min}..{max}"),
                 format!("dir={direction}"),
                 format!("div={major_divisions}"),
             ];
             if let Some(c) = bar_color {
-                out.push(format!("bar={c:06X}"));
+                v.push(format!("bar={c:06X}"));
             }
-            out
+            v
         }
-        WidgetDetail::Meter { min, max, start_angle, end_angle, major_divisions, needle_color, .. } => {
-            let mut out = vec![
+        Some(WidgetDetail::Meter { min, max, start_angle, end_angle, major_divisions, needle_color, .. }) => {
+            let mut v = vec![
                 format!("range={min}..{max}"),
                 format!("angles={start_angle}..{end_angle}deg"),
                 format!("div={major_divisions}"),
             ];
             if let Some(c) = needle_color {
-                out.push(format!("needle={c:06X}"));
+                v.push(format!("needle={c:06X}"));
             }
-            out
+            v
         }
-        WidgetDetail::Arc { line_color, line_width, start_angle_deg, end_angle_deg, .. } => {
+        Some(WidgetDetail::Arc { line_color, line_width, start_angle_deg, end_angle_deg, .. }) => {
             vec![
                 format!("angles={start_angle_deg:.1}..{end_angle_deg:.1}deg"),
                 format!("line={line_color:06X} {line_width}px"),
             ]
         }
+        Some(WidgetDetail::Switch { interlock, visibility, lamp, monitor, .. }) => {
+            let mut v = Vec::new();
+            if let Some(il) = interlock {
+                v.push(format!("interlock={il}"));
+            }
+            if let Some(vis) = visibility {
+                v.push(format!("visibility={vis}"));
+            }
+            if let Some(l) = lamp {
+                v.push(format!("lamp={l}"));
+            }
+            if let Some(m) = monitor {
+                v.push(format!("monitor={m}"));
+            }
+            v
+        }
+        Some(WidgetDetail::DataDisplay { interlock, visibility, .. }) => {
+            let mut v = Vec::new();
+            if let Some(il) = interlock {
+                v.push(format!("interlock={il}"));
+            }
+            if let Some(vis) = visibility {
+                v.push(format!("visibility={vis}"));
+            }
+            v
+        }
+        Some(WidgetDetail::AlarmSummary { alarm_group, alarm_list, visible_columns, .. }) => {
+            let mut v = Vec::new();
+            if !alarm_group.is_empty() {
+                v.push(format!("alarm_group={alarm_group}"));
+            }
+            v.push(format!("list={alarm_list}"));
+            v.push(format!("columns={visible_columns}"));
+            v
+        }
+        None => Vec::new(),
+    };
+    if let Some(il) = anim::value_interlock(node) {
+        let s = format!("interlock={il}");
+        if !out.contains(&s) {
+            out.push(s);
+        }
     }
+    out
 }
 
 #[cfg(test)]
@@ -573,5 +710,79 @@ mod tests {
         assert_eq!(bg_copy.inspect().unwrap().variables, vec!["OldTag"]);
         assert!(bg_copy.replace("OldTag", "NewTag").unwrap() >= 1);
         assert_eq!(bg_copy.inspect().unwrap().variables, vec!["NewTag"]);
+    }
+
+    #[test]
+    fn inspects_switch_display_and_alarm_summary_interlocks_and_groups() {
+        use std::collections::BTreeMap;
+
+        use crate::objects::{guid_bytes, EMPTY_EXTENSION};
+        use crate::widgets::alarm_summary::GUID_ALARM_SUMMARY;
+        use crate::widgets::build::GUID_SWITCH;
+        use crate::widgets::display::{self, DisplaySpec};
+        use crate::widgets::expr::set_data_display_properties;
+        use crate::widgets::hmi::{ColorBlock, LanguageFont, StateColors};
+        use crate::widgets::switch::{set_switch_properties, ButtonSpec};
+
+        // Switch with composite interlock.
+        let sw = Switch::button(&ButtonSpec {
+            label: Some("Abrir"),
+            font: None,
+            on_touch: vec![],
+            on_release: vec![],
+            while_pressed: vec![],
+            lamp: None,
+            interlock: None,
+            visibility: None,
+            colors: ColorBlock::own(StateColors::standard(0x00FF00), StateColors::standard(0xC0C0C0)),
+            style: "Square03",
+            buzzer: true,
+        });
+        let mut sw_node = Node::new_leaf(guid_bytes(GUID_SWITCH).unwrap(), "Btn01", [0, 0, 60, 24], &EMPTY_EXTENSION, &sw.to_bytes()).unwrap();
+        let props: BTreeMap<String, String> = [("interlock".into(), "HMI_Local_SET == 3".into())].into();
+        set_switch_properties(&mut sw_node, &props).unwrap();
+        let sw_info = sw_node.inspect().expect("Switch summary");
+        assert!(sw_info.variables.contains(&"HMI_Local_SET".to_owned()));
+        match sw_info.detail {
+            WidgetDetail::Switch { interlock, buzzer, .. } => {
+                assert_eq!(interlock.as_deref(), Some("HMI_Local_SET == 3"));
+                assert!(buzzer);
+            }
+            other => panic!("unexpected detail: {other:?}"),
+        }
+        assert!(sw_node.strings().iter().any(|s| s == "interlock=HMI_Local_SET == 3"));
+
+        // DataDisplay with composite interlock.
+        let mut spec = DisplaySpec::new("SET3_Val");
+        spec.input = true;
+        let dd = DataDisplay::numeric(&spec, false, 4, 0);
+        let dd_guid = guid_bytes(&crate::objects::guid_str(&display::DD_CLSID)).unwrap();
+        let mut dd_node = Node::new_leaf(dd_guid, "Disp01", [0, 0, 80, 24], &EMPTY_EXTENSION, &dd.to_bytes()).unwrap();
+        set_data_display_properties(&mut dd_node, &props).unwrap();
+        let dd_info = dd_node.inspect().expect("DataDisplay summary");
+        assert!(dd_info.variables.contains(&"HMI_Local_SET".to_owned()));
+        match dd_info.detail {
+            WidgetDetail::DataDisplay { variable, input_enabled, interlock, .. } => {
+                assert_eq!(variable.as_deref(), Some("SET3_Val"));
+                assert!(input_enabled);
+                assert_eq!(interlock.as_deref(), Some("HMI_Local_SET == 3"));
+            }
+            other => panic!("unexpected detail: {other:?}"),
+        }
+        assert!(dd_node.strings().iter().any(|s| s == "interlock=HMI_Local_SET == 3"));
+
+        // AlarmSummary with alarm group.
+        let al = AlarmSummary::default_alarm_summary("Alarmas_SET5", LanguageFont::modern_8x13());
+        let al_node = Node::new_leaf(guid_bytes(GUID_ALARM_SUMMARY).unwrap(), "Al01", [0, 0, 400, 200], &EMPTY_EXTENSION, &al.write()).unwrap();
+        let al_info = al_node.inspect().expect("AlarmSummary summary");
+        match al_info.detail {
+            WidgetDetail::AlarmSummary { alarm_group, alarm_list, visible_columns, .. } => {
+                assert_eq!(alarm_group, "Alarmas_SET5");
+                assert_eq!(alarm_list, "Active");
+                assert_eq!(visible_columns, 4);
+            }
+            other => panic!("unexpected detail: {other:?}"),
+        }
+        assert!(al_node.strings().iter().any(|s| s == "alarm_group=Alarmas_SET5"));
     }
 }

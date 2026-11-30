@@ -267,3 +267,922 @@ pub fn write_list(w: &mut Writer, l: &[Action]) {
         a.write(w);
     }
 }
+
+/// Remaps a string panel ID (`"12"`, `"P12"`, `"10031"`, `"P10031"`) according to `mapping`.
+/// Returns `true` if `target` was modified.
+pub fn remap_panel_id_str(target: &mut String, mapping: &std::collections::BTreeMap<u32, u32>) -> bool {
+    let trimmed = target.trim();
+    let (has_p, digits) = if let Some(rest) = trimmed.strip_prefix('P').or_else(|| trimmed.strip_prefix('p')) {
+        (true, rest)
+    } else {
+        (false, trimmed)
+    };
+    let Ok(id) = digits.parse::<u32>() else { return false };
+    let Some(&new_id) = mapping.get(&id) else { return false };
+    if new_id == id {
+        return false;
+    }
+    *target = if has_p { format!("P{new_id}") } else { new_id.to_string() };
+    true
+}
+
+/// Remaps `ChangePanel`, `PopupOpen`, `PopupOpenCentered`, and `PopupClose` target IDs in a slice
+/// of `Action`s (recursing into `Op::Decision` branches). Returns the number of remapped actions.
+pub fn remap_actions_panel_ids(actions: &mut [Action], mapping: &std::collections::BTreeMap<u32, u32>) -> usize {
+    let mut count = 0;
+    for a in actions {
+        match &mut a.op {
+            Op::ChangePanel(t) | Op::PopupOpen { target: t, .. } | Op::PopupOpenCentered(t) | Op::PopupClose(t) => {
+                if remap_panel_id_str(t, mapping) {
+                    count += 1;
+                }
+            }
+            Op::Decision { if_true, if_false, .. } => {
+                count += remap_actions_panel_ids(if_true, mapping);
+                count += remap_actions_panel_ids(if_false, mapping);
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn format_panel_target(raw: &str) -> String {
+    let t = raw.trim();
+    if t == "-1" {
+        return "self".to_owned();
+    }
+    let digits = t.strip_prefix('P').or_else(|| t.strip_prefix('p')).unwrap_or(t);
+    if digits.parse::<u32>().is_ok() {
+        format!("P{digits}")
+    } else {
+        t.to_owned()
+    }
+}
+
+/// Compact, searchable summaries of panel/popup navigation actions (including nested `Op::Decision`
+/// branches), e.g. `"action=ChangePanel(P12)"`, `"action=PopupOpen(P10031)"`, `"action=PopupClose(self)"`.
+pub fn panel_action_summary_strings(actions: &[Action]) -> Vec<String> {
+    fn go(actions: &[Action], out: &mut Vec<String>) {
+        for a in actions {
+            match &a.op {
+                Op::ChangePanel(t) => {
+                    let s = format!("action=ChangePanel({})", format_panel_target(t));
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                Op::PopupOpen { target, .. } => {
+                    let s = format!("action=PopupOpen({})", format_panel_target(target));
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                Op::PopupOpenCentered(target) => {
+                    let s = format!("action=PopupOpenCentered({})", format_panel_target(target));
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                Op::PopupClose(target) => {
+                    let s = format!("action=PopupClose({})", format_panel_target(target));
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                Op::Decision { if_true, if_false, .. } => {
+                    go(if_true, out);
+                    go(if_false, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    go(actions, &mut out);
+    out
+}
+
+/// `TouchAnimation` (`Touch.ocx`, GUID `{765B4F06-4A94-400A-85A7-20BC624D09BB}`, animation manager slot 6).
+///
+/// Attached to `Image` (`Bitmap.dll`), `Rectangle`, `Text`, `Group`, etc. via the common header extension.
+/// Unlike `Switch` (`CNativeAction`, which stores panel IDs as BSTR text), `Touch.ocx` stores both
+/// `ChangePanel` (`SpeServerID`) and `PopupPanel` (`PopupPanelName`, when `PopupPanelNameOrID == 2`)
+/// as 16-bit integers (`PX_Short`) inside `CTouchCtrl::DoPropExchange` (version 12 in Vijeo-Designer 6.3).
+pub mod touch {
+    use std::collections::BTreeMap;
+
+    use crate::objects::Node;
+    use crate::widgets::anim::{self, Animation, Extent, Kind};
+    use crate::widgets::bin::{Reader, Writer, R};
+
+    /// `Touch.ocx` `ExchangeVersion` written by Vijeo-Designer 6.3 (`FUN_61e88ac0`).
+    pub const VERSION: u32 = 12;
+
+    /// Popup action codes (`DAT_61ec3580` in `Touch.ocx`).
+    pub mod popup_action {
+        pub const CLOSE: i16 = 0;
+        pub const OPEN: i16 = 1;
+    }
+
+    /// Popup target mode (`PopupPanelNameOrID` in `Touch.ocx`).
+    pub mod popup_target {
+        pub const BY_PANEL_ID: i16 = 2;
+        pub const BY_WINDOW_NAME: i16 = 3;
+    }
+
+    /// Popup open position (`DAT_61ec35bc` in `Touch.ocx`).
+    pub mod popup_position {
+        pub const CENTERED: i16 = 4;
+        pub const AT_POSITION: i16 = 5;
+    }
+
+    /// Special function codes (`DAT_61ec35f8` in `Touch.ocx`).
+    pub mod special_fn {
+        pub const PREVIOUS_PANEL: i16 = 0;
+        pub const RESTART_RUNTIME: i16 = 1;
+        pub const CONFIGURATION: i16 = 2;
+        pub const CHANGE_PANEL: i16 = 3;
+        pub const CHANGE_SYSTEM_LANG: i16 = 6;
+        pub const CHANGE_USER_LANG: i16 = 7;
+        pub const EXIT_RUNTIME: i16 = 8;
+        pub const PLAY_SOUND: i16 = 9;
+        pub const STOP_SOUND: i16 = 10;
+    }
+
+    /// Word operation source (`SrcType` in `Touch.ocx`).
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TouchWordSource {
+        Constant(String),
+        Expr(anim::Expr),
+        None,
+    }
+
+    /// Special function row (`PpgFunctionSelection == 3`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TouchSpecial {
+        /// `SpeSpecial == 3`: change base panel to `P<id>` (`SpeServerID`, 16-bit PanelID).
+        ChangePanel(u16),
+        /// `SpeSpecial == 6`: change system language (`SpeSysLangID`).
+        ChangeSystemLang(i16),
+        /// `SpeSpecial == 7`: change user application language (`SpeUserLangID`).
+        ChangeUserLang(i16),
+        /// `SpeSpecial == 9`: play sound (`SpePlayMode` + `SpeSoundFileName`).
+        PlaySound { play_mode: i16, file: String },
+        /// Parameterless special functions (`0` PreviousPanel, `1` RestartRuntime, `2` Configuration,
+        /// `8` ExitRuntime, `10` StopSound, or any unknown code).
+        Simple(i16),
+    }
+
+    /// Popup target (`PopupPanelNameOrID`).
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TouchPopupTarget {
+        /// `PopupPanelNameOrID == 2`, `version >= 9`: 16-bit PanelID (`0xFFFF` = `-1` closes current popup).
+        ByPanelId(u16),
+        /// `PopupPanelNameOrID == 2`, `version < 9`: legacy CString panel ID/name.
+        ByPanelNameLegacy(String),
+        /// `PopupPanelNameOrID == 3` (or any value `!= 2`): window name + panel ID expression.
+        ByWindowName { name_or_id: i16, window_name: String, panel_id_expr: anim::Expr },
+    }
+
+    /// Popup open position (`PopupPanelCentered`, present when `action == popup_action::OPEN`).
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TouchPopupPosition {
+        /// `PopupPanelCentered == 5`, `version >= 7`: X and Y coordinate expressions.
+        AtPosition { x: anim::Expr, y: anim::Expr },
+        /// `PopupPanelCentered == 5`, `version < 7`: legacy X and Y CStrings.
+        AtPositionLegacy { x: String, y: String },
+        /// `PopupPanelCentered == 4` (`Centered`) or other non-5 code.
+        Mode(i16),
+    }
+
+    /// Single operation inside a `TouchAnimation` row (`PpgFunctionSelection`).
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum TouchOp {
+        /// `0`: Bit operation (`0` Set, `1` Reset, `2` Toggle, `3` MomentaryOn, `4` MomentaryOff).
+        Bit { op: i16, dest: anim::Expr },
+        /// `1`: Word operation (`src_type`: `0` Constant, `1` Expression).
+        Word { src_type: i16, dest: anim::Expr, source: TouchWordSource },
+        /// `2`: Script (`script_type`: `0` WhenTouch, `1` WhileTouch, `2` WhenRelease).
+        Script { script_type: i16, source: String },
+        /// `3`: Special function (including `ChangePanel(u16)`).
+        Special(TouchSpecial),
+        /// `4`: Popup panel open/close.
+        PopupPanel { action: i16, target: TouchPopupTarget, position: Option<TouchPopupPosition> },
+        /// Unknown `PpgFunctionSelection` code (no payload).
+        Unknown(i16),
+    }
+
+    /// A single configured touch action row (`0..PpgRows`).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TouchRow {
+        /// `0` = always execute; `1` = conditional (`condition` is `Some`).
+        pub always_condition: i16,
+        pub condition: Option<anim::Expr>,
+        pub op: TouchOp,
+        /// `InternalID` (`PX_Short`, present when `version >= 12`).
+        pub internal_id: i16,
+    }
+
+    /// A panel or popup PanelID referenced by a `TouchAnimation` row.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TouchPanelRef {
+        /// `"ChangePanel"`, `"PopupOpen"`, `"PopupOpenCentered"`, or `"PopupClose"`.
+        pub kind: &'static str,
+        /// Numeric PanelID (`u32::MAX` represents `-1` / `0xFFFF`, closing the current popup).
+        pub panel_id: u32,
+        /// `true` for popup targets, `false` for base panel `ChangePanel`.
+        pub is_popup: bool,
+    }
+
+    /// Parsed `TouchAnimation` payload (the `n` bytes stored under `Kind::Touch` in the animation extension).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TouchAnimation {
+        pub version: u32,
+        pub extent: Extent,
+        pub reverse: bool,
+        pub touch_buzzer: bool,
+        pub output_buzzer: bool,
+        pub enable_touch: bool,
+        pub f_select_version: u32,
+        pub rows: Vec<TouchRow>,
+    }
+
+    fn rbool(r: &mut Reader) -> R<bool> {
+        let at = r.p;
+        match r.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(format!("TouchAnimation: PX_Bool unexpected value {v} at {at:#x}")),
+        }
+    }
+
+    fn read_extent(r: &mut Reader) -> R<Extent> {
+        let cx = r.i32()?;
+        let cy = r.i32()?;
+        let at = r.p;
+        let stock = r.u32()?;
+        if stock != 0 {
+            return Err(format!("TouchAnimation: non-zero stock properties {stock:#x} at {at:#x}"));
+        }
+        Ok(Extent { cx, cy })
+    }
+
+    fn write_extent(w: &mut Writer, e: Extent) {
+        w.i32(e.cx);
+        w.i32(e.cy);
+        w.u32(0);
+    }
+
+    fn parse_legacy_panel_id(s: &str) -> Option<u32> {
+        let t = s.trim();
+        if t == "-1" {
+            return Some(u32::MAX);
+        }
+        let digits = t.strip_prefix('P').or_else(|| t.strip_prefix('p')).unwrap_or(t);
+        digits.parse::<u32>().ok()
+    }
+
+    impl TouchAnimation {
+        /// Parses the raw `Touch.ocx` `DoPropExchange` payload (versions 4..=12).
+        pub fn parse(data: &[u8]) -> R<TouchAnimation> {
+            let mut r = Reader::new(data);
+            let version = r.u32()?;
+            if !(4..=VERSION).contains(&version) {
+                return Err(format!("TouchAnimation: unsupported version {version} (expected 4..={VERSION})"));
+            }
+            let extent = read_extent(&mut r)?;
+            let at_rows = r.p;
+            let row_count = r.i16()?;
+            if !(0..=256).contains(&row_count) {
+                return Err(format!("TouchAnimation: invalid PpgRows {row_count} at {at_rows:#x}"));
+            }
+            let reverse = rbool(&mut r)?;
+            let touch_buzzer = rbool(&mut r)?;
+            let output_buzzer = rbool(&mut r)?;
+            let enable_touch = rbool(&mut r)?;
+            let f_select_version = r.u32()?;
+
+            let mut rows = Vec::with_capacity(row_count as usize);
+            for i in 0..row_count as usize {
+                let always_condition = r.i16()?;
+                let condition = if always_condition == 1 { Some(anim::Expr::read(&mut r)?) } else { None };
+                let func_sel = r.i16()?;
+                let op = match func_sel {
+                    0 => {
+                        let bit_op = r.i16()?;
+                        let dest = anim::Expr::read(&mut r)?;
+                        TouchOp::Bit { op: bit_op, dest }
+                    }
+                    1 => {
+                        let src_type = r.i16()?;
+                        let dest = anim::Expr::read(&mut r)?;
+                        let source = match src_type {
+                            0 => TouchWordSource::Constant(r.cstring()?),
+                            1 => TouchWordSource::Expr(anim::Expr::read(&mut r)?),
+                            _ => TouchWordSource::None,
+                        };
+                        TouchOp::Word { src_type, dest, source }
+                    }
+                    2 => {
+                        let script_type = r.i16()?;
+                        let source = r.cstring()?;
+                        TouchOp::Script { script_type, source }
+                    }
+                    3 => {
+                        let special_code = r.i16()?;
+                        let special = match special_code {
+                            special_fn::CHANGE_PANEL => TouchSpecial::ChangePanel(r.u16()?),
+                            special_fn::CHANGE_SYSTEM_LANG => TouchSpecial::ChangeSystemLang(r.i16()?),
+                            special_fn::CHANGE_USER_LANG => TouchSpecial::ChangeUserLang(r.i16()?),
+                            special_fn::PLAY_SOUND => {
+                                let play_mode = r.i16()?;
+                                let file = r.cstring()?;
+                                TouchSpecial::PlaySound { play_mode, file }
+                            }
+                            other => TouchSpecial::Simple(other),
+                        };
+                        TouchOp::Special(special)
+                    }
+                    4 => {
+                        let action = r.i16()?;
+                        let name_or_id = r.i16()?;
+                        let target = if name_or_id == popup_target::BY_PANEL_ID {
+                            if version < 9 {
+                                TouchPopupTarget::ByPanelNameLegacy(r.cstring()?)
+                            } else {
+                                TouchPopupTarget::ByPanelId(r.u16()?)
+                            }
+                        } else {
+                            let window_name = r.cstring()?;
+                            let panel_id_expr = anim::Expr::read(&mut r)?;
+                            TouchPopupTarget::ByWindowName { name_or_id, window_name, panel_id_expr }
+                        };
+                        let position = if action == popup_action::OPEN {
+                            let mode = r.i16()?;
+                            Some(if mode == popup_position::AT_POSITION {
+                                if version < 7 {
+                                    TouchPopupPosition::AtPositionLegacy { x: r.cstring()?, y: r.cstring()? }
+                                } else {
+                                    TouchPopupPosition::AtPosition {
+                                        x: anim::Expr::read(&mut r)?,
+                                        y: anim::Expr::read(&mut r)?,
+                                    }
+                                }
+                            } else {
+                                TouchPopupPosition::Mode(mode)
+                            })
+                        } else {
+                            None
+                        };
+                        TouchOp::PopupPanel { action, target, position }
+                    }
+                    other => TouchOp::Unknown(other),
+                };
+                let internal_id = if version >= 12 { r.i16()? } else { i as i16 };
+                rows.push(TouchRow { always_condition, condition, op, internal_id });
+            }
+
+            if r.left() != 0 {
+                return Err(format!("TouchAnimation: {} trailing bytes at {:#x}", r.left(), r.p));
+            }
+            Ok(TouchAnimation {
+                version,
+                extent,
+                reverse,
+                touch_buzzer,
+                output_buzzer,
+                enable_touch,
+                f_select_version,
+                rows,
+            })
+        }
+
+        /// Serializes this `TouchAnimation` back to its exact `DoPropExchange` payload bytes.
+        pub fn write(&self) -> Vec<u8> {
+            let mut w = Writer::new();
+            w.u32(self.version);
+            write_extent(&mut w, self.extent);
+            w.i16(self.rows.len() as i16);
+            w.u8(self.reverse as u8);
+            w.u8(self.touch_buzzer as u8);
+            w.u8(self.output_buzzer as u8);
+            w.u8(self.enable_touch as u8);
+            w.u32(self.f_select_version);
+
+            for row in &self.rows {
+                w.i16(row.always_condition);
+                if row.always_condition == 1 {
+                    if let Some(cond) = &row.condition {
+                        cond.write(&mut w);
+                    }
+                }
+                match &row.op {
+                    TouchOp::Bit { op, dest } => {
+                        w.i16(0);
+                        w.i16(*op);
+                        dest.write(&mut w);
+                    }
+                    TouchOp::Word { src_type, dest, source } => {
+                        w.i16(1);
+                        w.i16(*src_type);
+                        dest.write(&mut w);
+                        match source {
+                            TouchWordSource::Constant(c) if *src_type == 0 => w.cstring(c),
+                            TouchWordSource::Expr(e) if *src_type == 1 => e.write(&mut w),
+                            _ => {}
+                        }
+                    }
+                    TouchOp::Script { script_type, source } => {
+                        w.i16(2);
+                        w.i16(*script_type);
+                        w.cstring(source);
+                    }
+                    TouchOp::Special(sp) => {
+                        w.i16(3);
+                        match sp {
+                            TouchSpecial::ChangePanel(id) => {
+                                w.i16(special_fn::CHANGE_PANEL);
+                                w.u16(*id);
+                            }
+                            TouchSpecial::ChangeSystemLang(id) => {
+                                w.i16(special_fn::CHANGE_SYSTEM_LANG);
+                                w.i16(*id);
+                            }
+                            TouchSpecial::ChangeUserLang(id) => {
+                                w.i16(special_fn::CHANGE_USER_LANG);
+                                w.i16(*id);
+                            }
+                            TouchSpecial::PlaySound { play_mode, file } => {
+                                w.i16(special_fn::PLAY_SOUND);
+                                w.i16(*play_mode);
+                                w.cstring(file);
+                            }
+                            TouchSpecial::Simple(code) => {
+                                w.i16(*code);
+                            }
+                        }
+                    }
+                    TouchOp::PopupPanel { action, target, position } => {
+                        w.i16(4);
+                        w.i16(*action);
+                        match target {
+                            TouchPopupTarget::ByPanelId(id) => {
+                                w.i16(popup_target::BY_PANEL_ID);
+                                if self.version < 9 {
+                                    w.cstring(&id.to_string());
+                                } else {
+                                    w.u16(*id);
+                                }
+                            }
+                            TouchPopupTarget::ByPanelNameLegacy(s) => {
+                                w.i16(popup_target::BY_PANEL_ID);
+                                w.cstring(s);
+                            }
+                            TouchPopupTarget::ByWindowName { name_or_id, window_name, panel_id_expr } => {
+                                w.i16(*name_or_id);
+                                w.cstring(window_name);
+                                panel_id_expr.write(&mut w);
+                            }
+                        }
+                        if *action == popup_action::OPEN {
+                            match position {
+                                Some(TouchPopupPosition::AtPosition { x, y }) => {
+                                    w.i16(popup_position::AT_POSITION);
+                                    x.write(&mut w);
+                                    y.write(&mut w);
+                                }
+                                Some(TouchPopupPosition::AtPositionLegacy { x, y }) => {
+                                    w.i16(popup_position::AT_POSITION);
+                                    w.cstring(x);
+                                    w.cstring(y);
+                                }
+                                Some(TouchPopupPosition::Mode(m)) => w.i16(*m),
+                                None => w.i16(popup_position::CENTERED),
+                            }
+                        }
+                    }
+                    TouchOp::Unknown(code) => w.i16(*code),
+                }
+                if self.version >= 12 {
+                    w.i16(row.internal_id);
+                }
+            }
+            w.o
+        }
+
+        /// Extracts and parses the `TouchAnimation` from a `Node`'s extension, if present.
+        pub fn from_node(node: &Node) -> Option<R<TouchAnimation>> {
+            let ext = node.extension()?;
+            let anims = match anim::parse_ext(ext) {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
+            let touch_guid = Kind::Touch.guid()?;
+            anims.into_iter().find_map(|a| match a {
+                Animation::Raw { guid, data } if guid == touch_guid => Some(TouchAnimation::parse(&data)),
+                _ => None,
+            })
+        }
+
+        /// Replaces or inserts this `TouchAnimation` into a `Node`'s extension.
+        pub fn set_on_node(&self, node: &mut Node) -> R<()> {
+            let touch_guid = Kind::Touch.guid().ok_or("TouchAnimation GUID unavailable")?;
+            let mut anims = match node.extension() {
+                Some(ext) => anim::parse_ext(ext)?,
+                None => Vec::new(),
+            };
+            anim::set(&mut anims, Animation::Raw { guid: touch_guid, data: self.write() });
+            node.set_extension(&anim::write_ext(&anims)?)
+        }
+
+        /// Returns all panel / popup `PanelID` references configured in this `TouchAnimation`.
+        pub fn panel_refs(&self) -> Vec<TouchPanelRef> {
+            let mut out = Vec::new();
+            for row in &self.rows {
+                match &row.op {
+                    TouchOp::Special(TouchSpecial::ChangePanel(id)) => {
+                        out.push(TouchPanelRef { kind: "ChangePanel", panel_id: u32::from(*id), is_popup: false });
+                    }
+                    TouchOp::PopupPanel { action, target, position } => {
+                        let id_opt = match target {
+                            TouchPopupTarget::ByPanelId(id) => {
+                                Some(if *id == u16::MAX { u32::MAX } else { u32::from(*id) })
+                            }
+                            TouchPopupTarget::ByPanelNameLegacy(s) => parse_legacy_panel_id(s),
+                            TouchPopupTarget::ByWindowName { .. } => None,
+                        };
+                        if let Some(panel_id) = id_opt {
+                            let kind = if *action == popup_action::OPEN {
+                                if matches!(position, Some(TouchPopupPosition::Mode(popup_position::CENTERED))) {
+                                    "PopupOpenCentered"
+                                } else {
+                                    "PopupOpen"
+                                }
+                            } else {
+                                "PopupClose"
+                            };
+                            out.push(TouchPanelRef { kind, panel_id, is_popup: true });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        /// Compact, searchable summaries of touch navigation/popup actions for `Node::strings()` / `vdz_panel_objects`.
+        pub fn summary_strings(&self) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut push = |s: String| {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            };
+            for row in &self.rows {
+                match &row.op {
+                    TouchOp::Special(TouchSpecial::ChangePanel(id)) => {
+                        push(format!("touch=ChangePanel(P{id})"));
+                    }
+                    TouchOp::Special(TouchSpecial::Simple(special_fn::PREVIOUS_PANEL)) => {
+                        push("touch=PreviousPanel".to_owned());
+                    }
+                    TouchOp::PopupPanel { action, target, position } => {
+                        let verb = if *action == popup_action::OPEN { "PopupOpen" } else { "PopupClose" };
+                        let pos_suffix = if *action == popup_action::OPEN {
+                            match position {
+                                Some(TouchPopupPosition::Mode(popup_position::CENTERED)) => ", Centered",
+                                Some(TouchPopupPosition::AtPosition { .. })
+                                | Some(TouchPopupPosition::AtPositionLegacy { .. }) => ", AtPosition",
+                                _ => "",
+                            }
+                        } else {
+                            ""
+                        };
+                        match target {
+                            TouchPopupTarget::ByPanelId(u16::MAX) => {
+                                push(format!("touch={verb}(self{pos_suffix})"));
+                            }
+                            TouchPopupTarget::ByPanelId(id) => {
+                                push(format!("touch={verb}(P{id}{pos_suffix})"));
+                            }
+                            TouchPopupTarget::ByPanelNameLegacy(s) => {
+                                push(format!("touch={verb}({}{pos_suffix})", super::format_panel_target(s)));
+                            }
+                            TouchPopupTarget::ByWindowName { window_name, .. } => {
+                                push(format!("touch={verb}(window={window_name}{pos_suffix})"));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        /// Remaps `ChangePanel` and `PopupPanel` target PanelIDs according to `mapping`.
+        /// Returns the number of rows modified, or an error if a mapped ID exceeds `u16::MAX`.
+        pub fn remap_panel_ids(&mut self, mapping: &BTreeMap<u32, u32>) -> R<usize> {
+            let mut count = 0;
+            for row in &mut self.rows {
+                match &mut row.op {
+                    TouchOp::Special(TouchSpecial::ChangePanel(id)) => {
+                        if let Some(&new_id) = mapping.get(&u32::from(*id)) {
+                            let new_u16 = u16::try_from(new_id).map_err(|_| {
+                                format!("TouchAnimation ChangePanel target PanelID {new_id} exceeds u16::MAX")
+                            })?;
+                            if new_u16 != *id {
+                                *id = new_u16;
+                                count += 1;
+                            }
+                        }
+                    }
+                    TouchOp::PopupPanel { target: TouchPopupTarget::ByPanelId(id), .. } => {
+                        if *id != u16::MAX {
+                            if let Some(&new_id) = mapping.get(&u32::from(*id)) {
+                                let new_u16 = u16::try_from(new_id).map_err(|_| {
+                                    format!("TouchAnimation PopupPanel target PanelID {new_id} exceeds u16::MAX")
+                                })?;
+                                if new_u16 != *id {
+                                    *id = new_u16;
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                    TouchOp::PopupPanel { target: TouchPopupTarget::ByPanelNameLegacy(s), .. } => {
+                        if super::remap_panel_id_str(s, mapping) {
+                            count += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(count)
+        }
+
+        /// Visits every mutable `anim::Expr` in this `TouchAnimation` (conditions, Bit/Word operands, Popup exprs).
+        pub fn for_each_expr_mut(&mut self, mut f: impl FnMut(&mut anim::Expr) -> R<()>) -> R<()> {
+            for row in &mut self.rows {
+                if let Some(cond) = &mut row.condition {
+                    f(cond)?;
+                }
+                match &mut row.op {
+                    TouchOp::Bit { dest, .. } => f(dest)?,
+                    TouchOp::Word { dest, source, .. } => {
+                        f(dest)?;
+                        if let TouchWordSource::Expr(e) = source {
+                            f(e)?;
+                        }
+                    }
+                    TouchOp::PopupPanel { target, position, .. } => {
+                        if let TouchPopupTarget::ByWindowName { panel_id_expr, .. } = target {
+                            f(panel_id_expr)?;
+                        }
+                        if let Some(TouchPopupPosition::AtPosition { x, y }) = position {
+                            f(x)?;
+                            f(y)?;
+                        }
+                    }
+                    TouchOp::Script { .. } | TouchOp::Special(_) | TouchOp::Unknown(_) => {}
+                }
+            }
+            Ok(())
+        }
+
+        /// Visits every mutable script source string (`TouchOp::Script`) in this `TouchAnimation`.
+        pub fn for_each_script_mut(&mut self, mut f: impl FnMut(&mut String)) {
+            for row in &mut self.rows {
+                if let TouchOp::Script { source, .. } = &mut row.op {
+                    f(source);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::touch::*;
+    use super::{panel_action_summary_strings, remap_actions_panel_ids, Action, Op};
+    use crate::widgets::anim::{self, Extent};
+    use crate::widgets::expr::Expr;
+
+    #[test]
+    fn switch_panel_action_summaries_and_remap_cover_decision_branches() {
+        let mut actions = vec![
+            Action::new(Op::ChangePanel("12".into()), 1),
+            Action::new(Op::PopupOpenCentered("10031".into()), 2),
+            Action::new(
+                Op::Decision {
+                    cond: Expr::cond("SET3.Ready"),
+                    if_true: vec![Action::new(
+                        Op::PopupOpen {
+                            x: Expr::constant("10", ""),
+                            y: Expr::constant("20", ""),
+                            target: "10032".into(),
+                        },
+                        3,
+                    )],
+                    if_false: vec![Action::new(Op::PopupClose("-1".into()), 4)],
+                },
+                5,
+            ),
+        ];
+        let strs = panel_action_summary_strings(&actions);
+        assert_eq!(
+            strs,
+            vec![
+                "action=ChangePanel(P12)",
+                "action=PopupOpenCentered(P10031)",
+                "action=PopupOpen(P10032)",
+                "action=PopupClose(self)",
+            ]
+        );
+        let map = std::collections::BTreeMap::from([(12u32, 52u32), (10031, 10051), (10032, 10052)]);
+        assert_eq!(remap_actions_panel_ids(&mut actions, &map), 3);
+        let strs_after = panel_action_summary_strings(&actions);
+        assert_eq!(
+            strs_after,
+            vec![
+                "action=ChangePanel(P52)",
+                "action=PopupOpenCentered(P10051)",
+                "action=PopupOpen(P10052)",
+                "action=PopupClose(self)",
+            ]
+        );
+    }
+
+    #[test]
+    fn touch_animation_roundtrip_all_row_kinds() {
+        let cond = anim::Expr::var("SET3.EnableTouch", anim::Use::Cond);
+        let bit_dest = anim::Expr::var("SET3.CmdBit", anim::Use::Cond);
+        let word_dest = anim::Expr::var("SET3.Setpoint", anim::Use::Int);
+        let word_src = anim::Expr::var("SET3.SourceVal", anim::Use::Int);
+        let win_expr = anim::Expr::var("SET3.PopupNum", anim::Use::Int);
+        let pos_x = anim::Expr::number(120.0);
+        let pos_y = anim::Expr::number(80.0);
+
+        let ta = TouchAnimation {
+            version: VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: vec![
+                TouchRow {
+                    always_condition: 1,
+                    condition: Some(cond),
+                    op: TouchOp::Bit { op: 2, dest: bit_dest },
+                    internal_id: 1,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Word {
+                        src_type: 0,
+                        dest: word_dest.clone(),
+                        source: TouchWordSource::Constant("42".into()),
+                    },
+                    internal_id: 2,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Word { src_type: 1, dest: word_dest, source: TouchWordSource::Expr(word_src) },
+                    internal_id: 3,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Script { script_type: 0, source: "SET3.Flag.write(1);".into() },
+                    internal_id: 4,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Special(TouchSpecial::ChangePanel(15)),
+                    internal_id: 5,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Special(TouchSpecial::PlaySound { play_mode: 1, file: "beep.wav".into() }),
+                    internal_id: 6,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::OPEN,
+                        target: TouchPopupTarget::ByPanelId(10031),
+                        position: Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                    },
+                    internal_id: 7,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::OPEN,
+                        target: TouchPopupTarget::ByPanelId(10032),
+                        position: Some(TouchPopupPosition::AtPosition { x: pos_x, y: pos_y }),
+                    },
+                    internal_id: 8,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::CLOSE,
+                        target: TouchPopupTarget::ByPanelId(u16::MAX),
+                        position: None,
+                    },
+                    internal_id: 9,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::OPEN,
+                        target: TouchPopupTarget::ByWindowName {
+                            name_or_id: popup_target::BY_WINDOW_NAME,
+                            window_name: "ConfirmWin".into(),
+                            panel_id_expr: win_expr,
+                        },
+                        position: Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                    },
+                    internal_id: 10,
+                },
+            ],
+        };
+
+        let bytes = ta.write();
+        let parsed = TouchAnimation::parse(&bytes).unwrap();
+        assert_eq!(parsed, ta);
+
+        let refs = parsed.panel_refs();
+        assert_eq!(
+            refs,
+            vec![
+                TouchPanelRef { kind: "ChangePanel", panel_id: 15, is_popup: false },
+                TouchPanelRef { kind: "PopupOpenCentered", panel_id: 10031, is_popup: true },
+                TouchPanelRef { kind: "PopupOpen", panel_id: 10032, is_popup: true },
+                TouchPanelRef { kind: "PopupClose", panel_id: u32::MAX, is_popup: true },
+            ]
+        );
+
+        let summaries = parsed.summary_strings();
+        assert!(summaries.contains(&"touch=ChangePanel(P15)".to_owned()));
+        assert!(summaries.contains(&"touch=PopupOpen(P10031, Centered)".to_owned()));
+        assert!(summaries.contains(&"touch=PopupOpen(P10032, AtPosition)".to_owned()));
+        assert!(summaries.contains(&"touch=PopupClose(self)".to_owned()));
+        assert!(summaries.contains(&"touch=PopupOpen(window=ConfirmWin, Centered)".to_owned()));
+
+        // Remap panel IDs (ChangePanel 15 -> 25, Popup 10031 -> 10051, 10032 -> 10052; self-close untouched).
+        let mut remapped = parsed;
+        let map = std::collections::BTreeMap::from([(15u32, 25u32), (10031, 10051), (10032, 10052)]);
+        assert_eq!(remapped.remap_panel_ids(&map).unwrap(), 3);
+        let reparsed = TouchAnimation::parse(&remapped.write()).unwrap();
+        assert_eq!(
+            reparsed.panel_refs(),
+            vec![
+                TouchPanelRef { kind: "ChangePanel", panel_id: 25, is_popup: false },
+                TouchPanelRef { kind: "PopupOpenCentered", panel_id: 10051, is_popup: true },
+                TouchPanelRef { kind: "PopupOpen", panel_id: 10052, is_popup: true },
+                TouchPanelRef { kind: "PopupClose", panel_id: u32::MAX, is_popup: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn touch_animation_rejects_u16_overflow_on_remap() {
+        let mut ta = TouchAnimation {
+            version: VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: vec![TouchRow {
+                always_condition: 0,
+                condition: None,
+                op: TouchOp::PopupPanel {
+                    action: popup_action::OPEN,
+                    target: TouchPopupTarget::ByPanelId(10031),
+                    position: Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                },
+                internal_id: 1,
+            }],
+        };
+        let map = std::collections::BTreeMap::from([(10031u32, 70_000u32)]);
+        assert!(ta.remap_panel_ids(&map).is_err());
+    }
+}

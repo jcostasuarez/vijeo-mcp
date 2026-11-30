@@ -262,7 +262,11 @@ fn smoke_list_and_catalog() {
 
         // Unified offline panel lifecycle and editing (dry_run).
         let (err, pc) = c.call("panel_create", json!({"path": modbus, "name": "SmokePanel", "dry_run": true}));
-        assert!(!err && pc["written"] == false && pc["name"] == "SmokePanel", "{pc}");
+        assert!(!err && pc["written"] == false && pc["name"] == "SmokePanel" && pc["group"] == "Base Panels", "{pc}");
+        let (err, pcp) = c.call("panel_create", json!({"path": modbus, "kind": "popup", "name": "SmokePopup", "dry_run": true}));
+        assert!(!err && pcp["written"] == false && pcp["name"] == "SmokePopup" && pcp["group"] == "Popup Windows" && pcp["path"] == "SmokePopup\\Panel1" && pcp["panel_id"].as_u64().unwrap() >= 10001, "{pcp}");
+        let (err, pcp_bad) = c.call("panel_create", json!({"path": modbus, "kind": "popup", "name": "SmokePopup", "folder": "F1", "dry_run": true}));
+        assert!(err && pcp_bad.as_str().unwrap().contains("[invalid_argument]"), "{pcp_bad}");
         let (err, pcl) = c.call("vdz_panel_clone", json!({"path": modbus, "source_panel": "Energy", "new_name": "EnergyCopy", "dry_run": true}));
         assert!(!err && pcl["written"] == false && pcl["name"] == "EnergyCopy", "{pcl}");
         let (err, pr) = c.call("panel_rename", json!({"path": modbus, "panel": "Energy", "new_name": "EnergiaPanel", "dry_run": true}));
@@ -271,6 +275,14 @@ fn smoke_list_and_catalog() {
         assert!(!err && pd["written"] == false, "{pd}");
         let (err, pf) = c.call("vdz_panel_folder_create", json!({"path": modbus, "folder": "SmokeFolder", "dry_run": true}));
         assert!(!err && pf["written"] == false && pf["name"] == "SmokeFolder", "{pf}");
+        assert!(names.contains(&"vdz_panel_folder_rename"), "missing vdz_panel_folder_rename");
+        let carpetas = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz");
+        if carpetas.is_file() {
+            let (err, pfr) = c.call("vdz_panel_folder_rename", json!({"path": carpetas, "group": "base", "folder": "Folder0", "new_name": "SmokeRenamed", "dry_run": true}));
+            assert!(!err && pfr["written"] == false && pfr["name"] == "SmokeRenamed" && pfr["folder"] == "SmokeRenamed", "{pfr}");
+        }
+        let (err, pfr_miss) = c.call("vdz_panel_folder_rename", json!({"path": modbus, "folder": "NoExisteCarpeta", "new_name": "X", "dry_run": true}));
+        assert!(err && pfr_miss.as_str().unwrap().contains("[invalid_argument]"), "{pfr_miss}");
         let (err, pe) = c.call("panel_edit", json!({"path": modbus, "panel": "Energy", "dry_run": true, "return_objects": false, "operations": [{"op": "move", "object": "TotalEnergy", "dx": 5, "dy": 0}]}));
         assert!(!err && pe["written"] == false && pe["objects"].as_array().is_none_or(Vec::is_empty) && !pe["changes"].as_array().unwrap().is_empty(), "{pe}");
         let (err, pi) = c.call("panel_insert", json!({"path": modbus, "panel": "Energy", "dry_run": true, "return_objects": false, "items": [{"create": {"type": "text", "text": "Hola"}, "x": 10, "y": 10}]}));
@@ -633,8 +645,9 @@ fn smoke_wave6_offline_tools() {
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 69, "expected 69 MCP tools, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 70, "expected 70 MCP tools, got {}: {names:?}", names.len());
     for t in [
+        "vdz_panel_folder_rename",
         "vdz_panel_render",
         "vdz_diff",
         "vdz_doc_export",
@@ -912,7 +925,7 @@ fn smoke_offline_only_mode() {
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 52, "expected 52 tools with --offline-only, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 53, "expected 53 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",

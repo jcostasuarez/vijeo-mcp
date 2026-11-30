@@ -6,9 +6,12 @@
 //! `Compact_Modbus SL_M221_Book.vdz`, and `MaterialWork_Drill_HW_M221.vdz`).
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
 use super::bin::{Reader, Writer, R};
 use super::hmi::{LanguageData, LanguageDataList, LanguageFont};
 use super::shapes::Color;
+use crate::objects::Node;
 
 /// Class GUID for `AlarmSummary` (`Alarm.dll`).
 pub const GUID_ALARM_SUMMARY: &str = "{86C17F2F-F0DF-4BC0-9DC0-68AB418587C3}";
@@ -220,6 +223,38 @@ impl SeverityEntry {
     }
 }
 
+/// Custom button entry stored in `AlarmSummary` v34 (e.g. Ack, AckAll, Up, Down, PageUp, PageDown
+/// with custom bitmap and switch style).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlarmButton {
+    /// Button action/type code (e.g. `0x34`, `0x32`, `0x2a`..`0x2d`).
+    pub button_type: u16,
+    pub flag: u32,
+    pub image_id: String,
+    pub resource_id: u32,
+    pub style_name: String,
+}
+
+impl AlarmButton {
+    fn parse(r: &mut Reader) -> R<Self> {
+        Ok(Self {
+            button_type: r.u16()?,
+            flag: r.u32()?,
+            image_id: r.bstr()?,
+            resource_id: r.u32()?,
+            style_name: r.bstr()?,
+        })
+    }
+
+    fn write(&self, w: &mut Writer) {
+        w.u16(self.button_type);
+        w.u32(self.flag);
+        w.bstr(&self.image_id);
+        w.u32(self.resource_id);
+        w.bstr(&self.style_name);
+    }
+}
+
 /// Class data for an `AlarmSummary` (`Alarm.dll`, version 34).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlarmSummary {
@@ -261,7 +296,12 @@ pub struct AlarmSummary {
     pub unack_color: AlarmStateColor,
     /// Group name in clipboard copies (`save_flags == 9`).
     pub clip_alarm_group: Option<String>,
-    pub footer_prefix: [u8; 26],
+    /// 10-byte footer header (`u32(4), u32(0), u16(button_size)`).
+    pub footer_head: [u8; 10],
+    /// Custom button descriptors (empty in default summaries; e.g. 6 entries with custom bitmaps/styles).
+    pub buttons: Vec<AlarmButton>,
+    /// 12-byte footer tail before `use_severity_colors`.
+    pub footer_tail: [u8; 12],
     pub use_severity_colors: u32,
     pub severity_mode: u16,
     pub severities: Vec<SeverityEntry>,
@@ -317,7 +357,17 @@ impl AlarmSummary {
         let rtn_color = AlarmStateColor::parse(&mut r)?;
         let unack_color = AlarmStateColor::parse(&mut r)?;
         let clip_alarm_group = if message_font.save_flags == 9 { Some(r.bstr()?) } else { None };
-        let footer_prefix: [u8; 26] = r.bytes(26)?.try_into().unwrap();
+        let footer_head: [u8; 10] = r.bytes(10)?.try_into().unwrap();
+        let btn_at = r.p;
+        let btn_count = r.u32()? as usize;
+        if btn_count > 64 {
+            return Err(format!("AlarmSummary: too many buttons ({btn_count}) at {btn_at:#x}"));
+        }
+        let mut buttons = Vec::with_capacity(btn_count);
+        for _ in 0..btn_count {
+            buttons.push(AlarmButton::parse(&mut r)?);
+        }
+        let footer_tail: [u8; 12] = r.bytes(12)?.try_into().unwrap();
         let use_severity_colors = r.u32()?;
         let severity_mode = r.u16()?;
         let sev_count = r.u16()? as usize;
@@ -364,7 +414,9 @@ impl AlarmSummary {
             rtn_color,
             unack_color,
             clip_alarm_group,
-            footer_prefix,
+            footer_head,
+            buttons,
+            footer_tail,
             use_severity_colors,
             severity_mode,
             severities,
@@ -417,7 +469,12 @@ impl AlarmSummary {
         if let Some(g) = &self.clip_alarm_group {
             w.bstr(g);
         }
-        w.bytes(&self.footer_prefix);
+        w.bytes(&self.footer_head);
+        w.u32(self.buttons.len() as u32);
+        for b in &self.buttons {
+            b.write(&mut w);
+        }
+        w.bytes(&self.footer_tail);
         w.u32(self.use_severity_colors);
         w.u16(self.severity_mode);
         w.u16(self.severities.len() as u16);
@@ -468,9 +525,9 @@ impl AlarmSummary {
             });
         }
 
-        let mut footer_prefix = [0u8; 26];
-        footer_prefix[0..4].copy_from_slice(&4u32.to_le_bytes());
-        footer_prefix[8..12].copy_from_slice(&40u32.to_le_bytes());
+        let mut footer_head = [0u8; 10];
+        footer_head[0..4].copy_from_slice(&4u32.to_le_bytes());
+        footer_head[8..10].copy_from_slice(&40u16.to_le_bytes());
 
         Self {
             version: 34,
@@ -520,13 +577,33 @@ impl AlarmSummary {
             rtn_color: AlarmStateColor { enabled: 0, back_color: Color(0x00C0_C0C0), blink: 0 },
             unack_color: AlarmStateColor { enabled: 1, back_color: Color(0x0001_FF01), blink: 0 },
             clip_alarm_group: Some(alarm_group.to_owned()),
-            footer_prefix,
+            footer_head,
+            buttons: Vec::new(),
+            footer_tail: [0u8; 12],
             use_severity_colors: 0,
             severity_mode: 2,
             severities: vec![SeverityEntry::default_entry(1)],
             group_flag: 0,
             alarm_group_name: alarm_group.to_owned(),
             tail: [0u8; 5],
+        }
+    }
+
+    /// Updates the bound alarm group name (and clipboard mirror if present).
+    pub fn set_alarm_group(&mut self, name: &str) {
+        self.alarm_group_name = name.to_owned();
+        if self.clip_alarm_group.is_some() {
+            self.clip_alarm_group = Some(name.to_owned());
+        }
+    }
+
+    /// Human-readable alarm list kind (`Active`, `History`, `Log`, or numeric code).
+    pub fn alarm_list_kind(&self) -> &'static str {
+        match self.alarm_list {
+            0 => "History",
+            1 => "Log",
+            2 => "Active",
+            _ => "Other",
         }
     }
 
@@ -562,9 +639,96 @@ impl AlarmSummary {
     }
 }
 
+fn parse_bool_val(key: &str, v: &str) -> R<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "si" | "sí" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("'{key}' expects a boolean (true/false), got '{v}'")),
+    }
+}
+
+/// Updates properties on an `AlarmSummary` node (`alarm_group`/`alarmGroup`, `show_buttons`,
+/// `show_column_titles`, `double_line`). `resolve_group` validates and canonicalizes an alarm
+/// group name (e.g. against `TagDb::alarm_groups()` offline, or identity on clipboard).
+pub fn set_alarm_summary_properties(
+    node: &mut Node,
+    props: &BTreeMap<String, String>,
+    resolve_group: impl Fn(&str) -> R<String>,
+) -> R<Vec<String>> {
+    if node.kind() != "AlarmSummary" {
+        return Err(format!("'{}' is a {}, not an AlarmSummary", node.name(), node.kind()));
+    }
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut a = AlarmSummary::parse(node.class_data())?;
+    let mut changes = Vec::new();
+    for (key, value) in props {
+        let v = value.trim();
+        match key.to_ascii_lowercase().as_str() {
+            "alarm_group" | "alarmgroup" | "group" => {
+                if v.is_empty() {
+                    return Err("alarm_group cannot be empty".into());
+                }
+                let canonical = resolve_group(v)?;
+                a.set_alarm_group(&canonical);
+                changes.push(format!("alarm_group = {canonical}"));
+            }
+            "show_buttons" | "showbuttons" => {
+                let on = parse_bool_val(key, v)?;
+                a.show_buttons = u16::from(on);
+                changes.push(format!("show_buttons = {on}"));
+            }
+            "show_column_titles" | "showcolumntitles" => {
+                let on = parse_bool_val(key, v)?;
+                a.column_title.show = u32::from(on);
+                changes.push(format!("show_column_titles = {on}"));
+            }
+            "double_line" | "doubleline" => {
+                let on = parse_bool_val(key, v)?;
+                a.display_mode = u32::from(on);
+                changes.push(format!("double_line = {on}"));
+            }
+            _ => {
+                return Err(format!(
+                    "AlarmSummary '{}' does not support property '{key}' (supported: alarm_group, show_buttons, show_column_titles, double_line)",
+                    node.name()
+                ));
+            }
+        }
+    }
+    node.set_class_data(&a.write())?;
+    Ok(changes)
+}
+
+/// Replaces `old` with `new` inside an `AlarmSummary` node's bound alarm group name, validating
+/// the resulting name via `resolve_group`. Returns `1` if updated, `0` otherwise.
+pub fn replace_alarm_group(
+    node: &mut Node,
+    old: &str,
+    new: &str,
+    resolve_group: impl Fn(&str) -> R<String>,
+) -> R<usize> {
+    if old.is_empty() || node.kind() != "AlarmSummary" {
+        return Ok(0);
+    }
+    let Ok(mut a) = AlarmSummary::parse(node.class_data()) else {
+        return Ok(0);
+    };
+    if !a.alarm_group_name.contains(old) {
+        return Ok(0);
+    }
+    let next = a.alarm_group_name.replace(old, new);
+    let canonical = resolve_group(&next)?;
+    a.set_alarm_group(&canonical);
+    node.set_class_data(&a.write())?;
+    Ok(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::objects::{guid_bytes, EMPTY_EXTENSION};
 
     #[test]
     fn roundtrips_built_alarm_summary() {
@@ -575,6 +739,76 @@ mod tests {
         assert_eq!(back.write(), raw);
         assert_eq!(back.alarm_group_name, "AlarmGroup1");
         assert_eq!(back.columns.iter().filter(|c| c.visible != 0).count(), 4);
+    }
+
+    #[test]
+    fn edits_alarm_summary_group_via_properties_and_replace() {
+        let a = AlarmSummary::default_alarm_summary("Alarmas_SET3", LanguageFont::modern_8x13());
+        let mut node = Node::new_leaf(
+            guid_bytes(GUID_ALARM_SUMMARY).unwrap(),
+            "Resumen01",
+            [0, 0, 400, 200],
+            &EMPTY_EXTENSION,
+            &a.write(),
+        )
+        .unwrap();
+        let resolve = |name: &str| -> R<String> {
+            match name.to_ascii_lowercase().as_str() {
+                "alarmas_set3" => Ok("Alarmas_SET3".into()),
+                "alarmas_set5" => Ok("Alarmas_SET5".into()),
+                _ => Err(format!("unknown alarm group '{name}'")),
+            }
+        };
+        let props: BTreeMap<String, String> = [("alarmGroup".into(), "alarmas_set5".into())].into();
+        let ch = set_alarm_summary_properties(&mut node, &props, resolve).unwrap();
+        assert_eq!(ch, vec!["alarm_group = Alarmas_SET5"]);
+        let back = AlarmSummary::parse(node.class_data()).unwrap();
+        assert_eq!(back.alarm_group_name, "Alarmas_SET5");
+        assert_eq!(back.clip_alarm_group.as_deref(), Some("Alarmas_SET5"));
+        assert_eq!(back.write(), node.class_data());
+
+        assert_eq!(replace_alarm_group(&mut node, "SET5", "SET3", resolve).unwrap(), 1);
+        let back2 = AlarmSummary::parse(node.class_data()).unwrap();
+        assert_eq!(back2.alarm_group_name, "Alarmas_SET3");
+        assert_eq!(back2.clip_alarm_group.as_deref(), Some("Alarmas_SET3"));
+
+        // Invalid group is rejected cleanly.
+        let bad: BTreeMap<String, String> = [("alarm_group".into(), "NoSuchGroup".into())].into();
+        assert!(set_alarm_summary_properties(&mut node, &bad, resolve).is_err());
+    }
+
+    #[test]
+    fn roundtrips_real_ezeiza_alarm_summaries_with_custom_buttons() {
+        let p = std::path::Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET3_VJD6.3_20261106.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let all = crate::screens::list_screens(&mut cfb, 0, false);
+        let mut found = 0;
+        for scr in all {
+            let Some(go) = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", scr.dir)) else { continue };
+            let Ok(po) = crate::objects::PanelObjects::parse_fast(&go) else { continue };
+            for (_, n) in &po.objects {
+                if n.kind() == "AlarmSummary" {
+                    let mut parsed = AlarmSummary::parse(n.class_data())
+                        .unwrap_or_else(|e| panic!("{} {}: {e}", scr.name, n.name()));
+                    assert_eq!(parsed.write(), n.class_data(), "{} {} byte-exact roundtrip", scr.name, n.name());
+                    assert_eq!(parsed.buttons.len(), 6, "{} {} custom buttons", scr.name, n.name());
+                    assert!(
+                        parsed.alarm_group_name == "Alarmas_SET1" || parsed.alarm_group_name == "Alarmas_SET3",
+                        "unexpected group {}",
+                        parsed.alarm_group_name
+                    );
+                    // Verify mutating alarm_group_name roundtrips cleanly.
+                    parsed.set_alarm_group("Alarmas_SET5");
+                    let back = AlarmSummary::parse(&parsed.write()).unwrap();
+                    assert_eq!(back.alarm_group_name, "Alarmas_SET5");
+                    found += 1;
+                }
+            }
+        }
+        assert_eq!(found, 6);
     }
 
     #[test]

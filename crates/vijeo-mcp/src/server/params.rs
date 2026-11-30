@@ -463,7 +463,10 @@ pub struct ScriptLintParams {
 pub struct GotoParams {
     pub project: u32,
     pub target: String,
-    /// Base panel: path from vdz_panel_list (`BP:\Folder\Panel`), path without `BP:\`, or just the name if unique.
+    /// Optional panel group (`Base Panels`, `Master Panels`, `Popup Windows`, or aliases `base`, `master`/`model`/`template`, `popup`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel (base, popup, or master/model): path (`BP:\Folder\Panel`, `Window\Panel`, `MP:\Panel`, `PW:\Window\Panel`), unique name, single-panel popup window name, or PanelID (`P10001` / `10001`).
     #[serde(alias = "panel_name")]
     pub panel: String,
 }
@@ -479,7 +482,7 @@ pub struct PanelCreateParams {
     /// Target (required with `project`; optional with `path` if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// With `project`: `base` (default) or `popup` (popup window with its panel inside).
+    /// `base` (default: empty base panel) or `popup` (new popup window with its empty inner `Panel1`). Supported in both offline (`path`) and online (`project`) modes.
     #[serde(default)]
     pub kind: PanelKind,
     /// Name of the new panel or window (required with `path`; optional with `project`).
@@ -577,10 +580,10 @@ pub struct PanelEditParams {
     /// Target (required with `project`; optional with `path` if there is only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// With `path`: group (`Base Panels`, `Master Panels`, or `Popup Windows`, optional).
+    /// Optional panel group (`Base Panels`, `Master Panels`, `Popup Windows`, or aliases `base`, `master`/`model`/`template`, `popup`). Supported in both offline (`path`) and online (`project`) modes.
     #[serde(default)]
     pub group: Option<String>,
-    /// Panel (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, or unique name).
+    /// Panel (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, `MP:\Panel`, `PW:\Window\Panel`, unique name, or PanelID like `P10001`).
     #[serde(alias = "panel_name")]
     pub panel: String,
     /// Edit operations, applied in order.
@@ -617,10 +620,10 @@ pub struct PanelInsertParams {
     /// Target (required with `project`; optional with `path` if there is only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// With `path`: group (`Base Panels`, `Master Panels`, or `Popup Windows`, optional).
+    /// Optional panel group (`Base Panels`, `Master Panels`, `Popup Windows`, or aliases `base`, `master`/`model`/`template`, `popup`). Supported in both offline (`path`) and online (`project`) modes.
     #[serde(default)]
     pub group: Option<String>,
-    /// Destination panel (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, or unique name).
+    /// Destination panel (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, `MP:\Panel`, `PW:\Window\Panel`, unique name, or PanelID like `P10001`).
     #[serde(alias = "panel_name")]
     pub panel: String,
     /// Objects to insert (`create`, `from_panel` + `object`, or with `project`, `toolchest`).

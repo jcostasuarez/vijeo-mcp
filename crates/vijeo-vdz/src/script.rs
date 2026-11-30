@@ -658,6 +658,42 @@ mod tests {
         assert!(crate::lint::merge_compiler(&crate::lint::lint(cases[23].0, &ctx), &r[23], &ctx).issues.is_empty());
     }
 
+    /// Regression test: Vijeo Designer's `CgpTag` exposes `write(boolean)` (`(Z)V`), so scripts like
+    /// `BoolVar.write(true)` or `BoolVar.write(A.getIntValue() == 0 && B.getIntValue() == 0)` must
+    /// compile cleanly with 0 errors.
+    #[test]
+    fn compiles_write_boolean_expressions() {
+        let frame = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame");
+        if !is_available(frame) {
+            eprintln!("no Vijeo 6.3 installed: skipping");
+            return;
+        }
+        let syms: Vec<Symbol> = vec![
+            ("EstadosAbiertosBT".into(), "BOOL".into()),
+            ("Int1".into(), "INTEGER".into()),
+            ("Int2".into(), "INTEGER".into()),
+        ];
+        let scripts = [
+            "EstadosAbiertosBT.write(true);".to_owned(),
+            "EstadosAbiertosBT.write(Int1.getIntValue() == 0 && Int2.getIntValue() == 0);".to_owned(),
+            "boolean abierto = Int1.getIntValue() == 0;\nEstadosAbiertosBT.write(abierto);".to_owned(),
+            "Int1.write(false);".to_owned(),
+        ];
+        let res = compile(frame, &syms, &scripts).unwrap();
+        for (src, c) in scripts.iter().zip(&res) {
+            assert!(c.errors.is_empty(), "unexpected errors for `{src}`: {:?}", c.errors);
+            assert!(c.compiled.is_some(), "expected compiled Java for `{src}`");
+        }
+        assert_eq!(
+            res[0].compiled.as_deref(),
+            Some("end:{TagDB.EstadosAbiertosBT.write(true);\r\n}")
+        );
+        assert_eq!(
+            res[1].compiled.as_deref(),
+            Some("end:{TagDB.EstadosAbiertosBT.write(TagDB.Int1.getIntValue(0)==0&&TagDB.Int2.getIntValue(0)==0);\r\n}")
+        );
+    }
+
     /// Verifies `symbols_from_tagdb` against a corpus `.vdz` if present.
     #[test]
     fn symbols_from_tagdb_reads_corpus_vdz() {

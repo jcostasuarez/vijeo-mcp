@@ -311,7 +311,10 @@ pub struct VdzEquipmentAddRequest {
     pub driver: String,
     /// Name of the new equipment (valid and unique in `ProtocolList` and `NameServer`).
     pub name: String,
-    /// Existing equipment under the same driver to clone `ProtocolConfig` and `DeviceProperties` from (defaults to the first).
+    /// Existing equipment under the same driver to clone `ProtocolConfig` and `DeviceProperties` from.
+    /// Optional when the driver has 0–1 existing equipment or all existing equipment share the exact same Modbus
+    /// protocol profile; required when existing equipment under the driver have differing Modbus configurations
+    /// (so new equipment never silently inherits the first equipment's settings).
     #[serde(default)]
     pub clone_from: Option<String>,
     /// IPv4 address of the new equipment (Modbus TCP).

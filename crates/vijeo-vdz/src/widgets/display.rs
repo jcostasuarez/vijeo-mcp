@@ -653,3 +653,56 @@ impl DataDisplay {
         base(s, if time { kind::TIME } else { kind::DATE }, None, format)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::{Node, PanelObjects};
+
+    fn walk_displays<'a>(nodes: &'a [Node], out: &mut Vec<&'a Node>) {
+        for n in nodes {
+            if n.kind() == "DataDisplay" {
+                out.push(n);
+            }
+            for (_, c) in n.children() {
+                walk_displays(std::slice::from_ref(c), out);
+            }
+        }
+    }
+
+    #[test]
+    fn roundtrip_on_disk_vdz_examples() {
+        let examples = [
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz",
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Hardwired_M221.vdz",
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\MaterialWork_Drill_HW_M221.vdz",
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Packaging_TempCtrl_HW_M221.vdz",
+        ];
+        let mut checked = 0usize;
+        for path in examples {
+            let p = std::path::Path::new(path);
+            if !p.exists() {
+                continue;
+            }
+            let mut cfb = crate::swx::open_vdz(p).unwrap();
+            for (spath, bytes) in crate::swx::all_streams(&mut cfb) {
+                if !spath.replace('\\', "/").ends_with("/GraphicalObject") {
+                    continue;
+                }
+                let Ok(po) = PanelObjects::parse_fast(&bytes) else { continue };
+                let nodes: Vec<Node> = po.objects.into_iter().map(|(_, n)| n).collect();
+                let mut dds = Vec::new();
+                walk_displays(&nodes, &mut dds);
+                for n in dds {
+                    let parsed = DataDisplay::parse(n.class_data())
+                        .unwrap_or_else(|e| panic!("{path} {spath} {}: {e}", n.name()));
+                    assert_eq!(parsed.to_bytes(), n.class_data(), "{path} {spath} {} byte-exact roundtrip", n.name());
+                    checked += 1;
+                }
+            }
+        }
+        if examples.iter().any(|p| std::path::Path::new(p).exists()) {
+            assert!(checked >= 10, "expected >= 10 on-disk DataDisplay objects across examples, got {checked}");
+        }
+    }
+}

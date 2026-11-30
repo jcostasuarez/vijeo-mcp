@@ -5,9 +5,13 @@
 //! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
+use super::anim;
 use super::bin::{Reader, Writer, R};
-use super::expr::Expr;
+use super::expr::{Expr, ValueKind};
 use super::hmi::{ColorBlock, LabelStorage};
+use crate::objects::Node;
 
 /// Class GUID for BarGraph (`BarGraph.dll`).
 pub const GUID_BAR_GRAPH: &str = "{1231AE6C-E4DB-415C-B71B-086B3BC2788B}";
@@ -121,8 +125,8 @@ pub struct BarGraph {
 }
 
 fn expr_var_name(e: &Expr) -> Option<String> {
-    if let Some(first) = e.lists[0].lines().find(|l| !l.trim().is_empty()) {
-        return Some(first.trim().to_owned());
+    if let Some(first) = e.referenced_vars().into_iter().next() {
+        return Some(first);
     }
     let s = e.compiled.trim();
     if s.is_empty() {
@@ -297,6 +301,178 @@ impl BarGraph {
     }
 }
 
+/// Updates properties on a `BarGraph` node (`variable`, `min`, `max`, `security_group`, plus
+/// animation-backed `interlock` and `visibility`). `var_is_float` lets offline callers supply
+/// TagDb data types so REAL variables compile with `.getFloatValue(0)` and integer variables with
+/// `.getIntValue(0)`. Returns `(changes, referenced_variables)`.
+pub fn set_bargraph_properties_with(
+    node: &mut Node,
+    props: &BTreeMap<String, String>,
+    var_is_float: impl Fn(&str) -> Option<bool>,
+) -> R<(Vec<String>, Vec<String>)> {
+    if node.kind() != "BarGraph" {
+        return Err(format!("'{}' is a {}, not a BarGraph", node.name(), node.kind()));
+    }
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut bg = BarGraph::parse(node.class_data())?;
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    let mut anim_props = BTreeMap::new();
+    let mut class_dirty = false;
+    let mut add_vars = |e: &Expr| {
+        for v in e.referenced_vars() {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    };
+
+    for (key, value) in props {
+        let v = value.trim();
+        match key.to_ascii_lowercase().as_str() {
+            "variable" | "var" | "tag" => {
+                if v.is_empty() {
+                    return Err(format!("BarGraph '{}': 'variable' cannot be empty", node.name()));
+                }
+                let default_float = bg.variable.l24 == 0x80;
+                let vk = match var_is_float(v) {
+                    Some(true) => ValueKind::Float,
+                    Some(false) => ValueKind::Int,
+                    None => {
+                        if default_float {
+                            ValueKind::Float
+                        } else {
+                            ValueKind::Int
+                        }
+                    }
+                };
+                let l28 = if bg.variable.l28 != 0 { bg.variable.l28 } else { 0x1005 };
+                let mut e = Expr::parse_value_with(v, vk, l28, |name| var_is_float(name).unwrap_or(vk == ValueKind::Float))?;
+                if bg.variable.flags != 0 {
+                    e.flags = bg.variable.flags;
+                }
+                add_vars(&e);
+                let ui = e.ui_string();
+                bg.variable = e;
+                class_dirty = true;
+                changes.push(format!("variable = {ui}"));
+            }
+            "min" | "min_expr" | "minimum" => {
+                if v.is_empty() {
+                    return Err(format!("BarGraph '{}': 'min' cannot be empty", node.name()));
+                }
+                let mut e = if v.parse::<f64>().is_ok() {
+                    let mut c = Expr::constant(v, "");
+                    if bg.min_expr.l28 != 0 {
+                        c.l28 = bg.min_expr.l28;
+                    }
+                    c
+                } else {
+                    let vk = if var_is_float(v) == Some(true) || bg.min_expr.l24 == 0x80 {
+                        ValueKind::Float
+                    } else {
+                        ValueKind::Int
+                    };
+                    let l28 = if bg.min_expr.l28 != 0 { bg.min_expr.l28 } else { 5 };
+                    Expr::parse_value_with(v, vk, l28, |name| var_is_float(name).unwrap_or(vk == ValueKind::Float))?
+                };
+                if bg.min_expr.flags != 0 {
+                    e.flags = bg.min_expr.flags;
+                }
+                add_vars(&e);
+                let ui = e.ui_string();
+                bg.min_expr = e;
+                class_dirty = true;
+                changes.push(format!("min = {ui}"));
+            }
+            "max" | "max_expr" | "maximum" => {
+                if v.is_empty() {
+                    return Err(format!("BarGraph '{}': 'max' cannot be empty", node.name()));
+                }
+                let mut e = if v.parse::<f64>().is_ok() {
+                    let mut c = Expr::constant(v, "");
+                    if bg.max_expr.l28 != 0 {
+                        c.l28 = bg.max_expr.l28;
+                    }
+                    c
+                } else {
+                    let vk = if var_is_float(v) == Some(true) || bg.max_expr.l24 == 0x80 {
+                        ValueKind::Float
+                    } else {
+                        ValueKind::Int
+                    };
+                    let l28 = if bg.max_expr.l28 != 0 { bg.max_expr.l28 } else { 5 };
+                    Expr::parse_value_with(v, vk, l28, |name| var_is_float(name).unwrap_or(vk == ValueKind::Float))?
+                };
+                if bg.max_expr.flags != 0 {
+                    e.flags = bg.max_expr.flags;
+                }
+                add_vars(&e);
+                let ui = e.ui_string();
+                bg.max_expr = e;
+                class_dirty = true;
+                changes.push(format!("max = {ui}"));
+            }
+            "security_group" | "securitygroup" => {
+                bg.security_group = v.to_owned();
+                class_dirty = true;
+                changes.push(format!("security_group = {v}"));
+            }
+            "interlock" | "interlock_tag" | "interlocktag" | "visibility" | "visibility_control" | "visibilitycontrol" => {
+                anim_props.insert(key.clone(), value.clone());
+            }
+            _ => {
+                return Err(format!(
+                    "BarGraph '{}' does not support property '{key}' (supported: variable, min, max, security_group, interlock, visibility)",
+                    node.name()
+                ));
+            }
+        }
+    }
+
+    if class_dirty {
+        node.set_class_data(&bg.write())?;
+    }
+    if !anim_props.is_empty() {
+        let (ach, avars) = anim::set_node_anim_properties(node, &anim_props)?;
+        changes.extend(ach);
+        for v in avars {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    }
+    Ok((changes, vars))
+}
+
+/// Updates properties on a `BarGraph` node without TagDb type metadata (clipboard/online mode).
+pub fn set_bargraph_properties(node: &mut Node, props: &BTreeMap<String, String>) -> R<(Vec<String>, Vec<String>)> {
+    set_bargraph_properties_with(node, props, |_| None)
+}
+
+/// Replaces `old` with `new` inside structured expressions of a `BarGraph`
+/// (`variable`, `min_expr`, `max_expr`, `scale_expr`). Returns how many expressions were updated.
+pub fn replace_bargraph_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
+    if node.kind() != "BarGraph" {
+        return Ok(0);
+    }
+    let Ok(mut bg) = BarGraph::parse(node.class_data()) else {
+        return Ok(0);
+    };
+    let mut hits = 0;
+    for e in [&mut bg.variable, &mut bg.min_expr, &mut bg.max_expr, &mut bg.scale_expr] {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if hits > 0 {
+        node.set_class_data(&bg.write())?;
+    }
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +515,29 @@ mod tests {
         let re = BarGraph::parse(&bg.write()).unwrap();
         assert_eq!(re.variable_name().as_deref(), Some("Tank.Level"));
         assert_eq!(re.variables(), vec!["Tank.Level"]);
+
+        // Exercise set_bargraph_properties_with + replace_bargraph_expressions on the real node.
+        let mut bg_node = node.clone();
+        let props: BTreeMap<String, String> = [
+            ("variable".into(), "Tank.LevelReal".into()),
+            ("min".into(), "10".into()),
+            ("max".into(), "250".into()),
+            ("visibility".into(), "Tank.Visible".into()),
+        ]
+        .into();
+        let (ch, vars) = set_bargraph_properties_with(&mut bg_node, &props, |v| Some(v.contains("Real"))).unwrap();
+        assert_eq!(ch.len(), 4);
+        assert!(vars.contains(&"Tank.LevelReal".to_owned()));
+        assert!(vars.contains(&"Tank.Visible".to_owned()));
+        let edited = BarGraph::parse(bg_node.class_data()).unwrap();
+        assert_eq!(edited.write(), bg_node.class_data());
+        assert_eq!(edited.variable.compiled, "(TagDB.Tank.LevelReal.getFloatValue(0))");
+        assert_eq!(edited.min_text(), "10");
+        assert_eq!(edited.max_text(), "250");
+
+        assert_eq!(replace_bargraph_expressions(&mut bg_node, "Tank.LevelReal", "Tank.LevelReal2").unwrap(), 1);
+        let edited2 = BarGraph::parse(bg_node.class_data()).unwrap();
+        assert_eq!(edited2.variable_name().as_deref(), Some("Tank.LevelReal2"));
+        assert_eq!(edited2.variable.compiled, "(TagDB.Tank.LevelReal2.getFloatValue(0))");
     }
 }

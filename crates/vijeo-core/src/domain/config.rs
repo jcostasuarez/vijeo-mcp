@@ -4,6 +4,229 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ProjectId;
+use crate::{VijeoError, VijeoResult};
+
+/// Vijeo-Designer 6.3 preset scan rate: `Fast` = 50 ms (`TISIOManagers.dll` `g_scanRateMap`).
+pub const SCAN_RATE_FAST_MS: u32 = 50;
+/// Vijeo-Designer 6.3 preset scan rate: `Medium` = 250 ms (default).
+pub const SCAN_RATE_MEDIUM_MS: u32 = 250;
+/// Vijeo-Designer 6.3 preset scan rate: `Slow` = 1000 ms.
+pub const SCAN_RATE_SLOW_MS: u32 = 1000;
+/// Vijeo-Designer 6.3 default `UserDefined` scan rate: `00:05` = 5000 ms (`0x1388`).
+pub const SCAN_RATE_USER_DEFAULT_MS: u32 = 5000;
+/// Vijeo-Designer 6.3 minimum `UserDefined` scan rate: `00:02` = 2000 ms (`0x7D0`).
+pub const SCAN_RATE_USER_MIN_MS: u32 = 2000;
+/// Vijeo-Designer 6.3 maximum `UserDefined` scan rate: `60:00` = 3,600,000 ms (3600 s).
+pub const SCAN_RATE_USER_MAX_MS: u32 = 3_600_000;
+
+/// Equipment / scan-group scan rate mode in Vijeo-Designer 6.3 (`TISIOManagers.dll`).
+///
+/// Binary `DeviceProperties` encodes all 4 modes in a single `u32` millisecond value:
+/// - `fast`: 50 ms
+/// - `medium`: 250 ms (default)
+/// - `slow`: 1000 ms
+/// - `user_defined`: `00:02`..=`60:00` (2..=3600 whole seconds = `2000`..=`3_600_000` ms; UI default `00:05` = 5000 ms)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanRateMode {
+    #[serde(alias = "Fast", alias = "FAST")]
+    Fast,
+    #[serde(alias = "Medium", alias = "MEDIUM")]
+    Medium,
+    #[serde(alias = "Slow", alias = "SLOW")]
+    Slow,
+    #[serde(
+        alias = "UserDefined",
+        alias = "userdefined",
+        alias = "user-defined",
+        alias = "user defined",
+        alias = "User Defined",
+        alias = "USER_DEFINED",
+        alias = "custom"
+    )]
+    UserDefined,
+}
+
+impl ScanRateMode {
+    /// Canonical Vijeo display label (`Fast`, `Medium`, `Slow`, `UserDefined`).
+    pub const fn as_vijeo_str(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Medium => "Medium",
+            Self::Slow => "Slow",
+            Self::UserDefined => "UserDefined",
+        }
+    }
+
+    /// Preset millisecond value, or `None` for `UserDefined`.
+    pub const fn preset_ms(self) -> Option<u32> {
+        match self {
+            Self::Fast => Some(SCAN_RATE_FAST_MS),
+            Self::Medium => Some(SCAN_RATE_MEDIUM_MS),
+            Self::Slow => Some(SCAN_RATE_SLOW_MS),
+            Self::UserDefined => None,
+        }
+    }
+}
+
+/// Returns `true` iff `ms` is a valid Vijeo-Designer 6.3 `DeviceProperties` scan rate:
+/// either one of the 3 presets (`50`, `250`, `1000` ms) or a `UserDefined` whole-second
+/// interval in `2000..=3_600_000` ms (`00:02`..=`60:00`).
+pub const fn is_valid_vijeo_scan_rate_ms(ms: u32) -> bool {
+    matches!(ms, SCAN_RATE_FAST_MS | SCAN_RATE_MEDIUM_MS | SCAN_RATE_SLOW_MS)
+        || (ms >= SCAN_RATE_USER_MIN_MS && ms <= SCAN_RATE_USER_MAX_MS && ms.is_multiple_of(1000))
+}
+
+/// Formats `ms` as `MM:SS` using Vijeo-Designer's exact integer-second formula (`ms / 1000`).
+pub fn format_mm_ss(ms: u32) -> String {
+    let total_sec = ms / 1000;
+    format!("{:02}:{:02}", total_sec / 60, total_sec % 60)
+}
+
+/// Classifies a raw `DeviceProperties` `scan_rate_ms` into `(mode, user_defined_mm_ss, is_valid_vijeo)`.
+pub fn classify_scan_rate(ms: u32) -> (ScanRateMode, Option<String>, bool) {
+    match ms {
+        SCAN_RATE_FAST_MS => (ScanRateMode::Fast, None, true),
+        SCAN_RATE_MEDIUM_MS => (ScanRateMode::Medium, None, true),
+        SCAN_RATE_SLOW_MS => (ScanRateMode::Slow, None, true),
+        other => (ScanRateMode::UserDefined, Some(format_mm_ss(other)), is_valid_vijeo_scan_rate_ms(other)),
+    }
+}
+
+/// Human-readable scan rate description matching Vijeo-Designer's 4 modes.
+pub fn format_scan_rate(ms: u32) -> String {
+    match classify_scan_rate(ms) {
+        (ScanRateMode::Fast, _, _) => "Fast (50 ms)".into(),
+        (ScanRateMode::Medium, _, _) => "Medium (250 ms)".into(),
+        (ScanRateMode::Slow, _, _) => "Slow (1000 ms)".into(),
+        (ScanRateMode::UserDefined, Some(mm_ss), true) => format!("UserDefined ({mm_ss})"),
+        (ScanRateMode::UserDefined, None, true) => format!("UserDefined ({})", format_mm_ss(ms)),
+        (ScanRateMode::UserDefined, _, false) => format!("UserDefined ({ms} ms, non-standard)"),
+    }
+}
+
+/// Validates a raw millisecond scan rate against Vijeo-Designer 6.3's 4 supported modes.
+pub fn validate_scan_rate_ms(field: &str, ms: u32) -> VijeoResult<u32> {
+    if is_valid_vijeo_scan_rate_ms(ms) {
+        return Ok(ms);
+    }
+    Err(VijeoError::invalid(
+        field,
+        format!(
+            "scan rate {ms} ms is not valid in Vijeo-Designer 6.3: use preset fast (50 ms), medium (250 ms), slow (1000 ms), or user_defined in whole seconds 00:02..=60:00 (2000..=3600000 ms, multiples of 1000)"
+        ),
+    ))
+}
+
+/// Parses a `UserDefined` scan rate interval (`"MM:SS"`, `"M:SS"`, `"60:00"`, or plain integer seconds `"2"`..`"3600"`)
+/// into milliseconds (`2000..=3_600_000`).
+pub fn parse_user_defined_interval(field: &str, raw: &str) -> VijeoResult<u32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(VijeoError::invalid(field, "empty user-defined scan interval (expected MM:SS in 00:02..=60:00 or seconds 2..=3600)"));
+    }
+    let total_sec: u32 = if let Some((m_str, s_str)) = s.split_once(':') {
+        if s_str.contains(':') {
+            return Err(VijeoError::invalid(field, format!("invalid MM:SS interval \"{raw}\" (expected MM:SS in 00:02..=60:00)")));
+        }
+        let mins: u32 = m_str
+            .trim()
+            .parse()
+            .map_err(|_| VijeoError::invalid(field, format!("invalid minutes in \"{raw}\" (expected MM:SS in 00:02..=60:00)")))?;
+        let secs: u32 = s_str
+            .trim()
+            .parse()
+            .map_err(|_| VijeoError::invalid(field, format!("invalid seconds in \"{raw}\" (expected MM:SS in 00:02..=60:00)")))?;
+        if secs > 59 || mins > 60 || (mins == 60 && secs > 0) {
+            return Err(VijeoError::invalid(
+                field,
+                format!("interval \"{raw}\" out of range (minutes 0..=59 with seconds 0..=59, or 60:00 max)"),
+            ));
+        }
+        mins * 60 + secs
+    } else {
+        s.parse::<u32>().map_err(|_| {
+            VijeoError::invalid(
+                field,
+                format!("invalid scan interval \"{raw}\" (expected MM:SS in 00:02..=60:00 or whole seconds 2..=3600)"),
+            )
+        })?
+    };
+
+    if !(2..=3600).contains(&total_sec) {
+        return Err(VijeoError::invalid(
+            field,
+            format!("user-defined scan interval \"{raw}\" ({total_sec} s) out of Vijeo 6.3 range 00:02..=60:00 (2..=3600 s)"),
+        ));
+    }
+    Ok(total_sec * 1000)
+}
+
+/// Resolves `(scan_mode, scan_interval, scan_rate_ms)` into a validated Vijeo 6.3 millisecond value.
+/// Returns `Ok(None)` if all three inputs are omitted.
+pub fn resolve_scan_rate_ms(
+    scan_mode: Option<ScanRateMode>,
+    scan_interval: Option<&str>,
+    scan_rate_ms: Option<u32>,
+) -> VijeoResult<Option<u32>> {
+    let interval = scan_interval.map(str::trim).filter(|s| !s.is_empty());
+    match (scan_mode, interval, scan_rate_ms) {
+        (None, None, None) => Ok(None),
+        (Some(mode @ (ScanRateMode::Fast | ScanRateMode::Medium | ScanRateMode::Slow)), Some(iv), _) => Err(VijeoError::invalid(
+            "scan_interval",
+            format!("scan_interval \"{iv}\" is only valid with scan_mode=\"user_defined\" (not \"{}\")", mode.as_vijeo_str()),
+        )),
+        (Some(mode @ (ScanRateMode::Fast | ScanRateMode::Medium | ScanRateMode::Slow)), None, Some(ms)) => {
+            let expected = mode.preset_ms().unwrap();
+            if ms != expected {
+                return Err(VijeoError::invalid(
+                    "scan_rate_ms",
+                    format!(
+                        "scan_rate_ms ({ms}) conflicts with scan_mode=\"{}\" ({expected} ms)",
+                        mode.as_vijeo_str()
+                    ),
+                ));
+            }
+            Ok(Some(expected))
+        }
+        (Some(mode @ (ScanRateMode::Fast | ScanRateMode::Medium | ScanRateMode::Slow)), None, None) => Ok(mode.preset_ms()),
+        (Some(ScanRateMode::UserDefined), Some(iv), Some(ms)) => {
+            let parsed = parse_user_defined_interval("scan_interval", iv)?;
+            if parsed != ms {
+                return Err(VijeoError::invalid(
+                    "scan_rate_ms",
+                    format!("scan_rate_ms ({ms}) conflicts with scan_interval \"{iv}\" ({parsed} ms)"),
+                ));
+            }
+            Ok(Some(parsed))
+        }
+        (Some(ScanRateMode::UserDefined), Some(iv), None) => Ok(Some(parse_user_defined_interval("scan_interval", iv)?)),
+        (Some(ScanRateMode::UserDefined), None, Some(ms)) => {
+            if !(SCAN_RATE_USER_MIN_MS..=SCAN_RATE_USER_MAX_MS).contains(&ms) || !ms.is_multiple_of(1000) {
+                return Err(VijeoError::invalid(
+                    "scan_rate_ms",
+                    format!(
+                        "user_defined scan_rate_ms ({ms}) must be a multiple of 1000 in 2000..=3600000 ms (00:02..=60:00)"
+                    ),
+                ));
+            }
+            Ok(Some(ms))
+        }
+        (Some(ScanRateMode::UserDefined), None, None) => Ok(Some(SCAN_RATE_USER_DEFAULT_MS)),
+        (None, Some(iv), Some(ms)) => {
+            let parsed = parse_user_defined_interval("scan_interval", iv)?;
+            if parsed != ms {
+                return Err(VijeoError::invalid(
+                    "scan_rate_ms",
+                    format!("scan_rate_ms ({ms}) conflicts with scan_interval \"{iv}\" ({parsed} ms)"),
+                ));
+            }
+            Ok(Some(parsed))
+        }
+        (None, Some(iv), None) => Ok(Some(parse_user_defined_interval("scan_interval", iv)?)),
+        (None, None, Some(ms)) => Ok(Some(validate_scan_rate_ms("scan_rate_ms", ms)?)),
+    }
+}
 
 /// Project configuration read from its `.vdz` (drivers, equipment, and properties of each target).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -73,12 +296,35 @@ pub struct ScanGroupInfo {
     pub name: String,
     /// OLE storage folder of the scan group (e.g. `ScanGroup1` or `Grupo de escaneo1`).
     pub storage: String,
-    /// Scan rate in milliseconds (`DeviceProperties`; 250 = Medium).
+    /// Scan rate mode (`fast` = 50 ms, `medium` = 250 ms, `slow` = 1000 ms, `user_defined` = `00:02`..=`60:00`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_mode: Option<ScanRateMode>,
+    /// `MM:SS` interval when `scan_mode == "user_defined"` (e.g. `"00:05"`, `"01:30"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_interval: Option<String>,
+    /// Human-readable scan rate summary (e.g. `"Medium (250 ms)"`, `"UserDefined (00:05)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_rate_display: Option<String>,
+    /// Raw scan rate in milliseconds (`DeviceProperties` u32 @ +4; 50=Fast, 250=Medium, 1000=Slow, 2000..=3600000=UserDefined).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan_rate_ms: Option<u32>,
-    /// `DataSharing` field (`DeviceProperties`; 0 = Disabled).
+    /// `DataSharing` / extra length field (`DeviceProperties` u32 @ +8; 0 = Disabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_sharing: Option<u32>,
+}
+
+impl ScanGroupInfo {
+    /// Constructs a `ScanGroupInfo` with derived `scan_mode`, `scan_interval`, and `scan_rate_display`.
+    pub fn from_raw(name: String, storage: String, scan_rate_ms: Option<u32>, data_sharing: Option<u32>) -> Self {
+        let (scan_mode, scan_interval, scan_rate_display) = match scan_rate_ms {
+            Some(ms) => {
+                let (mode, iv, _) = classify_scan_rate(ms);
+                (Some(mode), iv, Some(format_scan_rate(ms)))
+            }
+            None => (None, None, None),
+        };
+        Self { name, storage, scan_mode, scan_interval, scan_rate_display, scan_rate_ms, data_sharing }
+    }
 }
 
 /// Equipment (PLC, drive, etc.) under a driver.
@@ -280,6 +526,18 @@ pub struct ExtendedEquipmentConfigChanges {
     pub iec_address_mode: Option<i32>,
     #[serde(default)]
     pub slave_address: Option<u8>,
+    /// Equipment scan rate mode: `"fast"` (50 ms), `"medium"` (250 ms), `"slow"` (1000 ms), or `"user_defined"` (00:02..=60:00, default `00:05`).
+    #[serde(default)]
+    pub scan_mode: Option<ScanRateMode>,
+    /// User-defined scan interval in `MM:SS` (`00:02`..=`60:00`) or whole seconds (`2`..=`3600`); implies `scan_mode="user_defined"`.
+    #[serde(default, alias = "user_defined_interval", alias = "interval")]
+    pub scan_interval: Option<String>,
+    /// Raw scan rate in ms (`50`, `250`, `1000`, or whole seconds `2000..=3600000`).
+    #[serde(default)]
+    pub scan_rate_ms: Option<u32>,
+    /// New equipment name (updates `ProtocolList`, `/Services/NameServer`, and `/Services/TagDatabase` block `4010` so bound variables stay linked).
+    #[serde(default)]
+    pub new_name: Option<String>,
 }
 
 /// Extended changes for `target_config_set`: ETH1, ETH2, target properties/rename, `DriverConfig`, and equipment.
@@ -329,7 +587,13 @@ pub struct VdzEquipmentAddRequest {
     /// Initial scan group name (defaults to `<name>SG01`).
     #[serde(default)]
     pub scan_group_name: Option<String>,
-    /// Initial scan rate in ms (`1..=86_400_000`; defaults to the template's rate or 250 ms).
+    /// Initial scan rate mode: `"fast"` (50 ms), `"medium"` (250 ms), `"slow"` (1000 ms), or `"user_defined"` (`00:02`..=`60:00`, default `00:05`).
+    #[serde(default)]
+    pub scan_mode: Option<ScanRateMode>,
+    /// User-defined scan interval in `MM:SS` (`00:02`..=`60:00`) or whole seconds (`2`..=`3600`); implies `scan_mode="user_defined"`.
+    #[serde(default, alias = "user_defined_interval", alias = "interval")]
+    pub scan_interval: Option<String>,
+    /// Initial scan rate in ms (`50`, `250`, `1000`, or whole seconds `2000..=3600000`; defaults to the template's rate or 250 ms).
     #[serde(default)]
     pub scan_rate_ms: Option<u32>,
     /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
@@ -400,7 +664,8 @@ pub struct VdzEquipmentRemoveResult {
     pub notes: Vec<String>,
 }
 
-/// Request for `vdz_scangroup_edit`: edits `scan_rate_ms` and/or renames a scan group in a `.vdz`.
+/// Request for `vdz_scangroup_edit`: edits scan rate (4 Vijeo modes: `fast`, `medium`, `slow`, `user_defined` `MM:SS`)
+/// and/or renames a scan group in a `.vdz`. Can target by `equipment` directly when the equipment has a single (default) scan group.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzScanGroupEditRequest {
     /// Absolute path of the `.vdz` (offline; must not be open via `project_open`).
@@ -411,15 +676,22 @@ pub struct VdzScanGroupEditRequest {
     /// Driver name (optional if the scan group or equipment is unique in the target).
     #[serde(default)]
     pub driver: Option<String>,
-    /// Equipment name (optional if the scan group is unique in the target/driver).
+    /// Equipment name (case-insensitive). If `scan_group` is omitted, targets this equipment's single/default scan group.
     #[serde(default)]
     pub equipment: Option<String>,
-    /// Current scan group name (case-insensitive).
-    pub scan_group: String,
-    /// New scan group name (updates `DeviceList` and `/Services/NameServer`).
+    /// Current scan group name (case-insensitive; optional if `equipment` is specified and has a single scan group).
+    #[serde(default)]
+    pub scan_group: Option<String>,
+    /// New scan group name (updates `DeviceList`, `/Services/NameServer`, and `/Services/TagDatabase` block 4010 when matched).
     #[serde(default)]
     pub new_name: Option<String>,
-    /// New scan rate in milliseconds (`1..=86_400_000`; updates `DeviceProperties`).
+    /// Scan rate mode: `"fast"` (50 ms), `"medium"` (250 ms), `"slow"` (1000 ms), or `"user_defined"` (`00:02`..=`60:00`, default `00:05`).
+    #[serde(default)]
+    pub scan_mode: Option<ScanRateMode>,
+    /// User-defined scan interval in `MM:SS` (`00:02`..=`60:00`) or whole seconds (`2`..=`3600`); implies `scan_mode="user_defined"`.
+    #[serde(default, alias = "user_defined_interval", alias = "interval")]
+    pub scan_interval: Option<String>,
+    /// New scan rate in milliseconds (`50`, `250`, `1000`, or whole seconds `2000..=3600000`; updates `DeviceProperties`).
     #[serde(default)]
     pub scan_rate_ms: Option<u32>,
     /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
@@ -447,4 +719,85 @@ pub struct VdzScanGroupEditResult {
     pub changes: Vec<ConfigChange>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+#[cfg(test)]
+mod scan_rate_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_and_formats_all_four_modes() {
+        assert_eq!(classify_scan_rate(50), (ScanRateMode::Fast, None, true));
+        assert_eq!(format_scan_rate(50), "Fast (50 ms)");
+        assert_eq!(classify_scan_rate(250), (ScanRateMode::Medium, None, true));
+        assert_eq!(format_scan_rate(250), "Medium (250 ms)");
+        assert_eq!(classify_scan_rate(1000), (ScanRateMode::Slow, None, true));
+        assert_eq!(format_scan_rate(1000), "Slow (1000 ms)");
+        assert_eq!(classify_scan_rate(5000), (ScanRateMode::UserDefined, Some("00:05".into()), true));
+        assert_eq!(format_scan_rate(5000), "UserDefined (00:05)");
+        assert_eq!(classify_scan_rate(90_000), (ScanRateMode::UserDefined, Some("01:30".into()), true));
+        assert_eq!(format_scan_rate(3_600_000), "UserDefined (60:00)");
+        // Non-standard values classified as UserDefined with valid=false
+        assert_eq!(classify_scan_rate(500), (ScanRateMode::UserDefined, Some("00:00".into()), false));
+        assert_eq!(classify_scan_rate(1500), (ScanRateMode::UserDefined, Some("00:01".into()), false));
+        assert_eq!(classify_scan_rate(2500), (ScanRateMode::UserDefined, Some("00:02".into()), false));
+        assert_eq!(classify_scan_rate(3_601_000), (ScanRateMode::UserDefined, Some("60:01".into()), false));
+    }
+
+    #[test]
+    fn parses_mm_ss_and_seconds_within_vijeo_bounds() {
+        assert_eq!(parse_user_defined_interval("iv", "00:02").unwrap(), 2000);
+        assert_eq!(parse_user_defined_interval("iv", "0:05").unwrap(), 5000);
+        assert_eq!(parse_user_defined_interval("iv", "01:30").unwrap(), 90_000);
+        assert_eq!(parse_user_defined_interval("iv", "59:59").unwrap(), 3_599_000);
+        assert_eq!(parse_user_defined_interval("iv", "60:00").unwrap(), 3_600_000);
+        assert_eq!(parse_user_defined_interval("iv", "2").unwrap(), 2000);
+        assert_eq!(parse_user_defined_interval("iv", "3600").unwrap(), 3_600_000);
+
+        for bad in ["", "00:00", "00:01", "1", "00:60", "60:01", "61:00", "3601", "1:2:3", "abc", "-5"] {
+            assert!(parse_user_defined_interval("iv", bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn resolves_modes_intervals_ms_and_rejects_conflicts() {
+        assert_eq!(resolve_scan_rate_ms(None, None, None).unwrap(), None);
+        assert_eq!(resolve_scan_rate_ms(Some(ScanRateMode::Fast), None, None).unwrap(), Some(50));
+        assert_eq!(resolve_scan_rate_ms(Some(ScanRateMode::Medium), None, None).unwrap(), Some(250));
+        assert_eq!(resolve_scan_rate_ms(Some(ScanRateMode::Slow), None, None).unwrap(), Some(1000));
+        assert_eq!(resolve_scan_rate_ms(Some(ScanRateMode::UserDefined), None, None).unwrap(), Some(5000));
+        assert_eq!(resolve_scan_rate_ms(Some(ScanRateMode::UserDefined), Some("00:10"), None).unwrap(), Some(10_000));
+        assert_eq!(resolve_scan_rate_ms(None, Some("02:15"), None).unwrap(), Some(135_000));
+        assert_eq!(resolve_scan_rate_ms(None, None, Some(250)).unwrap(), Some(250));
+        assert_eq!(resolve_scan_rate_ms(None, None, Some(5000)).unwrap(), Some(5000));
+        assert_eq!(resolve_scan_rate_ms(Some(ScanRateMode::Fast), None, Some(50)).unwrap(), Some(50));
+        assert_eq!(resolve_scan_rate_ms(Some(ScanRateMode::UserDefined), Some("00:05"), Some(5000)).unwrap(), Some(5000));
+
+        // Conflicts & invalid raw ms rejected
+        assert!(resolve_scan_rate_ms(Some(ScanRateMode::Fast), Some("00:05"), None).is_err());
+        assert!(resolve_scan_rate_ms(Some(ScanRateMode::Fast), None, Some(250)).is_err());
+        assert!(resolve_scan_rate_ms(Some(ScanRateMode::UserDefined), Some("00:05"), Some(6000)).is_err());
+        assert!(resolve_scan_rate_ms(Some(ScanRateMode::UserDefined), None, Some(1000)).is_err());
+        assert!(resolve_scan_rate_ms(Some(ScanRateMode::UserDefined), None, Some(2500)).is_err());
+        for bad_ms in [0, 1, 100, 500, 1500, 2500, 3_601_000, 86_400_000] {
+            assert!(resolve_scan_rate_ms(None, None, Some(bad_ms)).is_err(), "expected error for {bad_ms} ms");
+        }
+    }
+
+    #[test]
+    fn deserializes_scan_mode_aliases() {
+        for (raw, want) in [
+            ("\"fast\"", ScanRateMode::Fast),
+            ("\"Fast\"", ScanRateMode::Fast),
+            ("\"medium\"", ScanRateMode::Medium),
+            ("\"slow\"", ScanRateMode::Slow),
+            ("\"user_defined\"", ScanRateMode::UserDefined),
+            ("\"UserDefined\"", ScanRateMode::UserDefined),
+            ("\"user defined\"", ScanRateMode::UserDefined),
+            ("\"user-defined\"", ScanRateMode::UserDefined),
+        ] {
+            let parsed: ScanRateMode = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, want, "raw={raw}");
+        }
+    }
 }

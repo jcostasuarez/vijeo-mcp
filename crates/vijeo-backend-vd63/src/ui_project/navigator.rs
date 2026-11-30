@@ -487,19 +487,25 @@ impl UiProject {
         Ok((id, got))
     }
 
-    /// Navigator node for a screen: "Base Panels" or "Popup Windows" › folders › `<n>: <name>`.
-    fn screen_item(&self, target: &str, popup: bool, path: &str) -> VijeoResult<TreeItem> {
+    /// Navigator node for a screen: "Base Panels" or "Popup Windows" › folders › `<n>: <name>`
+    /// (supports unnamed popup windows like `"3: "` via `expected_id`).
+    fn screen_item(&self, target: &str, popup: bool, path: &str, expected_id: Option<u32>) -> VijeoResult<TreeItem> {
         let tree = self.tree()?;
         let titem = self.target_item(target)?;
         let kind = if popup { PanelGroup::Popup } else { PanelGroup::Base };
         let group = kind.canonical_name();
         let mut item = self.group_item_for(&tree, titem, kind).ok_or_else(|| VijeoError::Internal(format!("\"{group}\" not found under \"{target}\" in the Navigator")))?;
-        for seg in path.split('\\') {
+        let segs: Vec<&str> = if path.is_empty() { vec![""] } else { path.split('\\').collect() };
+        let last = segs.len().saturating_sub(1);
+        for (idx, seg) in segs.into_iter().enumerate() {
             tree.expand(item);
-            item = tree
+            let children: Vec<(TreeItem, String)> = tree
                 .children(item)
                 .into_iter()
-                .find(|&c| tree.text(c).is_some_and(|t| navigator_label_is(&t, seg)))
+                .filter_map(|c| tree.text(c).map(|t| (c, t)))
+                .collect();
+            let id_for_seg = (idx == last).then_some(expected_id).flatten();
+            item = pick_navigator_child(&children, seg, id_for_seg)
                 .ok_or_else(|| VijeoError::Internal(format!("\"{seg}\" of \"{path}\" was not found in the Navigator")))?;
         }
         Ok(item)
@@ -507,8 +513,8 @@ impl UiProject {
 
     /// Renames a base panel or popup window by editing its label in the Navigator (F2, like
     /// [`Self::new_panel`]); a Vijeo alert becomes an error with its text. The numeric prefix (`21: `) does not change. Saves.
-    pub fn rename_screen(&mut self, target: &str, popup: bool, path: &str, new: &str) -> VijeoResult<String> {
-        let item = self.screen_item(target, popup, path)?;
+    pub fn rename_screen(&mut self, target: &str, popup: bool, path: &str, expected_id: Option<u32>, new: &str) -> VijeoResult<String> {
+        let item = self.screen_item(target, popup, path, expected_id)?;
         let tree = self.tree()?;
         self.active_panel = None;
         let ok = tree.rename(item, new);
@@ -527,9 +533,12 @@ impl UiProject {
 
     /// Deletes a base panel or popup window (and its panels): Delete key in the Navigator and Yes in
     /// "Delete Panel" / "Delete Popup Window" (`You are about to delete [21 : RFID_1]`). Saves.
-    pub fn delete_screen(&mut self, target: &str, popup: bool, path: &str) -> VijeoResult<()> {
-        let item = self.screen_item(target, popup, path)?;
-        let name = path.rsplit('\\').next().unwrap_or(path).to_owned();
+    pub fn delete_screen(&mut self, target: &str, popup: bool, path: &str, expected_id: Option<u32>) -> VijeoResult<()> {
+        let item = self.screen_item(target, popup, path, expected_id)?;
+        let name = match path.rsplit('\\').next().unwrap_or(path) {
+            "" => expected_id.map(|id| id.to_string()).unwrap_or_default(),
+            s => s.to_owned(),
+        };
         self.active_panel = None;
         self.delete_panel_item(item, &name)?;
         self.save()
@@ -830,7 +839,8 @@ impl UiProject {
 }
 
 /// Picks the best child matching `(seg, expected_id)` from `(item, label)` pairs in the Navigator.
-/// Prefers an exact `(id, name)` match, then exact `id` match, then bare name match.
+/// Prefers an exact `(id, name)` match, then exact `id` match (even if the name after `:` is empty,
+/// e.g. `"3: "` for an unnamed popup window), then bare name match.
 pub(super) fn pick_navigator_child<T: Copy>(children: &[(T, String)], seg: &str, expected_id: Option<u32>) -> Option<T> {
     if let Some(want_id) = expected_id {
         if let Some((item, _)) = children
@@ -841,7 +851,7 @@ pub(super) fn pick_navigator_child<T: Copy>(children: &[(T, String)], seg: &str,
         }
         if let Some((item, _)) = children
             .iter()
-            .find(|(_, label)| parse_panel_label(label).is_some_and(|(id, _)| id == want_id))
+            .find(|(_, label)| parse_panel_id_only(label) == Some(want_id))
         {
             return Some(*item);
         }
@@ -976,6 +986,17 @@ pub(super) fn pick(items: &[String], want: &str) -> Result<usize, String> {
 /// Name of a driver or equipment in the Navigator, without Vijeo's trailing address suffix (`M221 [ 172.20.10.167 ]`).
 pub(super) fn node_name(label: &str) -> String {
     label.split(" [").next().unwrap_or(label).trim().to_owned()
+}
+
+/// Extracts the numeric `<id>:` prefix from a Navigator label even when the name after `:` is empty
+/// (e.g. `"3: "` for an unnamed popup window, or `"5: Panel5"`).
+pub(super) fn parse_panel_id_only(label: &str) -> Option<u32> {
+    let (id, _) = label.split_once(':')?;
+    let id = id.trim();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
 }
 
 /// PanelID/WindowID and name from a Navigator label (`5: Panel5`, `10001: Panel1`, `1000001: Standard`, or `21 : RFID_1`).

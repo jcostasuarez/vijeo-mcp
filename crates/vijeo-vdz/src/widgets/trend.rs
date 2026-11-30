@@ -4,9 +4,13 @@
 //! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/clips/PK_Trace.bin` and `Packaging_TempCtrl_HW_M221.vxml`.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
+use super::anim;
 use super::bin::{Reader, Writer, R};
-use super::expr::{raw_ref, Expr};
+use super::expr::{is_valid_var_path, raw_ref, Expr};
 use super::shapes::Color;
+use crate::objects::Node;
 
 /// Class GUID for TrendGraph (`TrendGraph.dll`).
 pub const GUID_TREND_GRAPH: &str = "{7C30E94E-FE74-483D-A082-4E5636774390}";
@@ -153,8 +157,8 @@ impl TrendChannel {
         if !self.is_enabled() {
             return None;
         }
-        if let Some(first) = self.variable.lists[0].lines().find(|l| !l.trim().is_empty()) {
-            return Some(first.trim().to_owned());
+        if let Some(first) = self.variable.referenced_vars().into_iter().next() {
+            return Some(first);
         }
         let s = self.variable.compiled.trim();
         if s.is_empty() {
@@ -344,10 +348,9 @@ impl TrendGraph {
         if self.enable_trigger_clear != 0 {
             let v = self
                 .trigger_clear
-                .lists[0]
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_owned())
+                .referenced_vars()
+                .into_iter()
+                .next()
                 .or_else(|| {
                     let s = self.trigger_clear.compiled.trim();
                     (!s.is_empty()).then(|| s.strip_prefix("TagDB.").unwrap_or(s).to_owned())
@@ -583,6 +586,204 @@ impl TrendChannel {
     }
 }
 
+fn parse_channel_index(key_lower: &str) -> Option<usize> {
+    let rest = key_lower
+        .strip_prefix("channel_")
+        .or_else(|| key_lower.strip_prefix("channel"))
+        .or_else(|| key_lower.strip_prefix("ch_"))
+        .or_else(|| key_lower.strip_prefix("ch"))?;
+    let idx: usize = rest.parse().ok()?;
+    if (1..=CHANNEL_COUNT).contains(&idx) {
+        Some(idx - 1)
+    } else {
+        None
+    }
+}
+
+/// Updates properties on a `TrendGraph` node (`channel_1`..`channel_8`, `variable` when exactly
+/// one channel is active, `trigger_clear`, `description`, plus animation-backed `interlock` and
+/// `visibility`). Passing an empty string for `channel_N` disables that channel; passing an empty
+/// string for `trigger_clear` clears the trigger.
+/// Returns `(changes, referenced_variables)`.
+pub fn set_trend_properties(node: &mut Node, props: &BTreeMap<String, String>) -> R<(Vec<String>, Vec<String>)> {
+    if node.kind() != "TrendGraph" {
+        return Err(format!("'{}' is a {}, not a TrendGraph", node.name(), node.kind()));
+    }
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut tg = TrendGraph::parse(node.class_data())?;
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    let mut anim_props = BTreeMap::new();
+    let mut class_dirty = false;
+    let mut add_var = |v: &str| {
+        if !vars.iter().any(|x| x == v) {
+            vars.push(v.to_owned());
+        }
+    };
+
+    for (key, value) in props {
+        let v = value.trim();
+        let kl = key.to_ascii_lowercase();
+        if let Some(ch_idx) = parse_channel_index(&kl) {
+            let ch = &mut tg.channels[ch_idx];
+            if v.is_empty() {
+                ch.enabled = 0;
+                ch.variable = TrendGraph::empty_channel_expr();
+                class_dirty = true;
+                changes.push(format!("channel_{} = (disabled)", ch_idx + 1));
+            } else {
+                if !is_valid_var_path(v) {
+                    return Err(format!("TrendGraph '{}' channel_{}: invalid variable name '{v}'", node.name(), ch_idx + 1));
+                }
+                let old_flags = ch.variable.flags;
+                let mut e = TrendGraph::channel_expr(v);
+                if old_flags != 0 {
+                    e.flags = old_flags;
+                }
+                ch.enabled = 0xFFFF;
+                ch.variable = e;
+                add_var(v);
+                class_dirty = true;
+                changes.push(format!("channel_{} = {v}", ch_idx + 1));
+            }
+            continue;
+        }
+        match kl.as_str() {
+            "variable" | "var" | "tag" => {
+                let active: Vec<usize> = tg
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| c.is_enabled().then_some(i))
+                    .collect();
+                if active.is_empty() {
+                    return Err(format!(
+                        "TrendGraph '{}' has no active channels; specify channel_1..channel_8 to enable and bind a channel",
+                        node.name()
+                    ));
+                }
+                if active.len() > 1 {
+                    return Err(format!(
+                        "TrendGraph '{}' has {} active channels; specify channel_1..channel_8 explicitly",
+                        node.name(),
+                        active.len()
+                    ));
+                }
+                if v.is_empty() {
+                    return Err(format!(
+                        "TrendGraph '{}': 'variable' cannot be empty (use channel_{} = \"\" to disable it)",
+                        node.name(),
+                        active[0] + 1
+                    ));
+                }
+                if !is_valid_var_path(v) {
+                    return Err(format!("TrendGraph '{}': invalid variable name '{v}'", node.name()));
+                }
+                let ch_idx = active[0];
+                let ch = &mut tg.channels[ch_idx];
+                let old_flags = ch.variable.flags;
+                let mut e = TrendGraph::channel_expr(v);
+                if old_flags != 0 {
+                    e.flags = old_flags;
+                }
+                ch.variable = e;
+                add_var(v);
+                class_dirty = true;
+                changes.push(format!("channel_{} = {v}", ch_idx + 1));
+            }
+            "trigger_clear" | "triggerclear" => {
+                if v.is_empty() {
+                    tg.enable_trigger_clear = 0;
+                    tg.trigger_clear = TrendGraph::empty_trigger_clear();
+                    class_dirty = true;
+                    changes.push("trigger_clear = (cleared)".into());
+                } else {
+                    if !is_valid_var_path(v) {
+                        return Err(format!("TrendGraph '{}' trigger_clear: invalid variable name '{v}'", node.name()));
+                    }
+                    let old_flags = tg.trigger_clear.flags;
+                    let mut e = Expr::bit_dest(v);
+                    if old_flags != 0 {
+                        e.flags = old_flags;
+                    }
+                    tg.enable_trigger_clear = 0xFFFF;
+                    tg.trigger_clear = e;
+                    add_var(v);
+                    class_dirty = true;
+                    changes.push(format!("trigger_clear = {v}"));
+                }
+            }
+            "description" => {
+                tg.description = v.to_owned();
+                class_dirty = true;
+                changes.push(format!("description = {v}"));
+            }
+            "interlock" | "interlock_tag" | "interlocktag" | "visibility" | "visibility_control" | "visibilitycontrol" => {
+                anim_props.insert(key.clone(), value.clone());
+            }
+            _ => {
+                return Err(format!(
+                    "TrendGraph '{}' does not support property '{key}' (supported: channel_1..channel_8, variable, trigger_clear, description, interlock, visibility)",
+                    node.name()
+                ));
+            }
+        }
+    }
+
+    if class_dirty {
+        node.set_class_data(&tg.write())?;
+    }
+    if !anim_props.is_empty() {
+        let (ach, avars) = anim::set_node_anim_properties(node, &anim_props)?;
+        changes.extend(ach);
+        for v in avars {
+            add_var(&v);
+        }
+    }
+    Ok((changes, vars))
+}
+
+/// Replaces `old` with `new` inside structured expressions of a `TrendGraph`
+/// (enabled channels and `trigger_clear`). Returns how many expressions were updated.
+pub fn replace_trend_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
+    if node.kind() != "TrendGraph" {
+        return Ok(0);
+    }
+    let Ok(mut tg) = TrendGraph::parse(node.class_data()) else {
+        return Ok(0);
+    };
+    let mut hits = 0;
+    for ch in &mut tg.channels {
+        if !ch.is_enabled() || ch.variable.raw.is_empty() {
+            continue;
+        }
+        let ui = ch.variable.ui_string();
+        if ui.contains(old) {
+            let new_ui = ui.replace(old, new);
+            if ch.variable.placeholders.is_empty() && is_valid_var_path(&new_ui) {
+                let old_flags = ch.variable.flags;
+                let mut rebuilt = TrendGraph::channel_expr(&new_ui);
+                if old_flags != 0 {
+                    rebuilt.flags = old_flags;
+                }
+                ch.variable = rebuilt;
+                hits += 1;
+            } else if ch.variable.replace_expr(old, new)? {
+                hits += 1;
+            }
+        }
+    }
+    if tg.enable_trigger_clear != 0 && tg.trigger_clear.replace_expr(old, new)? {
+        hits += 1;
+    }
+    if hits > 0 {
+        node.set_class_data(&tg.write())?;
+    }
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +824,51 @@ mod tests {
         assert_eq!(TrendGraph::default_axis_label_block(521, 320), real.axis_label_block);
         assert_eq!(TrendGraph::empty_trigger_clear(), real.trigger_clear);
         assert_eq!(TrendChannel::inactive(), real.channels[3]);
+    }
+
+    #[test]
+    fn set_and_replace_trend_properties_roundtrip() {
+        let tg = TrendGraph::default_trend(400, 240);
+        let mut node = Node::new_leaf(
+            crate::objects::guid_bytes(GUID_TREND_GRAPH).unwrap(),
+            "Trend01",
+            [0, 0, 400, 240],
+            &crate::objects::EMPTY_EXTENSION,
+            &tg.write(),
+        )
+        .unwrap();
+
+        // 0 active channels -> `variable` fails cleanly.
+        assert!(set_trend_properties(&mut node, &[("variable".into(), "Tank.Temp".into())].into()).is_err());
+
+        // Enable channel_1 + trigger_clear.
+        let props: BTreeMap<String, String> = [
+            ("channel_1".into(), "Tank.Temp".into()),
+            ("trigger_clear".into(), "Tank.Clear".into()),
+        ]
+        .into();
+        let (ch, vars) = set_trend_properties(&mut node, &props).unwrap();
+        assert_eq!(ch.len(), 2);
+        assert!(vars.contains(&"Tank.Temp".to_owned()));
+        assert!(vars.contains(&"Tank.Clear".to_owned()));
+
+        // Single active channel -> `variable` rebinds channel_1 cleanly.
+        set_trend_properties(&mut node, &[("variable".into(), "Tank.Temp2".into())].into()).unwrap();
+        let parsed = TrendGraph::parse(node.class_data()).unwrap();
+        assert_eq!(parsed.write(), node.class_data());
+        assert_eq!(parsed.channels[0].variable_name().as_deref(), Some("Tank.Temp2"));
+        assert_eq!(parsed.variables(), vec!["Tank.Temp2", "Tank.Clear"]);
+
+        // Two active channels -> `variable` errors as ambiguous; channel_2="" disables it.
+        set_trend_properties(&mut node, &[("channel_2".into(), "Tank.Press".into())].into()).unwrap();
+        assert!(set_trend_properties(&mut node, &[("variable".into(), "X".into())].into()).is_err());
+        assert_eq!(replace_trend_expressions(&mut node, "Tank.Press", "Tank.Press2").unwrap(), 1);
+        let parsed2 = TrendGraph::parse(node.class_data()).unwrap();
+        assert_eq!(parsed2.channels[1].variable_name().as_deref(), Some("Tank.Press2"));
+
+        set_trend_properties(&mut node, &[("channel_2".into(), "".into()), ("trigger_clear".into(), "".into())].into()).unwrap();
+        let parsed3 = TrendGraph::parse(node.class_data()).unwrap();
+        assert!(!parsed3.channels[1].is_enabled());
+        assert_eq!(parsed3.enable_trigger_clear, 0);
     }
 }

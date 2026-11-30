@@ -7,10 +7,14 @@ use vijeo_core::{AnimationSpec, NewObject, PanelEditOp, PanelInsertItem, PanelOb
 use crate::objects::{Clip, Node};
 use crate::widgets::alarm_summary;
 use crate::widgets::anim;
+use crate::widgets::bargraph;
 use crate::widgets::build::{self, PanelLookup};
 use crate::widgets::expr;
+use crate::widgets::lamp;
+use crate::widgets::meter;
 use crate::widgets::smartobj::{self, PropInput};
 use crate::widgets::switch;
+use crate::widgets::trend;
 
 use super::disk::{is_anim_property_key, replace_node_structured_and_raw};
 use super::links::{format_remap_summary, remap_node_panel_ids_breakdown};
@@ -74,10 +78,14 @@ fn apply_node_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Resu
         "Switch" => switch::set_switch_properties(n, props),
         "DataDisplay" => expr::set_data_display_properties(n, props),
         "NativeList" => expr::set_native_list_properties(n, props),
+        "Lamp" => lamp::set_lamp_properties(n, props),
+        "BarGraph" => bargraph::set_bargraph_properties(n, props),
+        "Meter" => meter::set_meter_properties(n, props),
+        "TrendGraph" => trend::set_trend_properties(n, props),
         kind => {
             if let Some(bad_key) = props.keys().find(|k| !is_anim_property_key(k)) {
                 return Err(format!(
-                    "'{}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: interlock, visibility)",
+                    "'{}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: variable, data_type, format, whole_digits, decimal_digits, zero_suppress, round_off, display_length, input_status, interlock, visibility)",
                     n.name()
                 ));
             }
@@ -134,22 +142,40 @@ pub fn has_property_edits(ops: &[PanelEditOp]) -> bool {
 const MAX_STRINGS: usize = 40;
 
 /// Extracts display texts and variable names from an object's strings. Variable references appear in several
-/// forms (`TagDB.X`, `X`, `${F,...}$.{T,...}`): the name is taken from `TagDB.X` and the rest are omitted.
+/// forms (`TagDB.X`, `X`, `{F,...}.{T,...}`): the name is taken from `TagDB.X` lines and `{F,...}.{T,...}` raw
+/// links (covering uncompiled expressions), and the raw/internal strings are omitted from display texts.
 fn classify(strings: Vec<String>) -> (Vec<String>, Vec<String>) {
     let mut vars: Vec<String> = Vec::new();
+    let mut push_var = |v: &str| {
+        let v = v.trim();
+        if !v.is_empty() && !v.contains('(') && !v.contains(' ') && !vars.iter().any(|x| x == v) {
+            vars.push(v.to_owned());
+        }
+    };
     for s in &strings {
-        if let Some(v) = s.strip_prefix("TagDB.") {
-            if !vars.iter().any(|x| x == v) {
-                vars.push(v.to_owned());
+        for line in s.lines() {
+            if let Some(v) = line.trim().strip_prefix("TagDB.") {
+                push_var(v);
+            }
+        }
+        if s.contains("{T,") || s.contains("{F,") {
+            for v in expr::extract_raw_vars(s) {
+                push_var(&v);
             }
         }
     }
     let mut texts: Vec<String> = Vec::new();
     let mut priority: Vec<String> = Vec::new();
     for s in strings {
-        let internal = s.starts_with("TagDB.") || s.contains("{T,") || s.contains("{F,") || vars.contains(&s);
-        if !internal && !s.trim().is_empty() {
-            if s.starts_with("interlock=")
+        let trimmed = s.trim();
+        let internal = trimmed.starts_with("TagDB.")
+            || s.contains("{T,")
+            || s.contains("{F,")
+            || vars.iter().any(|v| v == trimmed);
+        if !internal && !trimmed.is_empty() {
+            if s.starts_with("numeric=")
+                || s.starts_with("length=")
+                || s.starts_with("interlock=")
                 || s.starts_with("visibility=")
                 || s.starts_with("alarm_group=")
                 || s.starts_with("touch=")
@@ -703,6 +729,20 @@ mod tests {
         let il = sw.interlock.as_ref().unwrap();
         assert_eq!(il.compiled, "(TagDB.HMI_Local_SET.getIntValue(0)) ==5");
         assert!(to_objects(&clip)[0].strings.iter().any(|s| s == "interlock=HMI_Local_SET == 5"));
+    }
+
+    #[test]
+    fn classify_extracts_uncompiled_raw_links_and_trims_newlines() {
+        let (texts, vars) = classify(vec![
+            "TagDB.SET3_A\nTagDB.SET3_B\n".into(),
+            "{T,2:1.99,SET3_Uncompiled}".into(),
+            "{F,2:1.5,Folder}.{T,2:1.6,Nested}".into(),
+            "SET3_A\n".into(),
+            "TextoLocRemCompleto".into(),
+            "interlock=HMI_Local_SET == 5".into(),
+        ]);
+        assert_eq!(vars, vec!["SET3_A", "SET3_B", "SET3_Uncompiled", "Folder.Nested"]);
+        assert_eq!(texts, vec!["TextoLocRemCompleto", "interlock=HMI_Local_SET == 5"]);
     }
 }
 

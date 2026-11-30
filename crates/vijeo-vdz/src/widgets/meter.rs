@@ -5,10 +5,14 @@
 //! Verified byte-for-byte against `docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF`.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
+use super::anim;
 use super::bargraph::bar_col;
 use super::bin::{Reader, Writer, R};
-use super::expr::Expr;
+use super::expr::{Expr, ValueKind};
 use super::hmi::{ColorBlock, LabelStorage};
+use crate::objects::Node;
 
 /// Class GUID for Meter (`Meter.dll`).
 pub const GUID_METER: &str = "{EA3D9D75-06D9-416C-B794-7E520FD73B7A}";
@@ -81,8 +85,8 @@ pub struct Meter {
 }
 
 fn expr_var_name(e: &Expr) -> Option<String> {
-    if let Some(first) = e.lists[0].lines().find(|l| !l.trim().is_empty()) {
-        return Some(first.trim().to_owned());
+    if let Some(first) = e.referenced_vars().into_iter().next() {
+        return Some(first);
     }
     let s = e.compiled.trim();
     if s.is_empty() {
@@ -255,6 +259,178 @@ impl Meter {
     }
 }
 
+/// Updates properties on a `Meter` node (`variable`, `min`, `max`, `security_group`, plus
+/// animation-backed `interlock` and `visibility`). `var_is_float` lets offline callers supply
+/// TagDb data types so REAL variables compile with `.getFloatValue(0)` and integer variables with
+/// `.getIntValue(0)`. Returns `(changes, referenced_variables)`.
+pub fn set_meter_properties_with(
+    node: &mut Node,
+    props: &BTreeMap<String, String>,
+    var_is_float: impl Fn(&str) -> Option<bool>,
+) -> R<(Vec<String>, Vec<String>)> {
+    if node.kind() != "Meter" {
+        return Err(format!("'{}' is a {}, not a Meter", node.name(), node.kind()));
+    }
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut m = Meter::parse(node.class_data())?;
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    let mut anim_props = BTreeMap::new();
+    let mut class_dirty = false;
+    let mut add_vars = |e: &Expr| {
+        for v in e.referenced_vars() {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    };
+
+    for (key, value) in props {
+        let v = value.trim();
+        match key.to_ascii_lowercase().as_str() {
+            "variable" | "var" | "tag" => {
+                if v.is_empty() {
+                    return Err(format!("Meter '{}': 'variable' cannot be empty", node.name()));
+                }
+                let default_float = m.variable.l24 == 0x80;
+                let vk = match var_is_float(v) {
+                    Some(true) => ValueKind::Float,
+                    Some(false) => ValueKind::Int,
+                    None => {
+                        if default_float {
+                            ValueKind::Float
+                        } else {
+                            ValueKind::Int
+                        }
+                    }
+                };
+                let l28 = if m.variable.l28 != 0 { m.variable.l28 } else { 0x1005 };
+                let mut e = Expr::parse_value_with(v, vk, l28, |name| var_is_float(name).unwrap_or(vk == ValueKind::Float))?;
+                if m.variable.flags != 0 {
+                    e.flags = m.variable.flags;
+                }
+                add_vars(&e);
+                let ui = e.ui_string();
+                m.variable = e;
+                class_dirty = true;
+                changes.push(format!("variable = {ui}"));
+            }
+            "min" | "min_expr" | "minimum" => {
+                if v.is_empty() {
+                    return Err(format!("Meter '{}': 'min' cannot be empty", node.name()));
+                }
+                let mut e = if v.parse::<f64>().is_ok() {
+                    let mut c = Expr::constant(v, "");
+                    if m.min_expr.l28 != 0 {
+                        c.l28 = m.min_expr.l28;
+                    }
+                    c
+                } else {
+                    let vk = if var_is_float(v) == Some(true) || m.min_expr.l24 == 0x80 {
+                        ValueKind::Float
+                    } else {
+                        ValueKind::Int
+                    };
+                    let l28 = if m.min_expr.l28 != 0 { m.min_expr.l28 } else { 5 };
+                    Expr::parse_value_with(v, vk, l28, |name| var_is_float(name).unwrap_or(vk == ValueKind::Float))?
+                };
+                if m.min_expr.flags != 0 {
+                    e.flags = m.min_expr.flags;
+                }
+                add_vars(&e);
+                let ui = e.ui_string();
+                m.min_expr = e;
+                class_dirty = true;
+                changes.push(format!("min = {ui}"));
+            }
+            "max" | "max_expr" | "maximum" => {
+                if v.is_empty() {
+                    return Err(format!("Meter '{}': 'max' cannot be empty", node.name()));
+                }
+                let mut e = if v.parse::<f64>().is_ok() {
+                    let mut c = Expr::constant(v, "");
+                    if m.max_expr.l28 != 0 {
+                        c.l28 = m.max_expr.l28;
+                    }
+                    c
+                } else {
+                    let vk = if var_is_float(v) == Some(true) || m.max_expr.l24 == 0x80 {
+                        ValueKind::Float
+                    } else {
+                        ValueKind::Int
+                    };
+                    let l28 = if m.max_expr.l28 != 0 { m.max_expr.l28 } else { 5 };
+                    Expr::parse_value_with(v, vk, l28, |name| var_is_float(name).unwrap_or(vk == ValueKind::Float))?
+                };
+                if m.max_expr.flags != 0 {
+                    e.flags = m.max_expr.flags;
+                }
+                add_vars(&e);
+                let ui = e.ui_string();
+                m.max_expr = e;
+                class_dirty = true;
+                changes.push(format!("max = {ui}"));
+            }
+            "security_group" | "securitygroup" => {
+                m.security_group = v.to_owned();
+                class_dirty = true;
+                changes.push(format!("security_group = {v}"));
+            }
+            "interlock" | "interlock_tag" | "interlocktag" | "visibility" | "visibility_control" | "visibilitycontrol" => {
+                anim_props.insert(key.clone(), value.clone());
+            }
+            _ => {
+                return Err(format!(
+                    "Meter '{}' does not support property '{key}' (supported: variable, min, max, security_group, interlock, visibility)",
+                    node.name()
+                ));
+            }
+        }
+    }
+
+    if class_dirty {
+        node.set_class_data(&m.write())?;
+    }
+    if !anim_props.is_empty() {
+        let (ach, avars) = anim::set_node_anim_properties(node, &anim_props)?;
+        changes.extend(ach);
+        for v in avars {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    }
+    Ok((changes, vars))
+}
+
+/// Updates properties on a `Meter` node without TagDb type metadata (clipboard/online mode).
+pub fn set_meter_properties(node: &mut Node, props: &BTreeMap<String, String>) -> R<(Vec<String>, Vec<String>)> {
+    set_meter_properties_with(node, props, |_| None)
+}
+
+/// Replaces `old` with `new` inside structured expressions of a `Meter`
+/// (`variable`, `min_expr`, `max_expr`, `scale_expr`). Returns how many expressions were updated.
+pub fn replace_meter_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
+    if node.kind() != "Meter" {
+        return Ok(0);
+    }
+    let Ok(mut m) = Meter::parse(node.class_data()) else {
+        return Ok(0);
+    };
+    let mut hits = 0;
+    for e in [&mut m.variable, &mut m.min_expr, &mut m.max_expr, &mut m.scale_expr] {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if hits > 0 {
+        node.set_class_data(&m.write())?;
+    }
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +476,25 @@ mod tests {
         let re = Meter::parse(&m.write()).unwrap();
         assert_eq!(re.variable_name().as_deref(), Some("Motor.Speed"));
         assert_eq!(re.variables(), vec!["Motor.Speed"]);
+
+        // Exercise set_meter_properties_with + replace_meter_expressions on the real node.
+        let mut m_node = node.clone();
+        let props: BTreeMap<String, String> = [
+            ("variable".into(), "Motor.SpeedReal".into()),
+            ("min".into(), "0".into()),
+            ("max".into(), "3000".into()),
+        ]
+        .into();
+        let (ch, vars) = set_meter_properties_with(&mut m_node, &props, |v| Some(v.contains("Real"))).unwrap();
+        assert_eq!(ch.len(), 3);
+        assert_eq!(vars, vec!["Motor.SpeedReal"]);
+        let edited = Meter::parse(m_node.class_data()).unwrap();
+        assert_eq!(edited.write(), m_node.class_data());
+        assert_eq!(edited.variable.compiled, "(TagDB.Motor.SpeedReal.getFloatValue(0))");
+        assert_eq!(edited.max_text(), "3000");
+
+        assert_eq!(replace_meter_expressions(&mut m_node, "Motor.SpeedReal", "Motor.SpeedReal2").unwrap(), 1);
+        let edited2 = Meter::parse(m_node.class_data()).unwrap();
+        assert_eq!(edited2.variable_name().as_deref(), Some("Motor.SpeedReal2"));
     }
 }

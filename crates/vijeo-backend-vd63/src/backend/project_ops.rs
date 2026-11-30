@@ -382,6 +382,9 @@ impl TargetOps for Vd63Backend {
         self.require(Capability::PanelManage)?;
         let new = new_name.trim();
         validate::identifier("new_name", new)?;
+        if kind == PanelKind::Popup && vijeo_core::validate::is_reserved_word(new) {
+            return Err(VijeoError::invalid("new_name", format!("'{new}' is a Vijeo-Designer reserved word (Error 2003)")));
+        }
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0).name;
         let (_, screens) = self.swx_screens_of_target(&inst, &t)?;
@@ -389,10 +392,10 @@ impl TargetOps for Vd63Backend {
         if s.name == new {
             return Err(VijeoError::invalid("new_name", format!("\"{}\" already has that name", screen_path(kind, &s.path))));
         }
-        if let Some(o) = screens.iter().find(|o| o.popup == s.popup && o.path != s.path && o.name.eq_ignore_ascii_case(new)) {
+        if let Some(o) = screens.iter().find(|o| o.popup == s.popup && o.number != s.number && !o.name.is_empty() && o.name.eq_ignore_ascii_case(new)) {
             return Err(VijeoError::invalid("new_name", format!("{} with that name already exists: {}", kind_label(kind), screen_path(kind, &o.path))));
         }
-        let got = inst.with_ui("rename screen", |u| u.rename_screen(&t, s.popup, &s.path, new))?;
+        let got = inst.with_ui("rename screen", |u| u.rename_screen(&t, s.popup, &s.path, Some(s.number), new))?;
         self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let path = match s.path.rsplit_once('\\') {
@@ -431,7 +434,7 @@ impl TargetOps for Vd63Backend {
                 ),
             ));
         }
-        inst.with_ui("delete screen", |u| u.delete_screen(&t, s.popup, &s.path))?;
+        inst.with_ui("delete screen", |u| u.delete_screen(&t, s.popup, &s.path, Some(s.number)))?;
         self.swx_cache.invalidate(&inst.swx_path);
         inst.mark_unsaved();
         let mut notes = Vec::new();
@@ -459,7 +462,7 @@ fn kind_label(kind: PanelKind) -> &'static str {
     }
 }
 
-/// Finds a screen of `kind` by its path (`BP:\Folder\Panel`, `Folder\Panel`; for popups, `Folder\Window`)
+/// Finds a screen of `kind` by its path (`BP:\Folder\Panel`, `Folder\Panel`; for popups, window name, `W<number>`, `<number>`, or unique `""`)
 /// or by its name if unique.
 pub(super) fn find_screen(screens: &[vxml::Screen], kind: PanelKind, want: &str) -> VijeoResult<vxml::Screen> {
     let popup = kind == PanelKind::Popup;
@@ -469,19 +472,65 @@ pub(super) fn find_screen(screens: &[vxml::Screen], kind: PanelKind, want: &str)
     }
     let w = w.trim_matches('\\');
     let all: Vec<&vxml::Screen> = screens.iter().filter(|s| s.popup == popup).collect();
-    if let Some(s) = all.iter().find(|s| s.path.eq_ignore_ascii_case(w)) {
-        return Ok((*s).clone());
+    if popup && w.is_empty() {
+        let empty: Vec<&&vxml::Screen> = all.iter().filter(|s| s.name.trim().is_empty()).collect();
+        return match empty.as_slice() {
+            [s] => Ok((**s).clone()),
+            [] => Err(VijeoError::invalid("panel", "no unnamed popup window exists in the target")),
+            many => Err(VijeoError::invalid(
+                "panel",
+                format!(
+                    "multiple unnamed popup windows exist; specify by WindowID: {}",
+                    many.iter().map(|s| format!("W{}", s.number)).collect::<Vec<_>>().join(", ")
+                ),
+            )),
+        };
     }
-    let by_name: Vec<&&vxml::Screen> = all.iter().filter(|s| s.name.eq_ignore_ascii_case(w)).collect();
-    match by_name.as_slice() {
-        [s] => Ok((**s).clone()),
-        [] if all.is_empty() => Err(VijeoError::invalid("panel", format!("\"{want}\" is not {}: the target has none", kind_label(kind)))),
-        [] => Err(VijeoError::invalid(
-            "panel",
-            format!("\"{want}\" is not {} (available: {})", kind_label(kind), all.iter().map(|s| screen_path(kind, &s.path)).collect::<Vec<_>>().join(", ")),
-        )),
-        many => Err(VijeoError::invalid("panel", format!("\"{want}\" is ambiguous, specify the full path: {}", many.iter().map(|s| screen_path(kind, &s.path)).collect::<Vec<_>>().join(", ")))),
+    if !w.is_empty() {
+        let exact: Vec<&&vxml::Screen> = all.iter().filter(|s| s.path.eq_ignore_ascii_case(w)).collect();
+        if exact.len() == 1 {
+            return Ok((*exact[0]).clone());
+        }
+        let by_name: Vec<&&vxml::Screen> = all.iter().filter(|s| s.name.eq_ignore_ascii_case(w)).collect();
+        if by_name.len() == 1 {
+            return Ok((*by_name[0]).clone());
+        }
+        if by_name.len() > 1 {
+            return Err(VijeoError::invalid(
+                "panel",
+                format!(
+                    "\"{want}\" is ambiguous, specify the full path: {}",
+                    by_name.iter().map(|s| screen_path(kind, &s.path)).collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        }
+        if popup {
+            let num_part = w.strip_prefix(['W', 'w']).unwrap_or(w);
+            if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(num) = num_part.parse::<u32>() {
+                    let by_id: Vec<&&vxml::Screen> = all.iter().filter(|s| s.number == num).collect();
+                    if by_id.len() == 1 {
+                        return Ok((*by_id[0]).clone());
+                    }
+                }
+            }
+        }
     }
+    if all.is_empty() {
+        return Err(VijeoError::invalid("panel", format!("\"{want}\" is not {}: the target has none", kind_label(kind))));
+    }
+    let avail = all
+        .iter()
+        .map(|s| {
+            if popup && s.path.is_empty() {
+                format!("W{} (unnamed)", s.number)
+            } else {
+                screen_path(kind, &s.path)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(VijeoError::invalid("panel", format!("\"{want}\" is not {} (available: {avail})", kind_label(kind))))
 }
 
 impl BuildOps for Vd63Backend {
@@ -569,5 +618,25 @@ impl CatalogOps for Vd63Backend {
         self.drop_probe_project(&mut project);
         probe::store(&cache, &self.inst, &probed)?;
         Ok(ModelProbeReport { cache, probed, skipped, duration_ms: t0.elapsed().as_millis() as u64 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_screen_resolves_popup_by_name_window_id_and_unique_empty() {
+        let screens = vec![
+            vxml::Screen { popup: false, path: "Start".into(), name: "Start".into(), number: 1, panel_ids: vec!["P1".into()] },
+            vxml::Screen { popup: true, path: "Confirmaciones".into(), name: "Confirmaciones".into(), number: 1, panel_ids: vec!["P10001".into()] },
+            vxml::Screen { popup: true, path: "".into(), name: "".into(), number: 3, panel_ids: vec!["P11301".into(), "P11302".into()] },
+        ];
+        assert_eq!(find_screen(&screens, PanelKind::Popup, "Confirmaciones").unwrap().number, 1);
+        assert_eq!(find_screen(&screens, PanelKind::Popup, "W3").unwrap().number, 3);
+        assert_eq!(find_screen(&screens, PanelKind::Popup, "w3").unwrap().number, 3);
+        assert_eq!(find_screen(&screens, PanelKind::Popup, "3").unwrap().number, 3);
+        assert_eq!(find_screen(&screens, PanelKind::Popup, "").unwrap().number, 3);
+        assert!(find_screen(&screens, PanelKind::Base, "").is_err());
     }
 }

@@ -94,9 +94,13 @@ impl ConfigOps for Vd63Backend {
         };
         // Models with ETH2 (HMIG2U, HMIG3U, HMIG3X) are all in the catalog. One not listed (such as
         // HMISTO531_532 in the Machine Expert examples) is treated as single-Ethernet.
+        let target_idx = targets.iter().position(|x| x.storage == t.storage).unwrap_or(0);
         let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
-        let swx_changes = swx_changes_from_extended(changes);
+        let swx_changes = swx_changes_from_extended(changes)?;
         let mut edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
+        if !edit.renamed_equipment.is_empty() {
+            sync_equipment_renames_in_tagdb(&mut cfb, target_idx, &edit.expected.name, &edit.renamed_equipment, &mut notes)?;
+        }
         if let Some(ch) = apply_initial_panel_id(&mut cfb, &t, changes)? {
             edit.changes.push(ch);
         }
@@ -481,7 +485,19 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
         let k = target_index(&names, req.target.as_deref())?;
-        let renamed = screens::rename_panel(&mut cfb, k, req.group.as_deref(), &req.panel, &req.new_name).map_err(|e| VijeoError::invalid("panel", e))?;
+        let popup_window = req.kind == Some(PanelKind::Popup) && !req.panel.contains('\\') && !req.panel.contains('/');
+        let renamed = screens::rename_panel_with_kind(&mut cfb, k, req.group.as_deref(), popup_window, &req.panel, &req.new_name)
+            .map_err(|e| VijeoError::invalid("panel", e))?;
+        if renamed.group == screens::POPUP && !renamed.path.contains('\\') && !renamed.old_path.is_empty() {
+            let script_hits = screens::popup_window_script_references(&mut cfb, k, &renamed.old_path);
+            if !script_hits.is_empty() {
+                notes.push(format!(
+                    "warning: script(s) still reference old popup window «{}» (LPopupWindow, not rewritten): {}",
+                    renamed.old_path,
+                    script_hits.join("; ")
+                ));
+            }
+        }
         let written = if req.dry_run {
             notes.push("dry_run: nothing was written".into());
             false
@@ -774,6 +790,7 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let targets = swx::read_targets(&mut cfb, None);
         let t = select_single_target(targets, req.target.as_deref())?;
+        let scan_rate_ms = resolve_scan_rate_ms(req.scan_mode, req.scan_interval.as_deref(), req.scan_rate_ms)?;
         let swx_req = swx::OfflineEquipmentAdd {
             driver: req.driver.clone(),
             name: req.name.clone(),
@@ -782,10 +799,12 @@ impl ConfigOps for Vd63Backend {
             port: req.port,
             unit_id: req.unit_id,
             scan_group_name: req.scan_group_name.clone(),
-            scan_rate_ms: req.scan_rate_ms,
+            scan_rate_ms,
         };
         let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
-        sync_scan_group_to_tagdb(&mut cfb, &t.name, added.ns_scan_group_id, &added.scan_group.name)?;
+        let explicit_sg = req.scan_group_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let tagdb_sg_name = explicit_sg.unwrap_or(&added.equipment.name);
+        sync_scan_group_to_tagdb(&mut cfb, &t.name, added.ns_scan_group_id, tagdb_sg_name)?;
         if let Some(tpl) = &added.cloned_from {
             let addr_note = added
                 .equipment
@@ -829,6 +848,13 @@ impl ConfigOps for Vd63Backend {
         let targets = swx::read_targets(&mut cfb, None);
         let t = select_single_target(targets, req.target.as_deref())?;
         let removed = swx::remove_equipment_offline(&mut cfb, &t.storage, &req.driver, &req.equipment)?;
+        sync_equipment_remove_in_tagdb(
+            &mut cfb,
+            &t.name,
+            &removed.equipment,
+            &removed.removed_scan_groups,
+            &removed.removed_scan_group_ns_ids,
+        )?;
         let written = if req.dry_run {
             notes.push("dry_run: nothing was written".into());
             false
@@ -857,13 +883,23 @@ impl ConfigOps for Vd63Backend {
         let targets = swx::read_targets(&mut cfb, None);
         let t = select_single_target(targets, req.target.as_deref())?;
 
-        let sg_needle = req.scan_group.trim();
-        let (drv_name, drv_storage, eq_name, eq_storage) =
-            resolve_scan_group_location(&mut cfb, &t, req.driver.as_deref(), req.equipment.as_deref(), sg_needle)?;
+        let scan_rate_ms = resolve_scan_rate_ms(req.scan_mode, req.scan_interval.as_deref(), req.scan_rate_ms)?;
+        let (drv_name, drv_storage, eq_name, eq_storage, resolved_sg) = resolve_scan_group_location(
+            &mut cfb,
+            &t,
+            req.driver.as_deref(),
+            req.equipment.as_deref(),
+            req.scan_group.as_deref(),
+        )?;
 
-        let swx_changes = swx::ScanGroupChanges { new_name: req.new_name.clone(), scan_rate_ms: req.scan_rate_ms };
-        let changes = swx::edit_scan_group(&mut cfb, &t.storage, &drv_storage, &eq_storage, sg_needle, &swx_changes)?;
-        let final_name = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(sg_needle);
+        let swx_changes = swx::ScanGroupChanges { new_name: req.new_name.clone(), scan_rate_ms };
+        let changes = swx::edit_scan_group(&mut cfb, &t.storage, &drv_storage, &eq_storage, &resolved_sg, &swx_changes)?;
+        if let Some(nn) = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !resolved_sg.eq_ignore_ascii_case(nn) || resolved_sg != nn {
+                sync_scan_group_rename_in_tagdb(&mut cfb, &t.name, &resolved_sg, nn)?;
+            }
+        }
+        let final_name = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&resolved_sg);
         let updated_sg = swx::read_scan_groups(&mut cfb, &t.storage, &drv_storage, &eq_storage)?
             .into_iter()
             .find(|sg| sg.name.eq_ignore_ascii_case(final_name))
@@ -1288,6 +1324,94 @@ pub(super) fn sync_scan_group_to_tagdb(cfb: &mut Cfb, target_name: &str, ns_scan
     Ok(())
 }
 
+pub(super) fn sync_scan_group_rename_in_tagdb(cfb: &mut Cfb, target_name: &str, old_name: &str, new_name: &str) -> VijeoResult<()> {
+    let Ok((mut db, _)) = read_tagdb(cfb, Some(target_name)) else {
+        return Ok(());
+    };
+    let changed = db
+        .rename_scan_group(old_name, new_name)
+        .map_err(|e| VijeoError::invalid("new_name", format!("failed to rename scan group \"{old_name}\" in TagDatabase: {e}")))?;
+    if changed {
+        let (tagdb_bytes, _) = db.into_streams();
+        swx::write_stream(cfb, "/Services/TagDatabase", &tagdb_bytes)?;
+    }
+    Ok(())
+}
+
+pub(super) fn sync_equipment_renames_in_tagdb(
+    cfb: &mut Cfb,
+    target_idx: usize,
+    target_name: &str,
+    renamed: &[swx::RenamedEquipmentInfo],
+    notes: &mut Vec<String>,
+) -> VijeoResult<()> {
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    if let Ok((mut db, _)) = read_tagdb(cfb, Some(target_name)) {
+        let pairs: Vec<(String, String, Vec<u32>)> = renamed
+            .iter()
+            .map(|r| (r.old_name.clone(), r.new_name.clone(), r.scan_group_ns_ids.clone()))
+            .collect();
+        let updated = db
+            .rename_equipment_scan_groups(&pairs)
+            .map_err(|e| VijeoError::invalid("new_name", format!("failed to sync renamed equipment in TagDatabase: {e}")))?;
+        if updated > 0 {
+            let (tagdb_bytes, _) = db.into_streams();
+            swx::write_stream(cfb, "/Services/TagDatabase", &tagdb_bytes)?;
+        }
+    }
+    for r in renamed {
+        if r.old_name != r.new_name {
+            let script_hits = swx::equipment_script_references(cfb, target_idx, &r.old_name);
+            if !script_hits.is_empty() {
+                notes.push(format!(
+                    "warning: script(s) still reference old equipment «{}» (LProtocol, not rewritten): {}",
+                    r.old_name,
+                    script_hits.join("; ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sync_equipment_remove_in_tagdb(
+    cfb: &mut Cfb,
+    target_name: &str,
+    equipment_name: &str,
+    removed_sg_names: &[String],
+    removed_sg_ns_ids: &[u32],
+) -> VijeoResult<()> {
+    let Ok((mut db, _)) = read_tagdb(cfb, Some(target_name)) else {
+        return Ok(());
+    };
+    let mut names = removed_sg_names.to_vec();
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(equipment_name)) {
+        names.push(equipment_name.to_owned());
+    }
+    let vars = db.variables_using_scan_groups(removed_sg_ns_ids, &names);
+    if !vars.is_empty() {
+        let preview = if vars.len() <= 5 {
+            vars.join(", ")
+        } else {
+            format!("{}, ... (+{} more)", vars[..5].join(", "), vars.len() - 5)
+        };
+        return Err(VijeoError::Refused(format!(
+            "cannot remove equipment \"{equipment_name}\": {} variable(s) still reference its scan group ({preview}); reassign or delete them first to avoid Vijeo Error 1110",
+            vars.len()
+        )));
+    }
+    let removed = db
+        .remove_scan_groups(removed_sg_ns_ids, &names)
+        .map_err(|e| VijeoError::Internal(format!("failed to remove scan groups of \"{equipment_name}\" from TagDatabase: {e}")))?;
+    if !removed.is_empty() {
+        let (tagdb_bytes, _) = db.into_streams();
+        swx::write_stream(cfb, "/Services/TagDatabase", &tagdb_bytes)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn clone_panel_dispatch(
     cfb: &mut Cfb,
@@ -1338,8 +1462,29 @@ pub(super) fn clone_panel_dispatch(
     }
 }
 
-pub(super) fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -> swx::ExtendedTargetChanges {
-    swx::ExtendedTargetChanges {
+pub(super) fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -> VijeoResult<swx::ExtendedTargetChanges> {
+    let mut equipment = Vec::with_capacity(changes.equipment.len());
+    for e in &changes.equipment {
+        let scan_rate_ms = resolve_scan_rate_ms(e.scan_mode, e.scan_interval.as_deref(), e.scan_rate_ms)?;
+        equipment.push(swx::ExtendedEquipmentChanges {
+            name: e.name.clone(),
+            driver: e.driver.clone(),
+            ip_address: e.ip_address.clone(),
+            port: e.port,
+            unit_id: e.unit_id,
+            transport: e.transport.clone(),
+            secondary_ip: e.secondary_ip.clone(),
+            frame_length: e.frame_length,
+            uses_iec_syntax: e.uses_iec_syntax,
+            word_order: e.word_order,
+            byte_order: e.byte_order,
+            iec_address_mode: e.iec_address_mode,
+            slave_address: e.slave_address,
+            scan_rate_ms,
+            new_name: e.new_name.clone(),
+        });
+    }
+    Ok(swx::ExtendedTargetChanges {
         download: changes.download.clone(),
         eth2: changes.eth2.as_ref().map(|e| swx::Eth2Changes {
             ip_address: e.ip_address.clone(),
@@ -1358,26 +1503,8 @@ pub(super) fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -
             .iter()
             .map(|d| swx::DriverConfigChanges { driver: d.driver.clone(), settings: d.settings.clone() })
             .collect(),
-        equipment: changes
-            .equipment
-            .iter()
-            .map(|e| swx::ExtendedEquipmentChanges {
-                name: e.name.clone(),
-                driver: e.driver.clone(),
-                ip_address: e.ip_address.clone(),
-                port: e.port,
-                unit_id: e.unit_id,
-                transport: e.transport.clone(),
-                secondary_ip: e.secondary_ip.clone(),
-                frame_length: e.frame_length,
-                uses_iec_syntax: e.uses_iec_syntax,
-                word_order: e.word_order,
-                byte_order: e.byte_order,
-                iec_address_mode: e.iec_address_mode,
-                slave_address: e.slave_address,
-            })
-            .collect(),
-    }
+        equipment,
+    })
 }
 
 pub(super) fn resolve_scan_group_location(
@@ -1385,11 +1512,73 @@ pub(super) fn resolve_scan_group_location(
     t: &TargetConfig,
     driver: Option<&str>,
     equipment: Option<&str>,
-    sg_needle: &str,
-) -> VijeoResult<(String, String, String, String)> {
+    scan_group: Option<&str>,
+) -> VijeoResult<(String, String, String, String, String)> {
     let drv_filter = driver.map(str::trim).filter(|s| !s.is_empty());
     let eq_filter = equipment.map(str::trim).filter(|s| !s.is_empty());
-    let mut matches: Vec<(String, String, String, String)> = Vec::new();
+    let sg_filter = scan_group.map(str::trim).filter(|s| !s.is_empty());
+
+    if sg_filter.is_none() && eq_filter.is_none() {
+        return Err(VijeoError::invalid("scan_group", "specify scan_group or equipment"));
+    }
+
+    if let Some(sg_needle) = sg_filter {
+        let mut matches: Vec<(String, String, String, String, String)> = Vec::new();
+        for d in &t.drivers {
+            if let Some(df) = drv_filter {
+                if !d.name.eq_ignore_ascii_case(df) {
+                    continue;
+                }
+            }
+            for e in &d.equipment {
+                if let Some(ef) = eq_filter {
+                    if !e.name.eq_ignore_ascii_case(ef) {
+                        continue;
+                    }
+                }
+                if let Ok(sgs) = swx::read_scan_groups(cfb, &t.storage, &d.storage, &e.storage) {
+                    if let Some(sg) = sgs.iter().find(|sg| sg.name.eq_ignore_ascii_case(sg_needle)) {
+                        matches.push((d.name.clone(), d.storage.clone(), e.name.clone(), e.storage.clone(), sg.name.clone()));
+                    }
+                }
+            }
+        }
+        match matches.len() {
+            1 => return Ok(matches.remove(0)),
+            n if n > 1 => {
+                let places: Vec<String> = matches.iter().map(|(d, _, e, _, _)| format!("{d}/{e}")).collect();
+                return Err(VijeoError::invalid(
+                    "scan_group",
+                    format!("scan group \"{sg_needle}\" appears in multiple equipment items ({}): specify driver and/or equipment", places.join(", ")),
+                ));
+            }
+            _ => {
+                // Fallback: when `equipment` was omitted and `scan_group` matches an equipment name
+                // (Vijeo displays equipment names as the default scan group name), resolve its unique scan group.
+                if eq_filter.is_none() {
+                    if let Ok(resolved) = resolve_scan_group_by_equipment(cfb, t, drv_filter, sg_needle) {
+                        return Ok(resolved);
+                    }
+                }
+                return Err(VijeoError::invalid(
+                    "scan_group",
+                    format!("scan group \"{sg_needle}\" does not exist in target \"{}\"", t.name),
+                ));
+            }
+        }
+    }
+
+    resolve_scan_group_by_equipment(cfb, t, drv_filter, eq_filter.unwrap())
+}
+
+fn resolve_scan_group_by_equipment(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    drv_filter: Option<&str>,
+    eq_needle: &str,
+) -> VijeoResult<(String, String, String, String, String)> {
+    let mut eq_matches: Vec<(String, String, String, String)> = Vec::new();
+    let mut all_eq_names: Vec<&str> = Vec::new();
     for d in &t.drivers {
         if let Some(df) = drv_filter {
             if !d.name.eq_ignore_ascii_case(df) {
@@ -1397,26 +1586,35 @@ pub(super) fn resolve_scan_group_location(
             }
         }
         for e in &d.equipment {
-            if let Some(ef) = eq_filter {
-                if !e.name.eq_ignore_ascii_case(ef) {
-                    continue;
-                }
-            }
-            if let Ok(sgs) = swx::read_scan_groups(cfb, &t.storage, &d.storage, &e.storage) {
-                if sgs.iter().any(|sg| sg.name.eq_ignore_ascii_case(sg_needle)) {
-                    matches.push((d.name.clone(), d.storage.clone(), e.name.clone(), e.storage.clone()));
-                }
+            all_eq_names.push(e.name.as_str());
+            if e.name.eq_ignore_ascii_case(eq_needle) {
+                eq_matches.push((d.name.clone(), d.storage.clone(), e.name.clone(), e.storage.clone()));
             }
         }
     }
-    match matches.len() {
-        0 => Err(VijeoError::invalid("scan_group", format!("scan group \"{sg_needle}\" does not exist in target \"{}\"", t.name))),
-        1 => Ok(matches.remove(0)),
+    let (drv_name, drv_storage, eq_name, eq_storage) = match eq_matches.len() {
+        0 => {
+            let hint = format_suggestions(eq_needle, all_eq_names);
+            return Err(VijeoError::invalid("equipment", format!("equipment \"{eq_needle}\" does not exist in target \"{}\"{hint}", t.name)));
+        }
+        1 => eq_matches.remove(0),
         _ => {
-            let places: Vec<String> = matches.iter().map(|(d, _, e, _)| format!("{d}/{e}")).collect();
+            let drvs: Vec<&str> = eq_matches.iter().map(|(d, ..)| d.as_str()).collect();
+            return Err(VijeoError::invalid(
+                "equipment",
+                format!("equipment \"{eq_needle}\" appears in multiple drivers ({}): specify driver", drvs.join(", ")),
+            ));
+        }
+    };
+    let sgs = swx::read_scan_groups(cfb, &t.storage, &drv_storage, &eq_storage)?;
+    match sgs.len() {
+        0 => Err(VijeoError::Refused(format!("equipment \"{eq_name}\" has no scan groups"))),
+        1 => Ok((drv_name, drv_storage, eq_name, eq_storage, sgs[0].name.clone())),
+        n => {
+            let names: Vec<&str> = sgs.iter().map(|s| s.name.as_str()).collect();
             Err(VijeoError::invalid(
                 "scan_group",
-                format!("scan group \"{sg_needle}\" appears in multiple equipment items ({}): specify driver and/or equipment", places.join(", ")),
+                format!("equipment \"{eq_name}\" has {n} scan groups ({}): specify scan_group", names.join(", ")),
             ))
         }
     }
@@ -1982,7 +2180,7 @@ fn enrich_scan_groups(cfb: &mut Cfb, targets: &mut [TargetConfig]) {
 }
 
 fn map_scan_group(sg: swx::ScanGroupConfig) -> ScanGroupInfo {
-    ScanGroupInfo { name: sg.name, storage: sg.storage, scan_rate_ms: sg.scan_rate_ms, data_sharing: sg.data_sharing }
+    ScanGroupInfo::from_raw(sg.name, sg.storage, sg.scan_rate_ms, sg.data_sharing)
 }
 
 impl Vd63Backend {
@@ -2268,20 +2466,37 @@ impl Vd63Backend {
             let mut equipment = Vec::new();
             for drv in &t.drivers {
                 for eq in &drv.equipment {
-                    let scan_groups = if !eq.scan_groups.is_empty() {
-                        eq.scan_groups.clone()
+                    let sg_details = if !eq.scan_group_details.is_empty() {
+                        eq.scan_group_details.clone()
                     } else {
                         swx::read_scan_groups(cfb, &t.storage, &drv.storage, &eq.storage)
                             .unwrap_or_default()
                             .into_iter()
-                            .map(|sg| sg.name)
+                            .map(map_scan_group)
                             .collect()
+                    };
+                    let scan_groups = if !sg_details.is_empty() {
+                        sg_details.iter().map(|sg| sg.name.clone()).collect()
+                    } else {
+                        eq.scan_groups.clone()
+                    };
+                    let scan_rate = match sg_details.as_slice() {
+                        [only] => only.scan_rate_display.clone(),
+                        many if !many.is_empty() => {
+                            let parts: Vec<String> = many
+                                .iter()
+                                .filter_map(|sg| sg.scan_rate_display.as_ref().map(|d| format!("{}={d}", sg.name)))
+                                .collect();
+                            (!parts.is_empty()).then(|| parts.join(", "))
+                        }
+                        _ => None,
                     };
                     equipment.push(OverviewEquipment {
                         driver: drv.name.clone(),
                         name: eq.name.clone(),
                         ip_address: eq.ip_address.clone(),
                         scan_groups,
+                        scan_rate,
                     });
                 }
             }

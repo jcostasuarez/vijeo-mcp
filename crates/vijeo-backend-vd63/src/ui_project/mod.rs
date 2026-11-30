@@ -367,7 +367,8 @@ pub fn build_copy(frame_dir: &Path, workspace: &Path, vdz: &Path, work: &Path, t
 mod tests {
     use super::dialogs::{classify, Answer};
     use super::navigator::{
-        find_family, navigator_label_is, node_name, parse_panel_label, pick, pick_navigator_child, title_matches_panel,
+        find_family, navigator_label_is, node_name, parse_panel_id_only, parse_panel_label, pick, pick_navigator_child,
+        title_matches_panel,
     };
     use super::*;
     use vijeo_ui::dialog::DialogInfo;
@@ -410,6 +411,10 @@ mod tests {
         assert_eq!(parse_panel_label("Base Panels"), None);
         assert_eq!(parse_panel_label("A: Start"), None);
         assert_eq!(parse_panel_label("7: "), None);
+        assert_eq!(parse_panel_id_only("3: "), Some(3));
+        assert_eq!(parse_panel_id_only("3: Modo"), Some(3));
+        assert_eq!(parse_panel_id_only("Base Panels"), None);
+        assert_eq!(parse_panel_id_only("A: Start"), None);
     }
 
     #[test]
@@ -530,11 +535,13 @@ mod tests {
             (20isize, "10002: Panel1".to_owned()),
             (30isize, "1000001 : Modelo_Gral".to_owned()),
             (40isize, "Standard".to_owned()),
+            (50isize, "3: ".to_owned()),
         ];
         assert_eq!(pick_navigator_child(&children, "Panel1", Some(10_002)), Some(20));
         assert_eq!(pick_navigator_child(&children, "Panel1", Some(10_001)), Some(10));
         assert_eq!(pick_navigator_child(&children, "Modelo_Gral", Some(1_000_001)), Some(30));
         assert_eq!(pick_navigator_child(&children, "Standard", Some(1_000_002)), Some(40));
+        assert_eq!(pick_navigator_child(&children, "", Some(3)), Some(50));
         assert_eq!(parse_panel_label("1000001 : Modelo_Gral"), Some((1_000_001, "Modelo_Gral".into())));
     }
 

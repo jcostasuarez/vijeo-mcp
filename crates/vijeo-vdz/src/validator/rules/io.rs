@@ -44,6 +44,22 @@ pub fn validate_io(target: &TargetConfig, out: &mut Vec<RawDiagnostic>) {
                     _ => {}
                 }
             }
+
+            for sg in &eq.scan_group_details {
+                if let Some(ms) = sg.scan_rate_ms {
+                    if !vijeo_core::is_valid_vijeo_scan_rate_ms(ms) {
+                        out.push(catalog::raw_diag(
+                            catalog::Severity::Warning,
+                            1110,
+                            &section,
+                            format!(
+                                "[{}] [{}] [Scan Rate] non-standard scan rate ({ms} ms); Vijeo 6.3 supports Fast (50 ms), Medium (250 ms), Slow (1000 ms), or UserDefined (00:02..=60:00 in whole seconds).",
+                                eq.name, sg.name
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
 }

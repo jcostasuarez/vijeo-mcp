@@ -459,10 +459,25 @@ fn smoke_offline_io_tools() {
     assert_eq!(eq0["scan_groups"], json!(["ScanGroup1"]), "{eq0}");
     assert_eq!(eq0["scan_group_details"][0]["name"], "ModbusEquipment01SG01", "{eq0}");
     assert_eq!(eq0["scan_group_details"][0]["storage"], "ScanGroup1", "{eq0}");
+    assert_eq!(eq0["scan_group_details"][0]["scan_mode"], "medium", "{eq0}");
+    assert_eq!(eq0["scan_group_details"][0]["scan_rate_display"], "Medium (250 ms)", "{eq0}");
     assert_eq!(eq0["scan_group_details"][0]["scan_rate_ms"], 250, "{eq0}");
     assert_eq!(eq0["scan_group_details"][0]["data_sharing"], 0, "{eq0}");
 
-    // 2. vdz_equipment_add (dry_run) does not write.
+    // 2. vdz_equipment_add (dry_run) does not write; invalid scan_rate_ms (500) is rejected cleanly.
+    let (err, bad_rate) = c.call(
+        "vdz_equipment_add",
+        json!({
+            "path": work,
+            "driver": "ModbusTCP",
+            "name": "PLC_BadRate",
+            "ip_address": "10.0.0.76",
+            "scan_rate_ms": 500,
+            "dry_run": true
+        }),
+    );
+    assert!(err, "expected 500 ms to be rejected, got: {bad_rate}");
+
     let (err, dry) = c.call(
         "vdz_equipment_add",
         json!({
@@ -473,7 +488,8 @@ fn smoke_offline_io_tools() {
             "port": 5020,
             "unit_id": 3,
             "scan_group_name": "PLC_Smoke2_SG",
-            "scan_rate_ms": 500,
+            "scan_mode": "user_defined",
+            "scan_interval": "00:05",
             "dry_run": true
         }),
     );
@@ -481,7 +497,7 @@ fn smoke_offline_io_tools() {
     let (err, cfg_dry) = c.call("target_config", json!({"path": work}));
     assert!(!err && cfg_dry["targets"][0]["drivers"][0]["equipment"].as_array().unwrap().len() == 1, "{cfg_dry}");
 
-    // 3. vdz_equipment_add (real write) adds the equipment and its scan group.
+    // 3. vdz_equipment_add (real write) adds the equipment and its scan group (UserDefined 00:05 = 5000 ms).
     let (err, added) = c.call(
         "vdz_equipment_add",
         json!({
@@ -492,10 +508,18 @@ fn smoke_offline_io_tools() {
             "port": 5020,
             "unit_id": 3,
             "scan_group_name": "PLC_Smoke2_SG",
-            "scan_rate_ms": 500
+            "scan_mode": "user_defined",
+            "scan_interval": "00:05"
         }),
     );
-    assert!(!err && added["written"] == true && added["equipment"]["ip_address"] == "10.0.0.77" && added["scan_group"]["scan_rate_ms"] == 500, "{added}");
+    assert!(
+        !err && added["written"] == true
+            && added["equipment"]["ip_address"] == "10.0.0.77"
+            && added["scan_group"]["scan_rate_ms"] == 5000
+            && added["scan_group"]["scan_mode"] == "user_defined"
+            && added["scan_group"]["scan_interval"] == "00:05",
+        "{added}"
+    );
 
     let (err, cfg_added) = c.call("target_config", json!({"path": work}));
     assert!(!err, "{cfg_added}");
@@ -503,27 +527,48 @@ fn smoke_offline_io_tools() {
     assert_eq!(eqs.len(), 2, "{cfg_added}");
     let eq2 = eqs.iter().find(|e| e["name"] == "PLC_Smoke2").expect("PLC_Smoke2 in target_config");
     assert_eq!(eq2["scan_group_details"][0]["name"], "PLC_Smoke2_SG", "{eq2}");
-    assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 500, "{eq2}");
+    assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 5000, "{eq2}");
+    assert_eq!(eq2["scan_group_details"][0]["scan_interval"], "00:05", "{eq2}");
 
-    // 4. vdz_scangroup_edit (rename + change scan_rate_ms).
+    // 4. vdz_scangroup_edit (rename + change to Fast = 50 ms).
     let (err, edited) = c.call(
         "vdz_scangroup_edit",
         json!({
             "path": work,
             "scan_group": "PLC_Smoke2_SG",
             "new_name": "PLC_Smoke2_Fast",
-            "scan_rate_ms": 100
+            "scan_mode": "fast"
         }),
     );
     assert!(
-        !err && edited["written"] == true && edited["changes"].as_array().unwrap().len() == 2 && edited["scan_group"]["name"] == "PLC_Smoke2_Fast" && edited["scan_group"]["scan_rate_ms"] == 100,
+        !err && edited["written"] == true
+            && edited["changes"].as_array().unwrap().len() == 2
+            && edited["scan_group"]["name"] == "PLC_Smoke2_Fast"
+            && edited["scan_group"]["scan_mode"] == "fast"
+            && edited["scan_group"]["scan_rate_ms"] == 50,
         "{edited}"
+    );
+    // 4b. vdz_scangroup_edit targeting by equipment alone (omitting scan_group) -> Slow (1000 ms).
+    let (err, edited_eq) = c.call(
+        "vdz_scangroup_edit",
+        json!({
+            "path": work,
+            "equipment": "PLC_Smoke2",
+            "scan_mode": "slow"
+        }),
+    );
+    assert!(
+        !err && edited_eq["written"] == true
+            && edited_eq["scan_group"]["scan_mode"] == "slow"
+            && edited_eq["scan_group"]["scan_rate_ms"] == 1000,
+        "{edited_eq}"
     );
     let (err, cfg_edited) = c.call("target_config", json!({"path": work}));
     assert!(!err, "{cfg_edited}");
     let eq2 = cfg_edited["targets"][0]["drivers"][0]["equipment"].as_array().unwrap().iter().find(|e| e["name"] == "PLC_Smoke2").unwrap();
     assert_eq!(eq2["scan_group_details"][0]["name"], "PLC_Smoke2_Fast", "{eq2}");
-    assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 100, "{eq2}");
+    assert_eq!(eq2["scan_group_details"][0]["scan_rate_ms"], 1000, "{eq2}");
+    assert_eq!(eq2["scan_group_details"][0]["scan_mode"], "slow", "{eq2}");
 
     // 5. vdz_equipment_remove (dry_run and real write).
     let (err, rem_dry) = c.call(
@@ -1589,6 +1634,187 @@ fn smoke_compact_profile_and_ux() {
         let (err, diff) = c.call("vdz_diff", json!({"path_a": modbus, "path_b": modbus, "summary_only": true}));
         assert!(!err && diff["identical"] == true, "{diff}");
     }
+}
+
+#[test]
+fn smoke_panel_rename_popup_window_dry_run() {
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(r"..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz");
+    if !corpus.is_file() {
+        eprintln!("McpCarpetas.vdz missing: skipping");
+        return;
+    }
+    let mut c = Client::start();
+    for query in ["ComErrorCodes", "W1", "UniqueName0"] {
+        let (err, r) = c.call(
+            "panel_rename",
+            json!({
+                "path": corpus,
+                "kind": "popup",
+                "panel": query,
+                "new_name": "ErroresCom",
+                "dry_run": true
+            }),
+        );
+        assert!(!err, "query={query}: {r}");
+        assert_eq!(r["written"], false, "{r}");
+        assert_eq!(r["group"], "Popup Windows", "{r}");
+        assert_eq!(r["old_path"], "ComErrorCodes", "{r}");
+        assert_eq!(r["path"], "ErroresCom", "{r}");
+        assert_eq!(r["name"], "ErroresCom", "{r}");
+        assert_eq!(r["id"], 1, "{r}");
+    }
+}
+
+#[test]
+fn smoke_equipment_rename_and_numeric_display_format() {
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(r"..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz");
+    if !corpus.is_file() {
+        eprintln!("McpCarpetas.vdz missing: skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-eq-numfmt");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = dir.join("work.vdz");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    let mut c = Client::start();
+
+    // 1. Rename equipment via target_config_set (dry_run + real write)
+    let (err, cfg0) = c.call("target_config", json!({"path": work}));
+    assert!(!err, "{cfg0}");
+    let orig_eq = cfg0["targets"][0]["drivers"][0]["equipment"][0]["name"].as_str().unwrap().to_owned();
+
+    let (err, dry) = c.call(
+        "target_config_set",
+        json!({
+            "path": work,
+            "dry_run": true,
+            "equipment": [{"name": orig_eq, "new_name": "SET1_PM1"}]
+        }),
+    );
+    assert!(!err && dry["written"] == false, "{dry}");
+
+    let (err, ren) = c.call(
+        "target_config_set",
+        json!({
+            "path": work,
+            "equipment": [{"name": orig_eq, "new_name": "SET1_PM1"}]
+        }),
+    );
+    assert!(!err && ren["written"] == true, "{ren}");
+    assert_eq!(ren["target"]["drivers"][0]["equipment"][0]["name"], "SET1_PM1", "{ren}");
+
+    // 2. Rename equipment via vdz_batch `equipment_rename` + insert & format NumericDisplays in one flow
+    let (err, vadd) = c.call(
+        "vdz_variable_edit",
+        json!({
+            "path": work,
+            "edits": [
+                {"op": "add", "name": "Smoke_FP", "data_type": "REAL", "initial_value": 0.98},
+                {"op": "add", "name": "Smoke_Int", "data_type": "INT", "initial_value": 42}
+            ]
+        }),
+    );
+    assert!(!err && vadd["written"] == true, "{vadd}");
+
+    let (err, batch) = c.call(
+        "vdz_batch",
+        json!({
+            "path": work,
+            "validate_after": true,
+            "steps": [
+                {"step": "equipment_rename", "name": "SET1_PM1", "new_name": "SET1_PM2"},
+                {
+                    "step": "panel_insert",
+                    "panel": "Panel1",
+                    "items": [
+                        {
+                            "name": "FP_Disp",
+                            "create": {"type": "numeric_display", "variable": "Smoke_FP", "digits": 4, "decimals": 0, "float": true},
+                            "x": 20, "y": 20, "w": 80, "h": 24
+                        },
+                        {
+                            "name": "Int_Disp",
+                            "create": {"type": "numeric_display", "variable": "Smoke_Int", "digits": 5, "decimals": 0, "float": false},
+                            "x": 20, "y": 50, "w": 80, "h": 24
+                        }
+                    ]
+                }
+            ]
+        }),
+    );
+    assert!(!err && batch["written"] == true, "{batch}");
+
+    // Verify equipment name updated
+    let (err, cfg1) = c.call("target_config", json!({"path": work}));
+    assert!(!err, "{cfg1}");
+    assert_eq!(cfg1["targets"][0]["drivers"][0]["equipment"][0]["name"], "SET1_PM2", "{cfg1}");
+
+    // Verify vdz_panel_objects surfaces numeric=Float/Fixed whole=4 decimals=0 on FP_Disp
+    let (err, objs0) = c.call("vdz_panel_objects", json!({"path": work, "panel": "Panel1", "text": "FP_Disp"}));
+    assert!(!err, "{objs0}");
+    let strs0 = objs0["objects"][0]["strings"].as_array().unwrap();
+    assert!(
+        strs0.iter().any(|s| s.as_str() == Some("numeric=Float/Fixed whole=4 decimals=0")),
+        "expected numeric format in strings: {strs0:?}"
+    );
+
+    // Edit numeric format on FP_Disp AND switch data_type + rebind variable on Int_Disp in one panel_edit call
+    let (err, pedit) = c.call(
+        "panel_edit",
+        json!({
+            "path": work,
+            "panel": "Panel1",
+            "operations": [
+                {
+                    "op": "set_properties",
+                    "object": "FP_Disp",
+                    "properties": {
+                        "format": "fixed",
+                        "whole_digits": "1",
+                        "decimal_digits": "2",
+                        "digit_grouping": "true"
+                    }
+                },
+                {
+                    "op": "set_properties",
+                    "object": "Int_Disp",
+                    "properties": {
+                        "data_type": "float",
+                        "variable": "Smoke_FP",
+                        "format": "auto",
+                        "decimal_digits": "2"
+                    }
+                }
+            ]
+        }),
+    );
+    assert!(!err && pedit["written"] == true, "{pedit}");
+
+    // Re-read vdz_panel_objects and verify updated formats on both displays
+    let (err, objs1) = c.call("vdz_panel_objects", json!({"path": work, "panel": "Panel1", "text": "FP_Disp"}));
+    assert!(!err, "{objs1}");
+    let strs1 = objs1["objects"][0]["strings"].as_array().unwrap();
+    assert!(
+        strs1.iter().any(|s| s.as_str() == Some("numeric=Float/Fixed whole=1 decimals=2 digit_grouping=true")),
+        "expected updated numeric format in strings: {strs1:?}"
+    );
+    let (err, objs2) = c.call("vdz_panel_objects", json!({"path": work, "panel": "Panel1", "text": "Int_Disp"}));
+    assert!(!err, "{objs2}");
+    let strs2 = objs2["objects"][0]["strings"].as_array().unwrap();
+    assert!(
+        strs2.iter().any(|s| s.as_str() == Some("numeric=Float/Auto whole=5 decimals=2")),
+        "expected updated Int_Disp numeric format in strings: {strs2:?}"
+    );
+
+    // Offline validation diff confirms zero new errors or regressions relative to the baseline .vdz
+    let (err, diff) = c.call("project_validate_diff", json!({"before_path": corpus, "after_path": work}));
+    assert!(!err && diff["regression"] == false && diff["added"].as_array().unwrap().is_empty(), "{diff}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "live-vijeo")]

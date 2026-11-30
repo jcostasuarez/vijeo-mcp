@@ -283,7 +283,10 @@ pub fn edit_panel_offline_with_frame(
                         }
                         PanelEditOp::SetProperties { object, properties } => {
                             let p = panel_resolve(po, object).map_err(|e| format!("{prefix}: {e}"))?;
-                            let done = set_properties_offline(panel_node_mut(po, &p), properties, &db, &so_items, &alarm_groups)
+                            let node = panel_node_mut(po, &p);
+                            let done = set_properties_offline(node, properties, &db, &so_items, &alarm_groups)
+                                .map_err(|e| format!("{prefix}: {e}"))?;
+                            crate::validator::rules::hmi::preflight_widget_node(&screen.name, node, &db, &caps)
                                 .map_err(|e| format!("{prefix}: {e}"))?;
                             format!("'{object}': {}", done.join(", "))
                         }
@@ -855,5 +858,225 @@ mod tests {
             "broken links in edited panels: {:?}",
             u.broken
         );
+    }
+
+    #[test]
+    fn offline_rebind_real_ezeiza_set5_visualizadores_and_widgets() {
+        let p = Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET5_VJD6.3_20261128.vdz");
+        if !p.is_file() {
+            return;
+        }
+        // Strictly in-memory: open_vdz reads into Cursor<Vec<u8>> and never touches the file on disk.
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let db = load_tagdb(&mut cfb, 0).unwrap();
+
+        let targets = [
+            ("Consolas/C1E1_SET5", "SET5_C1E1_Local_Rem", "SET5_C1E1_Local_Rem"),
+            // Lowercase input verifies TagDb canonical casing before compiling `compiled`/`lists` (also uncompiled originally!).
+            ("Consolas/C2S1_SET5", "set5_c2s1_local_rem", "SET5_C2S1_Local_Rem"),
+            ("Consolas/C3S2_SET5", "SET5_C3S2_Local_Rem", "SET5_C3S2_Local_Rem"),
+            ("Consolas/C4E2_SET5", "SET5_C4E2_Local_Rem", "SET5_C4E2_Local_Rem"),
+        ];
+
+        let all_screens = screens::list_screens(&mut cfb, 0, false);
+
+        // 1. Verify dry_run does not mutate GraphicalObject or StatusFlags.
+        let c2_screen = screens::find_screen(&all_screens, Some("popup"), "Consolas/C2S1_SET5").unwrap().clone();
+        let c2_go_before = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", c2_screen.dir)).unwrap();
+        let c2_sf_before = crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", c2_screen.dir)).unwrap();
+        let dry_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "VisualizadorDeMensaje01", "properties": {"variable": "set5_c2s1_local_rem"}}
+        ]))
+        .unwrap();
+        let dry_res = edit_panel_offline(&mut cfb, 0, Some("popup"), "Consolas/C2S1_SET5", &dry_ops, true).unwrap();
+        assert!(!dry_res.applied);
+        assert_eq!(crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", c2_screen.dir)).unwrap(), c2_go_before);
+        assert_eq!(crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", c2_screen.dir)).unwrap(), c2_sf_before);
+
+        // 2. Nonexistent variable is rejected without mutating the panel.
+        let bad_var: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "VisualizadorDeMensaje01", "properties": {"variable": "SET5_DOES_NOT_EXIST"}}
+        ]))
+        .unwrap();
+        assert!(edit_panel_offline(&mut cfb, 0, Some("popup"), "Consolas/C2S1_SET5", &bad_var, false).is_err());
+        assert_eq!(crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", c2_screen.dir)).unwrap(), c2_go_before);
+
+        // 3. Rebind VisualizadorDeMensaje01 on all 4 SET5 consolas directly (preserving rect, text/color lists, flags).
+        for (panel_path, input_var, expected_var) in targets {
+            // Even uncompiled NativeList (`C2S1_SET5`, `C4E2_SET5`) must expose its bound variable in `read_panel_objects`.
+            let before_objs = screens::read_panel_objects(&mut cfb, 0, Some("popup"), panel_path).unwrap();
+            let vis_before = before_objs.objects.iter().find(|o| o.name == "VisualizadorDeMensaje01").unwrap();
+            assert!(
+                !vis_before.variables.is_empty(),
+                "{panel_path}: read_panel_objects should expose uncompiled NativeList variable: {:?}",
+                vis_before.variables
+            );
+
+            let scr = screens::find_screen(&all_screens, Some("popup"), panel_path).unwrap().clone();
+            let go_before = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", scr.dir)).unwrap();
+            let po_before = PanelObjects::parse(&go_before).unwrap();
+            let (_, node_before) = po_before.objects.iter().find(|(_, n)| n.name() == "VisualizadorDeMensaje01").unwrap();
+            let rect_before = node_before.rect();
+            let nl_before = crate::widgets::nativelist::NativeList::parse(node_before.class_data()).unwrap();
+            assert_eq!(nl_before.text_resource_id, "TextoLocRemCompleto");
+            assert_eq!(nl_before.color_resource_id, "LocalRem");
+            // Even uncompiled NativeList (`C2S1_SET5`, `C4E2_SET5`) must report its variable via `variable_name()`.
+            assert!(
+                nl_before.variable_name().is_some(),
+                "{panel_path}: uncompiled NativeList should expose variable_name()"
+            );
+
+            let sf_before = StatusFlags::parse(&crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", scr.dir)).unwrap()).unwrap();
+            let ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+                {"op": "set_properties", "object": "VisualizadorDeMensaje01", "properties": {"variable": input_var}}
+            ]))
+            .unwrap();
+            let res = edit_panel_offline(&mut cfb, 0, Some("popup"), panel_path, &ops, false).unwrap();
+            assert!(res.applied);
+
+            let go_after = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", scr.dir)).unwrap();
+            let po_after = PanelObjects::parse(&go_after).unwrap();
+            let (_, node_after) = po_after.objects.iter().find(|(_, n)| n.name() == "VisualizadorDeMensaje01").unwrap();
+            assert_eq!(node_after.rect(), rect_before, "{panel_path}: rect changed");
+
+            let nl_after = crate::widgets::nativelist::NativeList::parse(node_after.class_data()).unwrap();
+            assert_eq!(nl_after.write(), node_after.class_data(), "{panel_path}: NativeList roundtrip");
+            assert_eq!(nl_after.text_resource_id, "TextoLocRemCompleto");
+            assert_eq!(nl_after.color_resource_id, "LocalRem");
+            assert_eq!(nl_after.part, nl_before.part);
+            assert_eq!(nl_after.variable.kind, 0);
+            assert_eq!(nl_after.variable.l28, 4);
+            assert_eq!(nl_after.variable.flags, 0x66);
+            assert_eq!(nl_after.variable.compiled, format!("(TagDB.{expected_var}.getIntValue(0))"));
+            assert_eq!(nl_after.variable_name().as_deref(), Some(expected_var));
+
+            let (expected_oid, _, _) = resolve_var_link(&db, expected_var).unwrap();
+            assert!(
+                nl_after.variable.raw.contains(&format!("{{T,2:1.{expected_oid},{expected_var}}}")),
+                "{panel_path}: raw={}",
+                nl_after.variable.raw
+            );
+
+            let sf_after = StatusFlags::parse(&crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", scr.dir)).unwrap()).unwrap();
+            assert!(
+                sf_after.deps.iter().any(|d| d == &format!("(1){expected_oid}")),
+                "{panel_path}: StatusFlags missing (1){expected_oid}: {:?}",
+                sf_after.deps
+            );
+            assert_eq!(sf_after.tail, sf_before.tail, "{panel_path}: StatusFlags tail mutated");
+            let tail_strings = crate::objects::strings_in(&sf_after.tail, 0);
+            assert!(
+                tail_strings.iter().any(|t| t == "RL:TextoLocRemCompleto"),
+                "{panel_path}: StatusFlags tail missing RL:TextoLocRemCompleto: {tail_strings:?}"
+            );
+            assert!(
+                tail_strings.iter().any(|t| t == "RL:LocalRem"),
+                "{panel_path}: StatusFlags tail missing RL:LocalRem: {tail_strings:?}"
+            );
+        }
+
+        // 4. Preflight rejects type mismatch (binding a REAL or STRING variable to an INT NativeList).
+        if let Some(real_var) = db.vars.iter().find(|v| {
+            let code = v.props.iter().find(|p| p.id == crate::tagdb::prop::TYPE).and_then(crate::tagdb::Prop::int);
+            let ty = db.data_type_name(code);
+            ty == "REAL" || ty == "STRING"
+        }) {
+            let mismatch_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+                {"op": "set_properties", "object": "VisualizadorDeMensaje01", "properties": {"variable": real_var.name}}
+            ]))
+            .unwrap();
+            let err = edit_panel_offline(&mut cfb, 0, Some("popup"), "Consolas/C1E1_SET5", &mismatch_ops, false)
+                .expect_err("preflight must reject REAL/STRING on INT NativeList");
+            assert!(err.contains("4340"), "expected Error 4340, got: {err}");
+        }
+
+        // 5. Rebind a real uncompiled Lamp and a real DataDisplay in EZEIZA_SET5.
+        let mut tested_lamp = false;
+        let mut tested_dd = false;
+        for scr in &all_screens {
+            if tested_lamp && tested_dd {
+                break;
+            }
+            let Some(go) = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", scr.dir)) else { continue };
+            let Ok(po) = PanelObjects::parse(&go) else { continue };
+            let grp_arg = match scr.group {
+                screens::BASE => "base",
+                screens::POPUP => "popup",
+                _ => "master",
+            };
+            if !tested_lamp {
+                if let Some((_, lamp_node)) = po.objects.iter().find(|(_, n)| {
+                    n.kind() == "Lamp"
+                        && crate::widgets::lamp::Lamp::parse(n.class_data())
+                            .map(|l| matches!(&l.source, crate::widgets::lamp::LampSource::Bits(b) if b.len() == 1 && b[0].kind == 0xFFFF))
+                            .unwrap_or(false)
+                }) {
+                    let lname = lamp_node.name();
+                    let ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+                        {"op": "set_properties", "object": lname, "properties": {"variable": "SET5_C1E1_Local_Rem"}}
+                    ]))
+                    .unwrap();
+                    let res = edit_panel_offline(&mut cfb, 0, Some(grp_arg), &scr.path(), &ops, false).unwrap();
+                    assert!(res.applied);
+                    let po2 = PanelObjects::parse(&crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", scr.dir)).unwrap()).unwrap();
+                    let (_, ln2) = po2.objects.iter().find(|(_, n)| n.name() == lname).unwrap();
+                    let parsed = crate::widgets::lamp::Lamp::parse(ln2.class_data()).unwrap();
+                    assert_eq!(parsed.to_bytes(), ln2.class_data());
+                    let crate::widgets::lamp::LampSource::Bits(bits) = &parsed.source else { panic!() };
+                    assert_eq!(bits[0].kind, 0);
+                    assert_eq!(bits[0].compiled, "(TagDB.SET5_C1E1_Local_Rem.getIntValue(0) != 0)");
+                    tested_lamp = true;
+                }
+            }
+            if !tested_dd {
+                if let Some((_, dd_node)) = po.objects.iter().find(|(_, n)| {
+                    n.kind() == "DataDisplay"
+                        && crate::widgets::display::DataDisplay::parse(n.class_data())
+                            .map(|d| {
+                                d.kind == crate::widgets::display::kind::NUMERIC
+                                    && d.numeric.as_ref().is_some_and(|nm| nm.data_type == crate::widgets::display::fmt::INTEGER)
+                            })
+                            .unwrap_or(false)
+                }) {
+                    let dname = dd_node.name();
+                    let ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+                        {"op": "set_properties", "object": dname, "properties": {"variable": "SET5_C1E1_Local_Rem"}}
+                    ]))
+                    .unwrap();
+                    let res = edit_panel_offline(&mut cfb, 0, Some(grp_arg), &scr.path(), &ops, false).unwrap();
+                    assert!(res.applied);
+                    let po2 = PanelObjects::parse(&crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", scr.dir)).unwrap()).unwrap();
+                    let (_, dn2) = po2.objects.iter().find(|(_, n)| n.name() == dname).unwrap();
+                    let parsed = crate::widgets::display::DataDisplay::parse(dn2.class_data()).unwrap();
+                    assert_eq!(parsed.to_bytes(), dn2.class_data());
+                    assert_eq!(parsed.variable.as_ref().unwrap().compiled, "(TagDB.SET5_C1E1_Local_Rem.getIntValue(0))");
+                    tested_dd = true;
+                }
+            }
+        }
+        assert!(tested_lamp, "expected at least one uncompiled 2-state Lamp in EZEIZA_SET5");
+
+        // 6. Verify usage::scan reports 0 broken links and 0 stale SET3_*_Local_Rem refs on the 4 SET5 consolas.
+        let streams = crate::swx::all_streams(&mut cfb);
+        let target_streams: Vec<_> = streams
+            .into_iter()
+            .filter(|(k, _)| k.replace('\\', "/").starts_with("/Targets/Target 1/"))
+            .collect();
+        let u = crate::usage::scan(&db, &target_streams);
+        for consola in ["C1E1_SET5", "C2S1_SET5", "C3S2_SET5", "C4E2_SET5"] {
+            assert!(
+                u.broken.iter().all(|b| !b.location.contains(consola)),
+                "broken link on {consola}: {:?}",
+                u.broken
+            );
+            for (var_name, locs) in &u.references {
+                if var_name.starts_with("SET3_") && var_name.ends_with("_Local_Rem") {
+                    assert!(
+                        locs.iter().all(|loc| !loc.contains(consola)),
+                        "stale reference to {var_name} still present on {consola}: {locs:?}"
+                    );
+                }
+            }
+        }
     }
 }

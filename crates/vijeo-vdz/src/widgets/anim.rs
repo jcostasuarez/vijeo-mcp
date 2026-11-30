@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 
 use super::bin::{Reader, Writer, R};
-use super::expr::{compile_cond_parts, extract_raw_vars, format_raw_ui};
+use super::expr::{compile_cond_parts, compile_value_parts_with, extract_raw_vars, format_raw_ui, is_valid_var_path, replace_in_raw_links, ValueKind};
 use crate::objects::Node;
 
 pub const MANAGER_VERSION: u32 = 3;
@@ -478,6 +478,40 @@ impl Expr {
         Ok(e)
     }
 
+    /// Parses and compiles a value expression (`Int`, `Float`, or `String`) into an `anim::Expr`
+    /// (`et = 4`, `dt = 0x40|0x80|0x100`, `lt = 2|1|8`, `valid_build = 0`).
+    pub fn parse_value(input: &str, kind: ValueKind) -> R<Expr> {
+        Self::parse_value_with(input, kind, |_| kind == ValueKind::Float)
+    }
+
+    /// Like [`Expr::parse_value`], accepting `is_float_var` so mixed integer/real expressions
+    /// compile each variable with `.getFloatValue(0)` / `.getIntValue(0)`.
+    pub fn parse_value_with(input: &str, kind: ValueKind, is_float_var: impl Fn(&str) -> bool) -> R<Expr> {
+        let c = compile_value_parts_with(input, kind, is_float_var)?;
+        let dt = match kind {
+            ValueKind::Int => 0x40,
+            ValueKind::Float => 0x80,
+            ValueKind::String => 0x100,
+        };
+        let mut e = Expr::unused(dt, 4);
+        e.raw = c.raw;
+        e.build = c.compiled.clone();
+        e.cfg_build = c.compiled;
+        e.valid_build = 0;
+        e.literal_type = if c.is_single_var {
+            2
+        } else if c.vars.is_empty() {
+            1
+        } else {
+            8
+        };
+        e.used_tags = c.vars.iter().map(|v| format!("{v}\n")).collect();
+        e.cg_dependence = c.vars.iter().map(|v| format!("TagDB.{v}\n")).collect();
+        e.cg_single_quality = e.cg_dependence.clone();
+        e.last_validated_type = dt;
+        Ok(e)
+    }
+
     /// Human-readable UI form of this expression (strips `{F,...}.{T,...}` wrappers from `raw`).
     pub fn ui_string(&self) -> String {
         format_raw_ui(&self.raw)
@@ -503,7 +537,8 @@ impl Expr {
     }
 
     /// Replaces `old` with `new` in the human-readable UI form of this expression and recompiles
-    /// condition expressions (`expr_type == 8`) so `raw`, `build`, `cfg_build`, and tag lists stay consistent.
+    /// condition (`expr_type == 8`) and value (`expr_type == 4`) expressions so `raw`, `build`,
+    /// `cfg_build`, and tag lists stay consistent.
     pub fn replace_expr(&mut self, old: &str, new: &str) -> R<bool> {
         if old.is_empty() || self.raw.is_empty() {
             return Ok(false);
@@ -519,7 +554,19 @@ impl Expr {
             *self = rebuilt;
             return Ok(true);
         }
-        self.raw = self.raw.replace(old, new);
+        if self.expr_type == 4 && self.placeholders.is_empty() {
+            let vk = match self.data_type {
+                0x80 => ValueKind::Float,
+                0x100 => ValueKind::String,
+                _ => ValueKind::Int,
+            };
+            if let Ok(mut rebuilt) = Expr::parse_value(&new_ui, vk) {
+                rebuilt.ph_flags = self.ph_flags;
+                *self = rebuilt;
+                return Ok(true);
+            }
+        }
+        self.raw = replace_in_raw_links(&self.raw, old, new);
         self.build = self.build.replace(old, new);
         self.cfg_build = self.cfg_build.replace(old, new);
         self.used_tags = self.used_tags.replace(old, new);
@@ -1790,39 +1837,298 @@ pub fn set_visibility_expr(node: &mut Node, expr: Option<&str>) -> R<(String, Ve
     Ok((change, vars))
 }
 
-/// Updates animation-backed properties on a leaf node (`interlock` on `ValueAnimation`,
-/// `visibility` on `VisibilityAnimation`). Returns `(changes, referenced_variables)`.
+/// Sets the displayed value expression (`value_expr`) on a node's existing `ValueAnimation`,
+/// compiling according to its configured `data_type` (0 = Discrete, 1 = Integer, 2 = Real,
+/// 3 = String). Returns `(change_description, referenced_variables)`.
+pub fn set_value_expr(node: &mut Node, expr: &str) -> R<(String, Vec<String>)> {
+    let ext = node.extension().ok_or_else(|| format!("'{}' has no ValueAnimation", node.name()))?;
+    let mut anims = parse_ext(ext)?;
+    let Some(Animation::Value(v)) = anims.iter_mut().find(|a| matches!(a, Animation::Value(_))) else {
+        return Err(format!("'{}' has no ValueAnimation: cannot set 'variable' on {}", node.name(), node.kind()));
+    };
+    let s = expr.trim();
+    if s.is_empty() {
+        return Err(format!("'{}': ValueAnimation variable/expression cannot be empty", node.name()));
+    }
+    let mut compiled = match v.data_type {
+        0 => Expr::parse_cond(s)?,
+        1 => Expr::parse_value(s, ValueKind::Int)?,
+        2 => Expr::parse_value(s, ValueKind::Float)?,
+        3 => Expr::parse_value(s, ValueKind::String)?,
+        other => return Err(format!("'{}': unsupported ValueAnimation data_type {other}", node.name())),
+    };
+    if v.value_expr.ph_flags != 0 {
+        compiled.ph_flags = v.value_expr.ph_flags;
+    }
+    let vars = compiled.referenced_vars();
+    let ui = compiled.ui_string();
+    v.enable = true;
+    v.value_expr = compiled;
+    node.set_extension(&write_ext(&anims)?)?;
+    Ok((format!("variable = {ui}"), vars))
+}
+
+/// Sets or clears (`None` / empty) the `input_status_tag` bit destination on a node's existing
+/// `ValueAnimation`. Returns `(change_description, referenced_variables)`.
+pub fn set_value_input_status(node: &mut Node, expr: Option<&str>) -> R<(String, Vec<String>)> {
+    let ext = node.extension().ok_or_else(|| format!("'{}' has no ValueAnimation", node.name()))?;
+    let mut anims = parse_ext(ext)?;
+    let Some(Animation::Value(v)) = anims.iter_mut().find(|a| matches!(a, Animation::Value(_))) else {
+        return Err(format!("'{}' has no ValueAnimation: cannot set input_status", node.name()));
+    };
+    let (change, vars) = match expr.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !is_valid_var_path(s) {
+                return Err(format!("'{}': invalid input_status variable '{s}'", node.name()));
+            }
+            let tag = format!("TagDB.{s}");
+            let mut e = Expr::unused(2, 2);
+            e.raw = raw_ref(s);
+            e.build = tag.clone();
+            e.cfg_build = tag.clone();
+            e.valid_build = 0;
+            e.literal_type = 2;
+            e.used_tags = format!("{s}\n");
+            e.cg_dependence = format!("{tag}\n");
+            e.cg_single_quality = format!("{tag}\n");
+            e.last_validated_type = 2;
+            if v.input_status_tag.ph_flags != 0 {
+                e.ph_flags = v.input_status_tag.ph_flags;
+            }
+            v.input_status = true;
+            v.input_status_tag = e;
+            (format!("input_status = {s}"), vec![s.to_owned()])
+        }
+        None => {
+            v.input_status = false;
+            v.input_status_tag = Expr::unused(2, 2);
+            ("input_status = (cleared)".into(), Vec::new())
+        }
+    };
+    node.set_extension(&write_ext(&anims)?)?;
+    Ok((change, vars))
+}
+
+fn parse_anim_bool(key: &str, v: &str) -> R<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "si" | "sí" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("'{key}' expects a boolean (true/false), got '{v}'")),
+    }
+}
+
+fn parse_anim_i16_range(key: &str, v: &str, min: i16, max: i16) -> R<i16> {
+    let n: i16 = v
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{key}' expects an integer in {min}..={max}, got '{v}'"))?;
+    if !(min..=max).contains(&n) {
+        return Err(format!("'{key}' must be between {min} and {max}, got {n}"));
+    }
+    Ok(n)
+}
+
+/// Compact summary of numeric or string formatting on a node's `ValueAnimation`, if enabled.
+pub fn value_numeric_summary(node: &Node) -> Option<String> {
+    let ext = node.extension()?;
+    let anims = parse_ext(ext).ok()?;
+    anims.into_iter().find_map(|a| match a {
+        Animation::Value(v) if v.enable => match v.data_type {
+            1 => {
+                let fmt = match v.format {
+                    0 => "Dec",
+                    1 => "Hex",
+                    2 => "Oct",
+                    3 => "Bin",
+                    _ => "Dec",
+                };
+                Some(format!("numeric=Integer/{fmt} whole={} decimals={}", v.integer, v.fraction))
+            }
+            2 => Some(format!("numeric=Real whole={} decimals={}", v.integer, v.fraction)),
+            3 => Some(format!("length={}", v.display_length)),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn edit_value_anim<F>(node: &mut Node, op_name: &str, f: F) -> R<(String, Vec<String>)>
+where
+    F: FnOnce(&mut Value) -> R<(String, Vec<String>)>,
+{
+    let ext = node.extension().ok_or_else(|| format!("'{}' has no ValueAnimation", node.name()))?;
+    let mut anims = parse_ext(ext)?;
+    let Some(Animation::Value(v)) = anims.iter_mut().find(|a| matches!(a, Animation::Value(_))) else {
+        return Err(format!(
+            "'{}' has no ValueAnimation: cannot set '{op_name}' on {}",
+            node.name(),
+            node.kind()
+        ));
+    };
+    let out = f(v)?;
+    node.set_extension(&write_ext(&anims)?)?;
+    Ok(out)
+}
+
+/// Updates animation-backed properties on a leaf node (`variable`, `data_type`, `format`,
+/// `whole_digits`, `decimal_digits`, `zero_suppress`, `round_off`, `display_length`,
+/// `input_status`, `interlock` on `ValueAnimation`; `visibility` on `VisibilityAnimation`).
+/// Returns `(changes, referenced_variables)`.
 pub fn set_node_anim_properties(node: &mut Node, props: &BTreeMap<String, String>) -> R<(Vec<String>, Vec<String>)> {
     if props.is_empty() {
         return Err("no properties specified".into());
     }
     let mut changes = Vec::new();
     let mut vars = Vec::new();
-    for (key, value) in props {
+    let mut add_vars = |vs: Vec<String>| {
+        for var in vs {
+            if !vars.contains(&var) {
+                vars.push(var);
+            }
+        }
+    };
+    let has_variable_prop = props.keys().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "variable" | "var" | "tag" | "value" | "value_expr" | "valueexpr"
+        )
+    });
+    let mut ordered: Vec<(&String, &String)> = props.iter().collect();
+    ordered.sort_by_key(|(k, _)| match k.to_ascii_lowercase().as_str() {
+        "data_type" | "numeric_type" | "variable_type" | "datatype" | "numerictype" | "type" => 0u8,
+        "variable" | "var" | "tag" | "value" | "value_expr" | "valueexpr" => 1u8,
+        _ => 2u8,
+    });
+    for (key, value) in ordered {
         match key.to_ascii_lowercase().as_str() {
+            "data_type" | "numeric_type" | "variable_type" | "datatype" | "numerictype" | "type" => {
+                let v_str = value.trim();
+                let (new_dt, label) = match v_str.to_ascii_lowercase().as_str() {
+                    "discrete" | "bool" | "boolean" | "0" => (0i16, "Discrete"),
+                    "integer" | "int" | "1" => (1i16, "Integer"),
+                    "real" | "float" | "2" => (2i16, "Real"),
+                    "string" | "3" => (3i16, "String"),
+                    _ => {
+                        return Err(format!(
+                            "'{}' property '{key}' expects discrete/integer/real/string, got '{v_str}'",
+                            node.name()
+                        ));
+                    }
+                };
+                let (ch, vs) = edit_value_anim(node, key, |v| {
+                    let old_dt = v.data_type;
+                    v.data_type = new_dt;
+                    let mut recompiled_vars = Vec::new();
+                    if old_dt != new_dt && !has_variable_prop && v.enable && !v.value_expr.is_empty() {
+                        let ui_src = v.value_expr.ui_string();
+                        let mut compiled = match new_dt {
+                            0 => Expr::parse_cond(&ui_src)?,
+                            1 => Expr::parse_value(&ui_src, ValueKind::Int)?,
+                            2 => Expr::parse_value(&ui_src, ValueKind::Float)?,
+                            3 => Expr::parse_value(&ui_src, ValueKind::String)?,
+                            _ => unreachable!(),
+                        };
+                        if v.value_expr.ph_flags != 0 {
+                            compiled.ph_flags = v.value_expr.ph_flags;
+                        }
+                        recompiled_vars = compiled.referenced_vars();
+                        v.value_expr = compiled;
+                    }
+                    Ok((format!("data_type = {label}"), recompiled_vars))
+                })?;
+                changes.push(ch);
+                add_vars(vs);
+            }
+            "format" | "numeric_format" | "display_format" => {
+                let v_str = value.trim();
+                let (code, label) = match v_str.to_ascii_lowercase().as_str() {
+                    "dec" | "decimal" | "0" => (0i16, "Dec"),
+                    "hex" | "hexadecimal" | "1" => (1i16, "Hex"),
+                    "oct" | "octal" | "2" => (2i16, "Oct"),
+                    "bin" | "binary" | "3" => (3i16, "Bin"),
+                    _ => {
+                        return Err(format!(
+                            "'{}' ValueAnimation property '{key}' expects dec/hex/oct/bin, got '{v_str}'",
+                            node.name()
+                        ));
+                    }
+                };
+                let (ch, _) = edit_value_anim(node, key, |v| {
+                    v.format = code;
+                    Ok((format!("format = {label}"), Vec::new()))
+                })?;
+                changes.push(ch);
+            }
+            "whole_digits" | "digits" | "integer_digits" | "wholedigits" | "integerdigits" => {
+                let n = parse_anim_i16_range(key, value, 1, 32)?;
+                let (ch, _) = edit_value_anim(node, key, |v| {
+                    v.integer = n;
+                    v.display_digit = true;
+                    Ok((format!("whole_digits = {n}"), Vec::new()))
+                })?;
+                changes.push(ch);
+            }
+            "decimal_digits" | "decimals" | "decimal_places" | "decimaldigits" | "decimalplaces" | "fraction"
+            | "precision" => {
+                let n = parse_anim_i16_range(key, value, 0, 15)?;
+                let (ch, _) = edit_value_anim(node, key, |v| {
+                    v.fraction = n;
+                    v.display_digit = true;
+                    Ok((format!("decimal_digits = {n}"), Vec::new()))
+                })?;
+                changes.push(ch);
+            }
+            "zero_suppress" | "zerosuppress" | "suppress_leading_zeros" => {
+                let on = parse_anim_bool(key, value)?;
+                let (ch, _) = edit_value_anim(node, key, |v| {
+                    v.zero_suppress = on;
+                    Ok((format!("zero_suppress = {on}"), Vec::new()))
+                })?;
+                changes.push(ch);
+            }
+            "round_off" | "roundoff" => {
+                let on = parse_anim_bool(key, value)?;
+                let (ch, _) = edit_value_anim(node, key, |v| {
+                    v.round_off = on;
+                    Ok((format!("round_off = {on}"), Vec::new()))
+                })?;
+                changes.push(ch);
+            }
+            "display_length" | "length" | "displaylength" => {
+                let n = parse_anim_i16_range(key, value, 1, 300)?;
+                let (ch, _) = edit_value_anim(node, key, |v| {
+                    v.display_length = n;
+                    v.display_length_check = true;
+                    Ok((format!("display_length = {n}"), Vec::new()))
+                })?;
+                changes.push(ch);
+            }
+            "variable" | "var" | "tag" | "value" | "value_expr" | "valueexpr" => {
+                let (ch, vs) = set_value_expr(node, value)?;
+                changes.push(ch);
+                add_vars(vs);
+            }
+            "input_status" | "inputstatustag" | "input_status_tag" => {
+                let v = value.trim();
+                let (ch, vs) = set_value_input_status(node, (!v.is_empty()).then_some(v))?;
+                changes.push(ch);
+                add_vars(vs);
+            }
             "interlock" | "interlock_tag" | "interlocktag" => {
                 let v = value.trim();
                 let (ch, vs) = set_value_interlock(node, (!v.is_empty()).then_some(v))?;
                 changes.push(ch);
-                for var in vs {
-                    if !vars.contains(&var) {
-                        vars.push(var);
-                    }
-                }
+                add_vars(vs);
             }
             "visibility" | "visibility_control" | "visibilitycontrol" => {
                 let v = value.trim();
                 let (ch, vs) = set_visibility_expr(node, (!v.is_empty()).then_some(v))?;
                 changes.push(ch);
-                for var in vs {
-                    if !vars.contains(&var) {
-                        vars.push(var);
-                    }
-                }
+                add_vars(vs);
             }
             _ => {
                 return Err(format!(
-                    "'{}' ({}) does not support property '{key}' (supported animation properties: interlock, visibility)",
+                    "'{}' ({}) does not support property '{key}' (supported animation properties: variable, data_type, format, whole_digits, decimal_digits, zero_suppress, round_off, display_length, input_status, interlock, visibility)",
                     node.name(),
                     node.kind()
                 ));
@@ -1832,9 +2138,10 @@ pub fn set_node_anim_properties(node: &mut Node, props: &BTreeMap<String, String
     Ok((changes, vars))
 }
 
-/// Replaces `old` with `new` inside condition expressions of all typed animations on `node`
-/// (`Visibility`, `Color`, `Value.interlock_tag`), recompiling each matched expression so `raw`,
-/// `build`, `cfg_build`, and tag lists stay consistent. Returns how many expressions were updated.
+/// Replaces `old` with `new` inside expressions of all typed animations on `node`
+/// (`Visibility`, `Color`, `Value`, `Fill`, `Position`, `Size`, `Rotate`), recompiling each
+/// matched expression so `raw`, `build`, `cfg_build`, and tag lists stay consistent.
+/// Returns how many expressions were updated.
 pub fn replace_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
     let Some(ext) = node.extension() else {
         return Ok(0);
@@ -1864,7 +2171,42 @@ pub fn replace_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
                 }
             }
             Animation::Value(v) => {
+                if v.enable && v.value_expr.replace_expr(old, new)? {
+                    hits += 1;
+                }
+                if v.input_status && v.input_status_tag.replace_expr(old, new)? {
+                    hits += 1;
+                }
                 if v.interlock && v.interlock_tag.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+            Animation::Fill(f) => {
+                if f.vertical.enable && f.vertical.control.replace_expr(old, new)? {
+                    hits += 1;
+                }
+                if f.horizontal.enable && f.horizontal.control.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+            Animation::Position(p) => {
+                if p.vertical.enable && p.vertical.control.replace_expr(old, new)? {
+                    hits += 1;
+                }
+                if p.horizontal.enable && p.horizontal.control.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+            Animation::Size(s) => {
+                if s.vertical.enable && s.vertical.control.replace_expr(old, new)? {
+                    hits += 1;
+                }
+                if s.horizontal.enable && s.horizontal.control.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+            Animation::Rotate(r) => {
+                if r.enable && r.control.replace_expr(old, new)? {
                     hits += 1;
                 }
             }
@@ -1934,5 +2276,77 @@ mod tests {
         assert_eq!(cch, "interlock = (cleared)");
         assert!(cvars.is_empty());
         assert_eq!(value_interlock(&node), None);
+    }
+
+    #[test]
+    fn rebind_value_animation_variable_input_status_and_replace_all_anim_kinds() {
+        let txt = Text::default_text("000");
+        let guid = guid_bytes(shapes::GUID_TEXT).unwrap();
+        let val = Value::by_var("SET3_Val", true, 5, 2, true);
+        let fill = Fill::by_var(Expr::var("SET3_Lvl", Use::Int), true, 0.0, 100.0);
+        let rot = Rotate::by_var(Expr::var("SET3_Ang", Use::Int), 0.0, 100.0, 0.0, 360.0);
+        let ext = write_ext(&[Animation::Value(val), Animation::Fill(fill), Animation::Rotate(rot)]).unwrap();
+        let mut node = Node::new_leaf(guid, "TxtDisp02", [10, 10, 80, 20], &ext, &txt.write()).unwrap();
+
+        let props: BTreeMap<String, String> = [
+            ("variable".into(), "SET5_Val".into()),
+            ("input_status".into(), "SET5_InStat".into()),
+        ]
+        .into();
+        let (ch, vars) = set_node_anim_properties(&mut node, &props).unwrap();
+        assert_eq!(ch.len(), 2);
+        assert!(vars.contains(&"SET5_Val".to_owned()));
+        assert!(vars.contains(&"SET5_InStat".to_owned()));
+
+        let anims = parse_ext(node.extension().unwrap()).unwrap();
+        assert_eq!(write_ext(&anims).unwrap(), node.extension().unwrap());
+        let Animation::Value(v) = anims.iter().find(|a| matches!(a, Animation::Value(_))).unwrap() else { unreachable!() };
+        assert_eq!(v.value_expr.build, "(TagDB.SET5_Val.getFloatValue(0))");
+        assert!(v.input_status);
+        assert_eq!(v.input_status_tag.build, "TagDB.SET5_InStat");
+
+        // replace_expressions covers Fill, Rotate, and Value.
+        assert_eq!(replace_expressions(&mut node, "SET3_", "SET5_").unwrap(), 2);
+        let anims2 = parse_ext(node.extension().unwrap()).unwrap();
+        let Animation::Fill(f) = anims2.iter().find(|a| matches!(a, Animation::Fill(_))).unwrap() else { unreachable!() };
+        assert_eq!(f.vertical.control.build, "(TagDB.SET5_Lvl.getIntValue(0))");
+        let Animation::Rotate(r) = anims2.iter().find(|a| matches!(a, Animation::Rotate(_))).unwrap() else { unreachable!() };
+        assert_eq!(r.control.build, "(TagDB.SET5_Ang.getIntValue(0))");
+
+        // Clear input_status.
+        set_value_input_status(&mut node, None).unwrap();
+        let anims3 = parse_ext(node.extension().unwrap()).unwrap();
+        let Animation::Value(v3) = anims3.iter().find(|a| matches!(a, Animation::Value(_))).unwrap() else { unreachable!() };
+        assert!(!v3.input_status);
+    }
+
+    #[test]
+    fn edits_value_animation_numeric_formatting_and_summarizes() {
+        let txt = Text::default_text("0.00");
+        let guid = guid_bytes(shapes::GUID_TEXT).unwrap();
+        let val = Value::by_var("SET5_PM1_FP", false, 4, 0, true);
+        let ext = write_ext(&[Animation::Value(val)]).unwrap();
+        let mut node = Node::new_leaf(guid, "TxtFP", [10, 10, 80, 20], &ext, &txt.write()).unwrap();
+
+        assert_eq!(value_numeric_summary(&node).as_deref(), Some("numeric=Integer/Dec whole=4 decimals=0"));
+
+        let props: BTreeMap<String, String> = [
+            ("data_type".into(), "real".into()),
+            ("whole_digits".into(), "1".into()),
+            ("decimal_digits".into(), "2".into()),
+            ("zero_suppress".into(), "false".into()),
+            ("round_off".into(), "true".into()),
+        ]
+        .into();
+        let (ch, vars) = set_node_anim_properties(&mut node, &props).unwrap();
+        assert_eq!(ch.len(), 5);
+        assert_eq!(vars, vec!["SET5_PM1_FP"]);
+
+        let anims = parse_ext(node.extension().unwrap()).unwrap();
+        assert_eq!(write_ext(&anims).unwrap(), node.extension().unwrap());
+        let Animation::Value(v) = &anims[0] else { panic!() };
+        assert_eq!((v.data_type, v.integer, v.fraction, v.zero_suppress, v.round_off), (2, 1, 2, false, true));
+        assert_eq!(v.value_expr.build, "(TagDB.SET5_PM1_FP.getFloatValue(0))");
+        assert_eq!(value_numeric_summary(&node).as_deref(), Some("numeric=Real whole=1 decimals=2"));
     }
 }

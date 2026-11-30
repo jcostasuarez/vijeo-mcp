@@ -28,10 +28,13 @@ pub const BASE_OBJECTS: &[(&str, &str)] = &[
 
 pub const TAG_TYPES: &[&str] = &["LTag.BOOL", "LTag.INTEGER", "LTag.REAL", "LTag.STRING"];
 
-// Signatures from ScriptEngine's internal table (FUN_61720bec), comma-separated as required by GetFuncSignature:
+// Signatures from ScriptEngine's internal table (FUN_61720bec) plus CgpTag.class runtime overloads
+// (notably write(Z)V, which Vijeo Designer accepts on tags even though it is absent from FUN_61720bec),
+// comma-separated as required by GetFuncSignature:
 // I int, J long, F float, D double, Z boolean, C char, S short, B byte, LString String, V void.
 const TAG_METHODS: &[&str] = &[
     "write=(I)V",
+    "write=(Z)V",
     "write=(F)V",
     "write=(LString)V",
     "getIntValue=()I",
@@ -705,5 +708,21 @@ mod tests {
         assert!(syms.folders.contains("MyController.DateAndTime"));
         assert_eq!(syms.objects.get("Sys").map(String::as_str), Some("LSys"));
         assert_eq!(syms.objects.get("Popup1").map(String::as_str), Some("LPopupWindow"));
+    }
+
+    #[test]
+    fn tag_write_includes_boolean_overload() {
+        let tables = ApiTables::build(None);
+        for ty in ["LTag.BOOL", "LTag.INTEGER", "LTag.REAL", "LTag.STRING", "LBaseTag"] {
+            let sigs = tables
+                .sigs
+                .get(ty)
+                .and_then(|m| m.get("write"))
+                .unwrap_or_else(|| panic!("missing write sigs for {ty}"));
+            assert!(sigs.iter().any(|s| s == "(Z)V"), "{ty} missing write=(Z)V: {sigs:?}");
+            assert!(sigs.iter().any(|s| s == "(I)V"), "{ty} missing write=(I)V: {sigs:?}");
+            assert!(sigs.iter().any(|s| s == "(F)V"), "{ty} missing write=(F)V: {sigs:?}");
+            assert!(sigs.iter().any(|s| s == "(LString)V"), "{ty} missing write=(LString)V: {sigs:?}");
+        }
     }
 }

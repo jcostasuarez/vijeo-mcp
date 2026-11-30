@@ -36,7 +36,7 @@ They refuse to write to files currently open in the MCP (`project_save` + `proje
 - `target_config`: drivers, equipment (with `scan_group_details`: name, storage, `scan_rate_ms`, `data_sharing`), IP/mask/gateway, and download properties.
 
 ## Multi-step transactional batch (`vdz_batch`)
-- `vdz_batch`: opens the `.vdz`/`.SwxCF` once in memory, sequentially executes `variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, and `data_logging` steps, optionally validates with `validate_after` (`fail_on_validation_errors: true` by default), and writes the `.vdz` atomically once (clean rollback if any step or validation fails).
+- `vdz_batch`: opens the `.vdz`/`.SwxCF` once in memory, sequentially executes `variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_folder_rename`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, and `data_logging` steps, optionally validates with `validate_after` (`fail_on_validation_errors: true` by default), and writes the `.vdz` atomically once (clean rollback if any step or validation fails).
 
 ## Offline actions, security, recipes, and data logging
 - `vdz_action_edit`: creates, updates, or deletes global and panel actions (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`), resolving OIDs from `TagDb` and compiling scripts via `vijeo-script-x86.exe` (`save_as`, `overwrite`, `dry_run`).
@@ -45,17 +45,18 @@ They refuse to write to files currently open in the MCP (`project_save` + `proje
 - `vdz_datalogging_edit`: creates, modifies, or deletes data logging groups and changes the schedule (`add_group`, `set_group`, `delete_group`, `set_schedule`) directly in `.vdz`.
 
 ## Offline I/O (equipment and scan groups)
-- `vdz_equipment_add`: adds/clones a Modbus TCP equipment (`Schneider_Modbus_PDL_TCP`) under an existing driver with its initial scan group (`save_as`, `overwrite`, `dry_run`).
+- `vdz_equipment_add`: adds/clones a Modbus TCP equipment (`Schneider_Modbus_PDL_TCP`) under an existing driver with its initial scan group (`save_as`, `overwrite`, `dry_run`). Pass `clone_from` to choose the template equipment (required when existing equipment under the driver have differing Modbus `ProtocolConfig` profiles; also supported on `vdz_batch` `equipment_add` steps).
 - `vdz_equipment_remove`: removes an equipment and its scan groups from `ProtocolList` and `NameServer` (`save_as`, `overwrite`, `dry_run`).
 - `vdz_scangroup_edit`: changes `scan_rate_ms` and/or renames a scan group in `DeviceProperties`, `DeviceList`, and `NameServer` (`save_as`, `overwrite`, `dry_run`).
 
 ## Offline file and panel lifecycle
 - `vdz_copy` / `vdz_rename` / `vdz_delete` (moves to Recycle Bin; confirm with the user first).
-- `panel_create` (`path`): creates an empty base panel in the `.vdz` (optionally in `folder`; with `project`, creates a base panel or popup in Vijeo).
+- `panel_create` (`path` or `project`): creates an empty base panel (`kind: "base"`, optionally in `folder`) or a new popup window (`kind: "popup"`, with empty inner `Panel1`).
 - `vdz_panel_clone`: clones an existing panel (with `empty: true` clears it); supports `group` (`"Base Panels"`, `"Popup Windows"`, `"Master Panels"`), explicit `panel_id` (`PanelID`/`WindowID`), and `master_panel_id` to link base panels to a master panel.
 - `panel_rename` (`path` or `project`): renames a panel or popup while preserving its ID.
 - `panel_delete` (`path` or `project`): deletes a panel or popup (refuses if references exist unless `force: true`).
 - `vdz_panel_folder_create`: creates a base panel folder.
+- `vdz_panel_folder_rename`: renames (or repairs a corrupt/empty name on) a base, master, or popup panel folder by decoded name or storage name (`Folder0`).
 - `panel_edit` / `panel_insert` (`path` or `project`): edits (including `remap_panel_ids` to batch-update `PanelID` in `Switch` `ChangePanel`/`PopupOpen`/`PopupOpenCentered`/`PopupClose` actions, and `set_master_panel` to link/unlink a base panel to a master panel offline) or inserts objects (`create`: `switch`, `lamp`, `numeric_display`, `string_display`, `text`, `rectangle`, `ellipse`, `line`, `bar_graph`, `meter`, `arc`, `polyline`, `polygon`, `trend_graph`, `alarm_summary`; or `from_panel`) in base, master, or popup panels directly in the `.vdz` with `path` (with `dry_run` and `return_objects: false`; `toolchest` parts require `project`).
 
 ## Extended configuration (`target_config_set`)

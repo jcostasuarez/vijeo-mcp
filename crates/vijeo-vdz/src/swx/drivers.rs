@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use vijeo_core::{format_suggestions, ConfigChange, IoEquipmentConfig, VijeoError, VijeoResult};
 
-use super::network::{edit_equipment_address, equipment_address, parse_ipv4, versioned_text, with_protocol_text};
+use super::network::{
+    edit_equipment_address, equipment_address, parse_ipv4, protocol_config_profile, versioned_text, with_protocol_text, ProtocolProfile,
+};
 use super::{io_path, lp_at, numbered, parse_name_server, stream, u16_at, u32_at, write_stream, Cfb};
 
 // ---------- Offline I/O Manager CRUD (Drivers / Equipment / Scan Groups) ----------
@@ -413,6 +415,12 @@ pub struct OfflineEquipmentAddResult {
     pub scan_group: ScanGroupConfig,
     pub ns_equipment_id: u32,
     pub ns_scan_group_id: u32,
+    /// Template equipment from which `ProtocolConfig` and `DeviceProperties` were cloned (`None` if VD6.3 defaults were used).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloned_from: Option<String>,
+    /// Non-fatal warnings (e.g. differing scan rates among existing equipment when `clone_from` and `scan_rate_ms` were omitted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Result of [`remove_equipment_offline`].
@@ -613,8 +621,15 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
     let mut ns = NameServerTree::parse(&raw_ns)
         .ok_or_else(|| VijeoError::Refused("unrecognized format in /Services/NameServer".into()))?;
 
-    // Resolve equipment template (explicit clone_from or first existing; or verified VD6.3 defaults).
-    let template_entry = match req.clone_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // Resolve equipment template:
+    // - Explicit `clone_from`: clone that exact equipment.
+    // - Omitted `clone_from`: safe only if 0/1 existing equipment or all existing equipment share
+    //   the exact same Modbus `ProtocolConfig` profile (ignoring per-device IP/port/unit_id).
+    //   If multiple distinct Modbus profiles exist under the driver, refuse so we never silently
+    //   copy the wrong equipment's settings (e.g. SET1 instead of SET3).
+    let explicit_clone = req.clone_from.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut warnings = Vec::new();
+    let template_entry = match explicit_clone {
         Some(src) => Some(
             pl.entries
                 .iter()
@@ -624,8 +639,74 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
                     VijeoError::invalid("clone_from", format!("template equipment '{src}' does not exist in '{}'{hint}", drv.name))
                 })?,
         ),
-        None => pl.entries.first(),
+        None => {
+            if pl.entries.len() > 1 {
+                let mut profiles: Vec<(Option<ProtocolProfile>, String, Vec<String>)> = Vec::new();
+                for entry in &pl.entries {
+                    let pcfg_path = format!("{dpath}/{}/ProtocolConfig", entry.storage);
+                    let prof = stream(c, &pcfg_path).and_then(|b| protocol_config_profile(&b));
+                    let desc = prof
+                        .as_ref()
+                        .map(ProtocolProfile::describe)
+                        .unwrap_or_else(|| "<unreadable ProtocolConfig>".to_owned());
+                    if let Some((_, _, names)) = profiles.iter_mut().find(|(p, _, _)| *p == prof) {
+                        names.push(entry.name.clone());
+                    } else {
+                        profiles.push((prof, desc, vec![entry.name.clone()]));
+                    }
+                }
+                if profiles.len() > 1 {
+                    let summary = profiles
+                        .iter()
+                        .map(|(_, desc, names)| {
+                            let shown = if names.len() <= 5 {
+                                names.join(", ")
+                            } else {
+                                format!("{}, ... (+{} more)", names[..5].join(", "), names.len() - 5)
+                            };
+                            format!("  - {desc}: {shown}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Err(VijeoError::invalid(
+                        "clone_from",
+                        format!(
+                            "driver '{}' has existing equipment with {} different Modbus protocol configurations; specify `clone_from` to choose which template to copy:\n{summary}",
+                            drv.name,
+                            profiles.len()
+                        ),
+                    ));
+                }
+                if req.scan_rate_ms.is_none() {
+                    let mut rates: Vec<u32> = Vec::new();
+                    for entry in &pl.entries {
+                        let tpl_path = format!("{dpath}/{}", entry.storage);
+                        if let Some(rate) = stream(c, &format!("{tpl_path}/DeviceList"))
+                            .and_then(|b| DeviceListStream::parse(&b))
+                            .and_then(|d| d.entries.into_iter().next())
+                            .and_then(|sg| stream(c, &format!("{tpl_path}/{}/DeviceProperties", sg.storage)))
+                            .and_then(|b| DevicePropertiesStream::parse(&b))
+                            .map(|p| p.scan_rate_ms)
+                        {
+                            if !rates.contains(&rate) {
+                                rates.push(rate);
+                            }
+                        }
+                    }
+                    if rates.len() > 1 {
+                        warnings.push(format!(
+                            "existing equipment in '{}' have differing scan rates ({} ms); inherited scan_rate_ms from '{}' (pass `clone_from` or `scan_rate_ms` to override)",
+                            drv.name,
+                            rates.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
+                            pl.entries[0].name
+                        ));
+                    }
+                }
+            }
+            pl.entries.first()
+        }
     };
+    let cloned_from = template_entry.map(|t| t.name.clone());
 
     let (mut pcfg_bytes, dev_list_ver, mut dev_props) = if let Some(tpl) = template_entry {
         if tpl.protocol_id != VERIFIED_MODBUS_TCP_PROTOCOL_ID {
@@ -748,6 +829,8 @@ pub fn add_equipment_offline(c: &mut Cfb, target_storage: &str, req: &OfflineEqu
         },
         ns_equipment_id,
         ns_scan_group_id,
+        cloned_from,
+        warnings,
     })
 }
 
@@ -878,6 +961,174 @@ mod guard_tests {
         };
         let err = add_equipment_offline(&mut cfb, "Target 1", &zero_ip).unwrap_err();
         assert!(err.to_string().contains("1331"), "expected Error 1331 hint, got: {err}");
+    }
+
+    #[test]
+    fn add_equipment_offline_requires_clone_from_when_modbus_profiles_differ() {
+        let p = corpus_vdz("McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let target = crate::swx::read_targets(&mut cfb, None).remove(0);
+        let drv_name = target.drivers[0].name.clone();
+        let drv_storage = target.drivers[0].storage.clone();
+        let first_eq = target.drivers[0].equipment[0].name.clone();
+
+        // Add SET3_PLC_MT and rewrite its ProtocolConfig to the SET3 Modbus profile (`…:1:4:3:1:0:0`).
+        let set3 = add_equipment_offline(
+            &mut cfb,
+            &target.storage,
+            &OfflineEquipmentAdd {
+                driver: drv_name.clone(),
+                name: "SET3_PLC_MT".into(),
+                ip_address: Some("10.0.3.10".into()),
+                port: Some(502),
+                unit_id: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(set3.cloned_from.as_deref(), Some(first_eq.as_str()));
+
+        let io = io_path(&cfb, &format!("/Targets/{}", target.storage));
+        let set3_pcfg_path = format!("{io}/{drv_storage}/{}/ProtocolConfig", set3.equipment.storage);
+        let set3_raw = stream(&mut cfb, &set3_pcfg_path).unwrap();
+        let set3_custom = with_protocol_text(&set3_raw, "[4]T:0:10.0.3.10:502:1:0:0.0.0.0:120:1:4:3:1:0:0").unwrap();
+        write_stream(&mut cfb, &set3_pcfg_path, &set3_custom).unwrap();
+
+        // Now driver has 2 distinct Modbus profiles -> omitting `clone_from` must be rejected!
+        let err = add_equipment_offline(
+            &mut cfb,
+            &target.storage,
+            &OfflineEquipmentAdd {
+                driver: drv_name.clone(),
+                name: "SET5_PLC_MT".into(),
+                ip_address: Some("10.0.5.10".into()),
+                port: Some(502),
+                unit_id: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("clone_from"), "expected clone_from guidance, got: {msg}");
+        assert!(msg.contains(&first_eq), "expected first equipment name in error, got: {msg}");
+        assert!(msg.contains("SET3_PLC_MT"), "expected SET3_PLC_MT in error, got: {msg}");
+        assert!(msg.contains(":1:4:3:1:0:0"), "expected SET3 profile in error, got: {msg}");
+
+        // Specifying `clone_from: Some("SET3_PLC_MT")` succeeds and copies SET3's exact Modbus config.
+        let set5 = add_equipment_offline(
+            &mut cfb,
+            &target.storage,
+            &OfflineEquipmentAdd {
+                driver: drv_name,
+                name: "SET5_PLC_MT".into(),
+                clone_from: Some("SET3_PLC_MT".into()),
+                ip_address: Some("10.0.5.10".into()),
+                port: Some(502),
+                unit_id: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(set5.cloned_from.as_deref(), Some("SET3_PLC_MT"));
+        assert_eq!(
+            set5.equipment.address.as_deref(),
+            Some("[4]T:0:10.0.5.10:502:2:0:0.0.0.0:120:1:4:3:1:0:0")
+        );
+    }
+
+    #[test]
+    fn add_equipment_offline_requires_clone_from_when_iec_mode_differs() {
+        let p = corpus_vdz("McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let target = crate::swx::read_targets(&mut cfb, None).remove(0);
+        let drv_name = target.drivers[0].name.clone();
+        let drv_storage = target.drivers[0].storage.clone();
+
+        let eq2 = add_equipment_offline(
+            &mut cfb,
+            &target.storage,
+            &OfflineEquipmentAdd {
+                driver: drv_name.clone(),
+                name: "PLC_Iec1".into(),
+                ip_address: Some("10.0.3.20".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Keep identical address text, change only binary `iec_address_mode` tail (+1).
+        let io = io_path(&cfb, &format!("/Targets/{}", target.storage));
+        let pcfg_path = format!("{io}/{drv_storage}/{}/ProtocolConfig", eq2.equipment.storage);
+        let mut raw = stream(&mut cfb, &pcfg_path).unwrap();
+        let len = u32_at(&raw, 4).unwrap() as usize;
+        let old_stored = u32_at(&raw, 8 + len).unwrap();
+        raw[8 + len..8 + len + 4].copy_from_slice(&(old_stored + 1).to_le_bytes());
+        write_stream(&mut cfb, &pcfg_path, &raw).unwrap();
+
+        let err = add_equipment_offline(
+            &mut cfb,
+            &target.storage,
+            &OfflineEquipmentAdd {
+                driver: drv_name,
+                name: "PLC_Ambiguous".into(),
+                ip_address: Some("10.0.5.20".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("iec_mode="), "expected iec_mode diff in error, got: {err}");
+    }
+
+    #[test]
+    fn add_equipment_offline_allows_omitting_clone_from_when_profiles_match_and_warns_on_scan_rate_diff() {
+        let p = corpus_vdz("McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let target = crate::swx::read_targets(&mut cfb, None).remove(0);
+        let drv_name = target.drivers[0].name.clone();
+
+        // Add a second equipment with same Modbus profile (different IP/port/unit/scan_rate_ms).
+        add_equipment_offline(
+            &mut cfb,
+            &target.storage,
+            &OfflineEquipmentAdd {
+                driver: drv_name.clone(),
+                name: "PLC_Two".into(),
+                ip_address: Some("10.0.0.77".into()),
+                port: Some(5020),
+                unit_id: Some(3),
+                scan_rate_ms: Some(1000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Adding a third equipment without `clone_from` succeeds because Modbus profiles match,
+        // and warns because scan_rate_ms differs and was not explicitly specified.
+        let eq3 = add_equipment_offline(
+            &mut cfb,
+            &target.storage,
+            &OfflineEquipmentAdd {
+                driver: drv_name,
+                name: "PLC_Three".into(),
+                ip_address: Some("10.0.0.78".into()),
+                port: Some(502),
+                unit_id: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(eq3.equipment.name, "PLC_Three");
+        assert_eq!(eq3.warnings.len(), 1, "expected scan_rate_ms warning, got: {:?}", eq3.warnings);
+        assert!(eq3.warnings[0].contains("scan rates"), "{:?}", eq3.warnings);
     }
 }
 

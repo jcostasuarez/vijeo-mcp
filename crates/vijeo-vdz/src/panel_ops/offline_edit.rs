@@ -5,18 +5,32 @@ use std::path::Path;
 
 use vijeo_core::PanelEditOp;
 
-use crate::objects::PanelObjects;
+use crate::objects::{Node, PanelObjects};
 use crate::screens;
 use crate::widgets::build::{self, RefKind};
+use crate::widgets::smartobj;
 
-use super::clip::{edit_variables, has_property_edits, remap_panel_ids_in_node};
-use super::disk::{load_so_items, own_string_ids, replace_offline, set_properties_offline, set_text_offline};
-use super::links::{resolve_node_links, resolve_var_link};
+use super::clip::{edit_variables, has_property_edits};
+use super::disk::{
+    load_so_items, own_string_ids, replace_offline_with_groups, set_properties_offline, set_text_offline,
+};
+use super::links::{format_remap_summary, remap_node_panel_ids_breakdown, resolve_node_links, resolve_var_link};
 use super::status::{
     collect_panel_var_ids, comp_dir_of, compile_offline_scripts, load_tagdb, panel_node, panel_node_mut,
     panel_refit_ancestors, panel_remove, panel_resolve, panel_walk, resolve_offline_ref, StatusFlags,
 };
 use super::{Cfb, OfflinePanelEditResult};
+
+fn node_has_smart_object(n: &Node) -> bool {
+    if n.kind() == "SmartObject" || smartobj::item_id(n).is_some() {
+        return true;
+    }
+    n.children().iter().any(|(_, c)| node_has_smart_object(c))
+}
+
+fn panel_has_smart_object(po: &PanelObjects) -> bool {
+    po.objects.iter().any(|(_, n)| node_has_smart_object(n))
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Public entry points: `edit_panel_offline`, `edit_panel_offline_with_frame`, `insert_panel_offline`
@@ -74,6 +88,14 @@ pub fn edit_panel_offline_with_frame(
         .and_then(|t| t.model.clone());
     let caps = crate::validator::rules::hmi::capabilities_for_model(target_model.as_deref());
     let so_items = if has_property_edits(ops) { load_so_items(cfb, &comp_dir) } else { BTreeMap::new() };
+    let needs_alarm_groups = has_property_edits(ops)
+        || ops.iter().any(|op| matches!(op, PanelEditOp::Replace { .. }))
+        || po.as_ref().is_some_and(panel_has_smart_object);
+    let alarm_groups = if needs_alarm_groups {
+        smartobj::alarm_group_name_ids_with_cfb(cfb, &comp_dir, &db)
+    } else {
+        Vec::new()
+    };
 
     // Validate variables referenced in Animate / SetActions and compile scripts before mutating.
     for v in edit_variables(ops) {
@@ -170,7 +192,8 @@ pub fn edit_panel_offline_with_frame(
                         }
                         PanelEditOp::SetText { object, old, new } => {
                             let p = panel_resolve(po, object).map_err(|e| format!("{prefix}: {e}"))?;
-                            let n = set_text_offline(panel_node_mut(po, &p), &mut lang, old, new).map_err(|e| format!("{prefix}: {e}"))?;
+                            let (n, lang_changed) =
+                                set_text_offline(panel_node_mut(po, &p), &mut lang, old, new).map_err(|e| format!("{prefix}: {e}"))?;
                             if n == 0 {
                                 let resolved: Vec<String> = own_string_ids(panel_node(po, &p))
                                     .into_iter()
@@ -178,21 +201,29 @@ pub fn edit_panel_offline_with_frame(
                                     .collect();
                                 return Err(format!("{prefix}: '{object}' does not contain text '{old}' (has: {resolved:?})"));
                             }
-                            lang_dirty = true;
+                            if lang_changed {
+                                lang_dirty = true;
+                            }
                             format!("'{object}': text '{old}' → '{new}'")
                         }
                         PanelEditOp::Replace { object, old, new } => {
-                            let n = match object {
+                            let (n, lang_changed) = match object {
                                 Some(o) => {
                                     let p = panel_resolve(po, o).map_err(|e| format!("{prefix}: {e}"))?;
-                                    replace_offline(panel_node_mut(po, &p), &mut lang, &db, old, new).map_err(|e| format!("{prefix}: {e}"))?
+                                    replace_offline_with_groups(panel_node_mut(po, &p), &mut lang, &db, &alarm_groups, old, new)
+                                        .map_err(|e| format!("{prefix}: {e}"))?
                                 }
                                 None => {
                                     let mut total = 0;
+                                    let mut any_lang = false;
                                     for (_, node) in &mut po.objects {
-                                        total += replace_offline(node, &mut lang, &db, old, new).map_err(|e| format!("{prefix}: {e}"))?;
+                                        let (hits, lc) =
+                                            replace_offline_with_groups(node, &mut lang, &db, &alarm_groups, old, new)
+                                                .map_err(|e| format!("{prefix}: {e}"))?;
+                                        total += hits;
+                                        any_lang |= lc;
                                     }
-                                    total
+                                    (total, any_lang)
                                 }
                             };
                             if n == 0 {
@@ -201,7 +232,9 @@ pub fn edit_panel_offline_with_frame(
                                     object.as_deref().map(|o| format!("'{o}'")).unwrap_or_else(|| "the panel".into())
                                 ));
                             }
-                            lang_dirty = true;
+                            if lang_changed {
+                                lang_dirty = true;
+                            }
                             format!("'{old}' → '{new}' in {n} string(s) of {}", object.as_deref().unwrap_or("the panel"))
                         }
                         PanelEditOp::Delete { object } => {
@@ -250,7 +283,7 @@ pub fn edit_panel_offline_with_frame(
                         }
                         PanelEditOp::SetProperties { object, properties } => {
                             let p = panel_resolve(po, object).map_err(|e| format!("{prefix}: {e}"))?;
-                            let done = set_properties_offline(panel_node_mut(po, &p), properties, &db, &so_items)
+                            let done = set_properties_offline(panel_node_mut(po, &p), properties, &db, &so_items, &alarm_groups)
                                 .map_err(|e| format!("{prefix}: {e}"))?;
                             format!("'{object}': {}", done.join(", "))
                         }
@@ -258,14 +291,16 @@ pub fn edit_panel_offline_with_frame(
                             if mapping.is_empty() {
                                 return Err(format!("{prefix}: mapping is empty"));
                             }
-                            let mut total_actions = 0;
-                            let mut total_switches = 0;
+                            let (mut total_actions, mut total_switches, mut total_touch, mut total_both) = (0, 0, 0, 0);
                             for (_, node) in &mut po.objects {
-                                let (a, s) = remap_panel_ids_in_node(node, mapping).map_err(|e| format!("{prefix}: {e}"))?;
+                                let (a, s, t, b) = remap_node_panel_ids_breakdown(node, mapping)
+                                    .map_err(|e| format!("{prefix}: {e}"))?;
                                 total_actions += a;
                                 total_switches += s;
+                                total_touch += t;
+                                total_both += b;
                             }
-                            format!("remap_panel_ids: {total_actions} action(s) in {total_switches} switch(es)")
+                            format_remap_summary(total_actions, total_switches, total_touch, total_both)
                         }
                         PanelEditOp::SetMasterPanel { .. } => unreachable!(),
                     }
@@ -301,7 +336,7 @@ pub fn edit_panel_offline_with_frame(
     let (go_write, objects) = if let Some(po) = &po {
         let new_go = po.stream();
         PanelObjects::parse(&new_go).map_err(|e| format!("internal verification failed after editing GraphicalObject: {e}"))?;
-        let objects = screens::parse_panel_objects(&new_go, Some(&lang))?;
+        let objects = screens::parse_panel_objects_with_alarm_groups(&new_go, Some(&lang), &alarm_groups)?;
         let write_pair = if has_go_ops {
             let var_ids = collect_panel_var_ids(po);
             sf.update_var_deps(&var_ids);
@@ -338,4 +373,487 @@ pub fn edit_panel_offline_with_frame(
         warnings: Vec::new(),
         notes: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::{guid_bytes, Node, EMPTY_EXTENSION};
+    use crate::widgets::action::touch::{
+        popup_action, popup_position, TouchAnimation, TouchOp, TouchPopupPosition, TouchPopupTarget, TouchRow,
+        TouchSpecial, VERSION as TOUCH_VERSION,
+    };
+    use crate::widgets::anim::Extent;
+    use crate::widgets::image::{Image, ImagePayload, GUID_IMAGE};
+    use crate::widgets::shapes::Color;
+
+    #[test]
+    fn offline_remap_panel_ids_updates_image_touch_animation_on_disk() {
+        let p = Path::new(
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Hardwired_M221.vdz",
+        );
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let all = screens::list_screens(&mut cfb, 0, false);
+        let first_base = all.iter().find(|s| s.group == screens::BASE).unwrap().clone();
+        let go_path = format!("{}/GraphicalObject", first_base.dir);
+        let raw_go = crate::swx::stream(&mut cfb, &go_path).unwrap();
+        let mut po = PanelObjects::parse(&raw_go).unwrap();
+
+        let img = Image {
+            version: 15,
+            original_path: "modo_set3.bmp".into(),
+            trans_flags: 0,
+            mode_flags: 0x18,
+            format_flags: 0x84,
+            extra_flags: 0x0C,
+            reserved: 0,
+            color_depth: 8,
+            transparent_color: Color(0),
+            save_flags: 0,
+            payload: ImagePayload::None,
+            tail_flags: 0,
+            tail_byte: 0,
+            emf_transparent_color: Color(0),
+        };
+        let mut img_node =
+            Node::new_leaf(guid_bytes(GUID_IMAGE).unwrap(), "ImgModoTest", [10, 10, 48, 48], &EMPTY_EXTENSION, &img.write())
+                .unwrap();
+        let ta = TouchAnimation {
+            version: TOUCH_VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: vec![
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::OPEN,
+                        target: TouchPopupTarget::ByPanelId(10031),
+                        position: Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                    },
+                    internal_id: 1,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Special(TouchSpecial::ChangePanel(12)),
+                    internal_id: 2,
+                },
+            ],
+        };
+        ta.set_on_node(&mut img_node).unwrap();
+        po.objects.push(([0xAA; 16], img_node));
+        crate::swx::write_stream(&mut cfb, &go_path, &po.stream()).unwrap();
+
+        let ops = vec![PanelEditOp::RemapPanelIds {
+            mapping: BTreeMap::from([(10031u32, 10051u32), (12, 52)]),
+        }];
+        let res = edit_panel_offline(&mut cfb, 0, Some("base"), &first_base.name, &ops, false).unwrap();
+        assert!(res.changes[0].contains("2 action(s)"), "{:?}", res.changes);
+        let obj = res.objects.iter().find(|o| o.name == "ImgModoTest").unwrap();
+        assert!(obj.strings.iter().any(|s| s == "touch=PopupOpen(P10051, Centered)"), "{:?}", obj.strings);
+        assert!(obj.strings.iter().any(|s| s == "touch=ChangePanel(P52)"), "{:?}", obj.strings);
+
+        let streams: BTreeMap<String, Vec<u8>> =
+            crate::swx::all_streams(&mut cfb).into_iter().map(|(k, v)| (k.replace('\\', "/"), v)).collect();
+        let refs = crate::actions::collect_panel_refs(&streams);
+        assert!(
+            refs.iter().any(|r| r.location.contains("ImgModoTest") && r.kind == "PopupOpenCentered" && r.panel_id == 10051),
+            "collect_panel_refs should see remapped popup 10051 on ImgModoTest"
+        );
+        assert!(
+            refs.iter().any(|r| r.location.contains("ImgModoTest") && r.kind == "ChangePanel" && r.panel_id == 52),
+            "collect_panel_refs should see remapped ChangePanel 52 on ImgModoTest"
+        );
+    }
+
+    #[test]
+    fn offline_edit_alarm_summary_and_interlocks_via_set_properties_and_replace() {
+        let p = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\docs\reference\vd-6.3\corpus\McpAlarmas.vdz"));
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let db = load_tagdb(&mut cfb, 0).unwrap();
+        let all = screens::list_screens(&mut cfb, 0, false);
+        let first_base = all.iter().find(|s| s.group == screens::BASE).unwrap().clone();
+        let comp_dir = comp_dir_of(&first_base.dir);
+        let groups = smartobj::alarm_group_name_ids_with_cfb(&mut cfb, &comp_dir, &db);
+        let group_name = groups.first().map(|(_, n)| n.clone()).unwrap_or_else(|| "AlarmGroup1".into());
+        let var = db.vars.iter().find(|v| !v.name.starts_with('_')).unwrap().clone();
+        let var_name = var.name.clone();
+
+        // Insert Switch, DataDisplay, and AlarmSummary into the base panel.
+        let items: Vec<vijeo_core::PanelInsertItem> = serde_json::from_value(serde_json::json!([
+            {
+                "create": {"type": "switch", "label": "Cmd", "on_touch": [{"op": "toggle", "variable": var_name}]},
+                "x": 10, "y": 10, "name": "SwInterlock"
+            },
+            {
+                "create": {"type": "numeric_display", "variable": var_name, "input": true},
+                "x": 10, "y": 50, "name": "DispInterlock"
+            },
+            {
+                "create": {"type": "alarm_summary", "alarm_group": group_name},
+                "x": 10, "y": 90, "name": "AlmSumTest"
+            }
+        ]))
+        .unwrap();
+        crate::panel_ops::insert_panel_offline(&mut cfb, 0, Some("base"), &first_base.name, &items, None, false).unwrap();
+
+        // Also inject an on-disk NativeList into the same panel to cover MessageDisplay interlocks.
+        let go_path = format!("{}/GraphicalObject", first_base.dir);
+        let mut po = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+        let nl = crate::widgets::nativelist::NativeList {
+            version: 3,
+            save_flags: 0,
+            part: crate::widgets::nativelist::ListNativePart { style_name: "DD00001".into(), ..Default::default() },
+            image_library: None,
+            color_library: None,
+            text_library: None,
+            list_kind: 0,
+            image_resource_id: String::new(),
+            disk_image_ids: Vec::new(),
+            disk_image_extra: 0,
+            color_resource_id: String::new(),
+            text_resource_id: String::new(),
+            variable: crate::widgets::expr::Expr::int_value(&var_name),
+            num_states: 2,
+            direction: 0,
+            h_align: 1,
+            v_align: 1,
+            input_mode: 0,
+            input_data: None,
+            hold_delay: None,
+            visibility: None,
+            invisible_when_invalid: 0,
+            blink: None,
+            interlock: None,
+            touch_sound: 0,
+            security_group: String::new(),
+        };
+        let mut nl_node = Node::new_leaf(
+            guid_bytes(crate::widgets::nativelist::GUID_NATIVE_LIST).unwrap(),
+            "MsgInterlock",
+            [10, 310, 120, 30],
+            &EMPTY_EXTENSION,
+            &nl.write(),
+        )
+        .unwrap();
+        resolve_node_links(&mut nl_node, &db).unwrap();
+        po.objects.push(([0xBB; 16], nl_node));
+        crate::swx::write_stream(&mut cfb, &go_path, &po.stream()).unwrap();
+
+        let (lang_path, _) = crate::langdb::load(&mut cfb, 0).unwrap();
+        let lang_before = crate::swx::stream(&mut cfb, &lang_path).unwrap();
+
+        // 1. Set composite interlock `{var} == 3` via SetProperties on Switch, DataDisplay, NativeList,
+        //    and update AlarmSummary properties.
+        let cond3 = format!("{var_name} == 3");
+        let ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "SwInterlock", "properties": {"interlock": cond3}},
+            {"op": "set_properties", "object": "DispInterlock", "properties": {"interlock": cond3}},
+            {"op": "set_properties", "object": "MsgInterlock", "properties": {"interlock": cond3}},
+            {"op": "set_properties", "object": "AlmSumTest", "properties": {
+                "alarm_group": group_name,
+                "double_line": "true",
+                "show_buttons": "false"
+            }}
+        ]))
+        .unwrap();
+        let res = edit_panel_offline(&mut cfb, 0, Some("base"), &first_base.name, &ops, false).unwrap();
+        assert!(res.applied);
+        assert_eq!(res.changes.len(), 4);
+
+        // LangManagerData must NOT be rewritten when no texts changed.
+        assert_eq!(crate::swx::stream(&mut cfb, &lang_path).unwrap(), lang_before);
+
+        // Verify read_panel_objects surfaces interlock=... and alarm_group=...
+        let read = screens::read_panel_objects(&mut cfb, 0, Some("base"), &first_base.name).unwrap();
+        let expected_tag = format!("interlock={var_name} == 3");
+        for name in ["SwInterlock", "DispInterlock", "MsgInterlock"] {
+            let o = read.objects.iter().find(|o| o.name == name).unwrap();
+            assert!(o.strings.contains(&expected_tag), "{name} missing {expected_tag}: {:?}", o.strings);
+        }
+        let alm = read.objects.iter().find(|o| o.name == "AlmSumTest").unwrap();
+        assert!(alm.strings.contains(&format!("alarm_group={group_name}")), "{:?}", alm.strings);
+
+        // StatusFlags must include the interlock variable OID.
+        let sf_raw = crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", first_base.dir)).unwrap();
+        let sf = StatusFlags::parse(&sf_raw).unwrap();
+        assert!(sf.deps.contains(&format!("(1){}", var.id)), "StatusFlags missing (1){}: {:?}", var.id, sf.deps);
+
+        // 2. Replace full UI expression, partial expression, and overlapping expression (`== 7` -> `== 70`).
+        let cond5 = format!("{var_name} == 5");
+        let rep_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "replace", "old": cond3, "new": cond5},
+            {"op": "replace", "old": "== 5", "new": "== 7"},
+            {"op": "replace", "old": "== 7", "new": "== 70"}
+        ]))
+        .unwrap();
+        let rep_res = edit_panel_offline(&mut cfb, 0, Some("base"), &first_base.name, &rep_ops, false).unwrap();
+        assert!(rep_res.applied);
+        assert_eq!(crate::swx::stream(&mut cfb, &lang_path).unwrap(), lang_before);
+
+        let expected70 = format!("interlock={var_name} == 70");
+        for name in ["SwInterlock", "DispInterlock", "MsgInterlock"] {
+            let o = rep_res.objects.iter().find(|o| o.name == name).unwrap();
+            assert!(o.strings.contains(&expected70), "{name} expected {expected70}, got {:?}", o.strings);
+        }
+
+        // Verify binary Switch compiled expression matches `==70` (not stale `==3` and not double-replaced `==700`).
+        let after_po = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+        let sw_node = after_po.objects.iter().find(|(_, n)| n.name() == "SwInterlock").unwrap();
+        let sw = crate::widgets::switch::Switch::parse(sw_node.1.class_data()).unwrap();
+        let il = sw.interlock.as_ref().unwrap();
+        assert!(il.raw.ends_with("== 70"), "raw={}", il.raw);
+        assert!(il.compiled.ends_with("==70"), "compiled={}", il.compiled);
+
+        // 3. Clear interlock on Switch via SetProperties.
+        let clear_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "SwInterlock", "properties": {"interlock": ""}}
+        ]))
+        .unwrap();
+        let cleared = edit_panel_offline(&mut cfb, 0, Some("base"), &first_base.name, &clear_ops, false).unwrap();
+        let sw_obj = cleared.objects.iter().find(|o| o.name == "SwInterlock").unwrap();
+        assert!(sw_obj.strings.iter().all(|s| !s.starts_with("interlock=")), "{:?}", sw_obj.strings);
+
+        // 4. Reject unknown alarm group on AlarmSummary.
+        let bad_alm: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "AlmSumTest", "properties": {"alarm_group": "NoSuchAlarmGroup"}}
+        ]))
+        .unwrap();
+        assert!(edit_panel_offline(&mut cfb, 0, Some("base"), &first_base.name, &bad_alm, false).is_err());
+
+        // 5. Usage scan must report 0 broken links.
+        let streams = crate::swx::all_streams(&mut cfb);
+        let target_streams: Vec<_> = streams
+            .into_iter()
+            .filter(|(k, _)| k.replace('\\', "/").starts_with("/Targets/Target 1/"))
+            .collect();
+        let u = crate::usage::scan(&db, &target_streams);
+        assert!(u.broken.is_empty(), "broken links: {:?}", u.broken);
+    }
+
+    #[test]
+    fn offline_edit_smart_object_alarm_banner_on_master_panel() {
+        let p = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\docs\reference\vd-6.3\corpus\McpAlarmas.vdz"));
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let db = load_tagdb(&mut cfb, 0).unwrap();
+        let all = screens::list_screens(&mut cfb, 0, false);
+        let master = all
+            .iter()
+            .find(|s| s.group == screens::MASTER)
+            .or_else(|| all.iter().find(|s| s.group == screens::BASE))
+            .unwrap()
+            .clone();
+        let comp_dir = comp_dir_of(&master.dir);
+        let groups = smartobj::alarm_group_name_ids_with_cfb(&mut cfb, &comp_dir, &db);
+        assert!(!groups.is_empty(), "McpAlarmas.vdz must have at least one alarm group");
+        let (g0_id, g0_name) = groups[0].clone();
+
+        // Build an on-disk SmartObject (so_flags = 0) with a PropValue::AlarmGroup referencing g0_id.
+        let child = Node::new_leaf(
+            guid_bytes("{CFD4B0CC-678F-4F78-980C-24C14CBE68E1}").unwrap(),
+            "BannerLabel",
+            [0, 0, 200, 24],
+            &EMPTY_EXTENSION,
+            &crate::widgets::shapes::Text::default_text("Banner").write(),
+        )
+        .unwrap();
+        let mut banner = crate::objects::Clip::parse(&crate::objects::tests_support::sample(), Vec::new())
+            .unwrap()
+            .objects
+            .remove(0);
+        banner.rename("AlarmBanner01").unwrap();
+        if let Node::Group { children, .. } = &mut banner {
+            children.clear();
+            children.push(([0x11; 16], child));
+        }
+        let so_anim = crate::widgets::anim::Animation::SmartObject(crate::widgets::anim::SmartObjectAnim {
+            extent: Extent::DEFAULT,
+            enabled: true,
+            item_id: "ALARMBANNER01".into(),
+        });
+        banner.set_extension(&crate::widgets::anim::write_ext(&[so_anim]).unwrap()).unwrap();
+        let mut tail = smartobj::tests::sample(9);
+        tail.so_flags = 0;
+        tail.item = None;
+        tail.flags2 = Some(0);
+        tail.props = vec![smartobj::Prop {
+            id: "AlarmGroup".into(),
+            ptype: 0x15,
+            category: 9,
+            flags: 0,
+            value: smartobj::PropValue::AlarmGroup { id: g0_id, name: None },
+        }];
+        smartobj::write(&mut banner, &tail).unwrap();
+
+        let go_path = format!("{}/GraphicalObject", master.dir);
+        let mut po = match crate::swx::stream(&mut cfb, &go_path) {
+            Some(raw) if !raw.is_empty() => PanelObjects::parse(&raw).unwrap(),
+            _ => PanelObjects { version: 2, objects: Vec::new(), footer: vec![0, 0, 0, 0, 0] },
+        };
+        po.objects.push(([0xCC; 16], banner));
+        crate::swx::write_stream(&mut cfb, &go_path, &po.stream()).unwrap();
+
+        let grp_arg = if master.group == screens::MASTER { "master" } else { "base" };
+
+        // 1. read_panel_objects must resolve the on-disk numeric ID to the human-readable alarm group name.
+        let read = screens::read_panel_objects(&mut cfb, 0, Some(grp_arg), &master.name).unwrap();
+        let obj = read.objects.iter().find(|o| o.name == "AlarmBanner01").unwrap();
+        assert_eq!(obj.kind, "SmartObject");
+        let prop = obj.properties.iter().find(|pr| pr.name == "AlarmGroup").unwrap();
+        assert_eq!(prop.kind, "alarm_group");
+        assert_eq!(prop.value, g0_name, "must resolve name_id {g0_id} to '{g0_name}', not raw ID");
+
+        // 2. Edit via SetProperties (by name) and verify roundtrip + unknown group rejection.
+        let ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "AlarmBanner01", "properties": {"AlarmGroup": g0_name}}
+        ]))
+        .unwrap();
+        let res = edit_panel_offline(&mut cfb, 0, Some(grp_arg), &master.name, &ops, false).unwrap();
+        let res_obj = res.objects.iter().find(|o| o.name == "AlarmBanner01").unwrap();
+        assert_eq!(res_obj.properties.iter().find(|pr| pr.name == "AlarmGroup").unwrap().value, g0_name);
+
+        let bad_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "AlarmBanner01", "properties": {"AlarmGroup": "Alarmas_NoExiste"}}
+        ]))
+        .unwrap();
+        assert!(edit_panel_offline(&mut cfb, 0, Some(grp_arg), &master.name, &bad_ops, false).is_err());
+    }
+
+    #[test]
+    fn offline_edit_real_ezeiza_alarm_banners_summaries_and_unifilar_interlocks() {
+        let p = Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET3_VJD6.3_20261106.vdz");
+        if !p.is_file() {
+            return;
+        }
+        // Strictly in-memory: open_vdz reads into Cursor<Vec<u8>> and never touches the file on disk.
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let db = load_tagdb(&mut cfb, 0).unwrap();
+
+        // 1. Master panel AlarmBanner01: read resolves "Alarmas_SET3", SetProperties -> "Alarmas_SET1", Replace -> "Alarmas_SET3".
+        let before_master = screens::read_panel_objects(&mut cfb, 0, Some("master"), "Modelo_Gral_SET3").unwrap();
+        let banner_before = before_master.objects.iter().find(|o| o.name == "AlarmBanner01").unwrap();
+        let ag_prop = banner_before.properties.iter().find(|p| p.kind == "alarm_group").unwrap();
+        assert_eq!(ag_prop.value, "Alarmas_SET3", "master AlarmBanner01 should resolve to Alarmas_SET3");
+        let prop_id = ag_prop.name.clone();
+
+        let set_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "AlarmBanner01", "properties": {prop_id.clone(): "Alarmas_SET1"}}
+        ]))
+        .unwrap();
+        let res_set = edit_panel_offline(&mut cfb, 0, Some("master"), "Modelo_Gral_SET3", &set_ops, false).unwrap();
+        assert_eq!(
+            res_set.objects.iter().find(|o| o.name == "AlarmBanner01").unwrap().properties.iter().find(|p| p.name == prop_id).unwrap().value,
+            "Alarmas_SET1"
+        );
+        let reread = screens::read_panel_objects(&mut cfb, 0, Some("master"), "Modelo_Gral_SET3").unwrap();
+        assert_eq!(
+            reread.objects.iter().find(|o| o.name == "AlarmBanner01").unwrap().properties.iter().find(|p| p.name == prop_id).unwrap().value,
+            "Alarmas_SET1"
+        );
+
+        let rep_banner: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "replace", "old": "Alarmas_SET1", "new": "Alarmas_SET3"}
+        ]))
+        .unwrap();
+        let res_rep = edit_panel_offline(&mut cfb, 0, Some("master"), "Modelo_Gral_SET3", &rep_banner, false).unwrap();
+        assert_eq!(
+            res_rep.objects.iter().find(|o| o.name == "AlarmBanner01").unwrap().properties.iter().find(|p| p.name == prop_id).unwrap().value,
+            "Alarmas_SET3"
+        );
+
+        // 2. Unifilar_SET3: inspect & edit interlocks on all 4 real switches + real VisualizadorDeMensaje01.
+        let unifilar_before = screens::read_panel_objects(&mut cfb, 0, Some("base"), "Unifilar_SET3").unwrap();
+        let interlocked_before: Vec<String> = unifilar_before
+            .objects
+            .iter()
+            .filter(|o| o.strings.iter().any(|s| s == "interlock=HMI_Local_SET == 3"))
+            .map(|o| o.name.clone())
+            .collect();
+        assert_eq!(interlocked_before.len(), 4, "expected 4 interlocked switches in Unifilar_SET3: {interlocked_before:?}");
+
+        let rep_il: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "replace", "old": "HMI_Local_SET == 3", "new": "HMI_Local_SET == 5"}
+        ]))
+        .unwrap();
+        let res_il = edit_panel_offline(&mut cfb, 0, Some("base"), "Unifilar_SET3", &rep_il, false).unwrap();
+        for name in &interlocked_before {
+            let obj = res_il.objects.iter().find(|o| &o.name == name).unwrap();
+            assert!(obj.strings.iter().any(|s| s == "interlock=HMI_Local_SET == 5"), "{name}: {:?}", obj.strings);
+        }
+
+        // Verify compiled binary field on Interruptor01 matches Vijeo 6.3 exact format (`==5`).
+        let go_path = format!("{}/GraphicalObject", res_il.screen.dir);
+        let po_after = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+        let sw1_bin = crate::widgets::switch::Switch::parse(
+            po_after.objects.iter().find(|(_, n)| n.name() == "Interruptor01").unwrap().1.class_data(),
+        )
+        .unwrap();
+        let il_bin = sw1_bin.interlock.as_ref().unwrap();
+        assert_eq!(il_bin.compiled, "(TagDB.HMI_Local_SET.getIntValue(0)) ==5");
+        assert!(il_bin.raw.ends_with("HMI_Local_SET} == 5"), "raw={}", il_bin.raw);
+
+        // Also test SetProperties on both Interruptor01 (Switch) and VisualizadorDeMensaje01 (NativeList).
+        let set_il: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "Interruptor01", "properties": {"interlock": "HMI_Local_SET == 4"}},
+            {"op": "set_properties", "object": "VisualizadorDeMensaje01", "properties": {"interlock": "HMI_Local_SET == 5"}}
+        ]))
+        .unwrap();
+        let res_il2 = edit_panel_offline(&mut cfb, 0, Some("base"), "Unifilar_SET3", &set_il, false).unwrap();
+        assert!(
+            res_il2.objects.iter().find(|o| o.name == "Interruptor01").unwrap().strings.iter().any(|s| s == "interlock=HMI_Local_SET == 4")
+        );
+        assert!(
+            res_il2.objects.iter().find(|o| o.name == "VisualizadorDeMensaje01").unwrap().strings.iter().any(|s| s == "interlock=HMI_Local_SET == 5")
+        );
+
+        // 3. Real AlarmSummary with custom buttons: edit alarm_group via SetProperties.
+        let all = screens::list_screens(&mut cfb, 0, false);
+        let (alarm_screen, alm_name) = all
+            .iter()
+            .filter(|s| s.group == screens::BASE && s.name.contains("Alarma") && s.name.contains("SET3"))
+            .find_map(|s| {
+                let r = screens::read_panel_objects(&mut cfb, 0, Some("base"), &s.path()).ok()?;
+                let o = r
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == "AlarmSummary" && o.strings.iter().any(|st| st == "alarm_group=Alarmas_SET3"))?;
+                Some((s.clone(), o.name.clone()))
+            })
+            .expect("expected an AlarmSummary bound to Alarmas_SET3");
+        let alm_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": alm_name, "properties": {"alarm_group": "Alarmas_SET1"}}
+        ]))
+        .unwrap();
+        let alm_after = edit_panel_offline(&mut cfb, 0, Some("base"), &alarm_screen.path(), &alm_ops, false).unwrap();
+        assert!(
+            alm_after.objects.iter().find(|o| o.name == alm_name).unwrap().strings.iter().any(|s| s == "alarm_group=Alarmas_SET1")
+        );
+
+        // Sanity check: usage::scan runs cleanly on edited panels (no newly introduced broken links on Unifilar_SET3).
+        let streams = crate::swx::all_streams(&mut cfb);
+        let target_streams: Vec<_> = streams
+            .into_iter()
+            .filter(|(k, _)| k.replace('\\', "/").starts_with("/Targets/Target 1/"))
+            .collect();
+        let u = crate::usage::scan(&db, &target_streams);
+        assert!(
+            u.broken.iter().all(|b| !b.location.contains("Unifilar_SET3") && !b.location.contains("Modelo_Gral_SET3")),
+            "broken links in edited panels: {:?}",
+            u.broken
+        );
+    }
 }

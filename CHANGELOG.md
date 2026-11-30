@@ -2,6 +2,36 @@
 
 All notable changes to `vijeo-mcp` are documented in this file.
 
+## [1.4.0] - 2026-11-30
+
+### Offline Panel Cloning, Multi-Language Integrity, and Folder/Popup Lifecycle
+- **Isolated `LangManagerData` string IDs on panel clones (`vdz_panel_clone`)**: `screens::clone_panel_into_dir` now clones all on-disk `string_id` entries across `Text` (v10 and v11), `Switch`, `Lamp`, `DataDisplay`, `BarGraph`, `Meter`, `AlarmSummary`, and `SmartObject` widgets into independent `LangManagerData` entries in a single batch and verifies a strict round-trip before writing, preventing edits or deletions on cloned panels from mutating or emptying texts on source panels.
+- **Multi-language `LangTable` and offline text editing fixes**: preserved null-BSTR (`0x00000000`) vs. empty-BSTR encoding, per-language `CLanguageFont`s, and sparse multi-language entries across `LangTable::{clone_entry, has, set, remove}`; updated `set_text_offline` and `replace_offline` to match and update each language independently instead of overwriting secondary languages with language 0; fixed `LangManagerData` dirty tracking so non-text replacements do not rewrite unchanged language tables.
+- **Fixed popup folder corruption & exposed `vdz_panel_folder_rename`**: fixed `clone_popup_panel` hardcoding `is_folder = false` (which overwrote bytes `+0x42..0x46` inside folder UTF-16 names in `WindowEditorProperties`), added defensive `Folder*` guards, and exposed **`vdz_panel_folder_rename`** (plus `VdzBatchStep::PanelFolderRename`) to rename or repair Base, Master, and Popup folders offline (matching by decoded name or CFB storage name such as `Folder0`) while keeping `/Services/NameServer` in sync.
+- **Offline `panel_create` for `kind: "popup"`**: implemented binary-verified offline Popup Window creation (`PopupWindowsProperties`, `PopupWindows`, `PageListProperties` v6, `WindowEditorProperties`, `NsTree::add_panel_group`, and initial `Panel0` with `PanelID >= 10001`), wired across `VdzPanelCreateRequest`, `VdzBatchStep::PanelCreate`, and `panel_create` (now **70 tools** full / **53** offline / **19** compact).
+
+### Offline Alarm Banners, Alarm Summaries, Interlocks, Message Displays, and Image Touch Actions
+- **Offline `SmartObject` Alarm Banners & `AlarmSummary` editing**:
+  - Resolved and edited `PropValue::AlarmGroup` (`ptype=0x15`, storing `NameServer` `name_id`) across `vdz_panel_objects`, `SetProperties`, and `Replace` (both on-disk and clipboard).
+  - Fixed `AlarmSummary` binary parser for real-world widgets with custom `AlarmButton` footers (`footer_head[10] + u32 button_count + AlarmButton* + footer_tail[12]`) and added `set_alarm_group` / `replace_alarm_group`.
+- **Structured interlock, visibility, and condition expressions**:
+  - Added recursive-descent condition compiler and structured `SetProperties` / `Replace` support across `Switch`, `DataDisplay`, `NativeList`, and `ValueAnimation` (`interlock`, `visibility`, `lamp`, `monitor`, `buzzer`), atomically keeping `raw`, `compiled`, `compiled2`, and variable OIDs in sync (with overlap protection when `new.contains(old)`).
+  - Surfaced `interlock=`, `visibility=`, `alarm_group=`, `touch=`, and `action=` summaries in `vdz_panel_objects` (protected from `MAX_STRINGS` truncation) so `text` filtering matches panel/popup IDs like `P10031` and expressions like `HMI_Local_SET == 3`.
+- **Message Display (`NativeList`) & Image/Shape `TouchAnimation`**:
+  - Rewrote `NativeList` parser/writer per `NativeList.dll` for both on-disk (`save_flags == 0`) and clipboard (`save_flags & 1 != 0`, `Image`/`Color`/`Text` library order), supporting `MessageDisplay` and `ImageDisplay` plus all 4 `CExpression`s (`variable`, `visibility`, `blink`, `interlock`), and wired `NativeList` OID resolution into `resolve_node_links` so replacing variables clears stale source OIDs from `usage::scan`.
+  - Added full `TouchAnimation` (`Touch.ocx`, v4–v12) parser/writer and wired it into `PanelEditOp::RemapPanelIds` (both offline and online clipboard), `resolve_node_links`, and `actions::collect_panel_refs` so `Image` and shape popup/panel navigation (`PopupPanel`, `ChangePanel`) is inspected, validated, and remapped alongside `Switch` actions.
+  - Fixed `Node::edit_strings` to update animation extension `u32 byte_len` headers on length-changing string edits and added MFC `CString >= 255`-char decoding/encoding.
+
+### Online Popup and Master Panel Support
+- **Online `project_goto`, `panel_edit`, and `panel_insert` for Base, Master/Model, and Popup panels**: removed the Base-Panels-only restriction in `panel_ui.rs` and `navigator.rs`; added `PanelGroup` (`Base`, `Master`, `Popup`) with localized Vijeo 6.3 Navigator labels, multi-level `Window › [Folder...] › Panel` traversal, corrupt-folder `PanelID` subtree fallback, all 3 Navigator clipboard formats, MDI window title matching with active-panel tracking, and `group` parameter wiring on online `project_goto`, `panel_edit`, and `panel_insert`.
+
+### Script Compiler, Equipment Creation, and Release Packaging
+- **`write(boolean)` support in Vijeo script compiler (`vijeo-script-x86` & `script_compile.ps1`)**: added the missing `"write=(Z)V"` overload from `CgpTag.class` to `TAG_METHODS` / `TagMethods`, fixing spurious Error `8017` rejections on valid Vijeo Designer scripts calling `var.write(boolExpr)`.
+- **Safe Modbus TCP equipment cloning (`vdz_equipment_add` & `vdz_batch`)**:
+  - Added canonical `ProtocolProfile` comparison (`protocol_config_profile`) masking per-device `(ip, port, unit_id)` while preserving transport, secondary IP, frame length, IEC syntax, word/byte order, extra Modbus flags, version, and binary `iec_address_mode` tail.
+  - `add_equipment_offline` now refuses ambiguous omission of `clone_from` when existing equipment under the driver have differing Modbus protocol profiles (listing each distinct profile and template equipment), surfaces `cloned_from` and scan-rate mismatch warnings in notes, and exposes `clone_from` on `VdzBatchStep::EquipmentAdd`.
+- **Release script (`scripts/release.ps1`)**: now also syncs the freshly built `i686` `vijeo-script-x86.exe` into `target\release\vijeo-script-x86.exe` (with rename-if-in-use lock guard) so MCP clients pointed at `target\release\vijeo-mcp.exe` never load a stale bridge binary.
+
 ## [1.3.0] - 2026-11-30
 
 ### Multi-Version Readiness (Vijeo-Designer 6.2 / 6.3 / 6.4+)

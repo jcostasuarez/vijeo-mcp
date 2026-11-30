@@ -21,7 +21,7 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 ### 1. Download the Release
 
-Download **`vijeo-mcp-1.3.0.zip`** from [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract it to a fixed directory (for example `C:\tools\vijeo-mcp\`).
+Download **`vijeo-mcp-1.4.0.zip`** from [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract it to a fixed directory (for example `C:\tools\vijeo-mcp\`).
 
 The package contains:
 - `vijeo-mcp.exe` (x64 MCP server, static CRT — no VC++ redistributable required).
@@ -41,13 +41,13 @@ Checks the Vijeo-Designer 6.3 installation, `vijeo-script-x86.exe` (cold and war
 **Claude Code:**
 
 ```bash
-# Full mode (62 tools: offline + Vijeo-Frame automation)
+# Full mode (70 tools: offline + Vijeo-Frame automation)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe
 
-# Offline-only mode (45 tools, lower schema token consumption)
+# Offline-only mode (53 tools, lower schema token consumption)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile offline
 
-# Compact mode (17 essential tools: vdz_overview, vdz_batch, vdz_validate, vdz_panel_render, reads...)
+# Compact mode (19 essential tools: vdz_overview, vdz_batch, project_validate_offline, vdz_panel_render, reads...)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile compact
 ```
 
@@ -64,7 +64,7 @@ claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile compact
 }
 ```
 
-> Add `"--profile", "offline"` (or `"--offline-only"`) if you only work on `.vdz` files without opening Vijeo-Frame, or `"--profile", "compact"` to expose only the 17 core tools.
+> Add `"--profile", "offline"` (or `"--offline-only"`) if you only work on `.vdz` files without opening Vijeo-Frame, or `"--profile", "compact"` to expose only the 19 core tools.
 
 ---
 
@@ -157,7 +157,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 
 ## Tool Catalog
 
-> **62 tools** in full mode (`--profile full`) · **45 tools** with `--profile offline` / `--offline-only` · **17 tools** with `--profile compact` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
+> **70 tools** in full mode (`--profile full`) · **53 tools** with `--profile offline` / `--offline-only` · **19 tools** with `--profile compact` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
 >
 > Unified tools accept **`path`** (offline on `.vdz`, preferred) or **`project`** (open project in Vijeo-Frame; on reads pass `sync_from_ui: true` only if you edited manually in the Vijeo window).
 
@@ -166,7 +166,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 | Tool | Mode | What It Does |
 |---|---|---|
 | `vdz_overview` | `path` / `project` | One-call project executive summary: target/model/resolution/ETH1-ETH2 network, variable, equipment, panel, action, and subsystem counts |
-| `vdz_batch` | Offline | Atomic multi-step in-memory transaction (16 operation types) with `validate_after` and automatic rollback |
+| `vdz_batch` | Offline | Atomic multi-step in-memory transaction (17 operation types) with `validate_after` and automatic rollback |
 | `vdz_validate` | `path` / `project` | Pre-build static validator in `< 1 s`: broken links (`4310`), empty smart objects (`4336`), dangling `PanelID`s (`2010`), network/ETH2 (`1125`/`1126`/`1331`), variable rules (`1110`/`2003`), and scripts |
 | `vdz_diff` | Offline | Semantic comparison between two `.vdz`/`.SwxCF` files (targets, I/O, variables, alarms, panels, objects, actions, and scripts; `summary_only: true` for a quick summary) |
 | `vdz_doc_export` | `path` / `project` | Generates complete technical documentation in Markdown (communications, variables, alarms, panels, actions, and cross-references), with optional `save_to` |
@@ -189,9 +189,9 @@ In a single call you can create variables with numeric alarms, create a panel, i
 | `vdz_panel_list` | `path` / `project` | Lists base panels (with `BP:\Folder\Panel` folders), master panels, and popups with `PanelID`/`WindowID` and object count |
 | `vdz_panel_objects` | `path` / `project` | Inspects objects on **base, popup, or master** panels directly from `.SwxCF` (including `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`, and `SmartObject`), with `kind`/`text` filters and `limit`/`offset` pagination |
 | `vdz_panel_render` | `path` / `project` | Renders any panel to **SVG 1.1** in `< 10 ms` and to **PNG** (`save_png` or `include_image: true` as `ContentBlock::image` for multimodal visual inspection), detecting out-of-bounds or overlapping objects (`layout_issues`), with optional `save_svg` |
-| `panel_create`, `panel_rename`, `panel_delete` | `path` / `project` | Creates, renames, or deletes panels (offline on `.vdz` or via Navigator in Vijeo-Frame) |
-| `vdz_panel_clone`, `vdz_panel_folder_create` | Offline | Clones base, master, or popup panels (`group`, `panel_id`, `master_panel_id`, `empty: true` for base) or creates nested panel folders |
-| `panel_edit`, `panel_insert` | `path` / `project` | Edits (`remap_panel_ids`, `set_master_panel` to link/unlink master panels offline, texts, colors, actions, animations, smart objects) and inserts objects (buttons with scripts, lamps, displays, text, shapes, `BarGraph`, `Meter`, `Arc`, `Polyline`, `Polygon`, **`TrendGraph`**, **`AlarmSummary`**). With `path` operates directly on `.SwxCF`; with `project` uses the OLE clipboard (required for `toolchest` parts). Supports `return_objects` and `defer_save` |
+| `panel_create`, `panel_rename`, `panel_delete` | `path` / `project` | Creates (base or popup via `kind`), renames, or deletes panels (offline on `.vdz` or via Navigator in Vijeo-Frame) |
+| `vdz_panel_clone`, `vdz_panel_folder_create`, `vdz_panel_folder_rename` | Offline | Clones base, master, or popup panels (`group`, `panel_id`, `master_panel_id`, isolated `LangManagerData`, `empty: true` for base), creates nested panel folders, or renames/repairs folders across Base, Master, and Popup groups |
+| `panel_edit`, `panel_insert` | `path` / `project` | Edits (`remap_panel_ids` on `Switch` and `TouchAnimation`, `set_master_panel`, texts across languages, colors, actions, animations, interlocks/visibility, `AlarmSummary`/`SmartObject` alarm groups) and inserts objects on **base, master, or popup** panels (offline directly on `.SwxCF` with `path`, or online via OLE clipboard with `project`). Supports `group`, `return_objects`, and `defer_save` |
 
 ### Actions and Scripts
 
@@ -207,7 +207,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 |---|---|---|
 | `target_config` | `path` / `project` | Download settings (ETH1/ETH2), drivers, equipment, and `scan_group_details` (`scan_rate_ms`, `data_sharing`) |
 | `target_config_set` | Offline | Edits ETH1/ETH2, `DriverConfig`, Modbus TCP/serial equipment (`ProtocolConfig`), and target properties/renaming/`initial_panel_id` |
-| `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` | Offline | Adds/removes Modbus TCP equipment under existing drivers (with automatic scan group registration in `TagDatabase`) and edits/renames scan groups |
+| `vdz_equipment_add`, `vdz_equipment_remove`, `vdz_scangroup_edit` | Offline | Adds/clones (`clone_from`) or removes Modbus TCP equipment under existing drivers (with automatic scan group registration in `TagDatabase` and heterogeneous Modbus profile guard) and edits/renames scan groups |
 | `vdz_subsystems` | `path` / `project` | Reads security (groups, users, policy), recipes, and data logging (`section`: `all`/`security`/`recipes`/`data_logging`) |
 | `vdz_security_user_edit` | Offline | Adds, edits, and deletes users and groups (`add_group`, `remove_group`, automatic initialization in projects without a user DB) with Vijeo 6.3-compatible hashes |
 | `vdz_recipes_edit` | Offline | Adds, edits, and deletes recipes, renames groups, and creates new recipe groups with ingredients (`add_group`, even from scratch) |
@@ -232,7 +232,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 | `target_list`, `target_add`, `target_rename`, `target_delete` | Target management in an open project |
 | `project_build`, `target_build`, `project_messages` | `Build All` with structured Feedback Zone diagnostics (`include_output: true` for raw log). Accepts `project` or `path` |
 | `project_export_xml` | Exports `<project>.vxml` and images (requires `SupportsXMLImportExport=1`) |
-| `project_goto` | Opens a base panel in the Vijeo-Frame window |
+| `project_goto` | Opens a base, master/model, or popup panel (`group`) in the Vijeo-Frame window |
 | `equipment_add` | Adds equipment/drivers (Modbus TCP/RTU, XWAY, Siemens, Rockwell…) via the New Driver wizard |
 
 </details>

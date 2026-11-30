@@ -17,7 +17,11 @@
 //!
 //! Std-only; uses `super::bin` (Reader/Writer).
 
+use std::collections::BTreeMap;
+
 use super::bin::{Reader, Writer, R};
+use super::expr::{compile_cond_parts, extract_raw_vars, format_raw_ui};
+use crate::objects::Node;
 
 pub const MANAGER_VERSION: u32 = 3;
 pub const EXPR_VERSION: u32 = 0x3F3;
@@ -455,6 +459,73 @@ impl Expr {
         let mut e = Expr::unused(data_type, expr_type);
         e.raw = raw.to_string();
         e
+    }
+
+    /// Parses and compiles a boolean/comparison condition expression (`"HMI_Local_SET == 3"`,
+    /// `"!Folder.xErr"`, `"(A && B == 0) || C"`) into an `anim::Expr` (`dt 0x20, et 8, lt 2|8`).
+    pub fn parse_cond(input: &str) -> R<Expr> {
+        let c = compile_cond_parts(input)?;
+        let mut e = Expr::unused_cond();
+        e.raw = c.raw;
+        e.build = c.compiled.clone();
+        e.cfg_build = c.compiled;
+        e.valid_build = 0;
+        e.literal_type = if c.is_single_var { 2 } else { 8 };
+        e.used_tags = c.vars.iter().map(|v| format!("{v}\n")).collect();
+        e.cg_dependence = c.vars.iter().map(|v| format!("TagDB.{v}\n")).collect();
+        e.cg_single_quality = e.cg_dependence.clone();
+        e.last_validated_type = 0x20;
+        Ok(e)
+    }
+
+    /// Human-readable UI form of this expression (strips `{F,...}.{T,...}` wrappers from `raw`).
+    pub fn ui_string(&self) -> String {
+        format_raw_ui(&self.raw)
+    }
+
+    /// Distinct variables referenced by this expression (`Folder.Var`).
+    pub fn referenced_vars(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in self.used_tags.lines() {
+            let v = line.trim();
+            if !v.is_empty() && !out.iter().any(|x| x == v) {
+                out.push(v.to_owned());
+            }
+        }
+        if out.is_empty() {
+            for v in extract_raw_vars(&self.raw) {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Replaces `old` with `new` in the human-readable UI form of this expression and recompiles
+    /// condition expressions (`expr_type == 8`) so `raw`, `build`, `cfg_build`, and tag lists stay consistent.
+    pub fn replace_expr(&mut self, old: &str, new: &str) -> R<bool> {
+        if old.is_empty() || self.raw.is_empty() {
+            return Ok(false);
+        }
+        let ui = self.ui_string();
+        if !ui.contains(old) {
+            return Ok(false);
+        }
+        let new_ui = ui.replace(old, new);
+        if self.expr_type == 8 && self.placeholders.is_empty() {
+            let mut rebuilt = Expr::parse_cond(&new_ui)?;
+            rebuilt.ph_flags = self.ph_flags;
+            *self = rebuilt;
+            return Ok(true);
+        }
+        self.raw = self.raw.replace(old, new);
+        self.build = self.build.replace(old, new);
+        self.cfg_build = self.cfg_build.replace(old, new);
+        self.used_tags = self.used_tags.replace(old, new);
+        self.cg_dependence = self.cg_dependence.replace(old, new);
+        self.cg_single_quality = self.cg_single_quality.replace(old, new);
+        Ok(true)
     }
 }
 
@@ -1632,4 +1703,236 @@ pub fn set_animations(obj: &[u8], anims: &[Animation]) -> R<Vec<u8>> {
     o.extend_from_slice(&ext);
     o.extend_from_slice(&obj[s.end..]);
     Ok(o)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Node-level interlock & expression helpers (ValueAnimation / VisibilityAnimation / ColorAnimation)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Returns the human-readable interlock expression on a node's `ValueAnimation`, if enabled.
+pub fn value_interlock(node: &Node) -> Option<String> {
+    let ext = node.extension()?;
+    let anims = parse_ext(ext).ok()?;
+    anims.into_iter().find_map(|a| match a {
+        Animation::Value(v) if v.interlock && !v.interlock_tag.is_empty() => Some(v.interlock_tag.ui_string()),
+        _ => None,
+    })
+}
+
+/// Sets or clears (`None` / empty) the interlock condition on a node's `ValueAnimation`.
+/// Returns `(change_description, referenced_variables)`.
+pub fn set_value_interlock(node: &mut Node, expr: Option<&str>) -> R<(String, Vec<String>)> {
+    let ext = node.extension().ok_or_else(|| format!("'{}' has no ValueAnimation", node.name()))?;
+    let mut anims = parse_ext(ext)?;
+    let Some(Animation::Value(v)) = anims.iter_mut().find(|a| matches!(a, Animation::Value(_))) else {
+        return Err(format!("'{}' has no ValueAnimation: cannot set ValueAnimation interlock", node.name()));
+    };
+    let (change, vars) = match expr.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let compiled = Expr::parse_cond(s)?;
+            let vars = compiled.referenced_vars();
+            let ui = compiled.ui_string();
+            v.interlock = true;
+            v.interlock_tag = compiled;
+            (format!("interlock = {ui}"), vars)
+        }
+        None => {
+            v.interlock = false;
+            v.interlock_tag = Expr::unused_cond();
+            ("interlock = (cleared)".into(), Vec::new())
+        }
+    };
+    node.set_extension(&write_ext(&anims)?)?;
+    Ok((change, vars))
+}
+
+/// Sets or clears (`None` / empty) a composite visibility condition on any non-group node's
+/// `VisibilityAnimation` (preserving any existing blink animation).
+/// Returns `(change_description, referenced_variables)`.
+pub fn set_visibility_expr(node: &mut Node, expr: Option<&str>) -> R<(String, Vec<String>)> {
+    if node.is_group() {
+        return Err(format!("'{}' is a group: set visibility on its child objects instead", node.name()));
+    }
+    let mut anims = match node.extension() {
+        Some(ext) => parse_ext(ext)?,
+        None => Vec::new(),
+    };
+    let (change, vars) = match expr.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let compiled = Expr::parse_cond(s)?;
+            let vars = compiled.referenced_vars();
+            let ui = compiled.ui_string();
+            let mut vis = anims
+                .iter()
+                .find_map(|a| if let Animation::Visibility(v) = a { Some(v.clone()) } else { None })
+                .unwrap_or_else(|| {
+                    let mut v = Visibility::when(Expr::unused_cond());
+                    v.visible = false;
+                    v
+                });
+            vis.visible = true;
+            vis.visible_expr = compiled;
+            set(&mut anims, Animation::Visibility(vis));
+            (format!("visibility = {ui}"), vars)
+        }
+        None => {
+            if let Some(Animation::Visibility(vis)) = anims.iter_mut().find(|a| matches!(a, Animation::Visibility(_))) {
+                vis.visible = false;
+                vis.visible_expr = Expr::unused_cond();
+                if !vis.blink {
+                    remove(&mut anims, Kind::Visibility);
+                }
+            }
+            ("visibility = (cleared)".into(), Vec::new())
+        }
+    };
+    node.set_extension(&write_ext(&anims)?)?;
+    Ok((change, vars))
+}
+
+/// Updates animation-backed properties on a leaf node (`interlock` on `ValueAnimation`,
+/// `visibility` on `VisibilityAnimation`). Returns `(changes, referenced_variables)`.
+pub fn set_node_anim_properties(node: &mut Node, props: &BTreeMap<String, String>) -> R<(Vec<String>, Vec<String>)> {
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    for (key, value) in props {
+        match key.to_ascii_lowercase().as_str() {
+            "interlock" | "interlock_tag" | "interlocktag" => {
+                let v = value.trim();
+                let (ch, vs) = set_value_interlock(node, (!v.is_empty()).then_some(v))?;
+                changes.push(ch);
+                for var in vs {
+                    if !vars.contains(&var) {
+                        vars.push(var);
+                    }
+                }
+            }
+            "visibility" | "visibility_control" | "visibilitycontrol" => {
+                let v = value.trim();
+                let (ch, vs) = set_visibility_expr(node, (!v.is_empty()).then_some(v))?;
+                changes.push(ch);
+                for var in vs {
+                    if !vars.contains(&var) {
+                        vars.push(var);
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "'{}' ({}) does not support property '{key}' (supported animation properties: interlock, visibility)",
+                    node.name(),
+                    node.kind()
+                ));
+            }
+        }
+    }
+    Ok((changes, vars))
+}
+
+/// Replaces `old` with `new` inside condition expressions of all typed animations on `node`
+/// (`Visibility`, `Color`, `Value.interlock_tag`), recompiling each matched expression so `raw`,
+/// `build`, `cfg_build`, and tag lists stay consistent. Returns how many expressions were updated.
+pub fn replace_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
+    let Some(ext) = node.extension() else {
+        return Ok(0);
+    };
+    let Ok(mut anims) = parse_ext(ext) else {
+        return Ok(0);
+    };
+    let mut hits = 0;
+    for a in &mut anims {
+        match a {
+            Animation::Visibility(v) => {
+                if v.visible && v.visible_expr.replace_expr(old, new)? {
+                    hits += 1;
+                }
+                if v.blink && v.blink_expr.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+            Animation::Color(c) => {
+                for t in [&mut c.fore, &mut c.back, &mut c.line] {
+                    if t.enable && t.control.replace_expr(old, new)? {
+                        hits += 1;
+                    }
+                }
+                if c.enable && c.ctrl_tag.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+            Animation::Value(v) => {
+                if v.interlock && v.interlock_tag.replace_expr(old, new)? {
+                    hits += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if hits > 0 {
+        node.set_extension(&write_ext(&anims)?)?;
+    }
+    Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::guid_bytes;
+    use crate::widgets::shapes::{self, Text};
+
+    #[test]
+    fn anim_expr_parse_cond_and_roundtrip() {
+        let e = Expr::parse_cond("HMI_Local_SET == 3").unwrap();
+        assert_eq!(e.raw, "{T,2:2.0,HMI_Local_SET} == 3");
+        assert_eq!(e.build, "(TagDB.HMI_Local_SET.getIntValue(0)) ==3");
+        assert_eq!(e.cfg_build, e.build);
+        assert_eq!((e.valid_build, e.data_type, e.expr_type, e.literal_type, e.last_validated_type), (0, 0x20, 8, 8, 0x20));
+        assert_eq!(e.referenced_vars(), vec!["HMI_Local_SET"]);
+        assert_eq!(e.ui_string(), "HMI_Local_SET == 3");
+
+        let mut w = Writer::new();
+        e.write(&mut w);
+        let back = Expr::read(&mut Reader::new(&w.o)).unwrap();
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn sets_and_replaces_value_animation_interlock_and_visibility() {
+        let txt = Text::default_text("000");
+        let guid = guid_bytes(shapes::GUID_TEXT).unwrap();
+        let val = Value::by_var("SET3_Val", false, 5, 0, true);
+        let ext = write_ext(&[Animation::Value(val)]).unwrap();
+        let mut node = Node::new_leaf(guid, "TxtDisp01", [10, 10, 60, 20], &ext, &txt.write()).unwrap();
+
+        assert_eq!(value_interlock(&node), None);
+        let (ch, vars) = set_value_interlock(&mut node, Some("HMI_Local_SET == 3")).unwrap();
+        assert_eq!(ch, "interlock = HMI_Local_SET == 3");
+        assert_eq!(vars, vec!["HMI_Local_SET"]);
+        assert_eq!(value_interlock(&node).as_deref(), Some("HMI_Local_SET == 3"));
+
+        // Verify strict extension roundtrip.
+        let parsed = parse_ext(node.extension().unwrap()).unwrap();
+        assert_eq!(write_ext(&parsed).unwrap(), node.extension().unwrap());
+
+        // Replace interlock expression via `replace_expressions`.
+        assert_eq!(replace_expressions(&mut node, "HMI_Local_SET == 3", "HMI_Local_SET == 5").unwrap(), 1);
+        assert_eq!(value_interlock(&node).as_deref(), Some("HMI_Local_SET == 5"));
+        let parsed2 = parse_ext(node.extension().unwrap()).unwrap();
+        let Animation::Value(v) = &parsed2[0] else { panic!() };
+        assert_eq!(v.interlock_tag.build, "(TagDB.HMI_Local_SET.getIntValue(0)) ==5");
+
+        // Composite visibility expression on the same node.
+        let (vch, vvars) = set_visibility_expr(&mut node, Some("HMI_Local_SET == 5 && !SET5_Hide")).unwrap();
+        assert_eq!(vch, "visibility = HMI_Local_SET == 5 && !SET5_Hide");
+        assert_eq!(vvars, vec!["HMI_Local_SET", "SET5_Hide"]);
+
+        // Clear interlock.
+        let (cch, cvars) = set_value_interlock(&mut node, None).unwrap();
+        assert_eq!(cch, "interlock = (cleared)");
+        assert!(cvars.is_empty());
+        assert_eq!(value_interlock(&node), None);
+    }
 }

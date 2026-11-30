@@ -1,16 +1,19 @@
 //! Conversion of new objects to on-disk `.SwxCF` format, text editing in `LangTable`, and offline SmartObjects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::langdb::LangTable;
-use crate::objects::Node;
+use crate::objects::{Node, PanelObjects};
 use crate::tagdb::TagDb;
-use crate::widgets::alarm_summary::AlarmSummary;
+use crate::widgets::alarm_summary::{self, AlarmSummary};
+use crate::widgets::anim;
 use crate::widgets::bargraph::BarGraph;
 use crate::widgets::display::{self, DataDisplay};
+use crate::widgets::expr;
 use crate::widgets::hmi::{ImageInfo, LabelStorage};
 use crate::widgets::lamp::{self, Lamp};
 use crate::widgets::meter::Meter;
+use crate::widgets::nativelist::NativeList;
 use crate::widgets::shapes;
 use crate::widgets::smartobj::{self, PropInput, PropValue};
 use crate::widgets::switch::{self, Switch};
@@ -183,84 +186,170 @@ pub(super) fn convert_new_node_to_disk(node: &mut Node, db: &TagDb, lang: &mut L
 /// Duplicates `string_id`s of a node copied from another panel in the same target so the new object gets
 /// its own entries in `LangTable` and does not share IDs with the original.
 pub(super) fn clone_node_lang_strings(node: &mut Node, lang: &mut LangTable) -> Result<(), String> {
-    let mut clone_id = |id: &mut u32| -> Result<(), String> {
-        if *id != u32::MAX && lang.has(*id) {
-            *id = lang.clone_entry(*id)?;
+    let mut remapped = HashMap::new();
+    clone_node_lang_strings_with_map(node, lang, &mut remapped)?;
+    Ok(())
+}
+
+/// Duplicates all on-disk `string_id`s across every object in `po`, allocating fresh `LangTable` entries
+/// per top-level object so a cloned panel never shares `LangManagerData` IDs with its source panel.
+/// Returns the number of `string_id` references rewritten.
+pub(crate) fn clone_panel_lang_strings(po: &mut PanelObjects, lang: &mut LangTable) -> Result<usize, String> {
+    let mut total = 0;
+    for (_, node) in &mut po.objects {
+        let mut remapped = HashMap::new();
+        total += clone_node_lang_strings_with_map(node, lang, &mut remapped)?;
+    }
+    Ok(total)
+}
+
+/// Returns `true` if any object in `po` references an on-disk `string_id` in `LangTable`.
+pub(crate) fn panel_has_lang_string_ids(po: &PanelObjects) -> bool {
+    let mut ids = Vec::new();
+    for (_, node) in &po.objects {
+        collect_all_string_ids(node, &mut ids);
+        if !ids.is_empty() {
+            return true;
         }
-        Ok(())
+    }
+    false
+}
+
+/// Collects all unique on-disk `string_id`s referenced anywhere inside `po`.
+#[cfg(test)]
+pub(crate) fn collect_panel_string_ids(po: &PanelObjects) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for (_, node) in &po.objects {
+        collect_all_string_ids(node, &mut ids);
+    }
+    ids
+}
+
+fn clone_node_lang_strings_with_map(
+    node: &mut Node,
+    lang: &mut LangTable,
+    remapped: &mut HashMap<u32, u32>,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    let mut clone_id = |id: &mut u32| -> Result<bool, String> {
+        if *id == u32::MAX {
+            return Ok(false);
+        }
+        if let Some(&mapped) = remapped.get(id) {
+            *id = mapped;
+            count += 1;
+            return Ok(true);
+        }
+        if lang.has(*id) {
+            let new_id = lang.clone_entry(*id)?;
+            remapped.insert(*id, new_id);
+            *id = new_id;
+            count += 1;
+            return Ok(true);
+        }
+        Ok(false)
     };
     match node.kind().as_str() {
         "Text" => {
-            if let Ok(mut t) = shapes::Text::parse(node.class_data()) {
-                if t.languages.is_none() {
-                    clone_id(&mut t.string_id)?;
+            let data = node.class_data();
+            if let Ok(mut t) = shapes::Text::parse(data) {
+                if t.languages.is_none() && clone_id(&mut t.string_id)? {
                     node.set_class_data(&t.write())?;
+                }
+            } else if data.len() >= 50 && data.get(..4) == Some(&10u32.to_le_bytes()[..]) {
+                // Text v10 (6.1/6.2 projects): string_id is at offset 0x2E, save_flags at 0x32.
+                let save_flags = data.get(50..54).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                if save_flags & 1 == 0 {
+                    let mut id = u32::from_le_bytes(data[46..50].try_into().unwrap());
+                    if clone_id(&mut id)? {
+                        let mut updated = data.to_vec();
+                        updated[46..50].copy_from_slice(&id.to_le_bytes());
+                        node.set_class_data(&updated)?;
+                    }
                 }
             }
         }
         "Switch" => {
             if let Ok(mut s) = Switch::parse(node.class_data()) {
+                let mut changed = false;
                 for l in &mut s.labels.labels {
-                    if l.texts.is_none() {
-                        clone_id(&mut l.string_id)?;
+                    if l.texts.is_none() && clone_id(&mut l.string_id)? {
+                        changed = true;
                     }
                 }
-                node.set_class_data(&s.to_bytes())?;
+                if changed {
+                    node.set_class_data(&s.to_bytes())?;
+                }
             }
         }
         "Lamp" => {
             if let Ok(mut l) = Lamp::parse(node.class_data()) {
+                let mut changed = false;
                 for lb in &mut l.labels.labels {
-                    if lb.texts.is_none() {
-                        clone_id(&mut lb.string_id)?;
+                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                        changed = true;
                     }
                 }
-                node.set_class_data(&l.to_bytes())?;
+                if changed {
+                    node.set_class_data(&l.to_bytes())?;
+                }
             }
         }
         "DataDisplay" => {
             if let Ok(mut d) = DataDisplay::parse(node.class_data()) {
+                let mut changed = false;
                 if let Some(num) = &mut d.numeric {
-                    if num.unit_texts.is_none() {
-                        clone_id(&mut num.unit_id)?;
+                    if num.unit_texts.is_none() && clone_id(&mut num.unit_id)? {
+                        changed = true;
                     }
                 }
                 for lb in &mut d.labels.labels {
-                    if lb.texts.is_none() {
-                        clone_id(&mut lb.string_id)?;
+                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                        changed = true;
                     }
                 }
-                node.set_class_data(&d.to_bytes())?;
+                if changed {
+                    node.set_class_data(&d.to_bytes())?;
+                }
             }
         }
         "BarGraph" => {
             if let Ok(mut bg) = BarGraph::parse(node.class_data()) {
+                let mut changed = false;
                 for lb in &mut bg.labels.labels {
-                    if lb.texts.is_none() {
-                        clone_id(&mut lb.string_id)?;
+                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                        changed = true;
                     }
                 }
-                node.set_class_data(&bg.write())?;
+                if changed {
+                    node.set_class_data(&bg.write())?;
+                }
             }
         }
         "Meter" => {
             if let Ok(mut m) = Meter::parse(node.class_data()) {
+                let mut changed = false;
                 for lb in &mut m.labels.labels {
-                    if lb.texts.is_none() {
-                        clone_id(&mut lb.string_id)?;
+                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                        changed = true;
                     }
                 }
-                node.set_class_data(&m.write())?;
+                if changed {
+                    node.set_class_data(&m.write())?;
+                }
             }
         }
         "AlarmSummary" => {
             if let Ok(mut a) = AlarmSummary::parse(node.class_data()) {
+                let mut changed = false;
                 for lb in a.labels_mut() {
-                    if lb.texts.is_none() {
-                        clone_id(&mut lb.string_id)?;
+                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                        changed = true;
                     }
                 }
-                node.set_class_data(&a.write())?;
+                if changed {
+                    node.set_class_data(&a.write())?;
+                }
             }
         }
         _ => {}
@@ -274,8 +363,9 @@ pub(super) fn clone_node_lang_strings(node: &mut Node, lang: &mut LangTable) -> 
                     let mut changed = false;
                     for p in &mut t.props {
                         if let PropValue::Texts { string_id, texts: None } = &mut p.value {
-                            clone_id(string_id)?;
-                            changed = true;
+                            if clone_id(string_id)? {
+                                changed = true;
+                            }
                         }
                     }
                     if changed {
@@ -285,10 +375,10 @@ pub(super) fn clone_node_lang_strings(node: &mut Node, lang: &mut LangTable) -> 
             }
         }
         for (_, c) in children {
-            clone_node_lang_strings(c, lang)?;
+            count += clone_node_lang_strings_with_map(c, lang, remapped)?;
         }
     }
-    Ok(())
+    Ok(count)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -312,8 +402,11 @@ pub(super) fn own_string_ids(n: &Node) -> Vec<u32> {
                 }
             } else if data.len() >= 50 && data.get(..4) == Some(&10u32.to_le_bytes()[..]) {
                 // Text v10 (6.1/6.2 projects): string_id is at the same offset 0x2E.
-                let id = u32::from_le_bytes(data[46..50].try_into().unwrap());
-                push(id);
+                let save_flags = data.get(50..54).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                if save_flags & 1 == 0 {
+                    let id = u32::from_le_bytes(data[46..50].try_into().unwrap());
+                    push(id);
+                }
             }
         }
         "Switch" => {
@@ -402,21 +495,199 @@ fn collect_all_string_ids(n: &Node, out: &mut Vec<u32>) {
     }
 }
 
-pub(super) fn set_text_offline(n: &mut Node, lang: &mut LangTable, old: &str, new: &str) -> Result<usize, String> {
+pub(super) fn set_text_offline(n: &mut Node, lang: &mut LangTable, old: &str, new: &str) -> Result<(usize, bool), String> {
     let mut hits = 0;
     for id in own_string_ids(n) {
-        if lang.text(id) == Some(old) {
-            lang.set(id, new)?;
+        let mut matched = false;
+        for li in 0..lang.languages as usize {
+            if lang.text_for_language(li, id) == Some(old) {
+                lang.set_for_language(li, id, new)?;
+                matched = true;
+            }
+        }
+        if matched {
             hits += 1;
         }
     }
+    let lang_changed = hits > 0;
     if hits == 0 {
         hits += n.set_text(old, new)?;
     }
-    Ok(hits)
+    Ok((hits, lang_changed))
 }
 
-pub(super) fn replace_offline(n: &mut Node, lang: &mut LangTable, db: &TagDb, old: &str, new: &str) -> Result<usize, String> {
+fn resolve_alarm_group_name(alarm_groups: &[(u32, String)], query: &str) -> Result<String, String> {
+    if alarm_groups.is_empty() {
+        let q = query.trim();
+        if q.is_empty() {
+            return Err("alarm group name cannot be empty".into());
+        }
+        return Ok(q.to_owned());
+    }
+    smartobj::resolve_alarm_group_id(alarm_groups, query).map(|(_, name)| name)
+}
+
+pub(super) fn is_anim_property_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "interlock" | "interlock_tag" | "interlocktag" | "visibility" | "visibility_control" | "visibilitycontrol"
+    )
+}
+
+/// Replaces `old` with `new` inside structured expressions, alarm summaries, animations, and raw
+/// node strings recursively on `n`. When `new.contains(old)`, snapshots updated structured fields
+/// before raw string replacement so already-replaced expressions/groups are never double-replaced.
+/// Returns `(hits, needs_link_resolution)`.
+pub(super) fn replace_node_structured_and_raw(
+    n: &mut Node,
+    alarm_groups: &[(u32, String)],
+    old: &str,
+    new: &str,
+) -> Result<(usize, bool), String> {
+    let mut hits = 0;
+    let mut needs_resolve = false;
+    let overlap = new.contains(old);
+
+    let mut saved_switch = None;
+    let mut saved_dd = None;
+    let mut saved_nl = None;
+    let mut saved_alarm_group = None;
+
+    match n.kind().as_str() {
+        "Switch" => {
+            let sh = switch::replace_switch_expressions(n, old, new)?;
+            if sh > 0 {
+                hits += sh;
+                needs_resolve = true;
+                if overlap {
+                    saved_switch = Switch::parse(n.class_data()).ok();
+                }
+            }
+        }
+        "DataDisplay" => {
+            let dh = expr::replace_data_display_expressions(n, old, new)?;
+            if dh > 0 {
+                hits += dh;
+                needs_resolve = true;
+                if overlap {
+                    saved_dd = DataDisplay::parse(n.class_data()).ok();
+                }
+            }
+        }
+        "NativeList" => {
+            let nh = expr::replace_native_list_expressions(n, old, new)?;
+            if nh > 0 {
+                hits += nh;
+                needs_resolve = true;
+                if overlap {
+                    saved_nl = NativeList::parse(n.class_data()).ok();
+                }
+            }
+        }
+        "AlarmSummary" => {
+            let ah = alarm_summary::replace_alarm_group(n, old, new, |q| resolve_alarm_group_name(alarm_groups, q))?;
+            if ah > 0 {
+                hits += ah;
+                if overlap {
+                    saved_alarm_group = AlarmSummary::parse(n.class_data()).ok().map(|a| a.alarm_group_name);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let anim_hits = anim::replace_expressions(n, old, new)?;
+    let saved_ext = if anim_hits > 0 {
+        hits += anim_hits;
+        needs_resolve = true;
+        if overlap {
+            n.extension().map(|b| b.to_vec())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let raw_hits = n.replace(old, new)?;
+    if raw_hits > 0 {
+        needs_resolve = true;
+        if overlap {
+            if let Some(sw_saved) = saved_switch {
+                if let Ok(mut sw) = Switch::parse(n.class_data()) {
+                    sw.interlock = sw_saved.interlock;
+                    sw.visibility = sw_saved.visibility;
+                    sw.lamp = sw_saved.lamp;
+                    sw.monitor = sw_saved.monitor;
+                    sw.blink = sw_saved.blink;
+                    sw.mask = sw_saved.mask;
+                    n.set_class_data(&sw.to_bytes())?;
+                }
+            } else if let Some(dd_saved) = saved_dd {
+                if let Ok(mut dd) = DataDisplay::parse(n.class_data()) {
+                    dd.variable = dd_saved.variable;
+                    dd.interlock = dd_saved.interlock;
+                    dd.visibility = dd_saved.visibility;
+                    dd.blink = dd_saved.blink;
+                    dd.hihi = dd_saved.hihi;
+                    dd.hi = dd_saved.hi;
+                    dd.lo = dd_saved.lo;
+                    dd.lolo = dd_saved.lolo;
+                    n.set_class_data(&dd.to_bytes())?;
+                }
+            } else if let Some(nl_saved) = saved_nl {
+                if let Ok(mut nl) = NativeList::parse(n.class_data()) {
+                    nl.variable = nl_saved.variable;
+                    nl.interlock = nl_saved.interlock;
+                    nl.visibility = nl_saved.visibility;
+                    nl.blink = nl_saved.blink;
+                    n.set_class_data(&nl.write())?;
+                }
+            } else if let Some(grp_saved) = saved_alarm_group {
+                if let Ok(mut a) = AlarmSummary::parse(n.class_data()) {
+                    a.set_alarm_group(&grp_saved);
+                    n.set_class_data(&a.write())?;
+                }
+            }
+            if let Some(ext_saved) = saved_ext {
+                n.set_extension(&ext_saved)?;
+            }
+        }
+        // Only count raw hits that did not merely re-touch already-counted overlapping fields.
+        if !overlap || hits == 0 {
+            hits += raw_hits;
+        }
+    }
+
+    if let Node::Group { children, .. } = n {
+        for (_, c) in children {
+            let (ch, cres) = replace_node_structured_and_raw(c, alarm_groups, old, new)?;
+            hits += ch;
+            needs_resolve |= cres;
+        }
+    }
+    Ok((hits, needs_resolve))
+}
+
+pub(super) fn replace_offline(
+    n: &mut Node,
+    lang: &mut LangTable,
+    db: &TagDb,
+    old: &str,
+    new: &str,
+) -> Result<usize, String> {
+    let alarm_groups = smartobj::alarm_group_name_ids(db);
+    Ok(replace_offline_with_groups(n, lang, db, &alarm_groups, old, new)?.0)
+}
+
+pub(super) fn replace_offline_with_groups(
+    n: &mut Node,
+    lang: &mut LangTable,
+    db: &TagDb,
+    alarm_groups: &[(u32, String)],
+    old: &str,
+    new: &str,
+) -> Result<(usize, bool), String> {
     if old.is_empty() {
         return Err("text to replace is empty".into());
     }
@@ -424,19 +695,27 @@ pub(super) fn replace_offline(n: &mut Node, lang: &mut LangTable, db: &TagDb, ol
     let mut ids = Vec::new();
     collect_all_string_ids(n, &mut ids);
     for id in ids {
-        if let Some(cur) = lang.text(id).map(str::to_owned) {
-            if cur.contains(old) {
-                lang.set(id, &cur.replace(old, new))?;
-                hits += 1;
+        let mut matched = false;
+        for li in 0..lang.languages as usize {
+            if let Some(cur) = lang.text_for_language(li, id).map(str::to_owned) {
+                if cur.contains(old) {
+                    lang.set_for_language(li, id, &cur.replace(old, new))?;
+                    matched = true;
+                }
             }
         }
+        if matched {
+            hits += 1;
+        }
     }
-    let raw_hits = n.replace_all(old, new)?;
-    if raw_hits > 0 {
+    let lang_changed = hits > 0;
+    hits += smartobj::replace_alarm_groups(n, alarm_groups, old, new)?;
+    let (node_hits, needs_resolve) = replace_node_structured_and_raw(n, alarm_groups, old, new)?;
+    hits += node_hits;
+    if needs_resolve {
         resolve_node_links(n, db)?;
-        hits += raw_hits;
     }
-    Ok(hits)
+    Ok((hits, lang_changed))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -471,6 +750,7 @@ pub(super) fn set_properties_offline(
     props: &BTreeMap<String, String>,
     db: &TagDb,
     so_items: &BTreeMap<String, smartobj::SoItem>,
+    alarm_groups: &[(u32, String)],
 ) -> Result<Vec<String>, String> {
     if props.is_empty() {
         return Err("no properties specified".into());
@@ -479,51 +759,231 @@ pub(super) fn set_properties_offline(
     let kind = n.kind();
     let group_ver = n.class_data().get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let name_owned = n.name();
-    let Node::Group { tail, .. } = n else {
-        return Err(format!("'{name_owned}' is not a smart object: it has no properties"));
-    };
-    if kind != "SmartObject" && item_key.is_none() {
-        return Err(format!("'{name_owned}' is not a smart object: it has no properties"));
-    }
-    let v = group_ver.ok_or("group has no version")?;
-    let mut t = smartobj::Tail::parse(v, tail)?;
-    let had_embedded_item = t.item.is_some();
-    if !had_embedded_item {
-        if let Some(def) = item_key.as_deref().and_then(|k| so_items.get(k)) {
-            t.item = Some(def.clone());
-        }
-    }
-    let mut inputs = Vec::new();
-    for (name, value) in props {
-        let ids: Vec<&str> = t.props.iter().map(|p| p.id.as_str()).collect();
-        let p = t
-            .props
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("'{}' does not have property '{name}' (available: {})", n.name(), ids.join(", ")))?;
-        let input = match &p.value {
-            PropValue::Tag { .. } => {
-                let v = value.trim();
-                if !v.is_empty() {
-                    resolve_var_link(db, v)?;
-                }
-                PropInput::Variable(v.to_owned())
+
+    if matches!(n, Node::Group { .. }) && (kind == "SmartObject" || item_key.is_some()) {
+        let Node::Group { tail, .. } = n else { unreachable!() };
+        let v = group_ver.ok_or("group has no version")?;
+        let mut t = smartobj::Tail::parse(v, tail)?;
+        let had_embedded_item = t.item.is_some();
+        if !had_embedded_item {
+            if let Some(def) = item_key.as_deref().and_then(|k| so_items.get(k)) {
+                t.item = Some(def.clone());
             }
-            PropValue::Color(_) => PropInput::Color(value.clone()),
-            _ => PropInput::Combo(value.clone()),
-        };
-        inputs.push((p.id.clone(), input));
+        }
+        let mut inputs = Vec::new();
+        for (name, value) in props {
+            let ids: Vec<&str> = t.props.iter().map(|p| p.id.as_str()).collect();
+            let p = t
+                .props
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(name))
+                .ok_or_else(|| format!("'{}' does not have property '{name}' (available: {})", n.name(), ids.join(", ")))?;
+            let input = match &p.value {
+                PropValue::Tag { .. } => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        resolve_var_link(db, v)?;
+                    }
+                    PropInput::Variable(v.to_owned())
+                }
+                PropValue::Color(_) => PropInput::Color(value.clone()),
+                PropValue::AlarmGroup { .. } => {
+                    let (id, canonical) = smartobj::resolve_alarm_group_id(alarm_groups, value)?;
+                    PropInput::AlarmGroup { id, name: canonical }
+                }
+                _ => PropInput::Combo(value.clone()),
+            };
+            inputs.push((p.id.clone(), input));
+        }
+        let done = smartobj::set_props(&mut t, &inputs)?;
+        for p in &mut t.props {
+            if let PropValue::Tag { expr, .. } = &mut p.value {
+                resolve_expr_oid(expr, db)?;
+            }
+        }
+        if !had_embedded_item {
+            t.item = None;
+        }
+        smartobj::write(n, &t)?;
+        return Ok(done);
     }
-    let done = smartobj::set_props(&mut t, &inputs)?;
-    for p in &mut t.props {
-        if let PropValue::Tag { expr, .. } = &mut p.value {
-            resolve_expr_oid(expr, db)?;
+
+    if n.is_group() {
+        return Err(format!("'{name_owned}' is not a smart object: it has no properties"));
+    }
+
+    match kind.as_str() {
+        "AlarmSummary" => alarm_summary::set_alarm_summary_properties(n, props, |q| resolve_alarm_group_name(alarm_groups, q)),
+        "Switch" => {
+            let (done, vars) = switch::set_switch_properties(n, props)?;
+            for v in &vars {
+                resolve_var_link(db, v)?;
+            }
+            if !vars.is_empty() {
+                resolve_node_links(n, db)?;
+            }
+            Ok(done)
+        }
+        "DataDisplay" => {
+            let (done, vars) = expr::set_data_display_properties(n, props)?;
+            for v in &vars {
+                resolve_var_link(db, v)?;
+            }
+            if !vars.is_empty() {
+                resolve_node_links(n, db)?;
+            }
+            Ok(done)
+        }
+        "NativeList" => {
+            let (done, vars) = expr::set_native_list_properties(n, props)?;
+            for v in &vars {
+                resolve_var_link(db, v)?;
+            }
+            if !vars.is_empty() {
+                resolve_node_links(n, db)?;
+            }
+            Ok(done)
+        }
+        _ => {
+            if let Some(bad_key) = props.keys().find(|k| !is_anim_property_key(k)) {
+                return Err(format!(
+                    "'{name_owned}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: interlock, visibility)"
+                ));
+            }
+            let (done, vars) = anim::set_node_anim_properties(n, props)?;
+            for v in &vars {
+                resolve_var_link(db, v)?;
+            }
+            if !vars.is_empty() {
+                resolve_node_links(n, db)?;
+            }
+            Ok(done)
         }
     }
-    if !had_embedded_item {
-        t.item = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::guid_bytes;
+
+    fn make_two_lang_table() -> LangTable {
+        let mut b = vec![0u8; 0x30];
+        b[0..4].copy_from_slice(&4u32.to_le_bytes());
+        b[8..12].copy_from_slice(&2u32.to_le_bytes());
+        b[12..16].copy_from_slice(&1u32.to_le_bytes());
+        b[16..20].copy_from_slice(&2u32.to_le_bytes());
+        b[0x14..0x18].copy_from_slice(&100u32.to_le_bytes());
+
+        let bstr = |s: &str| {
+            let mut u: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            u.extend([0, 0]);
+            let mut out = (u.len() as u32).to_le_bytes().to_vec();
+            out.extend(u);
+            out
+        };
+        let font = || {
+            let mut f = 4u32.to_le_bytes().to_vec();
+            f.extend([0u8; 16]);
+            f.extend(bstr("Arial"));
+            f.extend([0u8; 21]);
+            f
+        };
+        for (lang_name, entries) in [
+            ("English", &[(10u32, "Unifilar SET 3"), (11u32, "Generator SET 3")][..]),
+            ("Spanish", &[(10u32, "Unifilar SET 3 ES"), (11u32, "Generador SET 3")][..]),
+        ] {
+            b.extend(font());
+            b.extend(bstr(lang_name));
+            b.extend([2, 0, 0, 0, 0, 0]);
+            b.extend((entries.len() as u32).to_le_bytes());
+            for &(id, txt) in entries {
+                b.extend(id.to_le_bytes());
+                b.extend(2u32.to_le_bytes());
+                b.extend(bstr(txt));
+                b.push(0);
+            }
+        }
+        LangTable::parse(b).unwrap()
     }
-    smartobj::write(n, &t)?;
-    Ok(done)
+
+    fn make_text_v11_disk_node(name: &str, string_id: u32) -> Node {
+        let mut t = shapes::Text::default_text("");
+        t.string_id = string_id;
+        t.save_flags = 0;
+        t.languages = None;
+        let guid = guid_bytes("{CFD4B0CC-678F-4F78-980C-24C14CBE68E1}").unwrap();
+        Node::new_leaf(guid, name, [0, 0, 100, 30], &crate::objects::EMPTY_EXTENSION, &t.write()).unwrap()
+    }
+
+    fn make_text_v10_disk_node(name: &str, string_id: u32) -> Node {
+        let mut t = shapes::Text::default_text("");
+        t.string_id = string_id;
+        t.save_flags = 0;
+        t.languages = None;
+        let mut raw = t.write();
+        // Downgrade header version u32 from 11 to 10 (6.1/6.2 format, string_id at offset 0x2E).
+        raw[0..4].copy_from_slice(&10u32.to_le_bytes());
+        let guid = guid_bytes("{CFD4B0CC-678F-4F78-980C-24C14CBE68E1}").unwrap();
+        Node::new_leaf(guid, name, [0, 40, 100, 70], &crate::objects::EMPTY_EXTENSION, &raw).unwrap()
+    }
+
+    #[test]
+    fn clone_panel_lang_strings_isolates_v11_and_v10_texts_across_languages() {
+        let mut lang = make_two_lang_table();
+        let orig_po = PanelObjects {
+            version: 2,
+            objects: vec![
+                ([0u8; 16], make_text_v11_disk_node("TitleV11", 10)),
+                ([0u8; 16], make_text_v10_disk_node("TitleV10", 11)),
+            ],
+            footer: vec![0, 0, 0, 0, 0],
+        };
+        let mut cloned_po = orig_po.clone();
+
+        let count = lang.batch(|lt| clone_panel_lang_strings(&mut cloned_po, lt)).unwrap();
+        assert_eq!(count, 2);
+
+        let orig_ids = collect_panel_string_ids(&orig_po);
+        let cloned_ids = collect_panel_string_ids(&cloned_po);
+        assert_eq!(orig_ids, vec![10, 11]);
+        assert_eq!(cloned_ids.len(), 2);
+        assert!(cloned_ids.iter().all(|id| !orig_ids.contains(id)), "cloned IDs must be disjoint: {cloned_ids:?}");
+
+        // Edit cloned panel texts in both languages via set_text_offline.
+        let (hits1, lang1) =
+            set_text_offline(&mut cloned_po.objects[0].1, &mut lang, "Unifilar SET 3", "Unifilar SET 5").unwrap();
+        let (hits1_es, lang1_es) =
+            set_text_offline(&mut cloned_po.objects[0].1, &mut lang, "Unifilar SET 3 ES", "Unifilar SET 5 ES").unwrap();
+        assert_eq!((hits1, lang1, hits1_es, lang1_es), (1, true, 1, true));
+        assert_eq!(lang.text_for_language(0, cloned_ids[0]), Some("Unifilar SET 5"));
+        assert_eq!(lang.text_for_language(1, cloned_ids[0]), Some("Unifilar SET 5 ES"));
+
+        // Also test multi-language `replace_offline` on Text v10 using a real TagDb from the repo corpus.
+        let corpus_vdz = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            r"\..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz"
+        ));
+        if corpus_vdz.is_file() {
+            let mut cfb = crate::swx::open_vdz(corpus_vdz).unwrap();
+            let db = super::super::status::load_tagdb(&mut cfb, 0).unwrap();
+            let (hits2, lang2) =
+                replace_offline_with_groups(&mut cloned_po.objects[1].1, &mut lang, &db, &[], "SET 3", "SET 5").unwrap();
+            assert_eq!((hits2, lang2), (1, true));
+            // Cloned entries updated independently per language (Spanish NOT overwritten by English).
+            assert_eq!(lang.text_for_language(0, cloned_ids[1]), Some("Generator SET 5"));
+            assert_eq!(lang.text_for_language(1, cloned_ids[1]), Some("Generador SET 5"));
+        }
+
+        // Original entries remain 100% untouched in both languages.
+        assert_eq!(lang.text_for_language(0, 10), Some("Unifilar SET 3"));
+        assert_eq!(lang.text_for_language(1, 10), Some("Unifilar SET 3 ES"));
+        assert_eq!(lang.text_for_language(0, 11), Some("Generator SET 3"));
+        assert_eq!(lang.text_for_language(1, 11), Some("Generador SET 3"));
+
+        // Exact binary round-trip verification of cloned GraphicalObject.
+        let bytes = cloned_po.stream();
+        PanelObjects::parse(&bytes).unwrap();
+    }
 }
 

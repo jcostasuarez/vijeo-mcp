@@ -237,10 +237,11 @@ public class Validator : IObjectMethodValidate, IObjectMethodValidate2 {
 }
 
 public static class Compiler {
-  // Signatures from ScriptEngine's internal table (FUN_61720bec), comma-separated as required by GetFuncSignature:
+  // Signatures from ScriptEngine's internal table (FUN_61720bec) plus CgpTag.class runtime overloads
+  // (notably write(Z)V, accepted by Vijeo Designer on tags), comma-separated as required by GetFuncSignature:
   // I int, J long, F float, D double, Z boolean, C char, S short, B byte, LString String, V void.
   static readonly string[] TagMethods = {
-    "write=(I)V", "write=(F)V", "write=(LString)V", "getIntValue=()I", "getFloatValue=()F", "getStringValue=()LString",
+    "write=(I)V", "write=(Z)V", "write=(F)V", "write=(LString)V", "getIntValue=()I", "getFloatValue=()F", "getStringValue=()LString",
     "flushToStorage=()Z", "toString=()LString", "isDataQualityGood=()Z", "getIntValues=()I", "getFloatValues=()F",
     "getSize=()I", "sendData=()V", "add=()V", "ack=()Z", "setLabel=(LString)Z",
     "continueDisplay=(I)Z", "trigger=(I)Z" };

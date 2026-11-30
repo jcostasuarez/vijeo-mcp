@@ -26,6 +26,10 @@ pub use clip::{
     set_properties, shifted, summary, to_objects,
 };
 #[allow(unused_imports)]
+pub(crate) use disk::{clone_panel_lang_strings, panel_has_lang_string_ids};
+#[cfg(test)]
+pub(crate) use disk::collect_panel_string_ids;
+#[allow(unused_imports)]
 pub use offline_edit::{edit_panel_offline, edit_panel_offline_with_frame};
 pub use offline_insert::insert_panel_offline;
 

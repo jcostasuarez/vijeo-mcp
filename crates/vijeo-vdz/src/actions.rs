@@ -989,10 +989,27 @@ fn parse_panel_id_str(s: &str) -> Option<u32> {
     s.parse::<u32>().ok()
 }
 
-/// Extracts all `PanelID` / `PopupPanelID` references found in global actions, panel actions, and `Switch` buttons.
+/// Walks all graphical nodes (including inside `Group`s) and invokes `f(location, touch_anim)`
+/// for every node carrying a parseable `TouchAnimation` in its header extension.
+fn walk_touch_nodes(
+    node: &Node,
+    prefix: &str,
+    f: &mut impl FnMut(&str, &crate::widgets::action::touch::TouchAnimation),
+) {
+    let here = format!("{prefix} › {} «{}»", node.kind(), node.name());
+    if let Some(Ok(touch)) = crate::widgets::action::touch::TouchAnimation::from_node(node) {
+        f(&here, &touch);
+    }
+    for (_, child) in node.children() {
+        walk_touch_nodes(child, &here, f);
+    }
+}
+
+/// Extracts all `PanelID` / `PopupPanelID` references found in global actions, panel actions,
+/// `Switch` buttons, and `TouchAnimation` on any graphical object (`Image`, `Rectangle`, `Text`, etc.).
 pub fn collect_panel_refs(streams: &BTreeMap<String, Vec<u8>>) -> Vec<PanelIdRef> {
     let mut out = Vec::new();
-    let mut push_ops = |loc: &str, from_popup: bool, ops: &[Action]| {
+    fn push_ops(out: &mut Vec<PanelIdRef>, loc: &str, from_popup: bool, ops: &[Action]) {
         walk_ops(ops, &mut |op| match op {
             Op::ChangePanel(p) => {
                 if let Some(id) = parse_panel_id_str(p) {
@@ -1016,12 +1033,12 @@ pub fn collect_panel_refs(streams: &BTreeMap<String, Vec<u8>>) -> Vec<PanelIdRef
             }
             _ => {}
         });
-    };
+    }
 
     if let Ok(globals) = global_actions_raw(streams) {
         for a in globals {
             let loc = format!("Global Action #{}", a.index);
-            push_ops(&loc, false, &a.operations);
+            push_ops(&mut out, &loc, false, &a.operations);
         }
     }
 
@@ -1031,7 +1048,7 @@ pub fn collect_panel_refs(streams: &BTreeMap<String, Vec<u8>>) -> Vec<PanelIdRef
         if let Ok(pactions) = panel_actions_raw(streams, &s.dir) {
             for a in pactions {
                 let loc = format!("{label} › Action #{}", a.index);
-                push_ops(&loc, from_popup, &a.operations);
+                push_ops(&mut out, &loc, from_popup, &a.operations);
             }
         }
         if let Some(go) = streams.get(&format!("{}/GraphicalObject", s.dir)) {
@@ -1039,13 +1056,25 @@ pub fn collect_panel_refs(streams: &BTreeMap<String, Vec<u8>>) -> Vec<PanelIdRef
                 for (_, node) in &po.objects {
                     walk_switch_nodes(node, &label, &mut |here, touch, hold, release| {
                         if !touch.is_empty() {
-                            push_ops(&format!("{here} › WhenTouch"), from_popup, touch);
+                            push_ops(&mut out, &format!("{here} › WhenTouch"), from_popup, touch);
                         }
                         if !hold.is_empty() {
-                            push_ops(&format!("{here} › WhileTouch"), from_popup, hold);
+                            push_ops(&mut out, &format!("{here} › WhileTouch"), from_popup, hold);
                         }
                         if !release.is_empty() {
-                            push_ops(&format!("{here} › WhenRelease"), from_popup, release);
+                            push_ops(&mut out, &format!("{here} › WhenRelease"), from_popup, release);
+                        }
+                    });
+                    walk_touch_nodes(node, &label, &mut |here, touch| {
+                        let loc = format!("{here} › TouchAnimation");
+                        for r in touch.panel_refs() {
+                            out.push(PanelIdRef {
+                                location: loc.clone(),
+                                kind: r.kind,
+                                panel_id: r.panel_id,
+                                is_popup: r.is_popup,
+                                from_popup,
+                            });
                         }
                     });
                 }
@@ -2498,5 +2527,95 @@ mod tests {
             true,
         )
         .is_err());
+    }
+
+    #[test]
+    fn collect_panel_refs_includes_image_touch_animations() {
+        let p = std::path::Path::new(EXAMPLES).join("Compact_Hardwired_M221.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut streams = streams_of(&p);
+        let first_base = screens::screens(&streams)
+            .into_iter()
+            .find(|s| s.group == screens::BASE)
+            .unwrap();
+        let go_key = format!("{}/GraphicalObject", first_base.dir);
+        let mut po = PanelObjects::parse(streams.get(&go_key).unwrap()).unwrap();
+
+        use crate::objects::{guid_bytes, EMPTY_EXTENSION};
+        use crate::widgets::action::touch::{
+            popup_action, popup_position, TouchAnimation, TouchOp, TouchPopupPosition, TouchPopupTarget, TouchRow,
+            TouchSpecial, VERSION as TOUCH_VERSION,
+        };
+        use crate::widgets::anim::Extent;
+        use crate::widgets::image::{Image, ImagePayload, GUID_IMAGE};
+        use crate::widgets::shapes::Color;
+
+        let img = Image {
+            version: 15,
+            original_path: "icon.bmp".into(),
+            trans_flags: 0,
+            mode_flags: 0x18,
+            format_flags: 0x84,
+            extra_flags: 0x0C,
+            reserved: 0,
+            color_depth: 8,
+            transparent_color: Color(0),
+            save_flags: 0,
+            payload: ImagePayload::None,
+            tail_flags: 0,
+            tail_byte: 0,
+            emf_transparent_color: Color(0),
+        };
+        let mut img_node =
+            Node::new_leaf(guid_bytes(GUID_IMAGE).unwrap(), "ImgPopupRef", [0, 0, 32, 32], &EMPTY_EXTENSION, &img.write())
+                .unwrap();
+        let ta = TouchAnimation {
+            version: TOUCH_VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: vec![
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::OPEN,
+                        target: TouchPopupTarget::ByPanelId(10035),
+                        position: Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                    },
+                    internal_id: 1,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Special(TouchSpecial::ChangePanel(44)),
+                    internal_id: 2,
+                },
+            ],
+        };
+        ta.set_on_node(&mut img_node).unwrap();
+        po.objects.push(([0xBB; 16], img_node));
+        streams.insert(go_key, po.stream());
+
+        let refs = collect_panel_refs(&streams);
+        assert!(
+            refs.iter().any(|r| r.location.ends_with("Image «ImgPopupRef» › TouchAnimation")
+                && r.kind == "PopupOpenCentered"
+                && r.panel_id == 10035
+                && r.is_popup),
+            "expected TouchAnimation PopupOpenCentered(10035) ref"
+        );
+        assert!(
+            refs.iter().any(|r| r.location.ends_with("Image «ImgPopupRef» › TouchAnimation")
+                && r.kind == "ChangePanel"
+                && r.panel_id == 44
+                && !r.is_popup),
+            "expected TouchAnimation ChangePanel(44) ref"
+        );
     }
 }

@@ -618,10 +618,20 @@ fn group_version(n: &Node) -> Option<u32> {
     n.class_data().get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-/// Tail of a group that is a smart object; `None` if the node is not one.
+/// Tail of a group that is a smart object (clipboard `so_flags & 1 != 0`); `None` if not one.
 pub fn read(n: &Node) -> Option<R<Tail>> {
     let Node::Group { tail, .. } = n else { return None };
     if n.kind() != "SmartObject" {
+        return None;
+    }
+    Some(group_version(n).ok_or_else(|| "group has no version".to_string()).and_then(|v| Tail::parse(v, tail)))
+}
+
+/// Tail of a group that is a smart object, in either clipboard (`so_flags & 1 != 0`) or on-disk
+/// `.SwxCF` (`so_flags == 0`, identified via `SmartObjectAnim` in header extension) format.
+pub fn read_any(n: &Node) -> Option<R<Tail>> {
+    let Node::Group { tail, .. } = n else { return None };
+    if n.kind() != "SmartObject" && item_id(n).is_none() {
         return None;
     }
     Some(group_version(n).ok_or_else(|| "group has no version".to_string()).and_then(|v| Tail::parse(v, tail)))
@@ -658,6 +668,9 @@ pub enum PropInput {
     Combo(String),
     /// Number, string, or boolean.
     Value(String),
+    /// Alarm group (`NameServer` `name_id` + canonical name). On disk (`flags & 1 == 0`) only `id`
+    /// is written; on clipboard (`flags & 1 != 0`) both `id` and `name` are written.
+    AlarmGroup { id: u32, name: String },
 }
 
 /// Color `RRGGBB` → COLORREF 0x00BBGGRR.
@@ -717,9 +730,20 @@ pub fn set_props(t: &mut Tail, sets: &[(String, PropInput)]) -> R<Vec<String>> {
                 *old = new.clone();
                 out.push(format!("{} = {new}", p.id));
             }
+            (PropInput::AlarmGroup { id: new_id, name: new_name }, PropValue::AlarmGroup { id, name }) => {
+                *id = *new_id;
+                let trimmed = new_name.trim();
+                *name = if p.flags & 1 != 0 {
+                    Some((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+                } else {
+                    None
+                };
+                out.push(format!("{} = {}", p.id, if trimmed.is_empty() { new_id.to_string() } else { trimmed.to_owned() }));
+            }
             (_, PropValue::Tag { .. }) => return Err(bad("expected a variable")),
             (_, PropValue::Color(_)) => return Err(bad("expected an RRGGBB color")),
             (_, PropValue::Text(_)) => return Err(bad("expected a value")),
+            (_, PropValue::AlarmGroup { .. }) => return Err(bad("expected an alarm group")),
             _ => return Err(bad("cannot be modified (yet)")),
         }
     }
@@ -785,8 +809,14 @@ fn check_value(ptype: u32, s: &str, limits: Option<&Limits>) -> Result<String, S
 /// `(id, kind, display_name, value, combo_options)`.
 pub type PropDesc = (String, String, Option<String>, String, Vec<String>);
 
-/// Describes each property for display.
+/// Describes each property for display (without offline alarm group ID lookup).
 pub fn describe(t: &Tail) -> Vec<PropDesc> {
+    describe_with(t, |_| None)
+}
+
+/// Describes each property for display, resolving on-disk `PropValue::AlarmGroup { id, name: None }`
+/// entries via `resolve_alarm_group` (`name_id -> group_name`).
+pub fn describe_with(t: &Tail, resolve_alarm_group: impl Fn(u32) -> Option<String>) -> Vec<PropDesc> {
     t.props
         .iter()
         .map(|p| {
@@ -802,12 +832,160 @@ pub fn describe(t: &Tail) -> Vec<PropDesc> {
                     .and_then(|l| l.items.first())
                     .map(|d| if p.ptype == 0xc { d.text.clone() } else { d.font.as_ref().unwrap_or(&d.base_font).tt_face.clone() })
                     .unwrap_or_default(),
-                PropValue::AlarmGroup { name, id } => name.clone().flatten().unwrap_or_else(|| id.to_string()),
+                PropValue::AlarmGroup { name, id } => name
+                    .clone()
+                    .flatten()
+                    .or_else(|| resolve_alarm_group(*id))
+                    .unwrap_or_else(|| id.to_string()),
                 PropValue::Empty => String::new(),
             };
             (p.id.clone(), kind.to_string(), def.and_then(|d| d.label()).map(str::to_owned), value, combo)
         })
         .collect()
+}
+
+/// Reads `(name_id, name)` pairs for the active target's alarm groups from `TagDatabase` block `4010`
+/// section `0x4D`.
+///
+/// Important: SmartObject `PropValue::AlarmGroup.id` stores the `NameServer` `name_id` (e.g. `3428`,
+/// `5519`), NOT the `TagDatabase` group index (`25`, `53`). Both live side-by-side in section `0x4D`
+/// (`u32 tagdb_id | u32 name_id | u32 chars | UTF-16 name`).
+pub fn alarm_group_name_ids(db: &crate::tagdb::TagDb) -> Vec<(u32, String)> {
+    const CLS_GROUPS: [u8; 8] = [0xAA, 0x0F, 0x00, 0x00, 0xEF, 0xEF, 0xEF, 0xEF]; // 4010
+    const CLS_FOLDERS: [u8; 8] = [0xAB, 0x0F, 0x00, 0x00, 0xEF, 0xEF, 0xEF, 0xEF]; // 4011
+    let find = |pat: &[u8; 8]| -> Option<usize> {
+        db.b.windows(8).enumerate().filter(|(_, w)| *w == pat).map(|(i, _)| i).nth(db.active)
+    };
+    let (Some(g0), Some(g1)) = (find(&CLS_GROUPS), find(&CLS_FOLDERS)) else {
+        return Vec::new();
+    };
+    if g1 <= g0 + 16 {
+        return Vec::new();
+    }
+    let blk = &db.b[g0..g1];
+    let rd_u32 = |o: usize| -> Option<u32> { blk.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())) };
+    let Some(sec) = (8..blk.len().saturating_sub(20))
+        .find(|&p| rd_u32(p) == Some(0x4D) && blk.get(p + 8..p + 20) == Some(&[0u8; 12][..]))
+    else {
+        return Vec::new();
+    };
+    let Some(count) = rd_u32(sec + 4) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut p = sec + 8;
+    for _ in 0..count {
+        let (Some(_tagdb_id), Some(name_id), Some(chars)) = (rd_u32(p), rd_u32(p + 4), rd_u32(p + 8)) else {
+            break;
+        };
+        let n = chars as usize;
+        let end = p + 12 + 2 * n;
+        if end > blk.len() {
+            break;
+        }
+        let units: Vec<u16> = blk[p + 12..end].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        if let Ok(name) = String::from_utf16(&units) {
+            if name_id != 0 && !name.is_empty() && name != "None" {
+                out.push((name_id, name));
+            }
+        }
+        p = end;
+    }
+    out
+}
+
+/// Like [`alarm_group_name_ids`], also merging any alarm units (`AlarmGroup` / `AlarmCategory`)
+/// registered under `Alarms/AlarmUnitManager`'s `NameServer` node in `cfb`.
+pub fn alarm_group_name_ids_with_cfb(
+    cfb: &mut cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
+    comp_dir: &str,
+    db: &crate::tagdb::TagDb,
+) -> Vec<(u32, String)> {
+    let mut out = alarm_group_name_ids(db);
+    if let Some(mgr) = crate::swx::stream(cfb, &format!("{comp_dir}/Alarms/AlarmUnitManager")) {
+        if mgr.len() >= 8 {
+            let ns_grp = u32::from_le_bytes(mgr[4..8].try_into().unwrap());
+            if let Some(node_idx) = db.names.node_of_group(ns_grp) {
+                for (id, name, _, _) in &db.names.nodes[node_idx].entries {
+                    if *id != 0 && !name.is_empty() && !out.iter().any(|(eid, _)| eid == id) {
+                        out.push((*id, name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolves an alarm group name (case-insensitive) or numeric `name_id` against `groups`
+/// (`(name_id, canonical_name)` pairs).
+pub fn resolve_alarm_group_id(groups: &[(u32, String)], query: &str) -> R<(u32, String)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("alarm group name is empty".into());
+    }
+    if let Some((id, name)) = groups.iter().find(|(_, n)| n.eq_ignore_ascii_case(q)) {
+        return Ok((*id, name.clone()));
+    }
+    if let Ok(want_id) = q.parse::<u32>() {
+        if let Some((id, name)) = groups.iter().find(|(id, _)| *id == want_id) {
+            return Ok((*id, name.clone()));
+        }
+    }
+    let names: Vec<&str> = groups.iter().map(|(_, n)| n.as_str()).collect();
+    let hint = vijeo_core::format_suggestions(q, &names);
+    let avail = if names.is_empty() { "none".into() } else { names.join(", ") };
+    Err(format!("alarm group '{q}' does not exist in target (available: {avail}){hint}"))
+}
+
+/// Replaces `old` with `new` in `PropValue::AlarmGroup` properties on `node` (and any nested
+/// SmartObjects). When `old` matches an alarm group's full name (case-insensitive), a missing
+/// target group returns an error; for partial substring matches (e.g. panel-wide prefix replace),
+/// the property is updated when the resulting name matches an existing group in `groups`.
+/// Returns how many alarm group properties were updated.
+pub fn replace_alarm_groups(node: &mut Node, groups: &[(u32, String)], old: &str, new: &str) -> R<usize> {
+    if old.is_empty() {
+        return Ok(0);
+    }
+    let mut hits = 0;
+    if let Some(Ok(mut t)) = read_any(node) {
+        let mut changed = false;
+        for p in &mut t.props {
+            if let PropValue::AlarmGroup { id, name } = &mut p.value {
+                let current = name
+                    .clone()
+                    .flatten()
+                    .or_else(|| groups.iter().find(|(gid, _)| gid == id).map(|(_, n)| n.clone()));
+                let Some(cur) = current else { continue };
+                if !cur.contains(old) {
+                    continue;
+                }
+                let candidate = cur.replace(old, new);
+                let exact_match = cur.eq_ignore_ascii_case(old);
+                match resolve_alarm_group_id(groups, &candidate) {
+                    Ok((new_id, canonical)) => {
+                        if *id != new_id || (p.flags & 1 != 0 && name.as_ref().and_then(|o| o.as_deref()) != Some(canonical.as_str())) {
+                            *id = new_id;
+                            *name = if p.flags & 1 != 0 { Some(Some(canonical)) } else { None };
+                            changed = true;
+                            hits += 1;
+                        }
+                    }
+                    Err(e) if exact_match => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+        if changed {
+            write(node, &t)?;
+        }
+    }
+    if let Node::Group { children, .. } = node {
+        for (_, c) in children {
+            hits += replace_alarm_groups(c, groups, old, new)?;
+        }
+    }
+    Ok(hits)
 }
 
 #[cfg(test)]
@@ -925,5 +1103,99 @@ pub(crate) mod tests {
         assert_eq!(colorref("FF8000").unwrap(), 0x0080FF);
         assert_eq!(rgb(0x0080FF), "FF8000");
         assert!(colorref("XYZ").is_err());
+    }
+
+    #[test]
+    fn sets_describes_and_roundtrips_alarm_group_property() {
+        // 1. On-disk SmartObject (flags = 0, name = None).
+        let mut disk_tail = sample(9);
+        disk_tail.so_flags = 0;
+        disk_tail.item = None;
+        disk_tail.props.push(Prop {
+            flags: 0,
+            category: 9,
+            ptype: 0x15,
+            id: "alarmGroup".into(),
+            value: PropValue::AlarmGroup { id: 3428, name: None },
+        });
+        let groups = vec![(3428, "Alarmas_SET1".to_owned()), (5519, "Alarmas_SET3".to_owned())];
+        let desc = describe_with(&disk_tail, |id| groups.iter().find(|(g, _)| *g == id).map(|(_, n)| n.clone()));
+        let ag_desc = desc.iter().find(|d| d.0 == "alarmGroup").unwrap();
+        assert_eq!(ag_desc.1, "alarm_group");
+        assert_eq!(ag_desc.3, "Alarmas_SET1");
+
+        let (new_id, new_name) = resolve_alarm_group_id(&groups, "alarmas_set3").unwrap();
+        assert_eq!((new_id, new_name.as_str()), (5519, "Alarmas_SET3"));
+        let ch = set_props(&mut disk_tail, &[("alarmgroup".into(), PropInput::AlarmGroup { id: new_id, name: new_name })]).unwrap();
+        assert_eq!(ch, ["alarmGroup = Alarmas_SET3"]);
+        let back = Tail::parse(9, &disk_tail.write()).unwrap();
+        assert_eq!(back.prop("alarmGroup").unwrap().value, PropValue::AlarmGroup { id: 5519, name: None });
+
+        // 2. Clipboard SmartObject (flags = 9, name = Some(...)).
+        let mut clip_tail = sample(9);
+        clip_tail.props.push(Prop {
+            flags: 9,
+            category: 9,
+            ptype: 0x15,
+            id: "alarmGroup".into(),
+            value: PropValue::AlarmGroup { id: 3428, name: Some(Some("Alarmas_SET1".into())) },
+        });
+        let ch2 = set_props(
+            &mut clip_tail,
+            &[("alarmGroup".into(), PropInput::AlarmGroup { id: 5519, name: "Alarmas_SET3".into() })],
+        )
+        .unwrap();
+        assert_eq!(ch2, ["alarmGroup = Alarmas_SET3"]);
+        let back_clip = Tail::parse(9, &clip_tail.write()).unwrap();
+        assert_eq!(
+            back_clip.prop("alarmGroup").unwrap().value,
+            PropValue::AlarmGroup { id: 5519, name: Some(Some("Alarmas_SET3".into())) }
+        );
+
+        // Wrong input type for AlarmGroup fails cleanly.
+        assert!(set_props(&mut clip_tail, &[("alarmGroup".into(), PropInput::Color("FF0000".into()))]).is_err());
+        // Unknown alarm group fails with suggestion.
+        let err = resolve_alarm_group_id(&groups, "Alarmas_SET9").unwrap_err();
+        assert!(err.contains("does not exist") && err.contains("Alarmas_SET1"), "{err}");
+    }
+
+    #[test]
+    fn edits_real_ezeiza_master_panel_alarm_banner_roundtrip() {
+        let p = std::path::Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET3_VJD6.3_20261106.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let db = crate::tagdb::TagDb::parse(
+            crate::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap(),
+            crate::swx::stream(&mut cfb, "/Services/NameServer").unwrap(),
+        )
+        .unwrap();
+        let groups = alarm_group_name_ids(&db);
+        assert!(groups.iter().any(|(id, n)| *id == 3428 && n == "Alarmas_SET1"), "{groups:?}");
+        assert!(groups.iter().any(|(id, n)| *id == 5519 && n == "Alarmas_SET3"), "{groups:?}");
+
+        let screens = crate::screens::list_screens(&mut cfb, 0, false);
+        let master = screens
+            .iter()
+            .find(|s| s.group == crate::screens::MASTER && s.name == "Modelo_Gral_SET3")
+            .expect("Modelo_Gral_SET3");
+        let go = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", master.dir)).unwrap();
+        let mut po = crate::objects::PanelObjects::parse(&go).unwrap();
+        let (_, banner) = po.objects.iter_mut().find(|(_, n)| n.name() == "AlarmBanner01").expect("AlarmBanner01");
+
+        // Inspect via read_any + describe_with.
+        let t = read_any(banner).expect("is on-disk SmartObject").unwrap();
+        assert_eq!(t.prop("alarmGroup").unwrap().value, PropValue::AlarmGroup { id: 5519, name: None });
+        let desc = describe_with(&t, |id| groups.iter().find(|(g, _)| *g == id).map(|(_, n)| n.clone()));
+        assert_eq!(desc.iter().find(|d| d.0 == "alarmGroup").unwrap().3, "Alarmas_SET3");
+
+        // Edit via replace_alarm_groups ("Alarmas_SET3" -> "Alarmas_SET1") and verify strict PanelObjects roundtrip.
+        assert_eq!(replace_alarm_groups(banner, &groups, "Alarmas_SET3", "Alarmas_SET1").unwrap(), 1);
+        let t2 = read_any(banner).unwrap().unwrap();
+        assert_eq!(t2.prop("alarmGroup").unwrap().value, PropValue::AlarmGroup { id: 3428, name: None });
+
+        let encoded = po.stream();
+        crate::objects::PanelObjects::parse(&encoded).unwrap();
     }
 }

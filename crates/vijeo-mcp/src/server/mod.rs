@@ -65,6 +65,7 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("variable_rename_preview", Capability::OfflineVariables),
     ("vdz_panel_clone", Capability::OfflineVariables),
     ("vdz_panel_folder_create", Capability::OfflineVariables),
+    ("vdz_panel_folder_rename", Capability::OfflineVariables),
     ("vdz_equipment_add", Capability::OfflineVariables),
     ("vdz_equipment_remove", Capability::OfflineVariables),
     ("vdz_scangroup_edit", Capability::OfflineVariables),
@@ -742,13 +743,19 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_folder_create(&p)).await
     }
 
-    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
+    /// Renames (or repairs a corrupt/empty name on) a base, master, or popup panel folder in a `.vdz` without opening Vijeo. Matches each folder segment by decoded name or storage name (e.g. `Folder0` or `Window\Folder0`) and updates `/Services/NameServer`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_folder_rename(&self, Parameters(p): Parameters<VdzPanelFolderRenameRequest>) -> ToolResult<VdzPanelFolderResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_folder_rename(&p)).await
+    }
+
+    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_folder_rename`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, `data_logging`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_batch(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzBatchRequest>) -> ToolResult<VdzBatchResult> {
         self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_batch(&p)).await
     }
 
-    /// Adds/clones a Modbus TCP equipment offline under an existing driver (`Schneider_Modbus_PDL_TCP`) directly in a `.vdz`, without opening Vijeo. Supports `save_as`, `overwrite`, and `dry_run`.
+    /// Adds/clones a Modbus TCP equipment offline under an existing driver (`Schneider_Modbus_PDL_TCP`) directly in a `.vdz`, without opening Vijeo. Pass `clone_from` to choose the template equipment (required when existing equipment under the driver have differing Modbus `ProtocolConfig` profiles). Supports `save_as`, `overwrite`, and `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_equipment_add(&self, Parameters(p): Parameters<VdzEquipmentAddRequest>) -> ToolResult<VdzEquipmentAddResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_equipment_add(&p)).await
@@ -1143,14 +1150,24 @@ impl VijeoServer {
         .await
     }
 
-    /// Opens a base panel of the project in the Vijeo window (like double-clicking in the Navigator) so the user can
+    /// Opens a panel (base, popup, or master/model) of the project in the Vijeo window (like double-clicking in the Navigator) so the user can
     /// view or edit it. Does not modify the project.
     #[tool(annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     async fn project_goto(&self, Parameters(p): Parameters<GotoParams>) -> ToolResult<GotoOut> {
-        self.blocking(move |b| Ok(GotoOut { opened: ops(b.targets(), Capability::PanelOpen, b)?.open_panel(ProjectId(p.project), &p.target, &p.panel)? })).await
+        self.blocking(move |b| {
+            Ok(GotoOut {
+                opened: ops(b.targets(), Capability::PanelOpen, b)?.open_panel_in_group(
+                    ProjectId(p.project),
+                    &p.target,
+                    p.group.as_deref(),
+                    &p.panel,
+                )?,
+            })
+        })
+        .await
     }
 
-    /// Creates an empty base panel offline in a `.vdz` (`path`, with `folder`/`save_as`/`overwrite`/`dry_run`) or in an open project (`project`, `kind`: `base` or `popup`).
+    /// Creates an empty base panel (`kind: "base"`, default) or a new popup window (`kind: "popup"`, with empty inner `Panel1`) offline in a `.vdz` (`path`, with `folder`/`save_as`/`overwrite`/`dry_run`) or in an open project (`project`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_create(&self, Parameters(p): Parameters<PanelCreateParams>) -> ToolResult<PanelCreateOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1177,6 +1194,7 @@ impl VijeoServer {
                 let req = VdzPanelCreateRequest {
                     path,
                     target: p.target,
+                    kind: p.kind,
                     name,
                     folder: p.folder,
                     save_as: p.save_as,
@@ -1404,7 +1422,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edits panel objects (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`): offline in a `.vdz` (`path`, base/master/popup, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"move","object":"Btn1","dx":10,"dy":0}],"return_objects":false}`.
+    /// Edits panel objects (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`) on base, master/model, or popup panels: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"move","object":"Btn1","dx":10,"dy":0}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_edit(&self, Parameters(p): Parameters<PanelEditParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1417,6 +1435,7 @@ impl VijeoServer {
                 let req = PanelEditRequest {
                     project: ProjectId(id),
                     target,
+                    group: p.group,
                     panel: p.panel,
                     operations: p.operations,
                     dry_run: p.dry_run,
@@ -1426,7 +1445,7 @@ impl VijeoServer {
                 let r = ops(b.panels(), Capability::PanelObjects, b)?.edit(&req)?;
                 Ok(PanelChangeOut {
                     target: r.target,
-                    group: None,
+                    group: r.group,
                     panel: r.panel,
                     applied: r.applied,
                     vdz_path: None,
@@ -1489,7 +1508,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Inserts objects (`create`, `from_panel` + `object`, or with `project`, `toolchest`) into a panel: offline in a `.vdz` (`path`, base/master/popup, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
+    /// Inserts objects (`create`, `from_panel` + `object`, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1502,6 +1521,7 @@ impl VijeoServer {
                 let req = PanelInsertRequest {
                     project: ProjectId(id),
                     target,
+                    group: p.group,
                     panel: p.panel,
                     items: p.items,
                     defer_save: p.defer_save,
@@ -1510,7 +1530,7 @@ impl VijeoServer {
                 let r = ops(b.panels(), Capability::PanelObjects, b)?.insert(&req)?;
                 Ok(PanelChangeOut {
                     target: r.target,
-                    group: None,
+                    group: r.group,
                     panel: r.panel,
                     applied: r.applied,
                     vdz_path: None,
@@ -1731,6 +1751,8 @@ mod tests {
             "panel_create",
             "panel_rename",
             "panel_delete",
+            "vdz_panel_folder_create",
+            "vdz_panel_folder_rename",
             "panel_edit",
             "panel_insert",
             "variables_import",
@@ -1766,5 +1788,67 @@ mod tests {
         for hidden in ["project_open", "project_build", "panel_create", "vdz_delete", "vdz_equipment_add"] {
             assert!(!compact_names.iter().any(|n| n == hidden), "--profile compact must hide {hidden}");
         }
+    }
+
+    #[test]
+    fn online_panel_params_deserialize_group_for_goto_edit_and_insert() {
+        let goto: GotoParams = serde_json::from_value(serde_json::json!({
+            "project": 1,
+            "target": "HMI",
+            "group": "popup",
+            "panel": "Consola_1\\Panel1"
+        }))
+        .unwrap();
+        assert_eq!(goto.group.as_deref(), Some("popup"));
+        assert_eq!(goto.panel, "Consola_1\\Panel1");
+
+        let edit: PanelEditParams = serde_json::from_value(serde_json::json!({
+            "project": 1,
+            "target": "HMI",
+            "group": "master",
+            "panel": "Modelo_Gral_SET5",
+            "operations": [{"op": "set_properties", "object": "AlarmBanner1", "properties": {"AlarmGroup": "Alarmas_SET5"}}]
+        }))
+        .unwrap();
+        assert_eq!(edit.group.as_deref(), Some("master"));
+        assert_eq!(edit.panel, "Modelo_Gral_SET5");
+
+        let ins: PanelInsertParams = serde_json::from_value(serde_json::json!({
+            "project": 1,
+            "target": "HMI",
+            "group": "Popup Windows",
+            "panel": "Consola_SET5",
+            "items": [{"create": {"type": "text", "text": "SET 5"}, "x": 10, "y": 20}]
+        }))
+        .unwrap();
+        assert_eq!(ins.group.as_deref(), Some("Popup Windows"));
+        assert_eq!(ins.panel, "Consola_SET5");
+    }
+
+    #[test]
+    fn panel_create_popup_and_folder_rename_params_deserialize() {
+        let pc: PanelCreateParams = serde_json::from_value(serde_json::json!({
+            "path": "C:\\proj.vdz",
+            "kind": "popup",
+            "name": "Confirmar",
+            "dry_run": true
+        }))
+        .unwrap();
+        assert_eq!(pc.kind, PanelKind::Popup);
+        assert_eq!(pc.name.as_deref(), Some("Confirmar"));
+        assert!(pc.dry_run);
+
+        let fr: VdzPanelFolderRenameRequest = serde_json::from_value(serde_json::json!({
+            "path": "C:\\proj.vdz",
+            "group": "popup",
+            "folder_path": "ComErrorCodes\\Folder0",
+            "new_name": "Modo",
+            "dry_run": true
+        }))
+        .unwrap();
+        assert_eq!(fr.group.as_deref(), Some("popup"));
+        assert_eq!(fr.folder, "ComErrorCodes\\Folder0");
+        assert_eq!(fr.new_name, "Modo");
+        assert!(fr.dry_run);
     }
 }

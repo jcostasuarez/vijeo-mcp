@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 use vijeo_core::{AnimationSpec, NewObject, PanelEditOp, PanelInsertItem, PanelObject, SmartProperty, VijeoError, VijeoResult};
 
 use crate::objects::{Clip, Node};
-use crate::widgets::action::{Action, Op};
+use crate::widgets::alarm_summary;
+use crate::widgets::anim;
 use crate::widgets::build::{self, PanelLookup};
+use crate::widgets::expr;
 use crate::widgets::smartobj::{self, PropInput};
-use crate::widgets::switch::Switch;
+use crate::widgets::switch;
+
+use super::disk::{is_anim_property_key, replace_node_structured_and_raw};
+use super::links::{format_remap_summary, remap_node_panel_ids_breakdown};
 
 /// Parsed tail, `set_props` inputs, and variables they reference.
 type PropertyInputs = (smartobj::Tail, Vec<(String, PropInput)>, Vec<String>);
@@ -16,7 +21,7 @@ type PropertyInputs = (smartobj::Tail, Vec<(String, PropInput)>, Vec<String>);
 /// Builds `set_props` inputs for the requested properties based on each property's type in smart object `n`,
 /// along with the variables they reference (to verify they exist).
 fn property_inputs(n: &Node, props: &BTreeMap<String, String>) -> Result<PropertyInputs, String> {
-    let t = match smartobj::read(n) {
+    let t = match smartobj::read_any(n) {
         None => return Err(format!("'{}' is not a smart object: it has no properties", n.name())),
         Some(r) => r.map_err(|e| format!("failed to parse properties of '{}': {e}", n.name()))?,
     };
@@ -33,6 +38,7 @@ fn property_inputs(n: &Node, props: &BTreeMap<String, String>) -> Result<Propert
                 PropInput::Variable(v.to_owned())
             }
             smartobj::PropValue::Color(_) => PropInput::Color(value.clone()),
+            smartobj::PropValue::AlarmGroup { .. } => PropInput::AlarmGroup { id: 0, name: value.trim().to_owned() },
             _ => PropInput::Combo(value.clone()),
         };
         inputs.push((p.id.clone(), input));
@@ -40,15 +46,50 @@ fn property_inputs(n: &Node, props: &BTreeMap<String, String>) -> Result<Propert
     Ok((t, inputs, vars))
 }
 
-/// Updates `props` on smart object `n`. Returns one line per change.
-pub fn set_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+fn apply_node_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Result<(Vec<String>, Vec<String>), String> {
     if props.is_empty() {
         return Err("no properties specified".into());
     }
-    let (mut t, inputs, _) = property_inputs(n, props)?;
-    let done = smartobj::set_props(&mut t, &inputs)?;
-    smartobj::write(n, &t)?;
-    Ok(done)
+    if smartobj::read_any(n).is_some() {
+        let (mut t, inputs, vars) = property_inputs(n, props)?;
+        let done = smartobj::set_props(&mut t, &inputs)?;
+        smartobj::write(n, &t)?;
+        return Ok((done, vars));
+    }
+    if n.is_group() {
+        return Err(format!("'{}' is not a smart object: it has no properties", n.name()));
+    }
+    match n.kind().as_str() {
+        "AlarmSummary" => {
+            let done = alarm_summary::set_alarm_summary_properties(n, props, |q| {
+                let t = q.trim();
+                if t.is_empty() {
+                    Err("alarm group name cannot be empty".into())
+                } else {
+                    Ok(t.to_owned())
+                }
+            })?;
+            Ok((done, Vec::new()))
+        }
+        "Switch" => switch::set_switch_properties(n, props),
+        "DataDisplay" => expr::set_data_display_properties(n, props),
+        "NativeList" => expr::set_native_list_properties(n, props),
+        kind => {
+            if let Some(bad_key) = props.keys().find(|k| !is_anim_property_key(k)) {
+                return Err(format!(
+                    "'{}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: interlock, visibility)",
+                    n.name()
+                ));
+            }
+            anim::set_node_anim_properties(n, props)
+        }
+    }
+}
+
+/// Updates `props` on smart object or widget `n` (`Switch`, `DataDisplay`, `NativeList`, `AlarmSummary`,
+/// or animation-backed `interlock`/`visibility`). Returns one line per change.
+pub fn set_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+    Ok(apply_node_properties(n, props)?.0)
 }
 
 /// The single top-level smart object in a part (target of `properties` in `panel_insert`).
@@ -77,7 +118,8 @@ pub fn edit_property_variables(clip: &Clip, ops: &[PanelEditOp]) -> VijeoResult<
         if let PanelEditOp::SetProperties { object, properties } = op {
             // An object that does not exist yet (created or renamed by an earlier operation) is checked in `apply`.
             let Ok(p) = clip.resolve(object) else { continue };
-            v.extend(property_inputs(clip.node(&p), properties).map_err(|e| bad(&format!("operations[{i}]"), e))?.2);
+            let mut probe = clip.node(&p).clone();
+            v.extend(apply_node_properties(&mut probe, properties).map_err(|e| bad(&format!("operations[{i}]"), e))?.1);
         }
     }
     Ok(v)
@@ -103,13 +145,28 @@ fn classify(strings: Vec<String>) -> (Vec<String>, Vec<String>) {
         }
     }
     let mut texts: Vec<String> = Vec::new();
+    let mut priority: Vec<String> = Vec::new();
     for s in strings {
         let internal = s.starts_with("TagDB.") || s.contains("{T,") || s.contains("{F,") || vars.contains(&s);
-        if !internal && !s.trim().is_empty() && !texts.contains(&s) {
-            texts.push(s);
+        if !internal && !s.trim().is_empty() {
+            if s.starts_with("interlock=")
+                || s.starts_with("visibility=")
+                || s.starts_with("alarm_group=")
+                || s.starts_with("touch=")
+                || s.starts_with("action=")
+            {
+                if !priority.contains(&s) {
+                    priority.push(s);
+                }
+            } else if !texts.contains(&s) {
+                texts.push(s);
+            }
         }
     }
-    texts.truncate(MAX_STRINGS);
+    if texts.len() + priority.len() > MAX_STRINGS {
+        texts.truncate(MAX_STRINGS.saturating_sub(priority.len()));
+    }
+    texts.extend(priority);
     (texts, vars)
 }
 
@@ -224,15 +281,18 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
                 format!("'{object}': text '{old}' → '{new}'")
             }
             PanelEditOp::Replace { object, old, new } => {
+                if old.is_empty() {
+                    return Err(err("text to replace is empty".into()));
+                }
                 let n = match object {
                     Some(o) => {
                         let p = resolve(clip, o)?;
-                        clip.node_mut(&p).replace_all(old, new).map_err(err)?
+                        replace_node_structured_and_raw(clip.node_mut(&p), &[], old, new).map_err(err)?.0
                     }
                     None => {
                         let mut n = 0;
                         for o in &mut clip.objects {
-                            n += o.replace_all(old, new).map_err(err)?;
+                            n += replace_node_structured_and_raw(o, &[], old, new).map_err(err)?.0;
                         }
                         n
                     }
@@ -286,14 +346,15 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
                 if mapping.is_empty() {
                     return Err(err("mapping is empty".into()));
                 }
-                let mut total_actions = 0;
-                let mut total_switches = 0;
+                let (mut total_actions, mut total_switches, mut total_touch, mut total_both) = (0, 0, 0, 0);
                 for n in &mut clip.objects {
-                    let (a, s) = remap_panel_ids_in_node(n, mapping).map_err(err)?;
+                    let (a, s, t, b) = remap_node_panel_ids_breakdown(n, mapping).map_err(err)?;
                     total_actions += a;
                     total_switches += s;
+                    total_touch += t;
+                    total_both += b;
                 }
-                format!("remap_panel_ids: {total_actions} action(s) in {total_switches} switch(es)")
+                format_remap_summary(total_actions, total_switches, total_touch, total_both)
             }
             PanelEditOp::SetMasterPanel { .. } => {
                 return Err(err("set_master_panel is only supported in offline (.vdz) mode".into()));
@@ -417,65 +478,9 @@ pub fn insert_variables(item: &PanelInsertItem) -> Vec<String> {
     v
 }
 
-fn remap_panel_id_str(target: &mut String, mapping: &BTreeMap<u32, u32>) -> bool {
-    let trimmed = target.trim();
-    let (has_p, digits) = if let Some(rest) = trimmed.strip_prefix('P').or_else(|| trimmed.strip_prefix('p')) {
-        (true, rest)
-    } else {
-        (false, trimmed)
-    };
-    let Ok(id) = digits.parse::<u32>() else { return false };
-    let Some(&new_id) = mapping.get(&id) else { return false };
-    if new_id == id {
-        return false;
-    }
-    *target = if has_p { format!("P{new_id}") } else { new_id.to_string() };
-    true
-}
-
-fn remap_actions_panel_ids(actions: &mut [Action], mapping: &BTreeMap<u32, u32>) -> usize {
-    let mut count = 0;
-    for a in actions {
-        match &mut a.op {
-            Op::ChangePanel(t) | Op::PopupOpen { target: t, .. } | Op::PopupOpenCentered(t) | Op::PopupClose(t) => {
-                if remap_panel_id_str(t, mapping) {
-                    count += 1;
-                }
-            }
-            Op::Decision { if_true, if_false, .. } => {
-                count += remap_actions_panel_ids(if_true, mapping);
-                count += remap_actions_panel_ids(if_false, mapping);
-            }
-            _ => {}
-        }
-    }
-    count
-}
-
+#[allow(dead_code)]
 pub(super) fn remap_panel_ids_in_node(node: &mut Node, mapping: &BTreeMap<u32, u32>) -> Result<(usize, usize), String> {
-    let mut actions_hit = 0;
-    let mut switches_hit = 0;
-    if node.kind() == "Switch" {
-        if let Ok(mut sw) = Switch::parse(node.class_data()) {
-            let mut n = 0;
-            n += remap_actions_panel_ids(&mut sw.on_touch, mapping);
-            n += remap_actions_panel_ids(&mut sw.on_release, mapping);
-            n += remap_actions_panel_ids(&mut sw.while_pressed, mapping);
-            if n > 0 {
-                node.set_class_data(&sw.to_bytes())?;
-                actions_hit += n;
-                switches_hit += 1;
-            }
-        }
-    }
-    if let Node::Group { children, .. } = node {
-        for (_, child) in children {
-            let (a, s) = remap_panel_ids_in_node(child, mapping)?;
-            actions_hit += a;
-            switches_hit += s;
-        }
-    }
-    Ok((actions_hit, switches_hit))
+    super::links::remap_node_panel_ids(node, mapping)
 }
 
 /// Variables used by `panel_edit` operations.
@@ -560,5 +565,144 @@ pub fn differences(want: &[Node], got: &[Node]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::{guid_bytes, EMPTY_EXTENSION, EMPTY_TAGS};
+    use crate::widgets::action::touch::{
+        popup_action, popup_position, TouchAnimation, TouchOp, TouchPopupPosition, TouchPopupTarget, TouchRow,
+        TouchSpecial, VERSION as TOUCH_VERSION,
+    };
+    use crate::widgets::anim::Extent;
+    use crate::widgets::image::{Image, ImagePayload, GUID_IMAGE};
+    use crate::widgets::shapes::Color;
+
+    #[test]
+    fn clip_apply_remap_panel_ids_updates_image_touch_animation() {
+        let img = Image {
+            version: 15,
+            original_path: "modo.bmp".into(),
+            trans_flags: 0,
+            mode_flags: 0x18,
+            format_flags: 0x84,
+            extra_flags: 0x0C,
+            reserved: 0,
+            color_depth: 8,
+            transparent_color: Color(0),
+            save_flags: 0,
+            payload: ImagePayload::None,
+            tail_flags: 0,
+            tail_byte: 0,
+            emf_transparent_color: Color(0),
+        };
+        let mut node =
+            Node::new_leaf(guid_bytes(GUID_IMAGE).unwrap(), "ImgModo", [10, 10, 48, 48], &EMPTY_EXTENSION, &img.write())
+                .unwrap();
+        let ta = TouchAnimation {
+            version: TOUCH_VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: vec![
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::PopupPanel {
+                        action: popup_action::OPEN,
+                        target: TouchPopupTarget::ByPanelId(10031),
+                        position: Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                    },
+                    internal_id: 1,
+                },
+                TouchRow {
+                    always_condition: 0,
+                    condition: None,
+                    op: TouchOp::Special(TouchSpecial::ChangePanel(12)),
+                    internal_id: 2,
+                },
+            ],
+        };
+        ta.set_on_node(&mut node).unwrap();
+        let mut clip = Clip { anchor: (10, 10), objects: vec![node], tags: EMPTY_TAGS.to_vec() };
+
+        let ops = vec![PanelEditOp::RemapPanelIds {
+            mapping: BTreeMap::from([(10031u32, 10051u32), (12, 52)]),
+        }];
+        let changes = apply(&mut clip, &ops, &|_, _| Err("unused".into())).unwrap();
+        assert_eq!(changes, vec!["remap_panel_ids: 2 action(s) in 1 touch object(s)"]);
+
+        let objs = to_objects(&clip);
+        assert!(objs[0].strings.iter().any(|s| s == "touch=PopupOpen(P10051, Centered)"), "{:?}", objs[0].strings);
+        assert!(objs[0].strings.iter().any(|s| s == "touch=ChangePanel(P52)"), "{:?}", objs[0].strings);
+    }
+
+    #[test]
+    fn clip_set_properties_and_replace_alarm_group_and_interlock() {
+        let no_panels = |_: build::RefKind, p: &str| Err(format!("panel not found: {p}"));
+        let sw_spec: vijeo_core::NewObject = serde_json::from_value(serde_json::json!({
+            "type": "switch",
+            "label": "Cmd",
+            "on_touch": [{"op": "toggle", "variable": "CmdVar"}]
+        }))
+        .unwrap();
+        let sw_node = build::new_object(&sw_spec, "Btn01", 10, 10, None, None, None, &no_panels).unwrap();
+
+        let alm_spec: vijeo_core::NewObject = serde_json::from_value(serde_json::json!({
+            "type": "alarm_summary",
+            "alarm_group": "Alarmas_SET3"
+        }))
+        .unwrap();
+        let alm_node = build::new_object(&alm_spec, "Alm01", 10, 50, None, None, None, &no_panels).unwrap();
+
+        // Clipboard SmartObject with PropValue::AlarmGroup.
+        let mut so_node = Clip::parse(&crate::objects::tests_support::sample(), Vec::new()).unwrap().objects.remove(0);
+        so_node.rename("Banner01").unwrap();
+        let mut tail = smartobj::tests::sample(9);
+        tail.props.push(smartobj::Prop {
+            id: "AlarmGroup".into(),
+            ptype: 0x15,
+            category: 9,
+            flags: 9,
+            value: smartobj::PropValue::AlarmGroup { id: 5519, name: Some(Some("Alarmas_SET3".into())) },
+        });
+        smartobj::write(&mut so_node, &tail).unwrap();
+
+        let mut clip = Clip { anchor: (10, 10), objects: vec![sw_node, alm_node, so_node], tags: EMPTY_TAGS.to_vec() };
+
+        // 1. SetProperties on Switch (interlock), AlarmSummary (alarm_group), and SmartObject (AlarmGroup).
+        let ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "set_properties", "object": "Btn01", "properties": {"interlock": "HMI_Local_SET == 3"}},
+            {"op": "set_properties", "object": "Alm01", "properties": {"alarm_group": "Alarmas_SET5"}},
+            {"op": "set_properties", "object": "Banner01", "properties": {"AlarmGroup": "Alarmas_SET5"}}
+        ]))
+        .unwrap();
+        assert_eq!(edit_property_variables(&clip, &ops).unwrap(), vec!["HMI_Local_SET"]);
+        let changes = apply(&mut clip, &ops, &no_panels).unwrap();
+        assert_eq!(changes.len(), 3);
+
+        let objs = to_objects(&clip);
+        assert!(objs[0].strings.iter().any(|s| s == "interlock=HMI_Local_SET == 3"), "{:?}", objs[0].strings);
+        assert!(objs[1].strings.iter().any(|s| s == "alarm_group=Alarmas_SET5"), "{:?}", objs[1].strings);
+        assert_eq!(
+            objs[2].properties.iter().find(|p| p.name == "AlarmGroup").unwrap().value,
+            "Alarmas_SET5"
+        );
+
+        // 2. Replace composite interlock on clipboard Clip updates both raw and compiled.
+        let rep: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "replace", "old": "HMI_Local_SET == 3", "new": "HMI_Local_SET == 5"}
+        ]))
+        .unwrap();
+        apply(&mut clip, &rep, &no_panels).unwrap();
+        let sw = switch::Switch::parse(clip.objects[0].class_data()).unwrap();
+        let il = sw.interlock.as_ref().unwrap();
+        assert_eq!(il.compiled, "(TagDB.HMI_Local_SET.getIntValue(0)) ==5");
+        assert!(to_objects(&clip)[0].strings.iter().any(|s| s == "interlock=HMI_Local_SET == 5"));
+    }
 }
 

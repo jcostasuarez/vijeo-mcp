@@ -202,6 +202,57 @@ pub(super) fn with_protocol_text(b: &[u8], text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Canonical Modbus TCP protocol profile extracted from a `ProtocolConfig` stream.
+/// Masks per-equipment endpoint fields (`ip`, `port`, `unit_id`) while preserving transport,
+/// secondary IP, frame length, IEC syntax, word/byte order, extra flags, binary version, and
+/// binary tail (including `iec_address_mode`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProtocolProfile {
+    pub(super) version: u32,
+    pub(super) masked_address: String,
+    pub(super) tail: Vec<u8>,
+    pub(super) iec_address_mode: Option<i32>,
+}
+
+impl ProtocolProfile {
+    pub(super) fn describe(&self) -> String {
+        match self.iec_address_mode {
+            Some(m) => format!("{} (iec_mode={m})", self.masked_address),
+            None => self.masked_address.clone(),
+        }
+    }
+}
+
+/// Extracts the canonical [`ProtocolProfile`] from a raw `ProtocolConfig` stream.
+pub(super) fn protocol_config_profile(raw: &[u8]) -> Option<ProtocolProfile> {
+    let version = u32_at(raw, 0)?;
+    let len = u32_at(raw, 4)? as usize;
+    let addr = versioned_text(raw)?;
+    let tail = raw.get(8 + len..)?.to_vec();
+    let iec_address_mode = read_protocol_iec_mode(raw);
+
+    let (prefix, body) = match addr.split_once(']') {
+        Some((p, rest)) => (&addr[..p.len() + 1], rest),
+        None => ("", addr.as_str()),
+    };
+    let mut fields: Vec<String> = body.split(':').map(str::to_owned).collect();
+    if let Some(ip_at) = fields.iter().position(|f| is_ipv4(f.trim())) {
+        fields[ip_at] = "<ip>".to_owned();
+        if let Some(p) = fields.get_mut(ip_at + 1) {
+            if p.trim().parse::<u16>().is_ok() {
+                *p = "<port>".to_owned();
+            }
+        }
+        if let Some(u) = fields.get_mut(ip_at + 2) {
+            if u.trim().parse::<u8>().is_ok() {
+                *u = "<unit>".to_owned();
+            }
+        }
+    }
+    let masked_address = format!("{prefix}{}", fields.join(":"));
+    Some(ProtocolProfile { version, masked_address, tail, iec_address_mode })
+}
+
 /// Canonical IPv4 address; when `mask` is true, also validates that the bits form a contiguous subnet mask.
 pub(super) fn parse_ipv4(field: &str, value: &str, mask: bool) -> VijeoResult<String> {
     let ip: std::net::Ipv4Addr = value.trim().parse().map_err(|_| VijeoError::invalid(field, format!("'{value}' is not a valid IPv4 address")))?;
@@ -1017,6 +1068,28 @@ mod guard_tests {
             panic!("expected 0.0.0.0 download IP to be rejected");
         };
         assert!(err.to_string().contains("1125"), "expected 1125 hint, got: {err}");
+    }
+
+    #[test]
+    fn protocol_config_profile_masks_endpoint_and_detects_modbus_diffs() {
+        let make = |addr: &str, iec_mode: i32| {
+            let mut b = 8u32.to_le_bytes().to_vec();
+            let body: Vec<u8> = addr.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            b.extend((body.len() as u32).to_le_bytes());
+            b.extend(body);
+            b.extend(((iec_mode + 3) as u32).to_le_bytes());
+            b.extend([2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            b
+        };
+        let a = protocol_config_profile(&make("[4]T:0:10.0.1.10:502:1:0:0.0.0.0:120:1:6:3:0:0:0", 0)).unwrap();
+        let b = protocol_config_profile(&make("[4]T:0:10.0.1.20:5020:255:0:0.0.0.0:120:1:6:3:0:0:0", 0)).unwrap();
+        let c = protocol_config_profile(&make("[4]T:0:10.0.3.10:502:1:0:0.0.0.0:120:1:4:3:1:0:0", 0)).unwrap();
+        let d = protocol_config_profile(&make("[4]T:0:10.0.1.10:502:1:0:0.0.0.0:120:1:6:3:0:0:0", 1)).unwrap();
+
+        assert_eq!(a, b, "endpoint-only diffs (IP/port/unit) must share the same protocol profile");
+        assert_ne!(a, c, "word_order / extra Modbus flags must produce distinct profiles");
+        assert_ne!(a, d, "binary iec_address_mode tail must produce distinct profiles");
+        assert_eq!(c.describe(), "[4]T:0:<ip>:<port>:<unit>:0:0.0.0.0:120:1:4:3:1:0:0 (iec_mode=0)");
     }
 }
 

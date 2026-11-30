@@ -2,10 +2,13 @@
 //! FUN_6189fb20): payload following the common object header (0x1CED50DA marker).
 //! Grammar and XML mapping documented in NOTAS.md.
 
+use std::collections::BTreeMap;
+
 use super::action::{self, Action, Op};
 use super::bin::{Reader, Writer, R};
 use super::expr::Expr;
-use super::hmi::{ColorBlock, ImageInfo, ImageStorage, LabelStorage, LanguageFont, NativePart};
+use super::hmi::{ColorBlock, ImageInfo, ImageStorage, LabelStorage, LanguageFont, NativePart, PartBody};
+use crate::objects::Node;
 
 pub const SWITCH_VERSION: u32 = 6;
 /// Clipboard save flags (bit 0: embed libraries, images, and native part; bit 3).
@@ -297,4 +300,308 @@ pub struct ButtonSpec<'a> {
     /// Native style (file in `Vijeo-Frame\NativeStyles\Primitive`): defaults to "Square03".
     pub style: &'a str,
     pub buzzer: bool,
+}
+
+impl Switch {
+    /// Sets or clears the `InterlockControl` expression (`mask::INTERLOCK`), keeping `mask` and
+    /// any embedded clipboard `NativePart` flags synchronized.
+    pub fn set_interlock(&mut self, expr: Option<Expr>) {
+        let on = expr.is_some();
+        self.interlock = expr;
+        self.mask = self.effective_mask();
+        if let Style::Part(p) = &mut self.style {
+            if let PartBody::Switch { interlock, .. } = &mut p.body {
+                *interlock = u32::from(on);
+            }
+        }
+    }
+
+    /// Sets or clears the `VisibilityControl` expression (`mask::VISIBILITY`), keeping `mask` and
+    /// any embedded clipboard `NativePart` flags synchronized.
+    pub fn set_visibility(&mut self, expr: Option<Expr>) {
+        let on = expr.is_some();
+        self.visibility = expr;
+        self.mask = self.effective_mask();
+        if let Style::Part(p) = &mut self.style {
+            p.visibility = u32::from(on);
+        }
+    }
+
+    /// Sets or clears the `LampControl` expression (`mask::LAMP`), keeping `mask` and
+    /// any embedded clipboard `NativePart` flags synchronized.
+    pub fn set_lamp(&mut self, expr: Option<Expr>) {
+        let on = expr.is_some();
+        self.lamp = expr;
+        self.mask = self.effective_mask();
+        if let Style::Part(p) = &mut self.style {
+            if let PartBody::Switch { lamp, .. } = &mut p.body {
+                *lamp = u32::from(on);
+            }
+        }
+    }
+
+    /// Sets or clears the `MonitorTag` expression (`mask::MONITOR`).
+    pub fn set_monitor(&mut self, expr: Option<Expr>) {
+        self.monitor = expr;
+        self.mask = self.effective_mask();
+    }
+
+    /// Enables or disables `BuzzerOnTouchEnabled` (`mask::BUZZER`).
+    pub fn set_buzzer(&mut self, enabled: bool) {
+        if enabled {
+            self.mask |= mask::BUZZER;
+        } else {
+            self.mask &= !mask::BUZZER;
+        }
+    }
+}
+
+fn parse_bool_prop(key: &str, v: &str) -> R<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "si" | "sí" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("'{key}' expects a boolean (true/false), got '{v}'")),
+    }
+}
+
+/// Updates properties on a `Switch` node (`interlock`, `visibility`, `lamp`, `monitor`,
+/// `security_group`, `buzzer`, `hold_delay`). Passing an empty string for `interlock`,
+/// `visibility`, `lamp`, or `monitor` clears that expression.
+/// Returns `(changes, referenced_variables)`.
+pub fn set_switch_properties(node: &mut Node, props: &BTreeMap<String, String>) -> R<(Vec<String>, Vec<String>)> {
+    if node.kind() != "Switch" {
+        return Err(format!("'{}' is a {}, not a Switch", node.name(), node.kind()));
+    }
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut sw = Switch::parse(node.class_data())?;
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    let mut add_vars = |e: &Expr| {
+        for v in e.referenced_vars() {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    };
+    for (key, value) in props {
+        let v = value.trim();
+        match key.to_ascii_lowercase().as_str() {
+            "interlock" | "interlock_control" | "interlockcontrol" => {
+                if v.is_empty() {
+                    sw.set_interlock(None);
+                    changes.push("interlock = (cleared)".into());
+                } else {
+                    let e = Expr::parse_cond(v)?;
+                    add_vars(&e);
+                    let ui = e.ui_string();
+                    sw.set_interlock(Some(e));
+                    changes.push(format!("interlock = {ui}"));
+                }
+            }
+            "visibility" | "visibility_control" | "visibilitycontrol" => {
+                if v.is_empty() {
+                    sw.set_visibility(None);
+                    changes.push("visibility = (cleared)".into());
+                } else {
+                    let e = Expr::parse_cond(v)?;
+                    add_vars(&e);
+                    let ui = e.ui_string();
+                    sw.set_visibility(Some(e));
+                    changes.push(format!("visibility = {ui}"));
+                }
+            }
+            "lamp" | "lamp_control" | "lampcontrol" => {
+                if v.is_empty() {
+                    sw.set_lamp(None);
+                    changes.push("lamp = (cleared)".into());
+                } else {
+                    let e = Expr::parse_cond(v)?;
+                    add_vars(&e);
+                    let ui = e.ui_string();
+                    sw.set_lamp(Some(e));
+                    changes.push(format!("lamp = {ui}"));
+                }
+            }
+            "monitor" | "monitor_tag" | "monitortag" => {
+                if v.is_empty() {
+                    sw.set_monitor(None);
+                    changes.push("monitor = (cleared)".into());
+                } else {
+                    let e = Expr::parse_cond(v)?;
+                    add_vars(&e);
+                    let ui = e.ui_string();
+                    sw.set_monitor(Some(e));
+                    changes.push(format!("monitor = {ui}"));
+                }
+            }
+            "security_group" | "securitygroup" => {
+                sw.security_group = v.to_owned();
+                changes.push(format!("security_group = {v}"));
+            }
+            "buzzer" | "buzzer_on_touch" | "buzzerontouchenabled" => {
+                let on = parse_bool_prop(key, v)?;
+                sw.set_buzzer(on);
+                changes.push(format!("buzzer = {on}"));
+            }
+            "hold_delay" | "holddelay" => {
+                if v.is_empty() || v == "0" {
+                    sw.mask &= !mask::HOLD_DELAY;
+                    if let Style::Part(p) = &mut sw.style {
+                        if let PartBody::Switch { hold_delay, .. } = &mut p.body {
+                            *hold_delay = 0;
+                        }
+                    }
+                    changes.push("hold_delay = (disabled)".into());
+                } else {
+                    let secs: u16 = v.parse().map_err(|_| format!("invalid hold_delay '{v}': expected integer >= 0"))?;
+                    sw.hold_delay = secs;
+                    sw.mask |= mask::HOLD_DELAY;
+                    if let Style::Part(p) = &mut sw.style {
+                        if let PartBody::Switch { hold_delay, .. } = &mut p.body {
+                            *hold_delay = 1;
+                        }
+                    }
+                    changes.push(format!("hold_delay = {secs}"));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Switch '{}' does not support property '{key}' (supported: interlock, visibility, lamp, monitor, security_group, buzzer, hold_delay)",
+                    node.name()
+                ));
+            }
+        }
+    }
+    node.set_class_data(&sw.to_bytes())?;
+    Ok((changes, vars))
+}
+
+/// Replaces `old` with `new` inside structured condition expressions of a `Switch`
+/// (`interlock`, `visibility`, `lamp`, `monitor`, `blink`, `radio`), recompiling matched
+/// expressions so `raw`, `compiled`, `compiled2`, and `lists` stay in sync.
+/// Returns how many expressions were updated.
+pub fn replace_switch_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
+    if node.kind() != "Switch" {
+        return Ok(0);
+    }
+    let Ok(mut sw) = Switch::parse(node.class_data()) else {
+        return Ok(0);
+    };
+    let mut hits = 0;
+    for e in [&mut sw.lamp, &mut sw.monitor, &mut sw.interlock, &mut sw.visibility].into_iter().flatten() {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if let Some((e, _)) = &mut sw.blink {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if let Some(r) = &mut sw.radio {
+        if r.tag.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if hits > 0 {
+        node.set_class_data(&sw.to_bytes())?;
+    }
+    Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::{guid_bytes, EMPTY_EXTENSION};
+    use crate::widgets::build::GUID_SWITCH;
+    use crate::widgets::hmi::StateColors;
+
+    fn sample_switch_node() -> Node {
+        let spec = ButtonSpec {
+            label: Some("Cmd"),
+            font: None,
+            on_touch: vec![Op::BitSet(Expr::bit_dest("SET3_Cmd"))],
+            on_release: vec![],
+            while_pressed: vec![],
+            lamp: None,
+            interlock: None,
+            visibility: None,
+            colors: ColorBlock::own(StateColors::standard(0x00FF00), StateColors::standard(0xC0C0C0)),
+            style: "Square03",
+            buzzer: true,
+        };
+        let sw = Switch::button(&spec);
+        Node::new_leaf(guid_bytes(GUID_SWITCH).unwrap(), "Interruptor01", [10, 20, 60, 24], &EMPTY_EXTENSION, &sw.to_bytes()).unwrap()
+    }
+
+    #[test]
+    fn sets_replaces_and_clears_switch_interlock_roundtrip() {
+        let mut node = sample_switch_node();
+        let props: BTreeMap<String, String> = [("interlock".into(), "HMI_Local_SET == 3".into())].into();
+        let (ch, vars) = set_switch_properties(&mut node, &props).unwrap();
+        assert_eq!(ch, vec!["interlock = HMI_Local_SET == 3"]);
+        assert_eq!(vars, vec!["HMI_Local_SET"]);
+
+        let sw = Switch::parse(node.class_data()).unwrap();
+        assert_eq!(sw.to_bytes(), node.class_data());
+        assert_ne!(sw.mask & mask::INTERLOCK, 0);
+        let il = sw.interlock.as_ref().unwrap();
+        assert_eq!(il.ui_string(), "HMI_Local_SET == 3");
+        assert_eq!(il.compiled, "(TagDB.HMI_Local_SET.getIntValue(0)) ==3");
+        if let Style::Part(p) = &sw.style {
+            if let PartBody::Switch { interlock, .. } = p.body {
+                assert_eq!(interlock, 1);
+            } else {
+                panic!("expected Switch part body");
+            }
+        }
+
+        // Replace `HMI_Local_SET == 3` -> `HMI_Local_SET == 5` updates both raw and compiled.
+        assert_eq!(replace_switch_expressions(&mut node, "HMI_Local_SET == 3", "HMI_Local_SET == 5").unwrap(), 1);
+        let sw2 = Switch::parse(node.class_data()).unwrap();
+        assert_eq!(sw2.to_bytes(), node.class_data());
+        let il2 = sw2.interlock.as_ref().unwrap();
+        assert_eq!(il2.ui_string(), "HMI_Local_SET == 5");
+        assert_eq!(il2.compiled, "(TagDB.HMI_Local_SET.getIntValue(0)) ==5");
+
+        // Clear interlock.
+        let clear: BTreeMap<String, String> = [("interlock".into(), "".into())].into();
+        let (ch2, vars2) = set_switch_properties(&mut node, &clear).unwrap();
+        assert_eq!(ch2, vec!["interlock = (cleared)"]);
+        assert!(vars2.is_empty());
+        let sw3 = Switch::parse(node.class_data()).unwrap();
+        assert_eq!(sw3.mask & mask::INTERLOCK, 0);
+        assert!(sw3.interlock.is_none());
+    }
+
+    #[test]
+    fn edits_real_unifilar_set3_switch_interlock_roundtrip() {
+        let p = std::path::Path::new(r"C:\Users\Operador\Desktop\BK\EZEIZA_SET3_VJD6.3_20261106.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let screens = crate::screens::list_screens(&mut cfb, 0, false);
+        let scr = screens.iter().find(|s| s.name == "Unifilar_SET3").expect("Unifilar_SET3");
+        let go = crate::swx::stream(&mut cfb, &format!("{}/GraphicalObject", scr.dir)).unwrap();
+        let mut po = crate::objects::PanelObjects::parse(&go).unwrap();
+        let (_, mut sw_node) = po.objects.iter().find(|(_, n)| n.name() == "Interruptor01").unwrap().clone();
+        let orig = Switch::parse(sw_node.class_data()).unwrap();
+        assert_eq!(orig.to_bytes(), sw_node.class_data());
+        assert_eq!(orig.interlock.as_ref().unwrap().ui_string(), "HMI_Local_SET == 3");
+
+        // Replacing "HMI_Local_SET == 3" -> "HMI_Local_SET == 5" updates both raw and compiled.
+        assert_eq!(replace_switch_expressions(&mut sw_node, "HMI_Local_SET == 3", "HMI_Local_SET == 5").unwrap(), 1);
+        let edited = Switch::parse(sw_node.class_data()).unwrap();
+        assert_eq!(edited.to_bytes(), sw_node.class_data());
+        assert_eq!(edited.interlock.as_ref().unwrap().ui_string(), "HMI_Local_SET == 5");
+        assert_eq!(edited.interlock.as_ref().unwrap().compiled, "(TagDB.HMI_Local_SET.getIntValue(0)) ==5");
+        // Put back in PanelObjects and verify PanelObjects roundtrip.
+        let slot = po.objects.iter_mut().find(|(_, n)| n.name() == "Interruptor01").unwrap();
+        slot.1 = sw_node;
+        let encoded = po.stream();
+        crate::objects::PanelObjects::parse(&encoded).unwrap();
+    }
 }

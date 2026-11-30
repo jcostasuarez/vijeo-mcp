@@ -4,7 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    default_true, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, SwitchAction, ValidationReport, VariableEdit,
+    default_true, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, SwitchAction, ValidationReport,
+    VariableEdit,
 };
 
 /// Deserializes `Option<Option<T>>` so that an omitted field yields `None` (unchanged),
@@ -792,8 +793,10 @@ pub enum VdzBatchStep {
     },
     /// Edits network configuration, properties, drivers, and equipment (equivalent to `target_config_set`).
     Config { changes: ExtendedTargetConfigChanges },
-    /// Creates an empty base panel (optionally inside `folder`).
+    /// Creates an empty base panel (optionally inside `folder`) or a new popup window (`kind: "popup"`).
     PanelCreate {
+        #[serde(default)]
+        kind: PanelKind,
         name: String,
         #[serde(default)]
         folder: Option<String>,
@@ -833,6 +836,14 @@ pub enum VdzBatchStep {
         #[serde(alias = "folder")]
         path: String,
     },
+    /// Renames (or repairs a corrupt/empty name on) a base, master, or popup panel folder.
+    PanelFolderRename {
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(alias = "folder")]
+        path: String,
+        new_name: String,
+    },
     /// Edits objects on a base, master, or popup panel.
     PanelEdit {
         #[serde(default)]
@@ -854,6 +865,10 @@ pub enum VdzBatchStep {
     EquipmentAdd {
         driver: String,
         name: String,
+        /// Existing equipment under the same driver to clone `ProtocolConfig` and `DeviceProperties` from
+        /// (required if existing equipment under the driver have differing Modbus protocol configurations).
+        #[serde(default)]
+        clone_from: Option<String>,
         #[serde(default, alias = "ip_address")]
         ip: Option<String>,
         #[serde(default)]

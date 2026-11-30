@@ -150,8 +150,8 @@ pub struct PanelObject {
 pub struct SmartProperty {
     /// Property ID (`Property ID` in XML), used in `properties`.
     pub name: String,
-    /// `variable`, `color`, `combo`, `bool`, `int`, `double`, `char`, `string`, `text`, `font`… Only
-    /// variables, colors, combos, numbers, booleans, chars, and strings are editable.
+    /// `variable`, `color`, `combo`, `alarm_group`, `bool`, `int`, `double`, `char`, `string`, `text`, `font`…
+    /// Variables, colors, combos, alarm groups, numbers, booleans, chars, and strings are editable.
     pub kind: String,
     /// Display name in the editor, if different from the ID.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,9 +190,9 @@ pub enum PanelEditOp {
     /// Replaces a full text string on the object (a label, the text of a Text object) with another. `old` must
     /// match one of the `strings` from `panel_objects` exactly; line breaks use `\n`.
     SetText { object: String, old: String, new: String },
-    /// Replaces `old` with `new` across all strings on the object (or the entire panel if `object` is omitted),
-    /// including variable references — this is how an object's variable is changed (`xCmdFwd` → `xCmdRev`). Vijeo
-    /// re-binds variables by name on paste.
+    /// Replaces `old` with `new` across strings, variable references, structured expressions (including
+    /// interlock/visibility conditions such as `HMI_Local_SET == 3` → `HMI_Local_SET == 5`), and alarm group
+    /// bindings (SmartObject alarm banners & AlarmSummary) on the object (or the entire panel if `object` is omitted).
     Replace {
         #[serde(default)]
         object: Option<String>,
@@ -235,9 +235,15 @@ pub enum PanelEditOp {
         #[serde(default)]
         off: Option<String>,
     },
-    /// Updates smart object properties (`{id: value}`, IDs and options from `panel_objects`): variables with their
-    /// full path (`Folder.Var`, empty to clear; must exist), `RRGGBB` colors, combos by value or label,
-    /// numbers, booleans (`true`/`false`), chars, and strings.
+    /// Updates object properties (`{id: value}`):
+    /// - SmartObjects (IDs and options from `panel_objects`): variables (`Folder.Var`, empty to clear), `alarm_group`
+    ///   (group name or ID), `RRGGBB` colors, combos by value or label, numbers, booleans (`true`/`false`), chars, strings.
+    /// - `AlarmSummary`: `alarm_group`, `show_buttons`, `show_column_titles`, `double_line`.
+    /// - `Switch`: `interlock`, `visibility`, `lamp`, `monitor` (variable or condition expression like `HMI_Local_SET == 5`,
+    ///   empty to clear), `security_group`, `buzzer`, `hold_delay`.
+    /// - `DataDisplay`: `interlock`, `visibility`, `security_group`, `buzzer`, `input_enable`.
+    /// - `NativeList`: `interlock`, `visibility`, `security_group`.
+    /// - Other leaf widgets with animations: `interlock` (`ValueAnimation`), `visibility` (`VisibilityAnimation`).
     SetProperties { object: String, properties: std::collections::BTreeMap<String, String> },
     /// Remaps `PanelID` values in `ChangePanel`, `PopupOpen`, `PopupOpenCentered`, and `PopupClose` actions
     /// across all buttons (`Switch`) on the panel (including inside groups). Useful after cloning panels.
@@ -274,7 +280,10 @@ where
 pub struct PanelEditRequest {
     pub project: ProjectId,
     pub target: String,
-    /// Base panel: path from `vdz_panel_list` (`BP:\Folder\Panel`), path without `BP:\`, or bare name if unique.
+    /// Optional panel group (`Base Panels`, `Master Panels`, `Popup Windows`, or short aliases `base`, `master`/`model`/`template`, `popup`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel: path (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, `MP:\Panel`, `PW:\Window\Panel`), unique name, popup window name (if single-panel), or PanelID (`P10001` / `10001`).
     pub panel: String,
     /// Operations, applied in order.
     pub operations: Vec<PanelEditOp>,
@@ -950,7 +959,10 @@ pub struct PanelInsertItem {
 pub struct PanelInsertRequest {
     pub project: ProjectId,
     pub target: String,
-    /// Destination base panel (as in `project_goto`).
+    /// Optional panel group (`Base Panels`, `Master Panels`, `Popup Windows`, or short aliases `base`, `master`/`model`/`template`, `popup`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Destination panel (base, popup, or master/model panel; same format as `panel_edit`).
     pub panel: String,
     pub items: Vec<PanelInsertItem>,
     /// If `true`, skips the immediate `Ctrl+S` in Vijeo to chain multiple insertions without pauses.
@@ -964,6 +976,9 @@ pub struct PanelInsertRequest {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PanelChangeResult {
     pub target: String,
+    /// Panel group (`Base Panels`, `Master Panels`, or `Popup Windows`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub panel: String,
     /// Whether changes were applied (`false` on `dry_run`).
     pub applied: bool,
@@ -1026,6 +1041,9 @@ pub struct VdzPanelCreateRequest {
     pub path: PathBuf,
     #[serde(default)]
     pub target: Option<String>,
+    /// `base` (default: empty base panel) or `popup` (new popup window with empty inner `Panel1`).
+    #[serde(default)]
+    pub kind: PanelKind,
     pub name: String,
     #[serde(default)]
     pub folder: Option<String>,
@@ -1115,6 +1133,30 @@ pub struct VdzPanelFolderCreateRequest {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelFolderRenameRequest {
+    /// Absolute path to the `.vdz` file (offline).
+    pub path: PathBuf,
+    /// Target (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Panel group: `"Base Panels"` (default), `"Master Panels"`, or `"Popup Windows"` (or aliases `base`, `master`, `popup`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Current folder path (`Folder`, `Parent\Child`, or for popups `Window\Folder` / `Window\Folder0`).
+    /// Each segment matches either the decoded folder name or its CFB storage name (`Folder0`), enabling repair of empty/corrupt folder names.
+    #[serde(alias = "folder_path")]
+    pub folder: String,
+    /// New folder name: letters, digits, or `_`, starting with a letter or `_`.
+    pub new_name: String,
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct VdzPanelCreateResult {
     pub path: PathBuf,
@@ -1162,6 +1204,10 @@ pub struct VdzPanelFolderResult {
     pub path: PathBuf,
     pub written: bool,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_folder: Option<String>,
     pub folder: String,
     pub name: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]

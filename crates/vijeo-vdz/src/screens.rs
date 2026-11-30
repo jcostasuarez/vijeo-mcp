@@ -379,6 +379,18 @@ fn resolved_class_texts(n: &Node, lang: Option<&LangTable>) -> Vec<String> {
                         }
                     }
                 }
+            } else if data.len() >= 50 && data.get(..4) == Some(&10u32.to_le_bytes()[..]) {
+                let save_flags = data.get(50..54).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                if save_flags & 1 == 0 {
+                    let id = u32::from_le_bytes(data[46..50].try_into().unwrap());
+                    if id != u32::MAX {
+                        if let Some(s) = lang.text(id) {
+                            if !s.trim().is_empty() {
+                                out.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
             }
         }
         "Switch" => {
@@ -429,13 +441,30 @@ fn classify_offline(resolved: Vec<String>, raw_strings: Vec<String>) -> (Vec<Str
             texts.push(s);
         }
     }
+    let mut priority: Vec<String> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
     for s in raw_strings {
         let internal = s.starts_with("TagDB.") || s.contains("{T,") || s.contains("{F,") || vars.contains(&s);
         if !internal && !s.trim().is_empty() && !texts.contains(&s) {
-            texts.push(s);
+            if s.starts_with("interlock=")
+                || s.starts_with("visibility=")
+                || s.starts_with("alarm_group=")
+                || s.starts_with("touch=")
+                || s.starts_with("action=")
+            {
+                if !priority.contains(&s) {
+                    priority.push(s);
+                }
+            } else if !rest.contains(&s) {
+                rest.push(s);
+            }
         }
     }
-    texts.truncate(MAX_STRINGS);
+    texts.extend(rest);
+    if texts.len() + priority.len() > MAX_STRINGS {
+        texts.truncate(MAX_STRINGS.saturating_sub(priority.len()));
+    }
+    texts.extend(priority);
     (texts, vars)
 }
 
@@ -449,8 +478,14 @@ fn smart_tail_offline(n: &Node) -> Option<Result<smartobj::Tail, String>> {
     Some(smartobj::Tail::parse(v, tail))
 }
 
-fn describe_smart_props_offline(t: &smartobj::Tail, lang: Option<&LangTable>) -> Vec<SmartProperty> {
-    let base = smartobj::describe(t);
+fn describe_smart_props_offline(
+    t: &smartobj::Tail,
+    lang: Option<&LangTable>,
+    alarm_groups: &[(u32, String)],
+) -> Vec<SmartProperty> {
+    let base = smartobj::describe_with(t, |id| {
+        alarm_groups.iter().find(|(gid, _)| *gid == id).map(|(_, name)| name.clone())
+    });
     t.props
         .iter()
         .zip(base)
@@ -469,7 +504,12 @@ fn describe_smart_props_offline(t: &smartobj::Tail, lang: Option<&LangTable>) ->
         .collect()
 }
 
-fn node_to_panel_object(n: &Node, prefix: &str, lang: Option<&LangTable>) -> PanelObject {
+fn node_to_panel_object(
+    n: &Node,
+    prefix: &str,
+    lang: Option<&LangTable>,
+    alarm_groups: &[(u32, String)],
+) -> PanelObject {
     let path = if prefix.is_empty() { n.name() } else { format!("{prefix}/{}", n.name()) };
     let r = n.rect();
     let mut kind = n.kind();
@@ -477,7 +517,7 @@ fn node_to_panel_object(n: &Node, prefix: &str, lang: Option<&LangTable>) -> Pan
         Some(Ok(t)) => {
             kind = "SmartObject".into();
             let vars = t.props.iter().filter_map(|p| p.variable()).collect();
-            (Vec::new(), vars, smartobj::item_id(n), describe_smart_props_offline(&t, lang))
+            (Vec::new(), vars, smartobj::item_id(n), describe_smart_props_offline(&t, lang, alarm_groups))
         }
         Some(Err(e)) => {
             kind = "SmartObject".into();
@@ -493,7 +533,7 @@ fn node_to_panel_object(n: &Node, prefix: &str, lang: Option<&LangTable>) -> Pan
     PanelObject {
         smart_object,
         properties,
-        children: n.children().iter().map(|(_, c)| node_to_panel_object(c, &path, lang)).collect(),
+        children: n.children().iter().map(|(_, c)| node_to_panel_object(c, &path, lang, alarm_groups)).collect(),
         path,
         name: n.name(),
         kind,
@@ -510,21 +550,69 @@ fn count_panel_objects(objs: &[PanelObject]) -> usize {
     objs.iter().map(|o| 1 + count_panel_objects(&o.children)).sum()
 }
 
+fn node_has_smart_object(n: &Node) -> bool {
+    if n.kind() == "SmartObject" || smartobj::item_id(n).is_some() {
+        return true;
+    }
+    n.children().iter().any(|(_, c)| node_has_smart_object(c))
+}
+
+fn load_screen_alarm_groups(cfb: &mut Cfb, target_index: usize, screen_dir: &str) -> Vec<(u32, String)> {
+    let Some(t) = crate::swx::stream(cfb, "/Services/TagDatabase") else { return Vec::new() };
+    let Some(ns) = crate::swx::stream(cfb, "/Services/NameServer") else { return Vec::new() };
+    let Ok(mut db) = crate::tagdb::TagDb::parse(t, ns) else { return Vec::new() };
+    if db.select(target_index).is_err() {
+        return Vec::new();
+    }
+    let comp_dir = screen_dir
+        .split_once("/WindowList/")
+        .or_else(|| screen_dir.split_once("/PopupWindowList/"))
+        .map(|(c, _)| c)
+        .unwrap_or(screen_dir);
+    smartobj::alarm_group_name_ids_with_cfb(cfb, comp_dir, &db)
+}
+
 /// Converts a panel's `GraphicalObject` stream into [`PanelObject`] items, resolving `string_id` texts with `lang`.
 pub fn parse_panel_objects(graphical: &[u8], lang: Option<&LangTable>) -> Result<Vec<PanelObject>, String> {
+    parse_panel_objects_with_alarm_groups(graphical, lang, &[])
+}
+
+/// Same as [`parse_panel_objects`], also resolving on-disk SmartObject `PropValue::AlarmGroup` IDs
+/// using `alarm_groups` (`(name_id, group_name)`).
+pub fn parse_panel_objects_with_alarm_groups(
+    graphical: &[u8],
+    lang: Option<&LangTable>,
+    alarm_groups: &[(u32, String)],
+) -> Result<Vec<PanelObject>, String> {
     let parsed = PanelObjects::parse_fast(graphical)?;
-    Ok(parsed.objects.iter().map(|(_, n)| node_to_panel_object(n, "", lang)).collect())
+    Ok(parsed
+        .objects
+        .iter()
+        .map(|(_, n)| node_to_panel_object(n, "", lang, alarm_groups))
+        .collect())
 }
 
 /// Reads the objects of any panel (base, master, or popup window) directly from `.SwxCF`, without Vijeo,
-/// resolving texts by `string_id` via `LangManagerData`.
+/// resolving texts by `string_id` via `LangManagerData` and SmartObject alarm group IDs via `TagDatabase` / `AlarmUnitManager`.
 pub fn read_panel_objects(cfb: &mut Cfb, target_index: usize, group: Option<&str>, panel: &str) -> Result<ReadPanelResult, String> {
     let all = list_screens(cfb, target_index, false);
     let mut screen = find_screen(&all, group, panel)?.clone();
     let lang = crate::langdb::load(cfb, target_index).and_then(|(_, r)| r.ok());
     let go_path = format!("{}/GraphicalObject", screen.dir);
     let objects = match crate::swx::stream(cfb, &go_path) {
-        Some(bytes) => parse_panel_objects(&bytes, lang.as_ref())?,
+        Some(bytes) => {
+            let parsed = PanelObjects::parse_fast(&bytes)?;
+            let alarm_groups = if parsed.objects.iter().any(|(_, n)| node_has_smart_object(n)) {
+                load_screen_alarm_groups(cfb, target_index, &screen.dir)
+            } else {
+                Vec::new()
+            };
+            parsed
+                .objects
+                .iter()
+                .map(|(_, n)| node_to_panel_object(n, "", lang.as_ref(), &alarm_groups))
+                .collect()
+        }
         None => Vec::new(),
     };
     screen.objects = objects.len();
@@ -684,6 +772,22 @@ impl NsTree {
         Ok((child_group, name_id))
     }
 
+    /// Creates a child `NsNode` under `parent_group_id` (used by popup windows to hold their inner panel names)
+    /// and registers `initial_panel_name` inside it. Returns `(child_group, panel_name_id)`.
+    fn add_panel_group(&mut self, parent_group_id: u32, initial_panel_name: &str) -> Result<(u32, u32), String> {
+        let child_group = self.alloc_id();
+        let name_id = self.alloc_id();
+        let parent = self.find_group_mut(parent_group_id).ok_or_else(|| format!("NameServer: missing parent group {parent_group_id:#x}"))?;
+        let kind = parent.kind;
+        parent.children.push(NsNode {
+            group: child_group,
+            kind,
+            entries: vec![(name_id, initial_panel_name.to_owned())],
+            children: Vec::new(),
+        });
+        Ok((child_group, name_id))
+    }
+
     fn remove_group(&mut self, group_id: u32) -> bool {
         fn go(n: &mut NsNode, group_id: u32) -> bool {
             let before = n.children.len();
@@ -737,12 +841,15 @@ fn encode_popup_list(prefix: u8, items: &[String], tail: &[u8]) -> Vec<u8> {
 }
 
 /// Offset of the `next_panel_storage_counter` field in `WindowEditorProperties`:
-/// - `BasePanelsList` (79 B): fixed offset `0x42` (66).
+/// - `BasePanelsList` / `MasterPanelsNodeStorage` / `UniqueNameK` (79 B): fixed offset `0x42` (66).
 /// - `FolderN` (≥87 B): `BSTR name` at `+58`, followed by `u32 name_id`, then `u32 counter` 4 bytes later.
 fn wep_panel_counter_offset(b: &[u8], is_folder: bool) -> Result<usize, String> {
     if !is_folder {
         if b.len() < 0x46 {
             return Err("WindowEditorProperties too short".into());
+        }
+        if b.len() > 79 && u16_at(b, 56) == Some(4) && bstr_at(b, 58).is_some() {
+            return Err("WindowEditorProperties belongs to a folder (refusing to overwrite +0x42)".into());
         }
         return Ok(0x42);
     }
@@ -752,6 +859,32 @@ fn wep_panel_counter_offset(b: &[u8], is_folder: bool) -> Result<usize, String> 
         return Err("truncated folder WindowEditorProperties".into());
     }
     Ok(counter_at)
+}
+
+/// Rewrites the folder name BSTR at `+58` in `FolderN/WindowEditorProperties`, returning `(updated_bytes, name_id)`.
+/// Also recovers a folder WEP whose BSTR payload was previously corrupted at `+0x42` as long as its byte-length header
+/// and 17-byte tail (`u32 name_id | u32 counter | 9 B`) remain intact.
+fn rewrite_folder_wep(b: &[u8], new_name: &str) -> Result<(Vec<u8>, u32), String> {
+    if b.len() < 58 + 4 + 17 || u16_at(b, 56) != Some(4) {
+        return Err("unrecognized folder WindowEditorProperties".into());
+    }
+    let name_end = if let Some((_, end)) = bstr_at(b, 58) {
+        end
+    } else {
+        let raw_len = u32_at(b, 58).ok_or("folder WindowEditorProperties missing BSTR length")? as usize;
+        let end = 62usize.checked_add(raw_len).ok_or("corrupt folder WindowEditorProperties length")?;
+        if raw_len == 0 || (raw_len >= 2 && raw_len.is_multiple_of(2) && end + 17 == b.len()) {
+            end
+        } else {
+            return Err("folder WindowEditorProperties has unrecoverable name field".into());
+        }
+    };
+    let name_id = u32_at(b, name_end).ok_or("truncated folder WindowEditorProperties (missing name_id)")?;
+    let mut out = Vec::with_capacity(b.len() + 32);
+    out.extend_from_slice(&b[..58]);
+    out.extend_from_slice(&bstr_bytes(new_name));
+    out.extend_from_slice(&b[name_end..]);
+    Ok((out, name_id))
 }
 
 /// Builds `FolderN/WindowEditorProperties` in the exact Vijeo 6.3 format (`McpCarpetas.vdz`).
@@ -1076,6 +1209,116 @@ pub fn create_folder(cfb: &mut Cfb, target_index: usize, path: &str) -> Result<C
     Ok(CreatedFolder { path: norm, name: segs.last().unwrap().to_string(), storage_dir })
 }
 
+/// Renames (or repairs a corrupted name on) a panel folder in `Base Panels`, `Master Panels`, or `Popup Windows`.
+/// `folder_path` uses `\` or `/` separators (for popups, prefix with the popup window name, e.g. `Window\Modo`
+/// or `Window\Folder0`); each segment matches either the decoded folder name or its CFB storage name (`Folder0`).
+pub fn rename_folder(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    folder_path: &str,
+    new_name: &str,
+) -> Result<CreatedFolder, String> {
+    let new_name = check_screen_identifier(new_name)?;
+    let g = match group {
+        Some(raw) => norm_group(raw).ok_or_else(|| format!("invalid group «{raw}» (base, master, or popup)"))?,
+        None => BASE,
+    };
+    let segs: Vec<&str> = folder_path.trim().split(['\\', '/']).map(str::trim).filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return Err("folder path is empty".into());
+    }
+    let comp = target_component_dir(cfb, target_index)?;
+
+    let (mut cur_dir, folder_segs, prefix_parts): (String, &[&str], Vec<String>) = match g {
+        BASE => (format!("{comp}/WindowList/BasePanelsList"), &segs[..], Vec::new()),
+        MASTER => (format!("{comp}/WindowList/MasterPanelsNodeStorage"), &segs[..], Vec::new()),
+        POPUP => {
+            if segs.len() < 2 {
+                return Err("for popup folders, specify `Window\\Folder`".into());
+            }
+            let popups_dir = format!("{comp}/PopupWindowList");
+            let pw_raw = crate::swx::stream(cfb, &format!("{popups_dir}/PopupWindows")).ok_or("target has no popup windows")?;
+            let (_, wins, _) = parse_popup_list(&pw_raw)?;
+            let mut matched = None;
+            for w in wins {
+                let wdir = format!("{popups_dir}/{w}");
+                if let Some(props) = crate::swx::stream(cfb, &format!("{wdir}/PageListProperties")) {
+                    let wname = strings_in(&props, 0).into_iter().next().unwrap_or_else(|| w.clone());
+                    if wname.eq_ignore_ascii_case(segs[0]) || w.eq_ignore_ascii_case(segs[0]) {
+                        matched = Some((wdir, wname));
+                        break;
+                    }
+                }
+            }
+            let (wdir, wname) = matched.ok_or_else(|| format!("popup window «{}» not found", segs[0]))?;
+            (wdir, &segs[1..], vec![wname])
+        }
+        _ => unreachable!(),
+    };
+
+    let mut parent_dir = cur_dir.clone();
+    let mut resolved_parts = prefix_parts;
+    for (idx, seg) in folder_segs.iter().enumerate() {
+        let fl_path = format!("{cur_dir}/FolderList");
+        let (folders, _) = match crate::swx::stream(cfb, &fl_path) {
+            Some(raw) => parse_name_list(&raw)?,
+            None => (Vec::new(), vec![0]),
+        };
+        let mut hit = None;
+        for fstorage in &folders {
+            let fdir = format!("{cur_dir}/{fstorage}");
+            let fname = crate::swx::stream(cfb, &format!("{fdir}/WindowEditorProperties"))
+                .and_then(|wep| bstr_at(&wep, 58).map(|(s, _)| s));
+            if fname.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(seg)) || fstorage.eq_ignore_ascii_case(seg) {
+                hit = Some((fdir, fname.unwrap_or_else(|| fstorage.clone())));
+                break;
+            }
+        }
+        let Some((fdir, fname)) = hit else {
+            return Err(format!("panel folder «{seg}» does not exist in «{folder_path}»"));
+        };
+        if idx + 1 == folder_segs.len() {
+            parent_dir = cur_dir.clone();
+        } else {
+            resolved_parts.push(fname);
+        }
+        cur_dir = fdir;
+    }
+
+    // Refuse duplicate sibling folder names.
+    if let Some(fl_raw) = crate::swx::stream(cfb, &format!("{parent_dir}/FolderList")) {
+        if let Ok((siblings, _)) = parse_name_list(&fl_raw) {
+            for sib in siblings {
+                let sdir = format!("{parent_dir}/{sib}");
+                if sdir == cur_dir {
+                    continue;
+                }
+                if let Some(wep) = crate::swx::stream(cfb, &format!("{sdir}/WindowEditorProperties")) {
+                    if let Some((sname, _)) = bstr_at(&wep, 58) {
+                        if sname.eq_ignore_ascii_case(new_name) {
+                            return Err(format!("a sibling folder named «{new_name}» already exists"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let wep_path = format!("{cur_dir}/WindowEditorProperties");
+    let raw_wep = crate::swx::stream(cfb, &wep_path).ok_or_else(|| format!("missing {wep_path}"))?;
+    let (updated_wep, name_id) = rewrite_folder_wep(&raw_wep, new_name)?;
+    let mut ns = load_ns(cfb)?;
+    if !ns.rename_entry(name_id, new_name) {
+        return Err(format!("NameServer does not contain entry {name_id} for folder «{folder_path}»"));
+    }
+    crate::swx::write_stream(cfb, &wep_path, &updated_wep).map_err(|e| e.to_string())?;
+    save_ns(cfb, &ns)?;
+
+    resolved_parts.push(new_name.to_owned());
+    Ok(CreatedFolder { path: resolved_parts.join("\\"), name: new_name.to_owned(), storage_dir: cur_dir })
+}
+
 /// Clones an existing base panel (`source_panel`) under a new name (`new_name`) with a free `PanelID` in `Base Panels`
 /// (or inside `dest_folder`, creating it if missing). When `empty = true`, creates an empty panel using the source
 /// panel's header (same target/version GUID, no `GraphicalObject`, and empty `StatusFlags`).
@@ -1123,7 +1366,7 @@ pub fn clone_panel_with_id(
         None => all.iter().filter(|s| s.group == BASE).map(|s| s.id).max().unwrap_or(0) + 1,
     };
 
-    let (new_panel_dir, _) = clone_panel_into_dir(cfb, &src.dir, &dest_dir, is_folder, new_name, new_panel_id, empty)?;
+    let (new_panel_dir, _) = clone_panel_into_dir(cfb, target_index, &src.dir, &dest_dir, is_folder, new_name, new_panel_id, empty)?;
 
     let out_path = match dest_folder.map(str::trim).filter(|s| !s.is_empty()) {
         Some(f) => format!("{}\\{new_name}", f.replace('/', "\\").trim_matches('\\')),
@@ -1160,7 +1403,7 @@ pub fn clone_master_panel(
         None => all.iter().filter(|s| s.group == MASTER).map(|s| s.id).max().unwrap_or(1_000_000) + 1,
     };
 
-    let (new_panel_dir, _) = clone_panel_into_dir(cfb, &src.dir, &dest_dir, false, new_name, new_panel_id, false)?;
+    let (new_panel_dir, _) = clone_panel_into_dir(cfb, target_index, &src.dir, &dest_dir, false, new_name, new_panel_id, false)?;
     Ok(CreatedScreen {
         group: MASTER.to_owned(),
         path: new_name.to_owned(),
@@ -1187,7 +1430,25 @@ pub fn clone_popup_panel(
     } else {
         format!("{window_name}\\{source_panel}")
     };
-    let src = find_screen(&all, Some(POPUP), &src_query)?.clone();
+    let src = match find_screen(&all, Some(POPUP), &src_query) {
+        Ok(s) => s.clone(),
+        Err(err) if !source_panel.contains('\\') => {
+            let matches: Vec<&ScreenFile> = all
+                .iter()
+                .filter(|s| {
+                    s.group == POPUP
+                        && s.window.as_ref().is_some_and(|(w, _)| w.eq_ignore_ascii_case(window_name))
+                        && s.name.eq_ignore_ascii_case(source_panel.trim())
+                })
+                .collect();
+            if matches.len() == 1 {
+                matches[0].clone()
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
     let (win_name, _) = src.window.clone().ok_or("source panel does not belong to a popup window")?;
     if all.iter().any(|s| {
         s.group == POPUP
@@ -1197,6 +1458,7 @@ pub fn clone_popup_panel(
         return Err(format!("popup panel «{win_name}\\{new_name}» already exists"));
     }
     let dest_dir = src.dir.rsplit_once('/').map(|(p, _)| p.to_owned()).ok_or("invalid popup path")?;
+    let is_folder = !src.folders.is_empty();
 
     let new_panel_id = match panel_id {
         Some(id) => {
@@ -1208,10 +1470,13 @@ pub fn clone_popup_panel(
         None => all.iter().filter(|s| s.group == POPUP).map(|s| s.id).max().unwrap_or(10_000) + 1,
     };
 
-    let (new_panel_dir, _) = clone_panel_into_dir(cfb, &src.dir, &dest_dir, false, new_name, new_panel_id, false)?;
+    let (new_panel_dir, _) = clone_panel_into_dir(cfb, target_index, &src.dir, &dest_dir, is_folder, new_name, new_panel_id, false)?;
+    let mut path_parts = src.folders.clone();
+    path_parts.push(win_name);
+    path_parts.push(new_name.to_owned());
     Ok(CreatedScreen {
         group: POPUP.to_owned(),
-        path: format!("{win_name}\\{new_name}"),
+        path: path_parts.join("\\"),
         name: new_name.to_owned(),
         id: new_panel_id,
         storage_dir: new_panel_dir,
@@ -1220,9 +1485,13 @@ pub fn clone_popup_panel(
 
 /// Shared panel-cloning core (`BasePanelsList`, `FolderN`, `MasterPanelsNodeStorage`, or
 /// `PopupWindowList/UniqueNameK`): allocates a `PanelN` storage, updates `WindowList`,
-/// `WindowEditorProperties`, and `NameServer`, and copies its streams while rewriting `WindowObject`.
+/// `WindowEditorProperties`, and `NameServer`, copies streams while rewriting `WindowObject`,
+/// and duplicates all on-disk `LangManagerData` text/font entries referenced by `GraphicalObject`
+/// so the cloned panel never shares `string_id`s with the source panel.
+#[allow(clippy::too_many_arguments)]
 fn clone_panel_into_dir(
     cfb: &mut Cfb,
+    target_index: usize,
     src_dir: &str,
     dest_dir: &str,
     is_folder: bool,
@@ -1230,6 +1499,7 @@ fn clone_panel_into_dir(
     new_panel_id: u32,
     empty: bool,
 ) -> Result<(String, u32), String> {
+    let is_folder = is_folder || dest_dir.rsplit('/').next().is_some_and(|s| s.starts_with("Folder"));
     let wep_path = format!("{dest_dir}/WindowEditorProperties");
     let mut wep = crate::swx::stream(cfb, &wep_path).ok_or_else(|| format!("missing {wep_path}"))?;
     let dest_ns_group = u32_at(&wep, 0).ok_or("WindowEditorProperties missing NameServer group")?;
@@ -1258,6 +1528,36 @@ fn clone_panel_into_dir(
     } else {
         crate::vdz::streams_under(cfb, src_dir)
     };
+
+    // Clone all LangTable string_ids referenced by GraphicalObject BEFORE mutating the CFB so
+    // the new panel gets independent LangManagerData entries and any failure leaves CFB clean.
+    let src_prefix = format!("{src_dir}/");
+    let mut cloned_go: Option<Vec<u8>> = None;
+    let mut updated_lang: Option<(String, Vec<u8>)> = None;
+    if !empty {
+        if let Some((_, go_bytes)) = src_streams
+            .iter()
+            .find(|(p, _)| p.strip_prefix(&src_prefix) == Some("GraphicalObject"))
+        {
+            if !go_bytes.is_empty() {
+                let mut po = PanelObjects::parse(go_bytes)?;
+                if crate::panel_ops::panel_has_lang_string_ids(&po) {
+                    let (lang_path, lang_res) = crate::langdb::load(cfb, target_index)
+                        .ok_or("target is missing LangManager/LangManagerData")?;
+                    let mut lang = lang_res?;
+                    let cloned_count = lang.batch(|lt| crate::panel_ops::clone_panel_lang_strings(&mut po, lt))?;
+                    if cloned_count > 0 {
+                        let new_go = po.stream();
+                        PanelObjects::parse(&new_go)
+                            .map_err(|e| format!("internal verification failed after cloning GraphicalObject: {e}"))?;
+                        cloned_go = Some(new_go);
+                        updated_lang = Some((lang_path, lang.b));
+                    }
+                }
+            }
+        }
+    }
+
     cfb.create_storage(&new_panel_dir).map_err(|e| format!("failed to create {new_panel_dir}: {e}"))?;
     if empty {
         let ver = crate::swx::stream(cfb, &format!("{src_dir}/Version")).unwrap_or_else(|| 14u32.to_le_bytes().to_vec());
@@ -1268,7 +1568,6 @@ fn clone_panel_into_dir(
         crate::swx::write_stream(cfb, &format!("{new_panel_dir}/StatusFlags"), &empty_sf).map_err(|e| e.to_string())?;
         crate::swx::write_stream(cfb, &format!("{new_panel_dir}/WindowObject"), &new_wo).map_err(|e| e.to_string())?;
     } else {
-        let src_prefix = format!("{src_dir}/");
         for (p, data) in src_streams {
             let Some(rel) = p.strip_prefix(&src_prefix) else { continue };
             let target_p = format!("{new_panel_dir}/{rel}");
@@ -1277,11 +1576,20 @@ fn clone_panel_into_dir(
                     cfb.create_storage_all(parent).map_err(|e| format!("failed to create {parent}: {e}"))?;
                 }
             }
-            let payload = if rel == "WindowObject" { new_wo.as_slice() } else { data.as_slice() };
+            let payload = if rel == "WindowObject" {
+                new_wo.as_slice()
+            } else if rel == "GraphicalObject" {
+                cloned_go.as_deref().unwrap_or(data.as_slice())
+            } else {
+                data.as_slice()
+            };
             crate::swx::write_stream(cfb, &target_p, payload).map_err(|e| e.to_string())?;
         }
     }
 
+    if let Some((lang_path, lang_bytes)) = updated_lang {
+        crate::swx::write_stream(cfb, &lang_path, &lang_bytes).map_err(|e| e.to_string())?;
+    }
     wl_items.push(new_storage);
     crate::swx::write_stream(cfb, &wl_path, &encode_name_list(&wl_items, &wl_tail)).map_err(|e| e.to_string())?;
     crate::swx::write_stream(cfb, &wep_path, &wep).map_err(|e| e.to_string())?;
@@ -1428,12 +1736,179 @@ impl MasterPanelManager {
     }
 }
 
+/// Builds `PopupWindowList/UniqueNameK/WindowEditorProperties` (79 bytes, verified against `McpCarpetas.vdz`).
+fn build_popup_wep(ns_group: u32, target_ns_group: u32, next_panel_counter: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(79);
+    out.extend_from_slice(&ns_group.to_le_bytes()); // +0
+    out.extend_from_slice(&target_ns_group.to_le_bytes()); // +4
+    out.extend_from_slice(&1u32.to_le_bytes()); // +8
+    out.extend_from_slice(&10u32.to_le_bytes()); // +12
+    out.extend_from_slice(&10u32.to_le_bytes()); // +16
+    out.extend_from_slice(&20u32.to_le_bytes()); // +20
+    out.extend_from_slice(&20u32.to_le_bytes()); // +24
+    out.extend_from_slice(&1u32.to_le_bytes()); // +28
+    out.extend_from_slice(&0u32.to_le_bytes()); // +32
+    out.extend_from_slice(&1u32.to_le_bytes()); // +36
+    out.extend_from_slice(&0u32.to_le_bytes()); // +40
+    out.extend_from_slice(&1u32.to_le_bytes()); // +44
+    out.extend_from_slice(&1u32.to_le_bytes()); // +48
+    out.extend_from_slice(&0u32.to_le_bytes()); // +52
+    out.extend_from_slice(&2u16.to_le_bytes()); // +56
+    out.extend_from_slice(&[0u8; 8]); // +58..66
+    out.extend_from_slice(&next_panel_counter.to_le_bytes()); // +66 (0x42)
+    out.extend_from_slice(&[0u8; 9]); // +70..79
+    out
+}
+
+/// Builds `PopupWindowList/UniqueNameK/PageListProperties` (version 6, verified against `McpCarpetas.vdz`).
+fn build_page_list_props(name_id: u32, window_id: u32, name: &str, width: u32, height: u32) -> Vec<u8> {
+    let enc = bstr_bytes(name);
+    let len_bytes = u32_at(&enc, 0).unwrap();
+    let mut out = Vec::with_capacity(55 + enc.len());
+    out.extend_from_slice(&6u32.to_le_bytes()); // +0: version 6
+    out.extend_from_slice(&name_id.to_le_bytes()); // +4: NameServer entry id
+    out.extend_from_slice(&window_id.to_le_bytes()); // +8: WindowID
+    out.extend_from_slice(&2u32.to_le_bytes()); // +12
+    out.extend_from_slice(&[0u8; 10]); // +16..26
+    out.extend_from_slice(&width.to_le_bytes()); // +26: WindowWidth
+    out.extend_from_slice(&height.to_le_bytes()); // +30: WindowHeight
+    out.extend_from_slice(&1u32.to_le_bytes()); // +34
+    out.extend_from_slice(&[0u8; 8]); // +38..46
+    out.extend_from_slice(&4u32.to_le_bytes()); // +46
+    out.extend_from_slice(&len_bytes.to_le_bytes()); // +50: len1
+    out.extend_from_slice(&enc); // +54: len2 + UTF-16LE + NUL
+    out.push(0); // trailing byte
+    out
+}
+
 /// Creates an empty base panel named `name` in `Base Panels` (or inside `folder`, creating it if missing), without opening Vijeo.
 pub fn create_panel(cfb: &mut Cfb, target_index: usize, name: &str, folder: Option<&str>) -> Result<CreatedScreen, String> {
     let all = list_screens(cfb, target_index, false);
     let template = all.iter().find(|s| s.group == BASE).ok_or("target has no base panel to use as template")?;
     let template_path = template.path();
     clone_panel(cfb, target_index, &template_path, name, folder, true)
+}
+
+/// Creates a new popup window named `name` with an empty inner `Panel1` (`PanelID >= 10001`, `WindowID >= 1`)
+/// directly in `.SwxCF`, without opening Vijeo.
+pub fn create_popup_window(cfb: &mut Cfb, target_index: usize, name: &str) -> Result<CreatedScreen, String> {
+    let name = check_screen_identifier(name)?;
+    let all = list_screens(cfb, target_index, false);
+    if all
+        .iter()
+        .any(|s| s.group == POPUP && s.window.as_ref().is_some_and(|(w, _)| w.eq_ignore_ascii_case(name)))
+    {
+        return Err(format!("a popup window named «{name}» already exists"));
+    }
+
+    let comp = target_component_dir(cfb, target_index)?;
+    let popups_dir = format!("{comp}/PopupWindowList");
+    let pwp_path = format!("{popups_dir}/PopupWindowsProperties");
+    let pw_path = format!("{popups_dir}/PopupWindows");
+
+    let mut pwp = crate::swx::stream(cfb, &pwp_path)
+        .ok_or_else(|| format!("target is missing {pwp_path}"))?;
+    if pwp.len() < 29 {
+        return Err("PopupWindowsProperties too short".into());
+    }
+    let popup_windows_ns_group = u32_at(&pwp, 0).ok_or("PopupWindowsProperties missing NameServer group")?;
+    let target_ns_group = u32_at(&pwp, 4).ok_or("PopupWindowsProperties missing target NameServer group")?;
+
+    let (pw_prefix, mut pw_items, pw_tail) = match crate::swx::stream(cfb, &pw_path) {
+        Some(raw) => parse_popup_list(&raw)?,
+        None => (1u8, Vec::new(), vec![0u8; 5]),
+    };
+
+    // Reuse WindowObject template from an existing popup panel if available, else a base panel.
+    let template = all
+        .iter()
+        .find(|s| s.group == POPUP)
+        .or_else(|| all.iter().find(|s| s.group == BASE))
+        .ok_or("target has no existing panel to use as WindowObject template")?;
+    let template_wo = crate::swx::stream(cfb, &format!("{}/WindowObject", template.dir))
+        .ok_or("template panel is missing WindowObject")?;
+    let template_ver = crate::swx::stream(cfb, &format!("{}/Version", template.dir))
+        .unwrap_or_else(|| 14u32.to_le_bytes().to_vec());
+    let template_tab = crate::swx::stream(cfb, &format!("{}/TabGroup", template.dir))
+        .unwrap_or_else(|| vec![1, 0, 0, 0, 0, 0, 0]);
+
+    // Default popup dimensions: inherit from an existing popup if present, else 120x60 (safe on all HMI resolutions).
+    let (width, height) = all
+        .iter()
+        .find(|s| s.group == POPUP)
+        .and_then(|s| s.dir.rsplit_once('/').map(|(wdir, _)| wdir))
+        .and_then(|wdir| crate::swx::stream(cfb, &format!("{wdir}/PageListProperties")))
+        .and_then(|raw| Some((u32_at(&raw, 26)?, u32_at(&raw, 30)?)))
+        .filter(|&(w, h)| w >= 32 && h >= 32)
+        .unwrap_or((120, 60));
+
+    let mut storage_num = u32_at(&pwp, 25).unwrap_or(0);
+    while pw_items.iter().any(|x| x == &format!("UniqueName{storage_num}")) {
+        storage_num += 1;
+    }
+    let unique_name = format!("UniqueName{storage_num}");
+    put_u32(&mut pwp, 25, storage_num + 1);
+
+    let new_window_id = all
+        .iter()
+        .filter(|s| s.group == POPUP)
+        .filter_map(|s| s.window.as_ref().map(|(_, wid)| *wid))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let new_panel_id = all
+        .iter()
+        .filter(|s| s.group == POPUP)
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(10_000)
+        + 1;
+
+    let inner_panel_name = "Panel1";
+    let mut ns = load_ns(cfb)?;
+    let window_name_id = ns.add_entry(popup_windows_ns_group, name)?;
+    let (panel_ns_group, panel_name_id) = ns.add_panel_group(target_ns_group, inner_panel_name)?;
+
+    let page_props = build_page_list_props(window_name_id, new_window_id, name, width, height);
+    parse_page_list_props(&page_props).ok_or("internal error: generated PageListProperties failed round-trip")?;
+    let mut new_wo = rewrite_window_object(&template_wo, panel_name_id, inner_panel_name, new_panel_id)?;
+    // Reset next_object_id (+68 in tail) to 0 for an empty panel.
+    if let Some((_, _, _, after_id)) = parse_window_object(&new_wo) {
+        if after_id + 72 <= new_wo.len() {
+            put_u32(&mut new_wo, after_id + 68, 0);
+        }
+    }
+    let popup_wep = build_popup_wep(panel_ns_group, target_ns_group, 1);
+
+    let wdir = format!("{popups_dir}/{unique_name}");
+    let pdir = format!("{wdir}/Panel0");
+    cfb.create_storage_all(&pdir)
+        .map_err(|e| format!("failed to create {pdir}: {e}"))?;
+
+    let empty_sf: [u8; 13] = [6, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+    crate::swx::write_stream(cfb, &format!("{wdir}/Version"), &12u32.to_le_bytes()).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{wdir}/PageListProperties"), &page_props).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{wdir}/WindowEditorProperties"), &popup_wep).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{wdir}/WindowList"), &encode_name_list(&["Panel0".into()], &[0])).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{wdir}/FolderList"), &encode_name_list(&[], &[0])).map_err(|e| e.to_string())?;
+
+    crate::swx::write_stream(cfb, &format!("{pdir}/Version"), &template_ver).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{pdir}/TabGroup"), &template_tab).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{pdir}/StatusFlags"), &empty_sf).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{pdir}/WindowObject"), &new_wo).map_err(|e| e.to_string())?;
+
+    pw_items.push(unique_name);
+    crate::swx::write_stream(cfb, &pw_path, &encode_popup_list(pw_prefix, &pw_items, &pw_tail)).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &pwp_path, &pwp).map_err(|e| e.to_string())?;
+    save_ns(cfb, &ns)?;
+
+    Ok(CreatedScreen {
+        group: POPUP.to_owned(),
+        path: format!("{name}\\{inner_panel_name}"),
+        name: name.to_owned(),
+        id: new_panel_id,
+        storage_dir: pdir,
+    })
 }
 
 #[cfg(test)]
@@ -1635,5 +2110,254 @@ mod tests {
         assert_eq!(cloned_p.group, POPUP);
         assert_eq!(cloned_p.name, "PopupCopy");
         assert!(find_screen(&list_screens(&mut cfb, 0, false), Some("popup"), &format!("{win_name}\\PopupCopy")).is_ok());
+    }
+
+    #[test]
+    fn cloned_panels_get_independent_langdb_entries_across_base_master_and_popup() {
+        let p = std::path::Path::new(CORPUS).join("../McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+
+        let ids_of = |cfb: &mut Cfb, dir: &str| -> Vec<u32> {
+            let go = crate::swx::stream(cfb, &format!("{dir}/GraphicalObject")).unwrap();
+            let po = PanelObjects::parse(&go).unwrap();
+            crate::panel_ops::collect_panel_string_ids(&po)
+        };
+
+        // 1. Base panel clone (Start -> Start_SET5) gets completely disjoint string_ids.
+        let src_base = find_screen(&list_screens(&mut cfb, 0, false), Some("base"), "Start").unwrap().clone();
+        let src_base_ids = ids_of(&mut cfb, &src_base.dir);
+        assert!(!src_base_ids.is_empty(), "expected on-disk string_ids in Start");
+        let (_, lang_before_res) = crate::langdb::load(&mut cfb, 0).unwrap();
+        let lang_before = lang_before_res.unwrap();
+        let orig_base_texts: Vec<(u32, String, Option<Vec<u8>>)> = src_base_ids
+            .iter()
+            .filter_map(|&id| lang_before.text(id).map(|t| (id, t.to_owned(), lang_before.font_of(id))))
+            .collect();
+        assert!(!orig_base_texts.is_empty());
+
+        let cloned_base = clone_panel(&mut cfb, 0, "Start", "Start_SET5", None, false).unwrap();
+        let cloned_base_ids = ids_of(&mut cfb, &cloned_base.storage_dir);
+        assert_eq!(cloned_base_ids.len(), src_base_ids.len());
+        assert!(
+            cloned_base_ids.iter().all(|id| !src_base_ids.contains(id)),
+            "cloned base panel must not share string_ids with source: src={src_base_ids:?} cloned={cloned_base_ids:?}"
+        );
+
+        // Cloned IDs have identical initial text and per-entry font as the source.
+        let (_, lang_after_clone_res) = crate::langdb::load(&mut cfb, 0).unwrap();
+        let lang_after_clone = lang_after_clone_res.unwrap();
+        for (&src_id, &dst_id) in src_base_ids.iter().zip(&cloned_base_ids) {
+            if lang_before.has(src_id) {
+                assert_eq!(lang_after_clone.text(dst_id), lang_before.text(src_id));
+                assert_eq!(lang_after_clone.font_of(dst_id), lang_before.font_of(src_id));
+            }
+        }
+
+        // 2. Editing text on the cloned base panel does NOT mutate the original panel or its LangTable entries.
+        let cloned_before_edit = read_panel_objects(&mut cfb, 0, Some("base"), "Start_SET5").unwrap();
+        let (target_obj_path, sample_text) = cloned_before_edit
+            .objects
+            .iter()
+            .find_map(|o| {
+                if o.kind == "Text" {
+                    o.strings.iter().find(|s| !s.trim().is_empty()).map(|s| (o.path.clone(), s.clone()))
+                } else {
+                    None
+                }
+            })
+            .expect("expected a Text object with non-empty text in Start_SET5");
+        let ops: Vec<vijeo_core::PanelEditOp> = serde_json::from_value(serde_json::json!([
+            { "op": "set_text", "object": target_obj_path, "old": sample_text, "new": "SET5_REPLACED_LABEL" }
+        ]))
+        .unwrap();
+        let edit_res = crate::panel_ops::edit_panel_offline(&mut cfb, 0, Some("base"), "Start_SET5", &ops, false).unwrap();
+        assert!(edit_res.applied);
+
+        let orig_read = read_panel_objects(&mut cfb, 0, Some("base"), "Start").unwrap();
+        let orig_all_strings: Vec<String> = orig_read
+            .objects
+            .iter()
+            .flat_map(|o| o.strings.iter().chain(o.children.iter().flat_map(|c| c.strings.iter())))
+            .cloned()
+            .collect();
+        assert!(
+            orig_all_strings.iter().any(|s| s.contains(&sample_text)),
+            "original panel lost its text after editing clone: {orig_all_strings:?}"
+        );
+        assert!(
+            !orig_all_strings.iter().any(|s| s.contains("SET5_REPLACED_LABEL")),
+            "edit on clone leaked into original panel: {orig_all_strings:?}"
+        );
+
+        let cloned_read = read_panel_objects(&mut cfb, 0, Some("base"), "Start_SET5").unwrap();
+        let cloned_all_strings: Vec<String> = cloned_read
+            .objects
+            .iter()
+            .flat_map(|o| o.strings.iter().chain(o.children.iter().flat_map(|c| c.strings.iter())))
+            .cloned()
+            .collect();
+        assert!(cloned_all_strings.iter().any(|s| s.contains("SET5_REPLACED_LABEL")));
+
+        // 3. Master panel and Popup panel clones also get completely disjoint string_ids.
+        let src_master = find_screen(&list_screens(&mut cfb, 0, false), Some("master"), "Standard").unwrap().clone();
+        let src_master_ids = ids_of(&mut cfb, &src_master.dir);
+        let cloned_master = clone_master_panel(&mut cfb, 0, "Standard", "Standard_SET5", None).unwrap();
+        let cloned_master_ids = ids_of(&mut cfb, &cloned_master.storage_dir);
+        assert_eq!(cloned_master_ids.len(), src_master_ids.len());
+        assert!(cloned_master_ids.iter().all(|id| !src_master_ids.contains(id)));
+
+        let src_pop = list_screens(&mut cfb, 0, false).into_iter().find(|s| s.group == POPUP).unwrap();
+        let (win_name, _) = src_pop.window.clone().unwrap();
+        let src_pop_ids = ids_of(&mut cfb, &src_pop.dir);
+        let cloned_pop = clone_popup_panel(&mut cfb, 0, &win_name, &src_pop.name, "Pop_SET5", None).unwrap();
+        let cloned_pop_ids = ids_of(&mut cfb, &cloned_pop.storage_dir);
+        assert_eq!(cloned_pop_ids.len(), src_pop_ids.len());
+        assert!(cloned_pop_ids.iter().all(|id| !src_pop_ids.contains(id)));
+
+        // 4. Deleting all cloned LangTable entries (simulating Vijeo online copy/paste/delete on cloned panels)
+        // leaves every single original LangTable entry intact.
+        let (lang_path, lang_res) = crate::langdb::load(&mut cfb, 0).unwrap();
+        let mut lang = lang_res.unwrap();
+        lang.batch(|lt| {
+            for &id in cloned_base_ids.iter().chain(&cloned_master_ids).chain(&cloned_pop_ids) {
+                if lt.has(id) {
+                    lt.remove(id)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (orig_id, orig_txt, orig_font) in &orig_base_texts {
+            assert_eq!(lang.text(*orig_id), Some(orig_txt.as_str()));
+            assert_eq!(lang.font_of(*orig_id), *orig_font);
+        }
+        // Restore LangManagerData (before removing cloned entries) and run full validation.
+        let _ = lang_path;
+        let after_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert_eq!(after_val.errors, before_val.errors, "new validation errors: {:?}", after_val.diagnostics);
+    }
+
+    #[test]
+    fn cloning_popup_panel_in_folder_preserves_folder_name_and_rename_folder_repairs_corrupt_wep() {
+        let p = std::path::Path::new(CORPUS).join("../McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+
+        // Create a folder "Modo" inside the existing popup window and clone a popup panel into it.
+        let src_pop = list_screens(&mut cfb, 0, false).into_iter().find(|s| s.group == POPUP).unwrap();
+        let (win_name, _) = src_pop.window.clone().unwrap();
+        let win_dir = src_pop.dir.rsplit_once('/').unwrap().0.to_owned();
+        let win_wep = crate::swx::stream(&mut cfb, &format!("{win_dir}/WindowEditorProperties")).unwrap();
+        let parent_ns_group = u32_at(&win_wep, 0).unwrap();
+        let mut ns = load_ns(&mut cfb).unwrap();
+        let (child_group, folder_name_id) = ns.add_child_group(parent_ns_group, "Modo").unwrap();
+        let folder_dir = format!("{win_dir}/Folder0");
+        cfb.create_storage(&folder_dir).unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{folder_dir}/Version"), &12u32.to_le_bytes()).unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{folder_dir}/WindowList"), &encode_name_list(&[], &[0])).unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{folder_dir}/FolderList"), &encode_name_list(&[], &[0])).unwrap();
+        crate::swx::write_stream(
+            &mut cfb,
+            &format!("{folder_dir}/WindowEditorProperties"),
+            &build_folder_wep(child_group, parent_ns_group, "Modo", folder_name_id),
+        )
+        .unwrap();
+        crate::swx::write_stream(&mut cfb, &format!("{win_dir}/FolderList"), &encode_name_list(&["Folder0".into()], &[0])).unwrap();
+        save_ns(&mut cfb, &ns).unwrap();
+
+        // Place an initial panel inside Popup/Modo, then clone it with `clone_popup_panel`.
+        clone_panel_into_dir(&mut cfb, 0, &src_pop.dir, &folder_dir, true, "Modo_SET3", 10_500, false).unwrap();
+        let cloned = clone_popup_panel(&mut cfb, 0, &win_name, "Modo_SET3", "Modo_SET5", Some(10_501)).unwrap();
+        assert_eq!(cloned.name, "Modo_SET5");
+        assert_eq!(cloned.path, format!("Modo\\{win_name}\\Modo_SET5"));
+
+        // Folder name "Modo" in WindowEditorProperties must NOT have been corrupted at +0x42.
+        let folder_wep = crate::swx::stream(&mut cfb, &format!("{folder_dir}/WindowEditorProperties")).unwrap();
+        assert_eq!(bstr_at(&folder_wep, 58).map(|(s, _)| s), Some("Modo".into()));
+        // Defensive guard: passing is_folder=false on a folder WEP must refuse instead of overwriting +0x42.
+        assert!(wep_panel_counter_offset(&folder_wep, false).is_err());
+
+        let screens_after = list_screens(&mut cfb, 0, false);
+        let modo_panels: Vec<&ScreenFile> = screens_after
+            .iter()
+            .filter(|s| s.group == POPUP && s.folders == vec!["Modo".to_owned()])
+            .collect();
+        assert_eq!(modo_panels.len(), 2, "expected Modo_SET3 and Modo_SET5 inside folder Modo: {modo_panels:#?}");
+
+        // Simulate the v1.3.0 bug corrupting bytes +0x42..0x46 of "Modo"'s WEP and verify `rename_folder` repairs it.
+        let mut corrupt_wep = folder_wep.clone();
+        put_u32(&mut corrupt_wep, 0x42, 0x0000_0001);
+        crate::swx::write_stream(&mut cfb, &format!("{folder_dir}/WindowEditorProperties"), &corrupt_wep).unwrap();
+
+        let repaired = rename_folder(&mut cfb, 0, Some("popup"), &format!("{win_name}\\Folder0"), "ModoReparado").unwrap();
+        assert_eq!(repaired.name, "ModoReparado");
+        let fixed_wep = crate::swx::stream(&mut cfb, &format!("{folder_dir}/WindowEditorProperties")).unwrap();
+        assert_eq!(bstr_at(&fixed_wep, 58).map(|(s, _)| s), Some("ModoReparado".into()));
+        assert!(list_screens(&mut cfb, 0, false)
+            .iter()
+            .any(|s| s.group == POPUP && s.folders == vec!["ModoReparado".to_owned()] && s.name == "Modo_SET5"));
+    }
+
+    #[test]
+    fn creates_renames_and_deletes_popup_windows_offline_from_empty_and_existing_targets() {
+        // Test BOTH a target with existing popups (McpCarpetas) and one with 0 popups (McpAlarmas).
+        for fixture in ["../McpCarpetas.vdz", "../McpAlarmas.vdz"] {
+            let p = std::path::Path::new(CORPUS).join(fixture);
+            if !p.is_file() {
+                continue;
+            }
+            let mut cfb = crate::swx::open_vdz(&p).unwrap();
+            let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+            let before_popups = list_screens(&mut cfb, 0, false).into_iter().filter(|s| s.group == POPUP).count();
+
+            let created = create_popup_window(&mut cfb, 0, "Confirmacion").unwrap();
+            assert_eq!(created.group, POPUP);
+            assert_eq!(created.name, "Confirmacion");
+            assert_eq!(created.path, "Confirmacion\\Panel1");
+            assert!(created.id >= 10_001);
+
+            // Duplicate popup window name is rejected.
+            assert!(create_popup_window(&mut cfb, 0, "confirmacion").is_err());
+
+            // Appears in list_screens, readable via read_panel_objects, renameable, and deletable cleanly.
+            let after_list = list_screens(&mut cfb, 0, false);
+            assert_eq!(after_list.iter().filter(|s| s.group == POPUP).count(), before_popups + 1);
+            let found = find_screen(&after_list, Some("popup"), "Confirmacion\\Panel1").unwrap();
+            assert_eq!(found.id, created.id);
+            assert_eq!(found.window.as_ref().map(|(w, _)| w.as_str()), Some("Confirmacion"));
+
+            let objs = read_panel_objects(&mut cfb, 0, Some("popup"), "Confirmacion\\Panel1").unwrap();
+            assert_eq!(objs.count, 0);
+
+            // Can insert an object into the newly created popup panel offline.
+            let items: Vec<vijeo_core::PanelInsertItem> = serde_json::from_value(serde_json::json!([
+                { "create": { "type": "text", "text": "Confirmar?" }, "x": 10, "y": 10, "name": "TxtConfirm" }
+            ]))
+            .unwrap();
+            let ins = crate::panel_ops::insert_panel_offline(&mut cfb, 0, Some("popup"), "Confirmacion\\Panel1", &items, None, false).unwrap();
+            assert!(ins.applied);
+            assert_eq!(ins.objects.len(), 1);
+
+            // Rename and then delete the popup window cleanly.
+            let ren = rename_panel(&mut cfb, 0, Some("popup"), "Confirmacion", "Confirmar").unwrap();
+            assert_eq!(ren.name, "Confirmar");
+            assert!(find_screen(&list_screens(&mut cfb, 0, false), Some("popup"), "Confirmar\\Panel1").is_ok());
+
+            // Full CFB reopen + validation passes with 0 new errors.
+            let bytes = crate::swx::into_bytes(cfb).unwrap();
+            let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+            let after_val = crate::vdz_validate::validate_cfb(&mut reopened, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+            assert_eq!(after_val.errors, before_val.errors, "{fixture}: {:?}", after_val.diagnostics);
+
+            let del = delete_panel(&mut reopened, 0, Some("popup"), "Confirmar", false).unwrap();
+            assert_eq!(del.name, "Confirmar");
+            assert_eq!(list_screens(&mut reopened, 0, false).into_iter().filter(|s| s.group == POPUP).count(), before_popups);
+        }
     }
 }

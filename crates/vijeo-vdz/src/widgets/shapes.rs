@@ -972,7 +972,7 @@ pub struct Font {
 }
 
 impl Font {
-    fn parse(r: &mut Reader) -> R<Font> {
+    pub fn parse(r: &mut Reader) -> R<Font> {
         let version = r.u32()?;
         if version != 4 {
             return Err(format!("CLanguageFont: unsupported version {version} at {:#x}", r.p - 4));
@@ -992,7 +992,15 @@ impl Font {
             agfa_face: r.u32()?,
         })
     }
-    fn write(&self, w: &mut Writer) {
+
+    pub fn from_bytes(b: &[u8]) -> R<Font> {
+        let mut r = Reader::new(b);
+        let f = Font::parse(&mut r)?;
+        end(&r, "CLanguageFont")?;
+        Ok(f)
+    }
+
+    pub fn write(&self, w: &mut Writer) {
         w.u32(self.version);
         w.u32(self.font_type);
         w.u32(self.style);
@@ -1011,6 +1019,201 @@ impl Font {
         let mut w = Writer::new();
         self.write(&mut w);
         w.o
+    }
+
+    /// TrueType font (`FontType="TrueType"`). `height_px`: positive pixel height (stored negated as Win32 `lfHeight`).
+    pub fn truetype(face: &str, height_px: i32, bold: bool) -> Font {
+        let h = -height_px.abs().clamp(4, 256);
+        Font {
+            version: 4,
+            font_type: FONT_TRUETYPE,
+            style: if bold { STYLE_BOLD } else { STYLE_NORMAL },
+            tt_height: h,
+            tt_width: if bold { 700 } else { 400 },
+            tt_face: Some(face.to_owned()),
+            gp_height: 13,
+            gp_width: 8,
+            gp_face: 10,
+            charset: 0,
+            agfa_size: h,
+            agfa_face: 4,
+        }
+    }
+
+    /// Compact human-readable font summary for `vdz_panel_objects` (e.g. `"GP/GPFontModern8x13 8x13 Bold"`
+    /// or `"TrueType/Arial 16 Normal"`).
+    pub fn summary(&self) -> String {
+        let st = match self.style {
+            STYLE_NORMAL => "Normal",
+            STYLE_BOLD => "Bold",
+            STYLE_3D => "3D",
+            _ => "Other",
+        };
+        match self.font_type {
+            FONT_GP => {
+                let face = GP_FACES.get(self.gp_face as usize).copied().unwrap_or("GPFont");
+                format!("GP/{face} {}x{} {st}", self.gp_width, self.gp_height)
+            }
+            FONT_TRUETYPE => {
+                let face = self.tt_face.as_deref().unwrap_or("Arial");
+                format!("TrueType/{face} {} {st}", self.tt_height.unsigned_abs())
+            }
+            FONT_AGFA => {
+                let face = AGFA_FACES.get(self.agfa_face as usize).copied().unwrap_or("AgfaFont");
+                format!("AGFA/{face} {} {st}", self.agfa_size.unsigned_abs())
+            }
+            other => format!("Type{other} {st}"),
+        }
+    }
+
+    /// Scales a font by `factor` (e.g. `0.5` when adapting 1024×768 → 512×384).
+    /// TrueType/AGFA fonts scale pixel height smoothly (clamped to `6..=120`); GP bitmap fonts step
+    /// to the closest GP modern/sans-serif size (`6x10`, `8x13`, `8x16`, `13x23`, `28x50`).
+    pub fn scaled(&self, factor: f64) -> Font {
+        let mut out = self.clone();
+        if !factor.is_finite() || factor <= 0.0 {
+            return out;
+        }
+        match out.font_type {
+            FONT_TRUETYPE => {
+                let cur = out.tt_height.unsigned_abs().max(6) as f64;
+                let next = (cur * factor).round().clamp(6.0, 120.0) as i32;
+                out.tt_height = -next;
+                out.agfa_size = -next;
+            }
+            FONT_AGFA => {
+                let cur = out.agfa_size.unsigned_abs().max(6) as f64;
+                let next = (cur * factor).round().clamp(6.0, 120.0) as i32;
+                out.agfa_size = if out.agfa_size < 0 { -next } else { next };
+            }
+            FONT_GP => {
+                let target_h = (out.gp_height.max(6) as f64 * factor).round();
+                // Standard GP modern bitmap steps (face_idx, width, height)
+                const STEPS: [(u32, i32, i32); 4] = [
+                    (9, 6, 10),   // GPFontModern6x10
+                    (10, 8, 13),  // GPFontModern8x13
+                    (12, 13, 23), // GPFontModern13x23
+                    (14, 28, 50), // GPFontModern28x50
+                ];
+                if out.gp_face == 0 {
+                    // GPFontSansSerif supports 8x8 and 8x16 (and multiples)
+                    let (w, h) = if target_h <= 11.0 { (8, 8) } else { (8, 16) };
+                    out.gp_width = w;
+                    out.gp_height = h;
+                } else {
+                    let &(face, w, h) = STEPS
+                        .iter()
+                        .min_by(|a, b| ((a.2 as f64 - target_h).abs()).total_cmp(&((b.2 as f64 - target_h).abs())))
+                        .unwrap();
+                    out.gp_face = face;
+                    out.gp_width = w;
+                    out.gp_height = h;
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Applies `font` / `font_type` / `font_face` / `font_size` / `font_height` / `font_width` /
+    /// `font_style` / `font_bold` property edits starting from `base`.
+    /// Returns `Ok(None)` when the caller explicitly sets `font = "inherit"` / `"default"` to clear
+    /// a per-entry override; otherwise returns `Ok(Some(updated_font))`.
+    pub fn apply_properties(
+        base: Option<&Font>,
+        props: &std::collections::BTreeMap<String, String>,
+    ) -> R<Option<Font>> {
+        let mut f = base.cloned().unwrap_or_else(Font::language_default);
+        let mut clear_override = false;
+
+        // Pass 1: shorthand `font` first so granular overrides (`font_bold`, `font_size`, etc.) win on top.
+        for (k, v) in props {
+            if k.eq_ignore_ascii_case("font") {
+                let raw = v.trim();
+                if raw.is_empty() || raw.eq_ignore_ascii_case("inherit") || raw.eq_ignore_ascii_case("default") {
+                    clear_override = true;
+                } else {
+                    f = parse_font_shorthand(raw, &f)?;
+                    clear_override = false;
+                }
+            }
+        }
+
+        // Pass 2: granular keys.
+        let mut any_granular = false;
+        let mut explicit_type: Option<u32> = None;
+        for (k, v) in props {
+            match k.to_ascii_lowercase().as_str() {
+                "font_type" | "fonttype" => {
+                    any_granular = true;
+                    let ty = parse_font_type(v)?;
+                    f.font_type = ty;
+                    explicit_type = Some(ty);
+                }
+                _ => {}
+            }
+        }
+        for (k, v) in props {
+            let val = v.trim();
+            match k.to_ascii_lowercase().as_str() {
+                "font" | "font_type" | "fonttype" => {}
+                "font_face" | "fontface" | "truetype_font_face" | "truetypefontface" => {
+                    any_granular = true;
+                    apply_font_face(&mut f, val, explicit_type)?;
+                }
+                "font_size" | "fontsize" | "font_height" | "fontheight" | "font_height_or_size" | "fontheightorsize" => {
+                    any_granular = true;
+                    let px = parse_positive_px(val, k)?;
+                    match f.font_type {
+                        FONT_GP => f.gp_height = px,
+                        FONT_TRUETYPE => {
+                            f.tt_height = -px;
+                            f.agfa_size = -px;
+                        }
+                        FONT_AGFA => f.agfa_size = -px,
+                        _ => f.gp_height = px,
+                    }
+                }
+                "font_width" | "fontwidth" => {
+                    any_granular = true;
+                    let w: i32 = val.parse().map_err(|_| format!("invalid {k} '{val}' (expected integer)"))?;
+                    if !(1..=1000).contains(&w) {
+                        return Err(format!("{k} {w} out of range (1..=1000)"));
+                    }
+                    match f.font_type {
+                        FONT_GP => f.gp_width = w,
+                        FONT_TRUETYPE => f.tt_width = w,
+                        _ => f.gp_width = w,
+                    }
+                }
+                "font_style" | "fontstyle" => {
+                    any_granular = true;
+                    let st = parse_font_style(val)?;
+                    f.style = st;
+                    if f.font_type == FONT_TRUETYPE {
+                        f.tt_width = if st == STYLE_BOLD { 700 } else { 400 };
+                    }
+                }
+                "font_bold" | "fontbold" | "bold" => {
+                    any_granular = true;
+                    let b = match val.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" => true,
+                        "false" | "0" | "no" | "off" => false,
+                        _ => return Err(format!("invalid {k} '{val}' (expected true/false)")),
+                    };
+                    f.style = if b { STYLE_BOLD } else { STYLE_NORMAL };
+                    if f.font_type == FONT_TRUETYPE {
+                        f.tt_width = if b { 700 } else { 400 };
+                    }
+                }
+                other => return Err(format!("unsupported font property '{other}'")),
+            }
+        }
+
+        if clear_override && !any_granular {
+            return Ok(None);
+        }
+        Ok(Some(f))
     }
 
     /// GP font for a Text object, matching the corpus. `face`: index into [`GP_FACES`]
@@ -1086,6 +1289,243 @@ pub fn gp_size(face: u32) -> (i32, i32) {
         14 => (28, 50),
         _ => (8, 16),
     }
+}
+
+fn parse_font_type(raw: &str) -> R<u32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gp" | "0" | "bitmap" => Ok(FONT_GP),
+        "truetype" | "tt" | "ttf" | "1" => Ok(FONT_TRUETYPE),
+        "agfa" | "psp" | "2" => Ok(FONT_AGFA),
+        other => Err(format!("invalid font_type '{other}' (expected GP, TrueType, or AGFA)")),
+    }
+}
+
+fn parse_font_style(raw: &str) -> R<u32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "normal" | "regular" | "0" => Ok(STYLE_NORMAL),
+        "bold" | "1" => Ok(STYLE_BOLD),
+        "3d" | "2" => Ok(STYLE_3D),
+        other => Err(format!("invalid font_style '{other}' (expected Normal, Bold, or 3D)")),
+    }
+}
+
+fn parse_positive_px(raw: &str, key: &str) -> R<i32> {
+    let clean = raw.trim().trim_end_matches("px").trim_end_matches("pt").trim();
+    let n: i32 = clean.parse().map_err(|_| format!("invalid {key} '{raw}' (expected positive integer)"))?;
+    let abs = n.unsigned_abs() as i32;
+    if !(4..=256).contains(&abs) {
+        return Err(format!("{key} {abs} out of range (4..=256)"));
+    }
+    Ok(abs)
+}
+
+fn find_gp_face(name: &str) -> Option<u32> {
+    let q = name.trim().to_ascii_lowercase();
+    if let Some(idx) = GP_FACES.iter().position(|f| f.eq_ignore_ascii_case(&q)) {
+        return Some(idx as u32);
+    }
+    match q.as_str() {
+        "6x10" | "modern6x10" => Some(9),
+        "8x13" | "modern8x13" => Some(10),
+        "8x13f" | "modern8x13f" => Some(11),
+        "13x23" | "modern13x23" => Some(12),
+        "13x23f" | "modern13x23f" => Some(13),
+        "28x50" | "modern28x50" => Some(14),
+        "sansserif" | "sans" | "8x16" | "8x8" => Some(0),
+        _ => None,
+    }
+}
+
+fn find_agfa_face(name: &str) -> Option<u32> {
+    let q = name.trim();
+    AGFA_FACES.iter().position(|f| f.eq_ignore_ascii_case(q)).map(|i| i as u32)
+}
+
+fn apply_font_face(f: &mut Font, val: &str, explicit_type: Option<u32>) -> R<()> {
+    if val.is_empty() {
+        return Err("font_face cannot be empty".into());
+    }
+    if explicit_type != Some(FONT_TRUETYPE) && explicit_type != Some(FONT_AGFA) {
+        if let Some(idx) = find_gp_face(val) {
+            let (w, h) = if val.eq_ignore_ascii_case("8x8") { (8, 8) } else { gp_size(idx) };
+            f.font_type = FONT_GP;
+            f.gp_face = idx;
+            f.gp_width = w;
+            f.gp_height = h;
+            return Ok(());
+        }
+    }
+    if explicit_type != Some(FONT_GP) && explicit_type != Some(FONT_TRUETYPE) {
+        if let Some(idx) = find_agfa_face(val) {
+            f.font_type = FONT_AGFA;
+            f.agfa_face = idx;
+            return Ok(());
+        }
+    }
+    if explicit_type == Some(FONT_GP) {
+        return Err(format!("unknown GP font face '{val}' (available: {})", GP_FACES.join(", ")));
+    }
+    if explicit_type == Some(FONT_AGFA) {
+        return Err(format!("unknown AGFA font face '{val}' (available: {})", AGFA_FACES.join(", ")));
+    }
+    // Treat any other face name (e.g. "Arial", "Tahoma", "Segoe UI") as TrueType.
+    f.font_type = FONT_TRUETYPE;
+    f.tt_face = Some(val.to_owned());
+    if f.tt_height == 0 {
+        f.tt_height = -14;
+    }
+    if f.tt_width == 0 {
+        f.tt_width = if f.style == STYLE_BOLD { 700 } else { 400 };
+    }
+    Ok(())
+}
+
+/// Parses a compact font string such as:
+/// - `"GPFontModern6x10"`, `"GPFontModern8x13 Bold"`, `"GPFontSansSerif 8x16"`, `"6x10"`, `"8x13 Bold"`
+/// - `"GP/GPFontModern8x13 8x13 Bold"`, `"GP:GPFontModern6x10:Bold"`
+/// - `"Arial 14"`, `"Arial 14 Bold"`, `"Segoe UI 12"`, `"TrueType/Arial 16 Bold"`, `"TrueType:Tahoma:12:Normal"`
+/// - `"AgfaFontLatin 14"`
+fn parse_font_shorthand(raw: &str, base: &Font) -> R<Font> {
+    let mut f = base.clone();
+    let trimmed = raw.trim();
+    // Colon-separated or slash-prefixed format: "GP/GPFontModern8x13 8x13 Bold" or "TrueType:Arial:14:Bold"
+    let (explicit_type, rest) = if let Some((head, tail)) = trimmed.split_once('/') {
+        if let Ok(ty) = parse_font_type(head) {
+            (Some(ty), tail.trim())
+        } else {
+            (None, trimmed)
+        }
+    } else if trimmed.contains(':') {
+        let parts: Vec<&str> = trimmed.split(':').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return Err("font specification is empty".into());
+        }
+        let (et, start_idx) = match parse_font_type(parts[0]) {
+            Ok(ty) => (Some(ty), 1),
+            Err(_) => (None, 0),
+        };
+        if let Some(ty) = et {
+            f.font_type = ty;
+        }
+        if let Some(&face) = parts.get(start_idx) {
+            apply_font_face(&mut f, face, et)?;
+        }
+        for &tok in parts.iter().skip(start_idx + 1) {
+            apply_font_token(&mut f, tok)?;
+        }
+        return Ok(f);
+    } else {
+        (None, trimmed)
+    };
+
+    if let Some(ty) = explicit_type {
+        f.font_type = ty;
+    }
+
+    // Space-separated tokens: trailing style/size tokens are peeled from the right so multi-word TrueType
+    // names like "Segoe UI 12 Bold" or "Lucida Console 10" work naturally.
+    let mut tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err(format!("invalid font specification '{raw}'"));
+    }
+    let mut trailing_style: Option<u32> = None;
+    let mut trailing_dims: Option<(i32, i32)> = None;
+    let mut trailing_size: Option<i32> = None;
+
+    while tokens.len() > 1 {
+        let last = *tokens.last().unwrap();
+        if trailing_style.is_none() {
+            if let Ok(st) = parse_font_style(last) {
+                if !last.chars().all(|c| c.is_ascii_digit()) {
+                    trailing_style = Some(st);
+                    tokens.pop();
+                    continue;
+                }
+            }
+        }
+        if trailing_dims.is_none() {
+            if let Some((w, h)) = parse_wxh(last) {
+                trailing_dims = Some((w, h));
+                tokens.pop();
+                continue;
+            }
+        }
+        if trailing_size.is_none() {
+            if let Ok(px) = parse_positive_px(last, "font_size") {
+                trailing_size = Some(px);
+                tokens.pop();
+                continue;
+            }
+        }
+        break;
+    }
+
+    let face_str = tokens.join(" ");
+    apply_font_face(&mut f, &face_str, explicit_type)?;
+    if let Some((w, h)) = trailing_dims {
+        f.gp_width = w;
+        f.gp_height = h;
+    }
+    if let Some(px) = trailing_size {
+        match f.font_type {
+            FONT_GP => f.gp_height = px,
+            FONT_TRUETYPE => {
+                f.tt_height = -px;
+                f.agfa_size = -px;
+            }
+            FONT_AGFA => f.agfa_size = -px,
+            _ => f.gp_height = px,
+        }
+    }
+    if let Some(st) = trailing_style {
+        f.style = st;
+        if f.font_type == FONT_TRUETYPE {
+            f.tt_width = if st == STYLE_BOLD { 700 } else { 400 };
+        }
+    }
+    Ok(f)
+}
+
+fn parse_wxh(tok: &str) -> Option<(i32, i32)> {
+    let lower = tok.to_ascii_lowercase();
+    let (a, b) = lower.split_once('x')?;
+    let w: i32 = a.parse().ok()?;
+    let h: i32 = b.parse().ok()?;
+    if (1..=256).contains(&w) && (1..=256).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn apply_font_token(f: &mut Font, tok: &str) -> R<()> {
+    if !tok.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(st) = parse_font_style(tok) {
+            f.style = st;
+            if f.font_type == FONT_TRUETYPE {
+                f.tt_width = if st == STYLE_BOLD { 700 } else { 400 };
+            }
+            return Ok(());
+        }
+    }
+    if let Some((w, h)) = parse_wxh(tok) {
+        f.gp_width = w;
+        f.gp_height = h;
+        return Ok(());
+    }
+    if let Ok(px) = parse_positive_px(tok, "font_size") {
+        match f.font_type {
+            FONT_GP => f.gp_height = px,
+            FONT_TRUETYPE => {
+                f.tt_height = -px;
+                f.agfa_size = -px;
+            }
+            FONT_AGFA => f.agfa_size = -px,
+            _ => f.gp_height = px,
+        }
+        return Ok(());
+    }
+    Err(format!("unrecognized font token '{tok}'"))
 }
 
 /// `(color, flag)` pair for an optional color: `None` = transparent (`08000000` and flag 1, matching

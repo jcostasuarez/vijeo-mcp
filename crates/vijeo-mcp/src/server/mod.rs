@@ -48,6 +48,7 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("project_messages", Capability::Build),
     ("target_config", Capability::ProjectConfig),
     ("target_config_set", Capability::ConfigEdit),
+    ("target_migrate", Capability::ConfigEdit),
     ("vdz_variable_list", Capability::OfflineVariables),
     ("vdz_variable_edit", Capability::OfflineVariables),
     ("vdz_cross_references", Capability::OfflineVariables),
@@ -66,6 +67,7 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_panel_clone", Capability::OfflineVariables),
     ("vdz_panel_folder_create", Capability::OfflineVariables),
     ("vdz_panel_folder_rename", Capability::OfflineVariables),
+    ("vdz_popup_window_edit", Capability::OfflineVariables),
     ("vdz_equipment_add", Capability::OfflineVariables),
     ("vdz_equipment_remove", Capability::OfflineVariables),
     ("vdz_scangroup_edit", Capability::OfflineVariables),
@@ -867,10 +869,22 @@ impl VijeoServer {
         .await
     }
 
-    /// Creates, modifies, or deletes security users (`add`, `set`, `remove` with `name`, `password`, `description`, `group`) directly in a `.vdz` with Vijeo 6.3-compatible password hashing. Supports `save_as`, `overwrite`, and `dry_run`.
+    /// Creates, modifies, or deletes security users, groups, and target security config (`add`, `set`, `remove`, `add_group`, `remove_group`, `set_config` for logout panels `secured_panel_id`/`unsecured_panel_id`/`secured_object_panel_id`, inactivity timeout, mode, and `target_security_enabled`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_security_user_edit(&self, Parameters(p): Parameters<VdzSecurityUserEditRequest>) -> ToolResult<VdzSecurityUserEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_security_user_edit(&p)).await
+    }
+
+    /// Edits a popup window's geometry (`width`, `height`, `top`, `left`) and display properties (`mode` `"Persistent"`/`"PanelOnly"`, `always_on_top`, `window_style` `"None"`/`"FrameOnly"`/`"FrameWithTitleBar"`, `lock_out_base_panel`, `description`) directly in a `.vdz` (`PageListProperties`). Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_popup_window_edit(&self, Parameters(p): Parameters<VdzPopupWindowEditRequest>) -> ToolResult<VdzPopupWindowEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_popup_window_edit(&p)).await
+    }
+
+    /// Migrates a target's hardware model, family, screen resolution, display unit, and color mode directly in a `.vdz` (`PrimaryTarget/Document`, e.g. `HMIG3U` → `HMIGTO2310`). Also returns capability changes and diagnostic diff (`new_diagnostics`/`resolved_diagnostics`). Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn target_migrate(&self, Parameters(p): Parameters<TargetMigrateRequest>) -> ToolResult<TargetMigrateResult> {
+        self.blocking(move |b| ops(b.config(), Capability::ConfigEdit, b)?.target_migrate(&p)).await
     }
 
     /// Creates, modifies, or deletes recipes and recipe groups (`add_recipe`, `set_recipe`, `delete_recipe`, `rename_group`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
@@ -957,7 +971,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edits offline in a `.vdz`: ETH1 (`download`), ETH2 (`eth2`), target properties/rename/initial panel (`props`, incl. `initial_panel_id`), driver settings (`drivers`), and equipment (`equipment`, incl. renaming via `new_name` updating `ProtocolList`/`NameServer`/`TagDatabase`, serial/IEC/backup, and scan rate `scan_mode`/`scan_interval`/`scan_rate_ms` across `fast`/`medium`/`slow`/`user_defined` `MM:SS`). Supports `dry_run` and `validate: true` (returns `validation_diff`).
+    /// Edits offline in a `.vdz`: ETH1 (`download`), ETH2 (`eth2`), target properties/rename/initial panel/welcome screen/time management (`props`: `description`, `download_path`, `serial_port`, `baud_rate`, `new_name`, `initial_panel_id`, `welcome_screen_enabled`, `welcome_screen_file`, `welcome_screen_source_path`, `time_management_enabled`, `time_management_type`, `auto_start_time_enabled`, `auto_start_time_seconds`, `sntp_server`), driver settings (`drivers`), and equipment (`equipment`, incl. renaming via `new_name` updating `ProtocolList`/`NameServer`/`TagDatabase`, serial/IEC/backup, and scan rate `scan_mode`/`scan_interval`/`scan_rate_ms` across `fast`/`medium`/`slow`/`user_defined` `MM:SS`). Supports `dry_run` and `validate: true` (returns `validation_diff`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn target_config_set(&self, Parameters(p): Parameters<TargetConfigSetParams>) -> ToolResult<ConfigEditResult> {
         self.blocking(move |b| {
@@ -1425,7 +1439,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edits panel objects (`rename`, `move`, `move_to`, `resize`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`) on base, master/model, or popup panels: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). `set_properties` supports direct variable rebinding (`variable`) and numeric display formatting (`data_type`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `display_zero`, `digit_grouping`) on `DataDisplay` and `ValueAnimation`, as well as `NativeList`, `Lamp`/`NStateLamp` (`variable`/`bit0..bit4`), `BarGraph`, `Meter`, `TrendGraph` (`channel_1..channel_8`), and SmartObjects without deleting/re-creating objects. Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"set_properties","object":"NumericDisplay01","properties":{"decimal_digits":"2","whole_digits":"1"}}],"return_objects":false}`.
+    /// Edits panel objects (`rename`, `move`, `move_to`, `resize`, `scale`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`) on base, master/model, or popup panels: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). `scale` scales a whole panel or object (including groups recursively, refitting group bounds, and optionally scaling fonts via `scale_fonts: true`). `set_properties` supports fonts (`font`, `font_type`, `font_face`, `font_size`, `font_width`, `font_style`, `font_bold`) on `Text`, `Switch`, `Lamp`, `DataDisplay`, `BarGraph`, `Meter`, and `AlarmSummary`, direct variable rebinding (`variable`), numeric display formatting (`data_type`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `display_zero`, `digit_grouping`) on `DataDisplay` and `ValueAnimation`, as well as `NativeList`, `Lamp`/`NStateLamp` (`variable`/`bit0..bit4`), `BarGraph`, `Meter`, `TrendGraph` (`channel_1..channel_8`), and SmartObjects without deleting/re-creating objects. Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"set_properties","object":"NumericDisplay01","properties":{"decimal_digits":"2","whole_digits":"1"}}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_edit(&self, Parameters(p): Parameters<PanelEditParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.profile.is_offline_only();

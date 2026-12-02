@@ -12,7 +12,7 @@ use crate::widgets::smartobj;
 
 use super::clip::{edit_variables, has_property_edits};
 use super::disk::{
-    load_so_items, own_string_ids, replace_offline_with_groups, set_properties_offline, set_text_offline,
+    load_so_items, own_string_ids, replace_offline_with_groups, scale_node, set_properties_offline, set_text_offline,
 };
 use super::links::{format_remap_summary, remap_node_panel_ids_breakdown, resolve_node_links, resolve_var_link};
 use super::status::{
@@ -190,6 +190,55 @@ pub fn edit_panel_offline_with_frame(
                             panel_refit_ancestors(po, &p).map_err(|e| format!("{prefix}: {e}"))?;
                             format!("'{object}' resized to {width} × {height}")
                         }
+                        PanelEditOp::Scale { object, scale_x, scale_y, origin_x, origin_y, scale_fonts } => {
+                            let (leaves, fonts, dirty) = match object {
+                                Some(o) => {
+                                    let p = panel_resolve(po, o).map_err(|e| format!("{prefix}: {e}"))?;
+                                    let res = scale_node(
+                                        panel_node_mut(po, &p),
+                                        Some(&mut lang),
+                                        *scale_x,
+                                        *scale_y,
+                                        *origin_x,
+                                        *origin_y,
+                                        *scale_fonts,
+                                    )
+                                    .map_err(|e| format!("{prefix}: {e}"))?;
+                                    panel_refit_ancestors(po, &p).map_err(|e| format!("{prefix}: {e}"))?;
+                                    res
+                                }
+                                None => {
+                                    let mut total_leaves = 0usize;
+                                    let mut total_fonts = 0usize;
+                                    let mut any_dirty = false;
+                                    for (_, node) in &mut po.objects {
+                                        let (l, f, d) = scale_node(
+                                            node,
+                                            Some(&mut lang),
+                                            *scale_x,
+                                            *scale_y,
+                                            *origin_x,
+                                            *origin_y,
+                                            *scale_fonts,
+                                        )
+                                        .map_err(|e| format!("{prefix}: {e}"))?;
+                                        total_leaves += l;
+                                        total_fonts += f;
+                                        any_dirty |= d;
+                                    }
+                                    (total_leaves, total_fonts, any_dirty)
+                                }
+                            };
+                            if dirty {
+                                lang_dirty = true;
+                            }
+                            let target_label = object.as_deref().unwrap_or("panel");
+                            if *scale_fonts {
+                                format!("scaled '{target_label}' by ({scale_x:.3}, {scale_y:.3}): {leaves} object(s), {fonts} font(s)")
+                            } else {
+                                format!("scaled '{target_label}' by ({scale_x:.3}, {scale_y:.3}): {leaves} object(s)")
+                            }
+                        }
                         PanelEditOp::SetText { object, old, new } => {
                             let p = panel_resolve(po, object).map_err(|e| format!("{prefix}: {e}"))?;
                             let (n, lang_changed) =
@@ -284,8 +333,12 @@ pub fn edit_panel_offline_with_frame(
                         PanelEditOp::SetProperties { object, properties } => {
                             let p = panel_resolve(po, object).map_err(|e| format!("{prefix}: {e}"))?;
                             let node = panel_node_mut(po, &p);
-                            let done = set_properties_offline(node, properties, &db, &so_items, &alarm_groups)
-                                .map_err(|e| format!("{prefix}: {e}"))?;
+                            let (done, lc) =
+                                set_properties_offline(node, properties, &mut lang, &db, &so_items, &alarm_groups)
+                                    .map_err(|e| format!("{prefix}: {e}"))?;
+                            if lc {
+                                lang_dirty = true;
+                            }
                             crate::validator::rules::hmi::preflight_widget_node(&screen.name, node, &db, &caps)
                                 .map_err(|e| format!("{prefix}: {e}"))?;
                             format!("'{object}': {}", done.join(", "))

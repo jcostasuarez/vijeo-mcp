@@ -2,6 +2,16 @@
 
 All notable changes to `vijeo-mcp` are documented in this file.
 
+## [1.6.0] - 2026-12-02
+
+### Full Offline HMI Migration & Resolution Adaptation (72 tools full / 55 offline / 19 compact)
+- **Offline target hardware model migration (`target_migrate` & `vdz_batch` → `target_migrate`)**: migrates a target's hardware family, model, screen resolution (`WxH`), modular `CDisplayUnitIndex` (e.g. `Model_HMIG3U:HMIDT642` ↔ non-modular `Model_HMIGTO2310`), and `CTargetColorMode` (24-bit ↔ 64K colors) directly in `PrimaryTarget/Document` with exact structural EOF round-trip verification and preflight capability/diagnostic diffing (`capability_changes`, `new_diagnostics`, `resolved_diagnostics`).
+- **Offline popup window geometry & style editing (`vdz_popup_window_edit` & `vdz_batch` → `popup_window_edit`)**: decodes and edits `PageListProperties` (`width`, `height`, `top`, `left`, `mode` `Persistent`/`PanelOnly`, `always_on_top`, `window_style` `None`/`FrameOnly`/`FrameWithTitleBar`, `lock_out_base_panel`, `description`). `vdz_panel_list` now exposes `window_width`/`window_height`, and `vdz_panel_render` automatically renders popup panels at their true window dimensions.
+- **Offline security logout & target security configuration (`vdz_security_user_edit` `op: "set_config"` & `vdz_batch` → `security_users`)**: decodes and edits `SecurityManagerStream` (`target_security_enabled`, `mode` `group`/`level`, `inactivity_timeout_enabled`/`minutes`, `secured_panel_action`/`secured_panel_id`, `unsecured_panel_action`/`unsecured_panel_id`, `secured_object_action`/`secured_object_panel_id`), surfaces `security.config` in `vdz_subsystems`, and checks dangling security logout panel references in `panel_delete`.
+- **Custom Welcome Screen & Time Management (`target_config`, `target_config_set`, `vdz_batch` → `config`)**: reads and edits `welcome_screen_enabled`, `welcome_screen_file`, `welcome_screen_source_path` (enforces JPEG `.jpg`/`.jpeg` to prevent Vijeo Error 2591 and automatically bundles the image into `DataFilesBackup/T_<N>/Splash.jpg` inside the `.vdz` archive), `time_management_enabled`, `time_management_type` (`PLCDialogTable`/`ManualConfiguration`/`SNTP`), `auto_start_time_enabled`/`seconds`, and `sntp_server` (`Document` version `>= 0x4F`).
+- **Font inspection, editing, and rendering (`vdz_panel_objects`, `panel_edit` `set_properties`, `vdz_panel_render`)**: surfaces `font=...` summaries and edits `font`, `font_type`, `font_face`, `font_size`/`font_height`, `font_width`, `font_style`, and `font_bold` on `Text`, `Switch`, `Lamp`, `DataDisplay`, `BarGraph`, `Meter`, and `AlarmSummary` (both `LangManagerData` offline and inline clipboard), and renders on-disk `Text` widgets with their resolved fonts.
+- **Proportional panel & group scaling (`panel_edit` `op: "scale"` & `vdz_batch`)**: scales an object or an entire panel by `(scale_x, scale_y)` relative to `(origin_x, origin_y)`, recursively scaling children inside groups and refitting group bounds, with optional proportional font scaling (`scale_fonts: true`).
+
 ## [1.5.0] - 2026-11-30
 
 ### Offline I/O Equipment Renaming, Scan Rate Modes, and TagDB Sync

@@ -16,7 +16,7 @@ use crate::widgets::smartobj::{self, PropInput};
 use crate::widgets::switch;
 use crate::widgets::trend;
 
-use super::disk::{is_anim_property_key, replace_node_structured_and_raw};
+use super::disk::{is_anim_property_key, is_font_property_key, replace_node_structured_and_raw, scale_node, set_font_inline};
 use super::links::{format_remap_summary, remap_node_panel_ids_breakdown};
 
 /// Parsed tail, `set_props` inputs, and variables they reference.
@@ -63,9 +63,25 @@ fn apply_node_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Resu
     if n.is_group() {
         return Err(format!("'{}' is not a smart object: it has no properties", n.name()));
     }
-    match n.kind().as_str() {
+    let mut font_props = BTreeMap::new();
+    let mut other_props = BTreeMap::new();
+    for (k, v) in props {
+        if is_font_property_key(k) {
+            font_props.insert(k.clone(), v.clone());
+        } else {
+            other_props.insert(k.clone(), v.clone());
+        }
+    }
+    let mut all_done = Vec::new();
+    if !font_props.is_empty() {
+        all_done.extend(set_font_inline(n, &font_props)?);
+    }
+    if other_props.is_empty() {
+        return Ok((all_done, Vec::new()));
+    }
+    let (done, vars) = match n.kind().as_str() {
         "AlarmSummary" => {
-            let done = alarm_summary::set_alarm_summary_properties(n, props, |q| {
+            let done = alarm_summary::set_alarm_summary_properties(n, &other_props, |q| {
                 let t = q.trim();
                 if t.is_empty() {
                     Err("alarm group name cannot be empty".into())
@@ -73,25 +89,27 @@ fn apply_node_properties(n: &mut Node, props: &BTreeMap<String, String>) -> Resu
                     Ok(t.to_owned())
                 }
             })?;
-            Ok((done, Vec::new()))
+            (done, Vec::new())
         }
-        "Switch" => switch::set_switch_properties(n, props),
-        "DataDisplay" => expr::set_data_display_properties(n, props),
-        "NativeList" => expr::set_native_list_properties(n, props),
-        "Lamp" => lamp::set_lamp_properties(n, props),
-        "BarGraph" => bargraph::set_bargraph_properties(n, props),
-        "Meter" => meter::set_meter_properties(n, props),
-        "TrendGraph" => trend::set_trend_properties(n, props),
+        "Switch" => switch::set_switch_properties(n, &other_props)?,
+        "DataDisplay" => expr::set_data_display_properties(n, &other_props)?,
+        "NativeList" => expr::set_native_list_properties(n, &other_props)?,
+        "Lamp" => lamp::set_lamp_properties(n, &other_props)?,
+        "BarGraph" => bargraph::set_bargraph_properties(n, &other_props)?,
+        "Meter" => meter::set_meter_properties(n, &other_props)?,
+        "TrendGraph" => trend::set_trend_properties(n, &other_props)?,
         kind => {
-            if let Some(bad_key) = props.keys().find(|k| !is_anim_property_key(k)) {
+            if let Some(bad_key) = other_props.keys().find(|k| !is_anim_property_key(k)) {
                 return Err(format!(
-                    "'{}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: variable, data_type, format, whole_digits, decimal_digits, zero_suppress, round_off, display_length, input_status, interlock, visibility)",
+                    "'{}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: font, font_type, font_face, font_size, font_width, font_style, font_bold, variable, data_type, format, whole_digits, decimal_digits, zero_suppress, round_off, display_length, input_status, interlock, visibility)",
                     n.name()
                 ));
             }
-            anim::set_node_anim_properties(n, props)
+            anim::set_node_anim_properties(n, &other_props)?
         }
-    }
+    };
+    all_done.extend(done);
+    Ok((all_done, vars))
 }
 
 /// Updates `props` on smart object or widget `n` (`Switch`, `DataDisplay`, `NativeList`, `AlarmSummary`,
@@ -173,7 +191,8 @@ fn classify(strings: Vec<String>) -> (Vec<String>, Vec<String>) {
             || s.contains("{F,")
             || vars.iter().any(|v| v == trimmed);
         if !internal && !trimmed.is_empty() {
-            if s.starts_with("numeric=")
+            if s.starts_with("font=")
+                || s.starts_with("numeric=")
                 || s.starts_with("length=")
                 || s.starts_with("interlock=")
                 || s.starts_with("visibility=")
@@ -296,6 +315,32 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
                 clip.node_mut(&p).resize([r[0], r[1], r[0] + width - 1, r[1] + height - 1]).map_err(err)?;
                 clip.refit_ancestors(&p).map_err(err)?;
                 format!("'{object}' resized to {width} × {height}")
+            }
+            PanelEditOp::Scale { object, scale_x, scale_y, origin_x, origin_y, scale_fonts } => {
+                let (leaves, fonts) = match object {
+                    Some(o) => {
+                        let p = resolve(clip, o)?;
+                        let (l, f, _) = scale_node(clip.node_mut(&p), None, *scale_x, *scale_y, *origin_x, *origin_y, *scale_fonts).map_err(err)?;
+                        clip.refit_ancestors(&p).map_err(err)?;
+                        (l, f)
+                    }
+                    None => {
+                        let mut total_leaves = 0usize;
+                        let mut total_fonts = 0usize;
+                        for o in &mut clip.objects {
+                            let (l, f, _) = scale_node(o, None, *scale_x, *scale_y, *origin_x, *origin_y, *scale_fonts).map_err(err)?;
+                            total_leaves += l;
+                            total_fonts += f;
+                        }
+                        (total_leaves, total_fonts)
+                    }
+                };
+                let target_label = object.as_deref().unwrap_or("panel");
+                if *scale_fonts {
+                    format!("scaled '{target_label}' by ({scale_x:.3}, {scale_y:.3}): {leaves} object(s), {fonts} font(s)")
+                } else {
+                    format!("scaled '{target_label}' by ({scale_x:.3}, {scale_y:.3}): {leaves} object(s)")
+                }
             }
             PanelEditOp::SetText { object, old, new } => {
                 let p = resolve(clip, object)?;

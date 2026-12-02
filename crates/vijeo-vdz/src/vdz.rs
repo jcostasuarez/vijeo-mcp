@@ -67,32 +67,92 @@ pub fn copy_with_project_name(src: &Path, dest: &Path, name: &str) -> VijeoResul
     Ok(())
 }
 
+/// File-level operation on non-`.SwxCF` entries in a `.vdz` archive (e.g. `DataFilesBackup/T_1/Splash.jpg`).
+#[derive(Debug, Clone)]
+pub enum DataFileOp {
+    /// Add or overwrite an entry at `zip_path` (using `/` separators).
+    Put { zip_path: String, bytes: Vec<u8> },
+    /// Remove an existing entry matching `zip_path` (case-insensitive).
+    Remove { zip_path: String },
+}
+
+/// Maps a target storage name (e.g. `"Target 1"`) to its `.vdz` data-files directory (`"DataFilesBackup/T_1"`).
+pub fn target_data_backup_dir(target_storage: &str) -> Option<String> {
+    let num: u32 = target_storage.trim().strip_prefix("Target")?.trim().parse().ok()?;
+    Some(format!("DataFilesBackup/T_{num}"))
+}
+
 /// Copies `src` to `dest` with new contents for its `.SwxCF` (same entry name); all other entries
 /// are copied without recompressing.
 pub fn replace_swx(src: &Path, dest: &Path, swx: &[u8]) -> VijeoResult<()> {
+    replace_swx_and_data_files(src, dest, swx, &[])
+}
+
+/// Copies `src` to `dest` with new contents for its `.SwxCF` (same entry name) and applies any
+/// `DataFileOp` additions/replacements/removals (such as bundling a custom Welcome Screen image
+/// under `DataFilesBackup/T_<N>/<filename>`). All untouched entries are copied without recompressing.
+pub fn replace_swx_and_data_files(src: &Path, dest: &Path, swx: &[u8], ops: &[DataFileOp]) -> VijeoResult<()> {
+    use std::collections::HashSet;
     use std::io::Write;
     fn zerr(p: &Path) -> impl Fn(zip::result::ZipError) -> VijeoError + '_ {
         move |e| VijeoError::io(p, e)
     }
+    let norm = |s: &str| s.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+    let mut skip: HashSet<String> = HashSet::new();
+    for op in ops {
+        match op {
+            DataFileOp::Put { zip_path, .. } | DataFileOp::Remove { zip_path } => {
+                skip.insert(norm(zip_path));
+            }
+        }
+    }
+
     let mut za = zip::ZipArchive::new(std::fs::File::open(src).map_err(|e| VijeoError::io(src, e))?).map_err(zerr(src))?;
     let is_swx = |n: &str| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf");
     let mut zw = zip::ZipWriter::new(std::fs::File::create(dest).map_err(|e| VijeoError::io(dest, e))?);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(1));
     let mut replaced = false;
+    let mut existing_dirs: HashSet<String> = HashSet::new();
     for i in 0..za.len() {
         let f = za.by_index_raw(i).map_err(zerr(src))?;
-        if is_swx(f.name()) && !replaced {
-            let name = f.name().to_owned();
+        let ename = f.name().to_owned();
+        if ename.ends_with('/') {
+            existing_dirs.insert(norm(&ename));
+        }
+        if is_swx(&ename) && !replaced {
             drop(f);
-            zw.start_file(name, opts).map_err(zerr(dest))?;
+            zw.start_file(ename, opts).map_err(zerr(dest))?;
             zw.write_all(swx).map_err(|e| VijeoError::io(dest, e))?;
             replaced = true;
+        } else if skip.contains(&norm(&ename)) {
+            drop(f);
         } else {
             zw.raw_copy_file(f).map_err(zerr(dest))?;
         }
     }
     if !replaced {
         return Err(VijeoError::io(src, "the .vdz does not contain any .SwxCF file"));
+    }
+    // Emit added/updated files (ensuring parent directories exist in the archive).
+    for op in ops {
+        if let DataFileOp::Put { zip_path, bytes } = op {
+            let clean = zip_path.replace('\\', "/");
+            let clean = clean.trim_start_matches('/');
+            let mut prefix = String::new();
+            let parts: Vec<&str> = clean.split('/').collect();
+            for dir in &parts[..parts.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(dir);
+                let dir_entry = format!("{prefix}/");
+                if existing_dirs.insert(norm(&dir_entry)) {
+                    zw.add_directory(&dir_entry, opts).map_err(zerr(dest))?;
+                }
+            }
+            zw.start_file(clean, opts).map_err(zerr(dest))?;
+            zw.write_all(bytes).map_err(|e| VijeoError::io(dest, e))?;
+        }
     }
     zw.finish().map_err(zerr(dest))?;
     Ok(())

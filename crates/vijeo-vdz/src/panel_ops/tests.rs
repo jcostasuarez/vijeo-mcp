@@ -416,7 +416,8 @@ fn offline_insert_all_widgets_and_from_panel() {
         assert!(ares.applied);
         assert_eq!(ares.objects.len(), 2);
         let aread = crate::screens::read_panel_objects(&mut acfb, 0, Some("base"), "Panel1").unwrap();
-        assert_eq!(aread.objects[0].strings, ["Hola McpAlarmas"]);
+        assert!(aread.objects[0].strings.iter().any(|s| s == "Hola McpAlarmas"), "{:?}", aread.objects[0].strings);
+        assert!(aread.objects[0].strings.iter().any(|s| s.starts_with("font=")), "{:?}", aread.objects[0].strings);
     }
 }
 

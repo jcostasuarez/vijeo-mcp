@@ -96,13 +96,33 @@ impl ConfigOps for Vd63Backend {
         // HMISTO531_532 in the Machine Expert examples) is treated as single-Ethernet.
         let target_idx = targets.iter().position(|x| x.storage == t.storage).unwrap_or(0);
         let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
-        let swx_changes = swx_changes_from_extended(changes)?;
+        let (splash_name_override, data_ops) = collect_welcome_screen_data_ops(&t, changes)?;
+        let mut swx_changes = swx_changes_from_extended(changes)?;
+        if let Some(fname) = splash_name_override {
+            let p = swx_changes.props.get_or_insert_with(Default::default);
+            p.welcome_screen_file = Some(fname);
+            if p.welcome_screen_enabled.is_none() {
+                p.welcome_screen_enabled = Some(true);
+            }
+        }
         let mut edit = swx::edit_target_extended(&mut cfb, &t, &swx_changes, dual)?;
         if !edit.renamed_equipment.is_empty() {
             sync_equipment_renames_in_tagdb(&mut cfb, target_idx, &edit.expected.name, &edit.renamed_equipment, &mut notes)?;
         }
         if let Some(ch) = apply_initial_panel_id(&mut cfb, &t, changes)? {
             edit.changes.push(ch);
+        }
+        if !data_ops.is_empty() {
+            for op in &data_ops {
+                if let vdz::DataFileOp::Put { zip_path, bytes } = op {
+                    edit.changes.push(ConfigChange {
+                        item: "startup".into(),
+                        field: "welcome_screen_data_file".into(),
+                        before: None,
+                        after: format!("{zip_path} ({} bytes)", bytes.len()),
+                    });
+                }
+            }
         }
         let with_hmi_type = |mut t: TargetConfig| {
             t.hmi_type = t.model.as_deref().map(|m| self.hmi_type(m, t.resolution.as_deref()));
@@ -116,7 +136,7 @@ impl ConfigOps for Vd63Backend {
         // Write next to the destination and only replace it if re-reading matches expectations.
         let tmp = unique_tmp_path(&dest);
         let written = (|| {
-            vdz::replace_swx(vdz, &tmp, &swx::into_bytes(cfb)?)?;
+            vdz::replace_swx_and_data_files(vdz, &tmp, &swx::into_bytes(cfb)?, &data_ops)?;
             let after = swx::read_targets(&mut swx::open_vdz(&tmp)?, None);
             let mut want = targets.clone();
             if let Some(w) = want.iter_mut().find(|x| x.storage == t.storage) {
@@ -1059,35 +1079,8 @@ impl ConfigOps for Vd63Backend {
         let k = target_index(&names, req.target.as_deref())?;
         let mut changes = Vec::new();
         for (i, op) in req.operations.iter().enumerate() {
-            match op {
-                SecurityUserEditOp::Add { name, password, description, group } => {
-                    let u = subsystems::add_user(&mut cfb, k, name, password, description, group.as_deref())?;
-                    changes.push(format!("added user \"{}\" (id={}, group={})", u.name, u.id, u.group.as_deref().unwrap_or("-")));
-                }
-                SecurityUserEditOp::Set { name, password, description, group } => {
-                    let grp = group.as_ref().map(|g| g.as_deref());
-                    let u = subsystems::set_user(&mut cfb, k, name, password.as_deref(), description.as_deref(), grp)?;
-                    changes.push(format!("updated user \"{}\" (id={}, group={})", u.name, u.id, u.group.as_deref().unwrap_or("-")));
-                }
-                SecurityUserEditOp::Remove { name } => {
-                    let removed = subsystems::remove_user(&mut cfb, k, name)?;
-                    if !removed {
-                        return Err(VijeoError::invalid(format!("operations[{i}]"), format!("no user named \"{}\"", name.trim())));
-                    }
-                    changes.push(format!("removed user \"{}\"", name.trim()));
-                }
-                SecurityUserEditOp::AddGroup { name, level } => {
-                    let g = subsystems::add_group(&mut cfb, k, name, *level)?;
-                    changes.push(format!("added security group \"{}\" (level={})", g.name, g.level));
-                }
-                SecurityUserEditOp::RemoveGroup { name } => {
-                    let removed = subsystems::remove_group(&mut cfb, k, name)?;
-                    if !removed {
-                        return Err(VijeoError::invalid(format!("operations[{i}]"), format!("no security group named \"{}\"", name.trim())));
-                    }
-                    changes.push(format!("removed security group \"{}\"", name.trim()));
-                }
-            }
+            let desc = apply_security_user_edit_op(&mut cfb, k, op, &format!("operations[{i}]"))?;
+            changes.push(desc);
         }
         let sec = subsystems::read_security(&mut cfb, k)?;
         let users: Vec<serde_json::Value> = sec.users.into_iter().map(|u| serde_json::to_value(u).unwrap_or_default()).collect();
@@ -1195,6 +1188,249 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
         self.overview_cfb(&mut cfb, inst.swx_path.clone(), target)
     }
+
+    fn vdz_popup_window_edit(&self, req: &VdzPopupWindowEditRequest) -> VijeoResult<VdzPopupWindowEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, _notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let mode = match &req.mode {
+            Some(m) => Some(screens::PageListProps::parse_mode(m).map_err(|e| VijeoError::invalid("mode", e))?),
+            None => None,
+        };
+        let window_style = match &req.window_style {
+            Some(s) => Some(screens::PageListProps::parse_style(s).map_err(|e| VijeoError::invalid("window_style", e))?),
+            None => None,
+        };
+        let changes_spec = screens::PopupWindowEditChanges {
+            width: req.width,
+            height: req.height,
+            top: req.top,
+            left: req.left,
+            mode,
+            always_on_top: req.always_on_top,
+            window_style,
+            lock_out_base_panel: req.lock_out_base_panel,
+            description: req.description.clone(),
+        };
+        let edited = screens::edit_popup_window(&mut cfb, k, &req.window, &changes_spec, req.dry_run)
+            .map_err(|e| VijeoError::invalid("window", e))?;
+        let written = if req.dry_run || edited.changes.is_empty() {
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            true
+        };
+        Ok(VdzPopupWindowEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            window_name: edited.window.name,
+            window_id: edited.window.window_id,
+            width: edited.window.width,
+            height: edited.window.height,
+            top: edited.window.top,
+            left: edited.window.left,
+            mode: screens::PageListProps::mode_name(edited.window.mode).to_owned(),
+            always_on_top: edited.window.always_on_top,
+            window_style: screens::PageListProps::style_name(edited.window.window_style).to_owned(),
+            lock_out_base_panel: edited.window.lock_out_base_panel,
+            description: edited.window.description,
+            changes: edited.changes,
+        })
+    }
+
+    fn target_migrate(&self, req: &TargetMigrateRequest) -> VijeoResult<TargetMigrateResult> {
+        self.require(Capability::ConfigEdit)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let target_name = names[k].clone();
+        let outcome = self.apply_target_migrate_on_cfb(
+            &mut cfb,
+            k,
+            &req.model,
+            req.display.as_deref(),
+            req.family.as_deref(),
+            req.resolution.as_deref(),
+        )?;
+
+        // Best-effort preflight impact summary (capabilities + diagnostic diff).
+        let (capability_changes, new_diagnostics, resolved_diagnostics) =
+            match validator::audit::check_target_migration(&req.path, &target_name, &outcome.after_model, None) {
+                Ok(rep) => (rep.capability_changes, rep.new_diagnostics, rep.resolved_diagnostics),
+                Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+            };
+
+        let written = if req.dry_run || outcome.changes.is_empty() {
+            notes.push(if outcome.changes.is_empty() {
+                "target already matches the requested model and resolution: nothing was written".into()
+            } else {
+                "dry_run: nothing was written".into()
+            });
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("build it with project_build (path) to verify that Vijeo accepts the migrated target".into());
+            true
+        };
+        Ok(TargetMigrateResult {
+            path: dest,
+            written,
+            target: target_name,
+            before_family: outcome.before_family,
+            after_family: outcome.after_family,
+            before_model: outcome.before_model,
+            after_model: outcome.after_model,
+            after_hmi_type: outcome.after_hmi_type,
+            before_resolution: outcome.before_resolution,
+            after_resolution: outcome.after_resolution,
+            changes: outcome.changes,
+            capability_changes,
+            new_diagnostics,
+            resolved_diagnostics,
+            notes,
+        })
+    }
+}
+
+pub(super) fn apply_security_user_edit_op(
+    cfb: &mut Cfb,
+    k: usize,
+    op: &SecurityUserEditOp,
+    field: &str,
+) -> VijeoResult<String> {
+    match op {
+        SecurityUserEditOp::Add { name, password, description, group } => {
+            let u = subsystems::add_user(cfb, k, name, password, description, group.as_deref())?;
+            Ok(format!("added user \"{}\" (id={}, group={})", u.name, u.id, u.group.as_deref().unwrap_or("-")))
+        }
+        SecurityUserEditOp::Set { name, password, description, group } => {
+            let grp = group.as_ref().map(|g| g.as_deref());
+            let u = subsystems::set_user(cfb, k, name, password.as_deref(), description.as_deref(), grp)?;
+            Ok(format!("updated user \"{}\" (id={}, group={})", u.name, u.id, u.group.as_deref().unwrap_or("-")))
+        }
+        SecurityUserEditOp::Remove { name } => {
+            let removed = subsystems::remove_user(cfb, k, name)?;
+            if !removed {
+                return Err(VijeoError::invalid(field, format!("no user named \"{}\"", name.trim())));
+            }
+            Ok(format!("removed user \"{}\"", name.trim()))
+        }
+        SecurityUserEditOp::AddGroup { name, level } => {
+            let g = subsystems::add_group(cfb, k, name, *level)?;
+            Ok(format!("added security group \"{}\" (level={})", g.name, g.level))
+        }
+        SecurityUserEditOp::RemoveGroup { name } => {
+            let removed = subsystems::remove_group(cfb, k, name)?;
+            if !removed {
+                return Err(VijeoError::invalid(field, format!("no security group named \"{}\"", name.trim())));
+            }
+            Ok(format!("removed security group \"{}\"", name.trim()))
+        }
+        SecurityUserEditOp::SetConfig {
+            target_security_enabled,
+            mode,
+            inactivity_timeout_enabled,
+            inactivity_timeout_minutes,
+            secured_panel_action,
+            secured_panel_id,
+            unsecured_panel_action,
+            unsecured_panel_id,
+            secured_object_action,
+            secured_object_panel_id,
+        } => {
+            let cfg_changes = subsystems::SecurityConfigChanges {
+                target_security_enabled: *target_security_enabled,
+                mode: mode.clone(),
+                inactivity_timeout_enabled: *inactivity_timeout_enabled,
+                inactivity_timeout_minutes: *inactivity_timeout_minutes,
+                secured_panel_action: secured_panel_action.clone(),
+                secured_panel_id: *secured_panel_id,
+                unsecured_panel_action: unsecured_panel_action.clone(),
+                unsecured_panel_id: *unsecured_panel_id,
+                secured_object_action: secured_object_action.clone(),
+                secured_object_panel_id: *secured_object_panel_id,
+            };
+            let (_, ch) = subsystems::set_security_config(cfb, k, &cfg_changes)?;
+            Ok(format!("updated security config: {}", ch.join(", ")))
+        }
+    }
+}
+
+pub(super) struct TargetMigrateOutcome {
+    pub before_family: Option<String>,
+    pub after_family: String,
+    pub before_model: Option<String>,
+    pub after_model: String,
+    pub after_hmi_type: String,
+    pub before_resolution: Option<String>,
+    pub after_resolution: String,
+    pub changes: Vec<String>,
+}
+
+fn parse_res_str(raw: &str) -> VijeoResult<(u16, u16)> {
+    let s = raw.trim();
+    let (w, h) = s
+        .split_once('x')
+        .or_else(|| s.split_once('X'))
+        .ok_or_else(|| VijeoError::invalid("resolution", format!("invalid resolution '{raw}' (expected WxH, e.g. 320x240)")))?;
+    let width: u16 = w.trim().parse().map_err(|_| VijeoError::invalid("resolution", format!("invalid width in '{raw}'")))?;
+    let height: u16 = h.trim().parse().map_err(|_| VijeoError::invalid("resolution", format!("invalid height in '{raw}'")))?;
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return Err(VijeoError::invalid("resolution", format!("resolution {width}x{height} out of range (1..=8192)")));
+    }
+    Ok((width, height))
+}
+
+pub(super) fn collect_welcome_screen_data_ops(
+    t: &TargetConfig,
+    changes: &ExtendedTargetConfigChanges,
+) -> VijeoResult<(Option<String>, Vec<vdz::DataFileOp>)> {
+    let Some(src_path) = changes.props.as_ref().and_then(|p| p.welcome_screen_source_path.as_ref()) else {
+        return Ok((None, Vec::new()));
+    };
+    if !src_path.is_file() {
+        return Err(VijeoError::invalid(
+            "props.welcome_screen_source_path",
+            format!("file does not exist: {}", src_path.display()),
+        ));
+    }
+    let bytes = std::fs::read(src_path).map_err(|e| VijeoError::io(src_path, e))?;
+    let explicit_name = changes
+        .props
+        .as_ref()
+        .and_then(|p| p.welcome_screen_file.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file_name = match explicit_name {
+        Some(n) => n.to_owned(),
+        None => src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| VijeoError::invalid("props.welcome_screen_source_path", "invalid file name"))?
+            .to_owned(),
+    };
+    if file_name.contains(['/', '\\']) {
+        return Err(VijeoError::invalid("props.welcome_screen_file", "must be a bare file name without path separators"));
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if ![".jpg", ".jpeg"].iter().any(|ext| lower.ends_with(ext)) {
+        return Err(VijeoError::invalid(
+            "props.welcome_screen_file",
+            format!("unsupported image extension for Custom Welcome Screen '{file_name}': Vijeo-Designer requires a JPEG file (.jpg or .jpeg; Error 2591)"),
+        ));
+    }
+    let dir = vdz::target_data_backup_dir(&t.storage)
+        .ok_or_else(|| VijeoError::Internal(format!("cannot map target storage '{}' to DataFilesBackup/T_<N>", t.storage)))?;
+    // Vijeo-Designer (TaylorWBCOM.dll) always reads the custom welcome screen image from
+    // `DataFilesBackup/T_<N>/Splash.jpg`, regardless of the display name stored in `PrimaryTarget/Document`.
+    let zip_path = format!("{dir}/Splash.jpg");
+    Ok((Some(file_name), vec![vdz::DataFileOp::Put { zip_path, bytes }]))
 }
 
 pub(super) fn map_recipe_edit_op(op: &RecipeEditOp) -> subsystems::RecipeEditOp {
@@ -1497,6 +1733,13 @@ pub(super) fn swx_changes_from_extended(changes: &ExtendedTargetConfigChanges) -
             serial_port: p.serial_port.clone(),
             baud_rate: p.baud_rate,
             new_name: p.new_name.clone(),
+            welcome_screen_enabled: p.welcome_screen_enabled,
+            welcome_screen_file: p.welcome_screen_file.clone(),
+            time_management_enabled: p.time_management_enabled,
+            time_management_type: p.time_management_type.clone(),
+            auto_start_time_enabled: p.auto_start_time_enabled,
+            auto_start_time_seconds: p.auto_start_time_seconds,
+            sntp_server: p.sntp_server.clone(),
         }),
         drivers: changes
             .drivers
@@ -2280,9 +2523,20 @@ impl Vd63Backend {
 
     /// Replaces `.SwxCF` inside `src_vdz` by writing to a unique temp file first and verifying re-read.
     pub(super) fn write_modified_vdz(&self, src_vdz: &Path, dest: &Path, cfb: Cfb) -> VijeoResult<()> {
+        self.write_modified_vdz_with_data_files(src_vdz, dest, cfb, &[])
+    }
+
+    /// Replaces `.SwxCF` and applies optional `DataFileOp` entries inside `src_vdz` atomically.
+    pub(super) fn write_modified_vdz_with_data_files(
+        &self,
+        src_vdz: &Path,
+        dest: &Path,
+        cfb: Cfb,
+        data_ops: &[vdz::DataFileOp],
+    ) -> VijeoResult<()> {
         let tmp = unique_tmp_path(dest);
         let r = (|| {
-            vdz::replace_swx(src_vdz, &tmp, &swx::into_bytes(cfb)?)?;
+            vdz::replace_swx_and_data_files(src_vdz, &tmp, &swx::into_bytes(cfb)?, data_ops)?;
             swx::open_vdz(&tmp)?;
             std::fs::rename(&tmp, dest).map_err(|e| VijeoError::io(dest, e))
         })();
@@ -2292,6 +2546,92 @@ impl Vd63Backend {
             self.swx_cache.invalidate(dest);
         }
         r
+    }
+
+    /// Resolves target model parameters (from the Vijeo catalog when available, or explicit overrides)
+    /// and updates `/Targets/<storage>/PrimaryTarget/Document` in-memory.
+    pub(super) fn apply_target_migrate_on_cfb(
+        &self,
+        cfb: &mut Cfb,
+        k: usize,
+        model: &str,
+        display: Option<&str>,
+        family_override: Option<&str>,
+        resolution_override: Option<&str>,
+    ) -> VijeoResult<TargetMigrateOutcome> {
+        let targets = swx::read_targets(cfb, None);
+        let t = targets
+            .get(k)
+            .ok_or_else(|| VijeoError::TargetNotFound(format!("target index {k} not found")))?
+            .clone();
+        let doc_path = format!("/Targets/{}/PrimaryTarget/Document", t.storage);
+        let doc = swx::stream(cfb, &doc_path)
+            .ok_or_else(|| VijeoError::Internal(format!("target '{}' has no {doc_path}", t.name)))?;
+
+        let sel = ModelSelector {
+            model: model.trim().to_owned(),
+            display: display.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        };
+        let (family, internal_model, hmi_type, width, height, display_unit_index, color_mode) =
+            if let Ok(cat) = self.catalog.get() {
+                let spec = cat.resolve_migration_target(&sel)?;
+                let (w, h) = match resolution_override {
+                    Some(r) => parse_res_str(r)?,
+                    None => (spec.screen_width, spec.screen_height),
+                };
+                let fam = family_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(spec.family);
+                (fam, spec.model, spec.hmi_type, w, h, Some(spec.display_unit_index), spec.color_mode)
+            } else {
+                let fam = family_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        VijeoError::invalid(
+                            "family",
+                            "Vijeo TargetInfo catalog is not available in pure offline mode: specify explicit `family` and `resolution` (e.g. family=\"Target_HMIGTO\", resolution=\"320x240\")",
+                        )
+                    })?
+                    .to_owned();
+                let res_raw = resolution_override.ok_or_else(|| {
+                    VijeoError::invalid(
+                        "resolution",
+                        "Vijeo TargetInfo catalog is not available in pure offline mode: specify explicit `resolution` (e.g. \"320x240\")",
+                    )
+                })?;
+                let (w, h) = parse_res_str(res_raw)?;
+                let m = sel.model.clone();
+                (fam, m.clone(), m, w, h, None, None)
+            };
+
+        let (new_doc, changes) = swx::edit_target_model(
+            &doc,
+            &swx::TargetModelEdits {
+                family: &family,
+                model: &internal_model,
+                width,
+                height,
+                display_unit_index,
+                color_mode,
+            },
+        )
+        .map_err(|e| VijeoError::invalid("model", e))?;
+        if new_doc != doc {
+            swx::write_stream(cfb, &doc_path, &new_doc)?;
+        }
+        Ok(TargetMigrateOutcome {
+            before_family: t.family,
+            after_family: family,
+            before_model: t.model,
+            after_model: internal_model,
+            after_hmi_type: hmi_type,
+            before_resolution: t.resolution,
+            after_resolution: format!("{width}x{height}"),
+            changes,
+        })
     }
 
     fn open_vdz_or_swx(&self, path: &Path) -> VijeoResult<Cfb> {
@@ -2654,6 +2994,8 @@ fn screens_of(cfb: &mut Cfb, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo
                 panel_ref: (s.group == screens::BASE).then(|| format!("BP:\\{}", s.path())),
                 window_number: s.window.as_ref().map(|w| w.1),
                 window: s.window.map(|w| w.0),
+                window_width: s.window_width,
+                window_height: s.window_height,
                 objects: s.objects,
             });
         }

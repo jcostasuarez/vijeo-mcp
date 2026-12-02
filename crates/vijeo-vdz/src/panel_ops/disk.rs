@@ -944,7 +944,451 @@ fn is_non_expr_property_key(key: &str) -> bool {
             | "display_length"
             | "length"
             | "displaylength"
+            | "font"
+            | "font_type"
+            | "fonttype"
+            | "font_face"
+            | "fontface"
+            | "truetype_font_face"
+            | "truetypefontface"
+            | "font_size"
+            | "fontsize"
+            | "font_height"
+            | "fontheight"
+            | "font_height_or_size"
+            | "fontheightorsize"
+            | "font_width"
+            | "fontwidth"
+            | "font_style"
+            | "fontstyle"
+            | "font_bold"
+            | "fontbold"
+            | "bold"
     )
+}
+
+pub(super) fn is_font_property_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "font"
+            | "font_type"
+            | "fonttype"
+            | "font_face"
+            | "fontface"
+            | "truetype_font_face"
+            | "truetypefontface"
+            | "font_size"
+            | "fontsize"
+            | "font_height"
+            | "fontheight"
+            | "font_height_or_size"
+            | "fontheightorsize"
+            | "font_width"
+            | "fontwidth"
+            | "font_style"
+            | "fontstyle"
+            | "font_bold"
+            | "fontbold"
+            | "bold"
+    )
+}
+
+fn shapes_font_to_hmi(f: &shapes::Font) -> crate::widgets::hmi::LanguageFont {
+    crate::widgets::hmi::LanguageFont {
+        font_type: f.font_type,
+        style: f.style,
+        tt_height: f.tt_height,
+        tt_width: f.tt_width,
+        tt_face: f.tt_face.clone().unwrap_or_default(),
+        gp_height: f.gp_height,
+        gp_width: f.gp_width,
+        gp_face: f.gp_face,
+        b8: f.charset,
+        psp_size: f.agfa_size,
+        psp_face: f.agfa_face,
+    }
+}
+
+fn hmi_font_to_shapes(f: &crate::widgets::hmi::LanguageFont) -> shapes::Font {
+    shapes::Font {
+        version: 4,
+        font_type: f.font_type,
+        style: f.style,
+        tt_height: f.tt_height,
+        tt_width: f.tt_width,
+        tt_face: Some(f.tt_face.clone()),
+        gp_height: f.gp_height,
+        gp_width: f.gp_width,
+        gp_face: f.gp_face,
+        charset: f.b8,
+        agfa_size: f.psp_size,
+        agfa_face: f.psp_face,
+    }
+}
+
+fn apply_font_to_label_storage_inline(
+    labels: &mut LabelStorage,
+    font_props: &BTreeMap<String, String>,
+) -> Result<Option<String>, String> {
+    let mut summary = None;
+    for lb in &mut labels.labels {
+        if let Some(list) = &mut lb.texts {
+            for item in &mut list.items {
+                let base = item
+                    .font
+                    .as_ref()
+                    .map(hmi_font_to_shapes)
+                    .unwrap_or_else(|| hmi_font_to_shapes(&item.base_font));
+                let updated = shapes::Font::apply_properties(Some(&base), font_props)?;
+                summary = Some(match &updated {
+                    Some(f) => f.summary(),
+                    None => "inherit".into(),
+                });
+                item.font = updated.as_ref().map(shapes_font_to_hmi);
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Applies font property edits on an inline/clipboard node (`save_flags & 1 != 0`).
+pub(super) fn set_font_inline(n: &mut Node, font_props: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+    let kind = n.kind();
+    let name_owned = n.name();
+    match kind.as_str() {
+        "Text" => {
+            let mut t = shapes::Text::parse(n.class_data())?;
+            let Some(langs) = &mut t.languages else {
+                return Err(format!("'{name_owned}' has no embedded language list"));
+            };
+            let mut summary = String::new();
+            for entry in &mut langs.entries {
+                let base = entry.font.as_ref().unwrap_or(&entry.language_font);
+                let updated = shapes::Font::apply_properties(Some(base), font_props)?;
+                summary = updated.as_ref().map(|f| f.summary()).unwrap_or_else(|| "inherit".into());
+                entry.font = updated;
+            }
+            n.set_class_data(&t.write())?;
+            Ok(vec![format!("font → {summary}")])
+        }
+        "Switch" => {
+            let mut s = Switch::parse(n.class_data())?;
+            let sum = apply_font_to_label_storage_inline(&mut s.labels, font_props)?
+                .ok_or_else(|| format!("'{name_owned}' has no embedded label texts"))?;
+            n.set_class_data(&s.to_bytes())?;
+            Ok(vec![format!("font → {sum}")])
+        }
+        "Lamp" => {
+            let mut l = Lamp::parse(n.class_data())?;
+            let sum = apply_font_to_label_storage_inline(&mut l.labels, font_props)?
+                .ok_or_else(|| format!("'{name_owned}' has no embedded label texts"))?;
+            n.set_class_data(&l.to_bytes())?;
+            Ok(vec![format!("font → {sum}")])
+        }
+        "DataDisplay" => {
+            let mut d = DataDisplay::parse(n.class_data())?;
+            let sum = apply_font_to_label_storage_inline(&mut d.labels, font_props)?
+                .ok_or_else(|| format!("'{name_owned}' has no embedded label texts"))?;
+            n.set_class_data(&d.to_bytes())?;
+            Ok(vec![format!("font → {sum}")])
+        }
+        "BarGraph" => {
+            let mut bg = BarGraph::parse(n.class_data())?;
+            let sum = apply_font_to_label_storage_inline(&mut bg.labels, font_props)?
+                .ok_or_else(|| format!("'{name_owned}' has no embedded label texts"))?;
+            n.set_class_data(&bg.write())?;
+            Ok(vec![format!("font → {sum}")])
+        }
+        "Meter" => {
+            let mut m = Meter::parse(n.class_data())?;
+            let sum = apply_font_to_label_storage_inline(&mut m.labels, font_props)?
+                .ok_or_else(|| format!("'{name_owned}' has no embedded label texts"))?;
+            n.set_class_data(&m.write())?;
+            Ok(vec![format!("font → {sum}")])
+        }
+        "AlarmSummary" => {
+            let mut a = AlarmSummary::parse(n.class_data())?;
+            let mut sum = None;
+            for lb in a.labels_mut() {
+                if let Some(list) = &mut lb.texts {
+                    for item in &mut list.items {
+                        let base = item
+                            .font
+                            .as_ref()
+                            .map(hmi_font_to_shapes)
+                            .unwrap_or_else(|| hmi_font_to_shapes(&item.base_font));
+                        let updated = shapes::Font::apply_properties(Some(&base), font_props)?;
+                        sum = Some(updated.as_ref().map(|f| f.summary()).unwrap_or_else(|| "inherit".into()));
+                        item.font = updated.as_ref().map(shapes_font_to_hmi);
+                    }
+                }
+            }
+            let sum = sum.ok_or_else(|| format!("'{name_owned}' has no embedded label texts"))?;
+            n.set_class_data(&a.write())?;
+            Ok(vec![format!("font → {sum}")])
+        }
+        _ => Err(format!(
+            "'{name_owned}' ({kind}) does not support font properties (supported on: Text, Switch, Lamp, DataDisplay, BarGraph, Meter, AlarmSummary)"
+        )),
+    }
+}
+
+/// Applies font property edits on an on-disk node (updating `LangManagerData` for its `string_id`s,
+/// or falling back to inline `LanguageDataList` when embedded). Returns `(changes, lang_dirty)`.
+pub(super) fn set_font_offline(
+    n: &mut Node,
+    lang: &mut LangTable,
+    font_props: &BTreeMap<String, String>,
+) -> Result<(Vec<String>, bool), String> {
+    let kind = n.kind();
+    let name_owned = n.name();
+    let supported = matches!(
+        kind.as_str(),
+        "Text" | "Switch" | "Lamp" | "DataDisplay" | "BarGraph" | "Meter" | "AlarmSummary"
+    );
+    if !supported {
+        return Err(format!(
+            "'{name_owned}' ({kind}) does not support font properties (supported on: Text, Switch, Lamp, DataDisplay, BarGraph, Meter, AlarmSummary)"
+        ));
+    }
+    let ids = own_string_ids(n);
+    if ids.is_empty() {
+        // Fallback for objects that still carry inline texts (`save_flags & 1 != 0`).
+        let done = set_font_inline(n, font_props)?;
+        return Ok((done, false));
+    }
+    let default_lang_font = lang
+        .language_font(0)
+        .and_then(|b| shapes::Font::from_bytes(&b).ok());
+    let mut summary = String::new();
+    let mut updated_any = false;
+    for id in ids {
+        if !lang.has(id) {
+            continue;
+        }
+        for li in 0..lang.languages as usize {
+            if lang.text_for_language(li, id).is_none() {
+                continue;
+            }
+            let cur = lang
+                .font_of_for_language(li, id)
+                .and_then(|b| shapes::Font::from_bytes(&b).ok())
+                .or_else(|| {
+                    lang.language_font(li)
+                        .and_then(|b| shapes::Font::from_bytes(&b).ok())
+                })
+                .or_else(|| default_lang_font.clone());
+            let new_font = shapes::Font::apply_properties(cur.as_ref(), font_props)?;
+            if li == 0 {
+                summary = new_font.as_ref().map(|f| f.summary()).unwrap_or_else(|| "inherit".into());
+            }
+            let bytes = new_font.as_ref().map(|f| f.to_bytes());
+            lang.set_font_for_language(li, id, bytes.as_deref())?;
+            updated_any = true;
+        }
+    }
+    if !updated_any {
+        return Err(format!("'{name_owned}' has no LangManagerData text entry to update font on"));
+    }
+    Ok((vec![format!("font → {summary}")], true))
+}
+
+fn scale_label_storage_inline(storage: &mut crate::widgets::hmi::LabelStorage, factor: f64) -> bool {
+    let mut changed = false;
+    for lb in &mut storage.labels {
+        if let Some(list) = &mut lb.texts {
+            for item in &mut list.items {
+                let base = item
+                    .font
+                    .as_ref()
+                    .map(hmi_font_to_shapes)
+                    .unwrap_or_else(|| hmi_font_to_shapes(&item.base_font));
+                item.font = Some(shapes_font_to_hmi(&base.scaled(factor)));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Scales an inline font inside a leaf node's embedded language/label list by `factor` (best-effort; returns `true` if updated).
+fn scale_font_inline(n: &mut Node, factor: f64) -> Result<bool, String> {
+    let kind = n.kind();
+    match kind.as_str() {
+        "Text" => {
+            let mut tx = shapes::Text::parse(n.class_data())?;
+            let Some(langs) = &mut tx.languages else {
+                return Ok(false);
+            };
+            let mut changed = false;
+            for entry in &mut langs.entries {
+                let base = entry.font.as_ref().unwrap_or(&entry.language_font);
+                entry.font = Some(base.scaled(factor));
+                changed = true;
+            }
+            if changed {
+                n.set_class_data(&tx.write())?;
+            }
+            Ok(changed)
+        }
+        "Switch" => {
+            let mut s = Switch::parse(n.class_data())?;
+            let changed = scale_label_storage_inline(&mut s.labels, factor);
+            if changed {
+                n.set_class_data(&s.to_bytes())?;
+            }
+            Ok(changed)
+        }
+        "Lamp" => {
+            let mut l = Lamp::parse(n.class_data())?;
+            let changed = scale_label_storage_inline(&mut l.labels, factor);
+            if changed {
+                n.set_class_data(&l.to_bytes())?;
+            }
+            Ok(changed)
+        }
+        "DataDisplay" => {
+            let mut d = DataDisplay::parse(n.class_data())?;
+            let changed = scale_label_storage_inline(&mut d.labels, factor);
+            if changed {
+                n.set_class_data(&d.to_bytes())?;
+            }
+            Ok(changed)
+        }
+        "BarGraph" => {
+            let mut b = BarGraph::parse(n.class_data())?;
+            let changed = scale_label_storage_inline(&mut b.labels, factor);
+            if changed {
+                n.set_class_data(&b.write())?;
+            }
+            Ok(changed)
+        }
+        "Meter" => {
+            let mut m = Meter::parse(n.class_data())?;
+            let changed = scale_label_storage_inline(&mut m.labels, factor);
+            if changed {
+                n.set_class_data(&m.write())?;
+            }
+            Ok(changed)
+        }
+        "AlarmSummary" => {
+            let mut a = AlarmSummary::parse(n.class_data())?;
+            let mut changed = false;
+            for lb in a.labels_mut() {
+                if let Some(list) = &mut lb.texts {
+                    for item in &mut list.items {
+                        let base = item
+                            .font
+                            .as_ref()
+                            .map(hmi_font_to_shapes)
+                            .unwrap_or_else(|| hmi_font_to_shapes(&item.base_font));
+                        item.font = Some(shapes_font_to_hmi(&base.scaled(factor)));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                n.set_class_data(&a.write())?;
+            }
+            Ok(changed)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn scale_rect(r: [i32; 4], sx: f64, sy: f64, ox: i32, oy: i32) -> [i32; 4] {
+    let x1 = ox + ((r[0] - ox) as f64 * sx).round() as i32;
+    let y1 = oy + ((r[1] - oy) as f64 * sy).round() as i32;
+    let w = ((r[2] - r[0] + 1) as f64 * sx).round().max(1.0) as i32;
+    let h = ((r[3] - r[1] + 1) as f64 * sy).round().max(1.0) as i32;
+    [x1, y1, x1 + w - 1, y1 + h - 1]
+}
+
+/// Recursively scales `n` (including children inside groups, refitting group bounds) by `(sx, sy)`
+/// relative to `(ox, oy)`, optionally scaling fonts (`LangManagerData` when `lang` is `Some`, or
+/// inline `LanguageDataList` otherwise). Returns `(scaled_leaves, scaled_fonts, lang_dirty)`.
+pub(super) fn scale_node(
+    n: &mut Node,
+    mut lang: Option<&mut LangTable>,
+    sx: f64,
+    sy: f64,
+    ox: i32,
+    oy: i32,
+    scale_fonts: bool,
+) -> Result<(usize, usize, bool), String> {
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+        return Err(format!("scale factors must be positive finite numbers (got scale_x={sx}, scale_y={sy})"));
+    }
+    if let Node::Group { children, .. } = n {
+        let mut leaves = 0usize;
+        let mut fonts = 0usize;
+        let mut dirty = false;
+        for (_, child) in children.iter_mut() {
+            let (l, f, d) = scale_node(child, lang.as_deref_mut(), sx, sy, ox, oy, scale_fonts)?;
+            leaves += l;
+            fonts += f;
+            dirty |= d;
+        }
+        n.refit()?;
+        return Ok((leaves, fonts, dirty));
+    }
+
+    let r = n.rect();
+    let nr = scale_rect(r, sx, sy, ox, oy);
+    n.resize(nr)?;
+
+    let mut fonts = 0usize;
+    let mut dirty = false;
+    if scale_fonts {
+        let factor = sx.min(sy);
+        let kind = n.kind();
+        let font_capable = matches!(
+            kind.as_str(),
+            "Text" | "Switch" | "Lamp" | "DataDisplay" | "BarGraph" | "Meter" | "AlarmSummary"
+        );
+        if font_capable {
+            let ids = own_string_ids(n);
+            if !ids.is_empty() {
+                if let Some(lt) = lang {
+                    let default_lang_font = lt
+                        .language_font(0)
+                        .and_then(|b| shapes::Font::from_bytes(&b).ok());
+                    let mut node_scaled = false;
+                    for id in ids {
+                        if !lt.has(id) {
+                            continue;
+                        }
+                        for li in 0..lt.languages as usize {
+                            if lt.text_for_language(li, id).is_none() {
+                                continue;
+                            }
+                            let cur = lt
+                                .font_of_for_language(li, id)
+                                .and_then(|b| shapes::Font::from_bytes(&b).ok())
+                                .or_else(|| {
+                                    lt.language_font(li)
+                                        .and_then(|b| shapes::Font::from_bytes(&b).ok())
+                                })
+                                .or_else(|| default_lang_font.clone());
+                            if let Some(f) = cur {
+                                let sf = f.scaled(factor);
+                                lt.set_font_for_language(li, id, Some(&sf.to_bytes()))?;
+                                dirty = true;
+                                node_scaled = true;
+                            }
+                        }
+                    }
+                    if node_scaled {
+                        fonts += 1;
+                    }
+                }
+            } else if scale_font_inline(n, factor)? {
+                fonts += 1;
+            }
+        }
+    }
+
+    Ok((1, fonts, dirty))
 }
 
 /// Canonicalizes variable identifiers in widget expression properties against `TagDb` so compiled
@@ -970,10 +1414,11 @@ fn canonicalize_props_for_widget(props: &BTreeMap<String, String>, db: &TagDb) -
 pub(super) fn set_properties_offline(
     n: &mut Node,
     props: &BTreeMap<String, String>,
+    lang: &mut LangTable,
     db: &TagDb,
     so_items: &BTreeMap<String, smartobj::SoItem>,
     alarm_groups: &[(u32, String)],
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, bool), String> {
     if props.is_empty() {
         return Err("no properties specified".into());
     }
@@ -1029,18 +1474,42 @@ pub(super) fn set_properties_offline(
             t.item = None;
         }
         smartobj::write(n, &t)?;
-        return Ok(done);
+        return Ok((done, false));
     }
 
     if n.is_group() {
         return Err(format!("'{name_owned}' is not a smart object: it has no properties"));
     }
 
-    if kind == "AlarmSummary" {
-        return alarm_summary::set_alarm_summary_properties(n, props, |q| resolve_alarm_group_name(alarm_groups, q));
+    let mut font_props = BTreeMap::new();
+    let mut other_props = BTreeMap::new();
+    for (k, v) in props {
+        if is_font_property_key(k) {
+            font_props.insert(k.clone(), v.clone());
+        } else {
+            other_props.insert(k.clone(), v.clone());
+        }
     }
 
-    let canon_props = canonicalize_props_for_widget(props, db);
+    let mut all_done = Vec::new();
+    let mut lang_dirty = false;
+    if !font_props.is_empty() {
+        let (fdone, ldirty) = set_font_offline(n, lang, &font_props)?;
+        all_done.extend(fdone);
+        lang_dirty |= ldirty;
+    }
+
+    if other_props.is_empty() {
+        return Ok((all_done, lang_dirty));
+    }
+
+    if kind == "AlarmSummary" {
+        let done = alarm_summary::set_alarm_summary_properties(n, &other_props, |q| resolve_alarm_group_name(alarm_groups, q))?;
+        all_done.extend(done);
+        return Ok((all_done, lang_dirty));
+    }
+
+    let canon_props = canonicalize_props_for_widget(&other_props, db);
     let (done, vars) = match kind.as_str() {
         "Switch" => switch::set_switch_properties(n, &canon_props)?,
         "DataDisplay" => expr::set_data_display_properties(n, &canon_props)?,
@@ -1052,7 +1521,7 @@ pub(super) fn set_properties_offline(
         _ => {
             if let Some(bad_key) = canon_props.keys().find(|k| !is_anim_property_key(k)) {
                 return Err(format!(
-                    "'{name_owned}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: variable, data_type, format, whole_digits, decimal_digits, zero_suppress, round_off, display_length, input_status, interlock, visibility)"
+                    "'{name_owned}' is not a smart object and does not support property '{bad_key}' (supported on {kind}: font, font_type, font_face, font_size, font_width, font_style, font_bold, variable, data_type, format, whole_digits, decimal_digits, zero_suppress, round_off, display_length, input_status, interlock, visibility)"
                 ));
             }
             anim::set_node_anim_properties(n, &canon_props)?
@@ -1064,7 +1533,8 @@ pub(super) fn set_properties_offline(
     if !vars.is_empty() {
         resolve_node_links(n, db)?;
     }
-    Ok(done)
+    all_done.extend(done);
+    Ok((all_done, lang_dirty))
 }
 
 #[cfg(test)]
@@ -1189,6 +1659,64 @@ mod tests {
         // Exact binary round-trip verification of cloned GraphicalObject.
         let bytes = cloned_po.stream();
         PanelObjects::parse(&bytes).unwrap();
+    }
+
+    #[test]
+    fn offline_font_edit_updates_text_v11_and_v10_and_surfaces_in_panel_objects() {
+        let mut lang = make_two_lang_table();
+        let mut n11 = make_text_v11_disk_node("TitleV11", 10);
+        let mut n10 = make_text_v10_disk_node("TitleV10", 11);
+
+        // 1. Set GP font shorthand on Text v11 (inside batch).
+        let mut props = BTreeMap::new();
+        props.insert("font".into(), "GPFontModern6x10 Bold".into());
+        let (done, dirty) = lang.batch(|lt| set_font_offline(&mut n11, lt, &props)).unwrap();
+        assert!(dirty);
+        assert_eq!(done, vec!["font → GP/GPFontModern6x10 6x10 Bold"]);
+        let f11 = shapes::Font::from_bytes(&lang.font_of(10).unwrap()).unwrap();
+        assert_eq!((f11.font_type, f11.gp_face, f11.gp_width, f11.gp_height, f11.style), (shapes::FONT_GP, 9, 6, 10, shapes::STYLE_BOLD));
+        let f11_es = shapes::Font::from_bytes(&lang.font_of_for_language(1, 10).unwrap()).unwrap();
+        assert_eq!(f11_es, f11);
+
+        // 2. Set TrueType font via granular properties on Text v10 (outside batch).
+        let mut props2 = BTreeMap::new();
+        props2.insert("font_face".into(), "Arial".into());
+        props2.insert("font_size".into(), "14".into());
+        props2.insert("font_bold".into(), "true".into());
+        let (done2, dirty2) = set_font_offline(&mut n10, &mut lang, &props2).unwrap();
+        assert!(dirty2);
+        assert_eq!(done2, vec!["font → TrueType/Arial 14 Bold"]);
+        let f10 = shapes::Font::from_bytes(&lang.font_of(11).unwrap()).unwrap();
+        assert_eq!(
+            (f10.font_type, f10.tt_face.as_deref(), f10.tt_height, f10.tt_width, f10.style),
+            (shapes::FONT_TRUETYPE, Some("Arial"), -14, 700, shapes::STYLE_BOLD)
+        );
+
+        // 3. Re-parse LangManagerData to verify exact binary integrity.
+        let reparsed = LangTable::parse(lang.b.clone()).unwrap();
+        assert_eq!(reparsed.text(10), Some("Unifilar SET 3"));
+        assert_eq!(reparsed.text_for_language(1, 11), Some("Generador SET 3"));
+        assert_eq!(shapes::Font::from_bytes(&reparsed.font_of(10).unwrap()).unwrap(), f11);
+        assert_eq!(shapes::Font::from_bytes(&reparsed.font_of(11).unwrap()).unwrap(), f10);
+
+        // 4. Verify `font=` is surfaced in `parse_panel_objects`.
+        let po = PanelObjects {
+            version: 2,
+            objects: vec![([0u8; 16], n11.clone()), ([0u8; 16], n10.clone())],
+            footer: vec![0, 0, 0, 0, 0],
+        };
+        let objs = crate::screens::parse_panel_objects(&po.stream(), Some(&reparsed)).unwrap();
+        assert!(objs[0].strings.iter().any(|s| s == "font=GP/GPFontModern6x10 6x10 Bold"), "{:?}", objs[0].strings);
+        assert!(objs[1].strings.iter().any(|s| s == "font=TrueType/Arial 14 Bold"), "{:?}", objs[1].strings);
+
+        // 5. Clearing font override with "inherit" removes per-entry font cleanly.
+        let mut props3 = BTreeMap::new();
+        props3.insert("font".into(), "inherit".into());
+        let (done3, dirty3) = set_font_offline(&mut n11, &mut lang, &props3).unwrap();
+        assert!(dirty3);
+        assert_eq!(done3, vec!["font → inherit"]);
+        assert!(lang.font_of(10).is_none());
+        LangTable::parse(lang.b.clone()).unwrap();
     }
 }
 

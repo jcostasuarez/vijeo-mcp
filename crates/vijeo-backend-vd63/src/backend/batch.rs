@@ -2,13 +2,13 @@
 
 use vijeo_core::*;
 
-use crate::{actions, panel_ops, screens, subsystems, swx, validator};
+use crate::{actions, panel_ops, screens, subsystems, swx, validator, vdz};
 
 use super::offline_ops::{
-    apply_initial_panel_id, apply_variables_on_cfb, clone_panel_dispatch, map_action_edit_op, map_datalog_edit_op,
-    map_recipe_edit_op, resolve_scan_group_location, select_single_target, swx_changes_from_extended,
-    sync_equipment_remove_in_tagdb, sync_equipment_renames_in_tagdb, sync_scan_group_rename_in_tagdb,
-    sync_scan_group_to_tagdb, target_index,
+    apply_initial_panel_id, apply_security_user_edit_op, apply_variables_on_cfb, clone_panel_dispatch,
+    collect_welcome_screen_data_ops, map_action_edit_op, map_datalog_edit_op, map_recipe_edit_op,
+    resolve_scan_group_location, select_single_target, swx_changes_from_extended, sync_equipment_remove_in_tagdb,
+    sync_equipment_renames_in_tagdb, sync_scan_group_rename_in_tagdb, sync_scan_group_to_tagdb, target_index,
 };
 use super::{check_vdz_input, Cfb, Vd63Backend};
 
@@ -32,6 +32,8 @@ fn batch_step_kind(step: &VdzBatchStep) -> &'static str {
         VdzBatchStep::SecurityUsers { .. } => "security_users",
         VdzBatchStep::Recipes { .. } => "recipes",
         VdzBatchStep::DataLogging { .. } => "data_logging",
+        VdzBatchStep::PopupWindowEdit { .. } => "popup_window_edit",
+        VdzBatchStep::TargetMigrate { .. } => "target_migrate",
     }
 }
 
@@ -100,10 +102,11 @@ impl Vd63Backend {
         };
 
         let mut step_summaries = Vec::with_capacity(total_steps);
+        let mut data_ops: Vec<vdz::DataFileOp> = Vec::new();
         for (idx, step) in req.steps.iter().enumerate() {
             report_progress((idx + 1) as u64, total_progress, &format!("Executing step {}/{total_steps}...", idx + 1));
             let summary = self
-                .execute_batch_step(&mut cfb, k, &mut target_name, idx, step, &mut warnings)
+                .execute_batch_step(&mut cfb, k, &mut target_name, idx, step, &mut warnings, &mut data_ops)
                 .map_err(|e| enrich_step_error(idx, total_steps, batch_step_kind(step), e))?;
             step_summaries.push(summary);
         }
@@ -147,7 +150,7 @@ impl Vd63Backend {
             false
         } else {
             report_progress(total_progress, total_progress, "Writing .vdz atomically...");
-            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            self.write_modified_vdz_with_data_files(&req.path, &dest, cfb, &data_ops)?;
             true
         };
 
@@ -163,6 +166,7 @@ impl Vd63Backend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_batch_step(
         &self,
         cfb: &mut Cfb,
@@ -171,6 +175,7 @@ impl Vd63Backend {
         idx: usize,
         step: &VdzBatchStep,
         warnings: &mut Vec<String>,
+        data_ops: &mut Vec<vdz::DataFileOp>,
     ) -> VijeoResult<String> {
         let step_field = format!("steps[{idx}]");
         match step {
@@ -194,7 +199,17 @@ impl Vd63Backend {
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
                 let dual = t.model.as_deref().and_then(|m| self.catalog.get().ok()?.dual_ethernet(m)).unwrap_or(false);
-                let swx_changes = swx_changes_from_extended(changes)?;
+                let (splash_override, ops) = collect_welcome_screen_data_ops(&t, changes)?;
+                let mut swx_changes = swx_changes_from_extended(changes)?;
+                if let Some(fname) = splash_override {
+                    let p = swx_changes.props.get_or_insert_with(Default::default);
+                    p.welcome_screen_file = Some(fname);
+                    if p.welcome_screen_enabled.is_none() {
+                        p.welcome_screen_enabled = Some(true);
+                    }
+                }
+                let data_count = ops.len();
+                data_ops.extend(ops);
                 let mut edit = swx::edit_target_extended(cfb, &t, &swx_changes, dual)?;
                 if !edit.renamed_equipment.is_empty() {
                     sync_equipment_renames_in_tagdb(cfb, k, &edit.expected.name, &edit.renamed_equipment, warnings)?;
@@ -208,7 +223,7 @@ impl Vd63Backend {
                         *target_name = trimmed.to_owned();
                     }
                 }
-                Ok(format!("config: {} change(s)", edit.changes.len()))
+                Ok(format!("config: {} change(s)", edit.changes.len() + data_count))
             }
             VdzBatchStep::PanelCreate { kind, name, folder } => {
                 let created = match kind {
@@ -437,39 +452,8 @@ impl Vd63Backend {
                 }
                 let mut count = 0usize;
                 for (oi, op) in operations.iter().enumerate() {
-                    match op {
-                        SecurityUserEditOp::Add { name, password, description, group } => {
-                            subsystems::add_user(cfb, k, name, password, description, group.as_deref())?;
-                            count += 1;
-                        }
-                        SecurityUserEditOp::Set { name, password, description, group } => {
-                            let grp = group.as_ref().map(|g| g.as_deref());
-                            subsystems::set_user(cfb, k, name, password.as_deref(), description.as_deref(), grp)?;
-                            count += 1;
-                        }
-                        SecurityUserEditOp::Remove { name } => {
-                            if !subsystems::remove_user(cfb, k, name)? {
-                                return Err(VijeoError::invalid(
-                                    format!("{step_field}.operations[{oi}]"),
-                                    format!("no user named \"{}\"", name.trim()),
-                                ));
-                            }
-                            count += 1;
-                        }
-                        SecurityUserEditOp::AddGroup { name, level } => {
-                            subsystems::add_group(cfb, k, name, *level)?;
-                            count += 1;
-                        }
-                        SecurityUserEditOp::RemoveGroup { name } => {
-                            if !subsystems::remove_group(cfb, k, name)? {
-                                return Err(VijeoError::invalid(
-                                    format!("{step_field}.operations[{oi}]"),
-                                    format!("no security group named \"{}\"", name.trim()),
-                                ));
-                            }
-                            count += 1;
-                        }
-                    }
+                    apply_security_user_edit_op(cfb, k, op, &format!("{step_field}.operations[{oi}]"))?;
+                    count += 1;
                 }
                 Ok(format!("security_users: {count} operation(s)"))
             }
@@ -490,6 +474,64 @@ impl Vd63Backend {
                 let outcome = subsystems::edit_data_logging_offline(cfb, k, &ops, false)?;
                 warnings.extend(outcome.warnings);
                 Ok(format!("data_logging: {} change(s)", outcome.changes.len()))
+            }
+            VdzBatchStep::PopupWindowEdit {
+                window,
+                width,
+                height,
+                top,
+                left,
+                mode,
+                always_on_top,
+                window_style,
+                lock_out_base_panel,
+                description,
+            } => {
+                let parsed_mode = match mode {
+                    Some(m) => Some(screens::PageListProps::parse_mode(m).map_err(|e| VijeoError::invalid(&step_field, e))?),
+                    None => None,
+                };
+                let parsed_style = match window_style {
+                    Some(s) => Some(screens::PageListProps::parse_style(s).map_err(|e| VijeoError::invalid(&step_field, e))?),
+                    None => None,
+                };
+                let spec = screens::PopupWindowEditChanges {
+                    width: *width,
+                    height: *height,
+                    top: *top,
+                    left: *left,
+                    mode: parsed_mode,
+                    always_on_top: *always_on_top,
+                    window_style: parsed_style,
+                    lock_out_base_panel: *lock_out_base_panel,
+                    description: description.clone(),
+                };
+                let edited = screens::edit_popup_window(cfb, k, window, &spec, false)
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                Ok(format!(
+                    "popup_window_edit ({}): {} change(s) ({}x{})",
+                    edited.window.name,
+                    edited.changes.len(),
+                    edited.window.width,
+                    edited.window.height
+                ))
+            }
+            VdzBatchStep::TargetMigrate { model, display, family, resolution } => {
+                let outcome = self.apply_target_migrate_on_cfb(
+                    cfb,
+                    k,
+                    model,
+                    display.as_deref(),
+                    family.as_deref(),
+                    resolution.as_deref(),
+                )?;
+                Ok(format!(
+                    "target_migrate: {} ({}) → {} ({})",
+                    outcome.before_model.as_deref().unwrap_or("?"),
+                    outcome.before_resolution.as_deref().unwrap_or("?"),
+                    outcome.after_model,
+                    outcome.after_resolution
+                ))
             }
         }
     }
@@ -1001,6 +1043,166 @@ mod tests {
             "TagDatabase still contains removed equipment scan group: {:?}",
             db.groups.get("scan")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdz_batch_full_hmi_adaptation_workflow() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !corpus.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vijeo-batch-hmi-adapt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("adapted_55.vdz");
+        let splash = dir.join("airport_logo.jpg");
+        std::fs::copy(&corpus, &work).unwrap();
+        std::fs::write(&splash, b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xD9").unwrap();
+
+        let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
+        let cfg = backend.config().unwrap();
+
+        // Discover an existing base panel ID and text/shape object to verify scaling + font + security logout.
+        let screens_before = cfg.file_screens(&work, None).unwrap();
+        let first_base = screens_before.iter().find(|s| s.group == screens::BASE).unwrap().clone();
+
+        let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
+            {
+                "step": "target_migrate",
+                "model": "Model_HMIGTO2310",
+                "family": "Target_HMIGTO",
+                "resolution": "320x240"
+            },
+            {
+                "step": "panel_create",
+                "kind": "popup",
+                "name": "PopAlarma"
+            },
+            {
+                "step": "popup_window_edit",
+                "window": "PopAlarma",
+                "width": 260,
+                "height": 180,
+                "top": 30,
+                "left": 30,
+                "mode": "Persistent",
+                "always_on_top": true,
+                "window_style": "FrameWithTitleBar",
+                "lock_out_base_panel": true,
+                "description": "Ventana 5.5 pulgadas"
+            },
+            {
+                "step": "panel_insert",
+                "panel": first_base.path,
+                "items": [{
+                    "create": { "type": "text", "text": "Aeropuerto 5.5" },
+                    "name": "Title55",
+                    "x": 20, "y": 20, "width": 200, "height": 40
+                }]
+            },
+            {
+                "step": "panel_edit",
+                "panel": first_base.path,
+                "operations": [
+                    { "op": "set_properties", "object": "Title55", "properties": { "font": "Arial 14 Bold" } },
+                    { "op": "scale", "object": "Title55", "scale_x": 0.5, "scale_y": 0.5, "scale_fonts": true }
+                ]
+            },
+            {
+                "step": "security_users",
+                "operations": [
+                    { "op": "add_group", "name": "Operadores", "level": 10 },
+                    {
+                        "op": "set_config",
+                        "target_security_enabled": true,
+                        "inactivity_timeout_enabled": true,
+                        "inactivity_timeout_minutes": 10,
+                        "secured_panel_id": first_base.number,
+                        "unsecured_panel_action": "no_change",
+                        "secured_object_action": "login_panel"
+                    }
+                ]
+            },
+            {
+                "step": "config",
+                "changes": {
+                    "props": {
+                        "welcome_screen_enabled": true,
+                        "welcome_screen_source_path": splash,
+                        "time_management_enabled": true,
+                        "time_management_type": "SNTP",
+                        "auto_start_time_enabled": true,
+                        "auto_start_time_seconds": 12,
+                        "sntp_server": "ntp.aeropuerto.local"
+                    }
+                }
+            }
+        ]))
+        .unwrap();
+
+        let res = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps,
+                save_as: None,
+                overwrite: true,
+                validate_after: true,
+                fail_on_validation_errors: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(res.written, "{res:?}");
+        assert_eq!(res.steps_executed, 7);
+
+        // 1. Verify migrated target model, resolution, welcome screen, and time management.
+        let pcfg = cfg.file_config(&work, None).unwrap();
+        let t = &pcfg.targets[0];
+        assert_eq!(t.family.as_deref(), Some("Target_HMIGTO"));
+        assert_eq!(t.model.as_deref(), Some("Model_HMIGTO2310"));
+        assert_eq!(t.resolution.as_deref(), Some("320x240"));
+        assert_eq!(t.splash_file.as_deref(), Some("airport_logo.jpg"));
+        let st = t.startup.as_ref().expect("startup config");
+        assert!(st.welcome_screen_enabled);
+        assert_eq!(st.welcome_screen_file.as_deref(), Some("airport_logo.jpg"));
+        assert!(st.time_management_enabled);
+        assert_eq!(st.time_management_type, "SNTP");
+        assert!(st.auto_start_time_enabled);
+        assert_eq!(st.auto_start_time_seconds, 12);
+        assert_eq!(st.sntp_server.as_deref(), Some("ntp.aeropuerto.local"));
+
+        // Verify DataFilesBackup/T_1/Splash.jpg was bundled in the .vdz ZIP (Vijeo's fixed splash path).
+        let mut za = zip::ZipArchive::new(std::fs::File::open(&work).unwrap()).unwrap();
+        assert!(za.by_name("DataFilesBackup/T_1/Splash.jpg").is_ok());
+
+        // 2. Verify popup window dimensions in vdz_panel_list (ScreenInfo).
+        let screens_after = cfg.file_screens(&work, None).unwrap();
+        let pop = screens_after.iter().find(|s| s.window.as_deref() == Some("PopAlarma")).unwrap();
+        assert_eq!(pop.window_width, Some(260));
+        assert_eq!(pop.window_height, Some(180));
+
+        // 3. Verify scaled geometry + scaled font on Title55.
+        let objs = cfg.file_panel_objects(&work, None, None, &first_base.path).unwrap();
+        let title = objs.objects.iter().find(|o| o.name == "Title55").unwrap();
+        assert_eq!((title.left, title.top, title.width, title.height), (10, 10, 100, 20));
+        assert!(
+            title.strings.iter().any(|s| s.starts_with("font=") && s.contains("Arial")),
+            "expected scaled Arial font in strings: {:?}",
+            title.strings
+        );
+
+        // 4. Verify security logout panel & inactivity timeout.
+        let subs = cfg.file_subsystems(&work, None, SubsystemSection::Security).unwrap();
+        let sc = subs.security.unwrap().config.expect("security config");
+        assert!(sc.target_security_enabled);
+        assert!(sc.inactivity_timeout_enabled);
+        assert_eq!(sc.inactivity_timeout_minutes, 10);
+        assert_eq!(sc.secured_panel_action, "panel");
+        assert_eq!(sc.secured_panel_id, Some(first_base.number));
+        assert_eq!(sc.unsecured_panel_action, "no_change");
+        assert_eq!(sc.secured_object_action, "login_panel");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

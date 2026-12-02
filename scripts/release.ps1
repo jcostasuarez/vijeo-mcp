@@ -4,21 +4,20 @@
 
 .DESCRIPTION
   1. Reads the version from Cargo.toml ([workspace.package]).
-  2. cargo test (unless -SkipTests): unit and smoke tests, no Vijeo or Schneider data required.
+  2. cargo clippy (--all-targets -D warnings) and cargo test (unless -SkipTests).
   3. cargo build --release -p vijeo-mcp and cargo build --release --target i686-pc-windows-msvc -p vijeo-script-x86,
      also syncing vijeo-script-x86.exe into target\release\ so MCP clients pointed at target\release\vijeo-mcp.exe
      never load a stale sibling bridge binary. If either binary in target\release\ is in use (MCP server running),
      renames it first to <name>.run-HHMMSS.exe, which can be deleted once the MCP server restarts.
   4. Assembles dist\vijeo-mcp\ (vijeo-mcp.exe + vijeo-script-x86.exe + README.md) and dist\vijeo-mcp-<version>.zip + .sha256.
-  5. With -Publish: requires a clean working tree synced with origin and creates tag v<version> and the release via gh,
-     without assets. Assets are attached by .github\workflows\release.yml, which runs this same script in GitHub Actions
-     whenever a release is published (including when created from the web UI).
+  5. With -Publish: requires a clean working tree synced with origin, creates tag v<version> and the GitHub release
+     via gh, and uploads dist\vijeo-mcp-<version>.zip and its .sha256 directly.
 
 .EXAMPLE
-  .\scripts\release.ps1                 # build and package into dist\ only
-  .\scripts\release.ps1 -SkipTests      # skip cargo test
-  .\scripts\release.ps1 -Publish        # create release v<version>; GitHub Actions uploads the zip
-  .\scripts\release.ps1 -Publish -Draft # leave as draft (the workflow runs once published)
+  .\scripts\release.ps1                 # clippy, test, build, and package into dist\ only
+  .\scripts\release.ps1 -SkipTests      # skip cargo clippy and cargo test
+  .\scripts\release.ps1 -Publish        # build, package, create release v<version>, and upload zip + sha256
+  .\scripts\release.ps1 -Publish -Draft # leave as draft release with assets attached
 #>
 [CmdletBinding()]
 param(
@@ -78,8 +77,10 @@ if ($Publish) {
     $global:LASTEXITCODE = 0
 }
 
-# --- Tests (unit and smoke; live Vijeo tests use the live-vijeo feature and are not run here) ---
+# --- Checks (clippy + unit/smoke tests; live Vijeo tests use the live-vijeo feature and are not run here) ---
 if (-not $SkipTests) {
+    Step 'cargo clippy'
+    Invoke-Native cargo @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings')
     Step 'cargo test'
     Invoke-Native cargo @('test', '--workspace', '--quiet')
 }
@@ -141,19 +142,19 @@ Get-ChildItem $Stage -Recurse -File | ForEach-Object {
     '  {0,-40} {1,10:N0} bytes' -f $_.FullName.Substring($Stage.Length + 1), $_.Length
 }
 
-# --- Release (without assets: uploaded by the release.yml workflow) ---
+# --- Release (uploads zip + sha256 directly via gh) ---
 if ($Publish) {
-    Step "Creating release $Tag"
+    Step "Creating release $Tag and uploading assets"
     $notes = @"
 MCP server for Vijeo-Designer 6.3, version $Version.
 
 - ``$Name.exe``: Windows x64. Requires Vijeo-Designer 6.3 installed and an interactive desktop session for online tools.
 - ``$BridgeName.exe``: native 32-bit COM bridge for compiling scripts via ``ScriptEngine.dll``.
 
-Extract and register the executable in your agent (see README). The zip and its SHA256 are attached by GitHub Actions upon publishing the release.
+Extract and register the executable in your agent (see README).
 "@
-    $ghArgs = @('release', 'create', $Tag, '--title', "$Name $Version", '--notes', $notes, '--target', $local)
+    $ghArgs = @('release', 'create', $Tag, $Zip, $ShaFile, '--title', "$Name $Version", '--notes', $notes, '--target', $local)
     if ($Draft) { $ghArgs += '--draft' }
     Invoke-Native gh $ghArgs
-    Write-Host "Release $Tag created. Assets are uploaded by the 'Release assets' workflow (gh run list -w release.yml)." -ForegroundColor Green
+    Write-Host "Release $Tag created with assets ($Zip, $ShaFile)." -ForegroundColor Green
 }

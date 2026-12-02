@@ -293,7 +293,7 @@ cargo test --workspace --features vijeo-backend-vd63/live-vijeo,vijeo-mcp/live-v
 
 ```powershell
 .\scripts\release.ps1                 # tests + x64/x86 build + dist\vijeo-mcp-<version>.zip + .sha256
-.\scripts\release.ps1 -Publish        # creates release v<version>; release.yml attaches assets in CI
+.\scripts\release.ps1 -Publish        # clippy + test + build + create release v<version> and upload zip/sha256
 ```
 
 See the full change history in [CHANGELOG.md](CHANGELOG.md).

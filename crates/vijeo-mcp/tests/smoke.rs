@@ -690,9 +690,11 @@ fn smoke_wave6_offline_tools() {
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 70, "expected 70 MCP tools, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 72, "expected 72 MCP tools, got {}: {names:?}", names.len());
     for t in [
         "vdz_panel_folder_rename",
+        "vdz_popup_window_edit",
+        "target_migrate",
         "vdz_panel_render",
         "vdz_diff",
         "vdz_doc_export",
@@ -970,7 +972,7 @@ fn smoke_offline_only_mode() {
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 53, "expected 53 tools with --offline-only, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 55, "expected 55 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",

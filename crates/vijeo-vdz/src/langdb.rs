@@ -469,16 +469,130 @@ impl LangTable {
 
     /// Returns the `CLanguageFont` v4 bytes attached to entry `id` (primary language), if it has one.
     pub fn font_of(&self, id: u32) -> Option<Vec<u8>> {
+        self.font_of_for_language(0, id)
+    }
+
+    /// Returns the `CLanguageFont` v4 bytes attached to entry `id` in language `lang_index` (`0` = primary), if any.
+    pub fn font_of_for_language(&self, lang_index: usize, id: u32) -> Option<Vec<u8>> {
         if let Some(st) = &self.batch_state {
-            let blk = st.blocks.first()?;
+            let blk = st.blocks.get(lang_index)?;
             let &idx = blk.id_index.get(&id)?;
             let tail = &blk.entries[idx].as_ref()?.font_tail;
             return (tail.first() == Some(&1) && tail.len() > 1).then(|| tail[1..].to_vec());
         }
-        let &idx = self.id_index.get(&id)?;
-        let e = &self.entries[idx];
+        let e = if lang_index == 0 {
+            let &idx = self.id_index.get(&id)?;
+            &self.entries[idx]
+        } else {
+            let blk = self.extra_languages.get(lang_index - 1)?;
+            let &idx = blk.id_index.get(&id)?;
+            &blk.entries[idx]
+        };
         let tail = self.b.get(e.text_end..e.end)?;
         (tail.first() == Some(&1) && tail.len() > 1).then(|| tail[1..].to_vec())
+    }
+
+    /// Returns the default language `CLanguageFont` v4 bytes for `lang_index` (`0` = primary).
+    pub fn language_font(&self, lang_index: usize) -> Option<Vec<u8>> {
+        if let Some(st) = &self.batch_state {
+            let blk = st.blocks.get(lang_index)?;
+            let end = font_end(&blk.prefix, 0)?;
+            return Some(blk.prefix[..end].to_vec());
+        }
+        let start = if lang_index == 0 {
+            FONT_AT
+        } else {
+            self.extra_languages.get(lang_index - 1)?.start
+        };
+        let end = font_end(&self.b, start)?;
+        Some(self.b[start..end].to_vec())
+    }
+
+    /// Updates the per-entry `CLanguageFont` v4 of `id` across all languages where it exists.
+    /// `None` clears the per-entry override so Vijeo inherits the language default font.
+    pub fn set_font(&mut self, id: u32, font: Option<&[u8]>) -> Result<(), String> {
+        self.editable()?;
+        let mut updated = 0;
+        for lang_idx in 0..self.languages as usize {
+            if self.text_for_language(lang_idx, id).is_some() {
+                self.set_font_for_language(lang_idx, id, font)?;
+                updated += 1;
+            }
+        }
+        if updated == 0 {
+            return Err(format!("no text entry with id {id}"));
+        }
+        Ok(())
+    }
+
+    /// Updates the per-entry `CLanguageFont` v4 of `id` in `lang_index` (`0` = primary).
+    pub fn set_font_for_language(&mut self, lang_index: usize, id: u32, font: Option<&[u8]>) -> Result<(), String> {
+        self.editable()?;
+        if lang_index >= self.languages as usize {
+            return Err(format!("language index {lang_index} out of range (there are {})", self.languages));
+        }
+        let font_tail: Vec<u8> = match font {
+            Some(f) if !f.is_empty() => {
+                if font_end(f, 0) != Some(f.len()) {
+                    return Err("invalid CLanguageFont v4 bytes".into());
+                }
+                let mut v = Vec::with_capacity(1 + f.len());
+                v.push(1);
+                v.extend_from_slice(f);
+                v
+            }
+            _ => vec![0],
+        };
+        if let Some(st) = self.batch_state.as_mut() {
+            let blk = &mut st.blocks[lang_index];
+            let &idx = blk.id_index.get(&id).ok_or_else(|| format!("no text entry with id {id}"))?;
+            let e = blk.entries[idx].as_mut().ok_or_else(|| format!("no text entry with id {id}"))?;
+            e.font_tail = font_tail;
+            return Ok(());
+        }
+        let (idx, text_end, end) = if lang_index == 0 {
+            let &idx = self.id_index.get(&id).ok_or_else(|| format!("no text entry with id {id}"))?;
+            let e = &self.entries[idx];
+            (idx, e.text_end, e.end)
+        } else {
+            let blk = &self.extra_languages[lang_index - 1];
+            let &idx = blk.id_index.get(&id).ok_or_else(|| format!("no text entry with id {id}"))?;
+            let e = &blk.entries[idx];
+            (idx, e.text_end, e.end)
+        };
+        let old_len = end - text_end;
+        let delta = font_tail.len() as isize - old_len as isize;
+        self.b.splice(text_end..end, font_tail);
+        if lang_index == 0 {
+            let e = &mut self.entries[idx];
+            e.end = shift_offset(e.end, delta);
+            if delta != 0 {
+                for e in &mut self.entries[idx + 1..] {
+                    e.at = shift_offset(e.at, delta);
+                    e.text_at = shift_offset(e.text_at, delta);
+                    e.text_end = shift_offset(e.text_end, delta);
+                    e.end = shift_offset(e.end, delta);
+                }
+                self.entries_end = shift_offset(self.entries_end, delta);
+                self.shift_blocks_after(0, delta);
+            }
+        } else {
+            let bi = lang_index - 1;
+            let blk = &mut self.extra_languages[bi];
+            let e = &mut blk.entries[idx];
+            e.end = shift_offset(e.end, delta);
+            if delta != 0 {
+                for e in &mut blk.entries[idx + 1..] {
+                    e.at = shift_offset(e.at, delta);
+                    e.text_at = shift_offset(e.text_at, delta);
+                    e.text_end = shift_offset(e.text_end, delta);
+                    e.end = shift_offset(e.end, delta);
+                }
+                blk.entries_end = shift_offset(blk.entries_end, delta);
+                self.shift_blocks_after(bi + 1, delta);
+            }
+        }
+        Ok(())
     }
 
     /// Creates a new entry with `new_text`, preserving the `CLanguageFont` (if any) from `src_id`.

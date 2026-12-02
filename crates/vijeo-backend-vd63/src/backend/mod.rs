@@ -969,6 +969,7 @@ mod tests {
                     has_password: true,
                     group: Some("Admin".into()),
                 }],
+                config: None,
                 password_policy: Some(PasswordPolicy {
                     expire_after_days: 90,
                     max_attempts: 5,

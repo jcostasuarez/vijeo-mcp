@@ -62,6 +62,12 @@ pub struct ScreenInfo {
     pub window: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_number: Option<u32>,
+    /// Popup window width in pixels (popup windows only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_width: Option<u32>,
+    /// Popup window height in pixels (popup windows only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_height: Option<u32>,
     /// Top-level objects (a group counts as one).
     pub objects: usize,
 }
@@ -187,6 +193,21 @@ pub enum PanelEditOp {
     MoveTo { object: String, x: i32, y: i32 },
     /// Resizes the object while keeping its top-left corner fixed. Not supported for groups.
     Resize { object: String, width: i32, height: i32 },
+    /// Proportionally scales an object (or the entire panel when `object` is omitted) by `(scale_x, scale_y)`
+    /// relative to `(origin_x, origin_y)` (default `(0, 0)`). Handles groups recursively (refitting group bounds)
+    /// and optionally scales fonts (`scale_fonts: true`) on `Text` and label-bearing widgets by `min(scale_x, scale_y)`.
+    Scale {
+        #[serde(default)]
+        object: Option<String>,
+        scale_x: f64,
+        scale_y: f64,
+        #[serde(default)]
+        origin_x: i32,
+        #[serde(default)]
+        origin_y: i32,
+        #[serde(default)]
+        scale_fonts: bool,
+    },
     /// Replaces a full text string on the object (a label, the text of a Text object) with another. `old` must
     /// match one of the `strings` from `panel_objects` exactly; line breaks use `\n`.
     SetText { object: String, old: String, new: String },

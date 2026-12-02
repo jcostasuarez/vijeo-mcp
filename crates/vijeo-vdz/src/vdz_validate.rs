@@ -1230,6 +1230,7 @@ mod tests {
                 baud_rate: None,
             },
             splash_file: None,
+            startup: None,
             other_values: Vec::new(),
             drivers: vec![vijeo_core::IoDriverConfig {
                 name: "ModbusTCPIP01".into(),

@@ -121,8 +121,10 @@ pub fn render_panel_svg(
         _ => Vec::new(),
     };
 
+    let popup_size = screen.window_width.zip(screen.window_height);
     let (width, height) = resolve_canvas_size(
         opts,
+        popup_size,
         target_cfg.resolution.as_deref(),
         target_cfg.model.as_deref(),
         catalog,
@@ -247,13 +249,14 @@ fn max_object_bounds(nodes: &[Node]) -> Option<(u32, u32)> {
 
 fn resolve_canvas_size(
     opts: &RenderOptions,
+    popup_size: Option<(u32, u32)>,
     target_resolution: Option<&str>,
     target_model: Option<&str>,
     catalog: Option<&Catalog>,
     nodes: &[Node],
 ) -> (u32, u32) {
-    let inferred = target_resolution
-        .and_then(parse_resolution)
+    let inferred = popup_size
+        .or_else(|| target_resolution.and_then(parse_resolution))
         .or_else(|| catalog.zip(target_model).and_then(|(c, m)| catalog_resolution(c, m)))
         .or_else(|| max_object_bounds(nodes))
         .unwrap_or((800, 480));
@@ -999,11 +1002,19 @@ impl<'a> RenderCtx<'a> {
                 return;
             }
 
+            let owned_lang_font = if tx.languages.is_none() && tx.string_id != u32::MAX {
+                self.lang
+                    .and_then(|lt| lt.font_of(tx.string_id).or_else(|| lt.language_font(0)))
+                    .and_then(|b| shapes::Font::from_bytes(&b).ok())
+            } else {
+                None
+            };
             let font = tx
                 .languages
                 .as_ref()
                 .and_then(|ll| ll.entries.first())
-                .and_then(|e| e.font.as_ref().or(Some(&e.language_font)));
+                .and_then(|e| e.font.as_ref().or(Some(&e.language_font)))
+                .or(owned_lang_font.as_ref());
             let font_size = font
                 .map(|f| {
                     if f.font_type == shapes::FONT_TRUETYPE && f.tt_height != 0 {

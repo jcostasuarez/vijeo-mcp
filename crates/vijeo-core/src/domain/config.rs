@@ -258,9 +258,33 @@ pub struct TargetConfig {
     pub download: TargetDownload,
     /// Startup splash image (`StartupOptions/SplashFile`).
     pub splash_file: Option<String>,
+    /// Custom Welcome Screen and Time Management settings (`PrimaryTarget/Document`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<TargetStartupConfig>,
     /// Remaining unlabeled text values from the target properties, in the order stored.
     pub other_values: Vec<String>,
     pub drivers: Vec<IoDriverConfig>,
+}
+
+/// Target Custom Welcome Screen and Time Management configuration (`PrimaryTarget/Document`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetStartupConfig {
+    /// Whether the Custom Welcome Screen is enabled (requires a non-empty `welcome_screen_file`).
+    pub welcome_screen_enabled: bool,
+    /// Custom Welcome Screen image file name (stored in `DataFilesBackup/T_<N>/<file>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welcome_screen_file: Option<String>,
+    /// Whether Target Time Management is enabled.
+    pub time_management_enabled: bool,
+    /// Time Management mode: `"PLCDialogTable"`, `"ManualConfiguration"`, or `"SNTP"`.
+    pub time_management_type: String,
+    /// Whether Auto Start Time delay is enabled.
+    pub auto_start_time_enabled: bool,
+    /// Auto Start Time delay in seconds (`0..=3600`).
+    pub auto_start_time_seconds: i16,
+    /// SNTP server host/IP (available on Vijeo >= 6.2 SP5 / Document ver >= `0x4F`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sntp_server: Option<String>,
 }
 
 /// Target download properties (HMI IP address, serial port, etc.).
@@ -489,6 +513,31 @@ pub struct TargetPropsConfigChanges {
     /// Target initial panel (`InitialPanelID` in `PrimaryTarget\Document`).
     #[serde(default)]
     pub initial_panel_id: Option<u32>,
+    /// Enable or disable Custom Welcome Screen (`PrimaryTarget\Document`).
+    #[serde(default)]
+    pub welcome_screen_enabled: Option<bool>,
+    /// Custom Welcome Screen image file name (e.g. `"Splash.jpg"` or `""` to clear).
+    #[serde(default)]
+    pub welcome_screen_file: Option<String>,
+    /// Local image file on disk to embed into `DataFilesBackup/T_<N>/<file>` in the `.vdz` archive.
+    /// If `welcome_screen_file` is omitted, its file name is used and `welcome_screen_enabled` defaults to `true`.
+    #[serde(default)]
+    pub welcome_screen_source_path: Option<PathBuf>,
+    /// Enable or disable Target Time Management (`PrimaryTarget\Document`).
+    #[serde(default)]
+    pub time_management_enabled: Option<bool>,
+    /// Time Management type: `"PLCDialogTable"`, `"ManualConfiguration"`, or `"SNTP"`.
+    #[serde(default)]
+    pub time_management_type: Option<String>,
+    /// Enable or disable Auto Start Time delay.
+    #[serde(default)]
+    pub auto_start_time_enabled: Option<bool>,
+    /// Auto Start Time delay in seconds (`0..=3600`).
+    #[serde(default)]
+    pub auto_start_time_seconds: Option<i16>,
+    /// SNTP server address (e.g. `"pool.ntp.org"` or IP; requires Document version >= `0x4F`).
+    #[serde(default)]
+    pub sntp_server: Option<String>,
 }
 
 /// Changes to a driver's `DriverConfig` (`Key=Value`): `Some(v)` sets/adds, `None` removes the key.

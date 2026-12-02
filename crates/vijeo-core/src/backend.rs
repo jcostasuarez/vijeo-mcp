@@ -427,6 +427,14 @@ pub trait ConfigOps: Send + Sync {
     fn overview_project(&self, _id: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<VdzOverviewResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "overview_project not supported".into() })
     }
+    /// Edits a popup window's geometry (`width`, `height`, `top`, `left`) and style offline in a `.vdz`.
+    fn vdz_popup_window_edit(&self, _req: &VdzPopupWindowEditRequest) -> VijeoResult<VdzPopupWindowEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_popup_window_edit not supported".into() })
+    }
+    /// Migrates a target's hardware model, family, resolution, display unit, and color mode offline in a `.vdz`.
+    fn target_migrate(&self, _req: &TargetMigrateRequest) -> VijeoResult<TargetMigrateResult> {
+        Err(VijeoError::Unsupported { capability: Capability::ConfigEdit, version: String::new(), reason: "target_migrate not supported".into() })
+    }
 }
 
 /// Reads from an open project via its exported XML (Export Project).

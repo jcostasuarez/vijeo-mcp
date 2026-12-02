@@ -393,6 +393,34 @@ pub enum SubsystemSection {
     DataLogging,
 }
 
+/// Sentinel value in `SecurityManagerStream` meaning "Display Login Panel" (`0xFFDE`).
+pub const SECURITY_PANEL_LOGIN: u32 = 0xFFDE;
+
+/// Target-level security configuration decoded from `SecurityManagerStream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecurityConfig {
+    pub target_security_enabled: bool,
+    /// `"group"` (`0`) or `"level"` (`1`).
+    pub mode: String,
+    pub inactivity_timeout_enabled: bool,
+    pub inactivity_timeout_minutes: u16,
+    /// Action on logout from a secured panel: `"login_panel"` or `"panel"`.
+    pub secured_panel_action: String,
+    /// Base panel ID shown on logout from a secured panel (when `secured_panel_action == "panel"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secured_panel_id: Option<u32>,
+    /// Action on logout from an unsecured panel: `"login_panel"`, `"no_change"`, or `"panel"`.
+    pub unsecured_panel_action: String,
+    /// Base panel ID shown on logout from an unsecured panel (when `unsecured_panel_action == "panel"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsecured_panel_id: Option<u32>,
+    /// Action when touching a secured object: `"login_panel"`, `"no_change"`, or `"panel"`.
+    pub secured_object_action: String,
+    /// Base panel ID shown when touching a secured object (when `secured_object_action == "panel"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secured_object_panel_id: Option<u32>,
+}
+
 /// Security and user report for a target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecurityReport {
@@ -400,6 +428,8 @@ pub struct SecurityReport {
     pub key_encrypted: String,
     pub groups: Vec<SecurityGroup>,
     pub users: Vec<SecurityUser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<SecurityConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password_policy: Option<PasswordPolicy>,
 }
@@ -565,6 +595,36 @@ pub enum SecurityUserEditOp {
     /// Removes an existing security group (and clears user assignments to it).
     RemoveGroup {
         name: String,
+    },
+    /// Updates target-level security behavior (logout panels, inactivity timeout, target security enable, mode).
+    SetConfig {
+        #[serde(default)]
+        target_security_enabled: Option<bool>,
+        /// `"group"` or `"level"`.
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        inactivity_timeout_enabled: Option<bool>,
+        #[serde(default)]
+        inactivity_timeout_minutes: Option<u16>,
+        /// Logout action from a secured panel: `"login_panel"` or `"panel"`.
+        #[serde(default)]
+        secured_panel_action: Option<String>,
+        /// Base panel ID to display on logout from a secured panel (implies `secured_panel_action = "panel"`).
+        #[serde(default)]
+        secured_panel_id: Option<u32>,
+        /// Logout action from an unsecured panel: `"login_panel"`, `"no_change"`, or `"panel"`.
+        #[serde(default)]
+        unsecured_panel_action: Option<String>,
+        /// Base panel ID to display on logout from an unsecured panel (implies `unsecured_panel_action = "panel"`).
+        #[serde(default)]
+        unsecured_panel_id: Option<u32>,
+        /// Action when touching a secured object: `"login_panel"`, `"no_change"`, or `"panel"`.
+        #[serde(default)]
+        secured_object_action: Option<String>,
+        /// Base panel ID to display when touching a secured object (implies `secured_object_action = "panel"`).
+        #[serde(default)]
+        secured_object_panel_id: Option<u32>,
     },
 }
 
@@ -925,6 +985,164 @@ pub enum VdzBatchStep {
     Recipes { operations: Vec<RecipeEditOp> },
     /// Creates, modifies, or deletes data logging groups and schedule (`data_logging`).
     DataLogging { operations: Vec<DataLogEditOp> },
+    /// Edits a popup window's geometry (`width`, `height`, `top`, `left`) and/or display properties
+    /// (`mode`, `always_on_top`, `window_style`, `lock_out_base_panel`, `description`) in `PageListProperties`.
+    PopupWindowEdit {
+        /// Popup window name, `W<window_id>` / `<window_id>`, or CFB storage (`UniqueNameK`).
+        window: String,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        top: Option<i32>,
+        #[serde(default)]
+        left: Option<i32>,
+        /// `"Persistent"` or `"PanelOnly"`.
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        always_on_top: Option<bool>,
+        /// `"None"`, `"FrameOnly"`, or `"FrameWithTitleBar"`.
+        #[serde(default)]
+        window_style: Option<String>,
+        #[serde(default)]
+        lock_out_base_panel: Option<bool>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Migrates the target's hardware model, family, resolution, display unit, and color mode in
+    /// `PrimaryTarget/Document` (e.g. `HMIG3U` → `HMIGTO2310`).
+    TargetMigrate {
+        /// Target model selector: internal code (`Model_HMIGTO2310`), commercial name (`HMIGTO2310`),
+        /// or `Model_HMIG3U:HMIDT642`.
+        model: String,
+        /// Optional display unit for modular models (`HMIDT351`, `HMIDT642`, etc.).
+        #[serde(default)]
+        display: Option<String>,
+        /// Optional explicit family override (only needed when no Vijeo catalog is installed).
+        #[serde(default)]
+        family: Option<String>,
+        /// Optional explicit resolution override (`"320x240"`).
+        #[serde(default)]
+        resolution: Option<String>,
+    },
+}
+
+/// Request for `vdz_popup_window_edit`: edits a popup window's size, position, and style offline.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPopupWindowEditRequest {
+    /// Absolute path of the `.vdz` (offline).
+    pub path: PathBuf,
+    /// Target (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Popup window name, `W<window_id>` / `<window_id>`, or CFB storage (`UniqueNameK`).
+    pub window: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub top: Option<i32>,
+    #[serde(default)]
+    pub left: Option<i32>,
+    /// `"Persistent"` or `"PanelOnly"`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub always_on_top: Option<bool>,
+    /// `"None"`, `"FrameOnly"`, or `"FrameWithTitleBar"`.
+    #[serde(default)]
+    pub window_style: Option<String>,
+    #[serde(default)]
+    pub lock_out_base_panel: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Preview changes without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_popup_window_edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzPopupWindowEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub window_name: String,
+    pub window_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub top: i32,
+    pub left: i32,
+    pub mode: String,
+    pub always_on_top: bool,
+    pub window_style: String,
+    pub lock_out_base_panel: bool,
+    pub description: String,
+    pub changes: Vec<String>,
+}
+
+/// Request for `target_migrate`: migrates a target's hardware model/family/resolution offline in a `.vdz`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct TargetMigrateRequest {
+    /// Absolute path of the `.vdz` (offline).
+    pub path: PathBuf,
+    /// Target to migrate (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Target model selector: internal code (`Model_HMIGTO2310`), commercial name (`HMIGTO2310`),
+    /// or `Model_HMIG3U:HMIDT642`.
+    pub model: String,
+    /// Optional display unit for modular models (`HMIDT351`, `HMIDT642`, etc.).
+    #[serde(default)]
+    pub display: Option<String>,
+    /// Optional explicit family override (only needed when no Vijeo catalog is installed).
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Optional explicit resolution override (`"320x240"`).
+    #[serde(default)]
+    pub resolution: Option<String>,
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Preview migration impact without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `target_migrate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetMigrateResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub before_family: Option<String>,
+    pub after_family: String,
+    pub before_model: Option<String>,
+    pub after_model: String,
+    pub after_hmi_type: String,
+    pub before_resolution: Option<String>,
+    pub after_resolution: String,
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Request for `vdz_batch`: applies multiple steps in memory on a single `.vdz` and writes once.

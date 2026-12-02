@@ -34,6 +34,10 @@ pub struct ScreenFile {
     pub id: u32,
     /// Enclosing popup window and its WindowID (`1` in `1: ComErrorCodes`).
     pub window: Option<(String, u32)>,
+    /// Popup window width in pixels (for `POPUP` screens, read from `PageListProperties`).
+    pub window_width: Option<u32>,
+    /// Popup window height in pixels (for `POPUP` screens, read from `PageListProperties`).
+    pub window_height: Option<u32>,
     /// Panel storage path (`…/BasePanelsList/Folder0/Panel3`, using `/`).
     pub dir: String,
     /// Top-level object count (groups count as one).
@@ -128,6 +132,190 @@ pub struct PopupWindowInfo {
     pub name_id: u32,
     /// `WindowID` (`PageListProperties` `+8..12`).
     pub window_id: u32,
+    /// Popup window description (`WindowDescription`).
+    pub description: String,
+    /// Default top position in pixels.
+    pub top: i32,
+    /// Default left position in pixels.
+    pub left: i32,
+    /// Popup window width in pixels (`WindowWidth`).
+    pub width: u32,
+    /// Popup window height in pixels (`WindowHeight`).
+    pub height: u32,
+    /// `WindowMode`: `0` = `Persistent`, `1` = `PanelOnly`.
+    pub mode: u16,
+    /// `AlwaysOnTop` flag.
+    pub always_on_top: bool,
+    /// `WindowStyle`: `0` = `None`, `1` = `FrameOnly`, `2` = `FrameWithTitleBar`.
+    pub window_style: u16,
+    /// `LockOutBasePanel` flag.
+    pub lock_out_base_panel: bool,
+}
+
+/// Full binary layout of `PopupWindowList/UniqueNameK/PageListProperties` (version 6,
+/// verified against `PopupWindow.dll` `FUN_6156813c`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageListProps {
+    pub name_id: u32,
+    pub window_id: u32,
+    pub description: String,
+    pub top: i32,
+    pub left: i32,
+    pub width: u32,
+    pub height: u32,
+    pub mode: u16,
+    pub always_on_top: u32,
+    pub window_style: u16,
+    pub lock_out_base_panel: u32,
+    pub status_flags: u32,
+    pub name: String,
+    pub trailing: Vec<u8>,
+}
+
+impl PageListProps {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if u32_at(b, 0) != Some(6) {
+            return None;
+        }
+        let name_id = u32_at(b, 4)?;
+        let window_id = u32_at(b, 8)?;
+        let (description, mut p) = if u32_at(b, 12) == Some(0) {
+            (String::new(), 16)
+        } else {
+            bstr_at(b, 12)?
+        };
+        if p + 36 > b.len() {
+            return None;
+        }
+        let top = u32_at(b, p)? as i32;
+        let left = u32_at(b, p + 4)? as i32;
+        let width = u32_at(b, p + 8)?;
+        let height = u32_at(b, p + 12)?;
+        let mode = u16_at(b, p + 16)?;
+        let always_on_top = u32_at(b, p + 18)?;
+        let window_style = u16_at(b, p + 22)?;
+        let lock_out_base_panel = u32_at(b, p + 24)?;
+        let status_flags = u32_at(b, p + 28)?;
+        let _name_len1 = u32_at(b, p + 32)?;
+        p += 36;
+        let (name, end) = if let Some((n, e)) = bstr_at(b, p) {
+            (n, e)
+        } else {
+            let raw_len = u32_at(b, p)? as usize;
+            if raw_len == 0 && p + 4 <= b.len() {
+                (String::new(), p + 4)
+            } else if raw_len >= 2 && raw_len.is_multiple_of(2) && p + 4 + raw_len <= b.len() {
+                (String::new(), p + 4 + raw_len)
+            } else {
+                return None;
+            }
+        };
+        if b.len() - end > 4 {
+            return None;
+        }
+        Some(Self {
+            name_id,
+            window_id,
+            description,
+            top,
+            left,
+            width,
+            height,
+            mode,
+            always_on_top,
+            window_style,
+            lock_out_base_panel,
+            status_flags,
+            name,
+            trailing: b[end..].to_vec(),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let desc_enc = bstr_bytes(&self.description);
+        let name_enc = bstr_bytes(&self.name);
+        let name_len = u32_at(&name_enc, 0).unwrap();
+        let mut out = Vec::with_capacity(12 + desc_enc.len() + 36 + name_enc.len() + self.trailing.len());
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&self.name_id.to_le_bytes());
+        out.extend_from_slice(&self.window_id.to_le_bytes());
+        out.extend_from_slice(&desc_enc);
+        out.extend_from_slice(&(self.top as u32).to_le_bytes());
+        out.extend_from_slice(&(self.left as u32).to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.mode.to_le_bytes());
+        out.extend_from_slice(&self.always_on_top.to_le_bytes());
+        out.extend_from_slice(&self.window_style.to_le_bytes());
+        out.extend_from_slice(&self.lock_out_base_panel.to_le_bytes());
+        out.extend_from_slice(&self.status_flags.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&name_enc);
+        if self.trailing.is_empty() {
+            out.push(0);
+        } else {
+            out.extend_from_slice(&self.trailing);
+        }
+        out
+    }
+
+    pub fn mode_name(mode: u16) -> &'static str {
+        match mode {
+            0 => "Persistent",
+            1 => "PanelOnly",
+            _ => "Unknown",
+        }
+    }
+
+    pub fn parse_mode(raw: &str) -> Result<u16, String> {
+        match raw.trim().to_ascii_lowercase().replace(['_', '-', ' '], "").as_str() {
+            "persistent" | "0" => Ok(0),
+            "panelonly" | "1" => Ok(1),
+            other => Err(format!("invalid popup window mode '{other}' (expected 'Persistent' or 'PanelOnly')")),
+        }
+    }
+
+    pub fn style_name(style: u16) -> &'static str {
+        match style {
+            0 => "None",
+            1 => "FrameOnly",
+            2 => "FrameWithTitleBar",
+            _ => "Unknown",
+        }
+    }
+
+    pub fn parse_style(raw: &str) -> Result<u16, String> {
+        match raw.trim().to_ascii_lowercase().replace(['_', '-', ' '], "").as_str() {
+            "none" | "0" => Ok(0),
+            "frameonly" | "frame" | "1" => Ok(1),
+            "framewithtitlebar" | "titlebar" | "2" => Ok(2),
+            other => Err(format!(
+                "invalid popup window_style '{other}' (expected 'None', 'FrameOnly', or 'FrameWithTitleBar')"
+            )),
+        }
+    }
+}
+
+/// Requested changes to a popup window's `PageListProperties`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PopupWindowEditChanges {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub top: Option<i32>,
+    pub left: Option<i32>,
+    pub mode: Option<u16>,
+    pub always_on_top: Option<bool>,
+    pub window_style: Option<u16>,
+    pub lock_out_base_panel: Option<bool>,
+    pub description: Option<String>,
+}
+
+/// Result of [`edit_popup_window`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedPopupWindow {
+    pub window: PopupWindowInfo,
+    pub changes: Vec<String>,
+    pub applied: bool,
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
@@ -282,13 +470,212 @@ pub fn list_popup_windows(cfb: &mut Cfb, target_index: usize) -> Result<Vec<Popu
         let Some(props) = crate::swx::stream(cfb, &format!("{dir}/PageListProperties")) else {
             continue;
         };
-        let (name_id, window_id, name) = match parse_page_list_props(&props) {
-            Some((nid, wid, n, _, _)) => (nid, wid, n),
-            None => (u32_at(&props, 4).unwrap_or(0), u32_at(&props, 8).unwrap_or(0), String::new()),
+        let info = if let Some(p) = PageListProps::parse(&props) {
+            PopupWindowInfo {
+                storage,
+                dir,
+                name: p.name,
+                name_id: p.name_id,
+                window_id: p.window_id,
+                description: p.description,
+                top: p.top,
+                left: p.left,
+                width: p.width,
+                height: p.height,
+                mode: p.mode,
+                always_on_top: p.always_on_top != 0,
+                window_style: p.window_style,
+                lock_out_base_panel: p.lock_out_base_panel != 0,
+            }
+        } else {
+            let (name_id, window_id, name) = match parse_page_list_props(&props) {
+                Some((nid, wid, n, _, _)) => (nid, wid, n),
+                None => (u32_at(&props, 4).unwrap_or(0), u32_at(&props, 8).unwrap_or(0), String::new()),
+            };
+            PopupWindowInfo {
+                storage,
+                dir,
+                name,
+                name_id,
+                window_id,
+                description: String::new(),
+                top: 0,
+                left: 0,
+                width: u32_at(&props, 26).unwrap_or(0),
+                height: u32_at(&props, 30).unwrap_or(0),
+                mode: 1,
+                always_on_top: false,
+                window_style: 0,
+                lock_out_base_panel: false,
+            }
         };
-        out.push(PopupWindowInfo { storage, dir, name, name_id, window_id });
+        out.push(info);
     }
     Ok(out)
+}
+
+/// Edits geometry and window properties (`width`, `height`, `top`, `left`, `mode`, `always_on_top`,
+/// `window_style`, `lock_out_base_panel`, `description`) of a popup window directly in `PageListProperties`,
+/// without opening Vijeo. Resolves `window_query` by window name, `W<id>`, `UniqueNameK`, or a panel path inside it.
+pub fn edit_popup_window(
+    cfb: &mut Cfb,
+    target_index: usize,
+    window_query: &str,
+    changes: &PopupWindowEditChanges,
+    dry_run: bool,
+) -> Result<EditedPopupWindow, String> {
+    let windows = list_popup_windows(cfb, target_index)?;
+    if windows.is_empty() {
+        return Err("target has no popup windows".into());
+    }
+    let q_raw = window_query.trim();
+    let q_first = q_raw.split(['\\', '/']).next().unwrap_or(q_raw).trim();
+    let wid_num = q_first
+        .strip_prefix('W')
+        .or_else(|| q_first.strip_prefix('w'))
+        .and_then(|s| s.parse::<u32>().ok());
+    let matched: Vec<&PopupWindowInfo> = windows
+        .iter()
+        .filter(|w| {
+            w.name.eq_ignore_ascii_case(q_raw)
+                || w.name.eq_ignore_ascii_case(q_first)
+                || w.storage.eq_ignore_ascii_case(q_first)
+                || wid_num.is_some_and(|id| w.window_id == id)
+        })
+        .collect();
+    let target = match matched.as_slice() {
+        [one] => *one,
+        [] => {
+            let avail: Vec<String> = windows.iter().map(|w| format!("{} (W{})", w.name, w.window_id)).collect();
+            let hint = vijeo_core::format_suggestions(q_first, windows.iter().map(|w| w.name.as_str()));
+            return Err(format!("popup window «{window_query}» not found (available: {}){hint}", avail.join(", ")));
+        }
+        many => {
+            let names: Vec<String> = many.iter().map(|w| format!("{} (W{}, {})", w.name, w.window_id, w.storage)).collect();
+            return Err(format!("popup window «{window_query}» is ambiguous: {}", names.join(", ")));
+        }
+    };
+
+    if let Some(w) = changes.width {
+        if !(16..=8192).contains(&w) {
+            return Err(format!("width {w} out of range (16..=8192)"));
+        }
+    }
+    if let Some(h) = changes.height {
+        if !(16..=8192).contains(&h) {
+            return Err(format!("height {h} out of range (16..=8192)"));
+        }
+    }
+    if let Some(m) = changes.mode {
+        if m > 1 {
+            return Err(format!("invalid window mode {m} (expected 0=Persistent or 1=PanelOnly)"));
+        }
+    }
+    if let Some(st) = changes.window_style {
+        if st > 2 {
+            return Err(format!("invalid window_style {st} (expected 0=None, 1=FrameOnly, or 2=FrameWithTitleBar)"));
+        }
+    }
+
+    let props_path = format!("{}/PageListProperties", target.dir);
+    let raw = crate::swx::stream(cfb, &props_path).ok_or("missing PageListProperties for popup window")?;
+    let mut parsed = PageListProps::parse(&raw)
+        .ok_or_else(|| format!("unrecognized PageListProperties format for popup window «{}»", target.name))?;
+
+    let mut ch = Vec::new();
+    if let Some(w) = changes.width {
+        if parsed.width != w {
+            ch.push(format!("width: {} → {w}", parsed.width));
+            parsed.width = w;
+        }
+    }
+    if let Some(h) = changes.height {
+        if parsed.height != h {
+            ch.push(format!("height: {} → {h}", parsed.height));
+            parsed.height = h;
+        }
+    }
+    if let Some(t) = changes.top {
+        if parsed.top != t {
+            ch.push(format!("top: {} → {t}", parsed.top));
+            parsed.top = t;
+        }
+    }
+    if let Some(l) = changes.left {
+        if parsed.left != l {
+            ch.push(format!("left: {} → {l}", parsed.left));
+            parsed.left = l;
+        }
+    }
+    if let Some(m) = changes.mode {
+        if parsed.mode != m {
+            ch.push(format!("mode: {} → {}", PageListProps::mode_name(parsed.mode), PageListProps::mode_name(m)));
+            parsed.mode = m;
+        }
+    }
+    if let Some(aot) = changes.always_on_top {
+        let v = u32::from(aot);
+        if (parsed.always_on_top != 0) != aot {
+            ch.push(format!("always_on_top: {} → {aot}", parsed.always_on_top != 0));
+            parsed.always_on_top = v;
+        }
+    }
+    if let Some(st) = changes.window_style {
+        if parsed.window_style != st {
+            ch.push(format!(
+                "window_style: {} → {}",
+                PageListProps::style_name(parsed.window_style),
+                PageListProps::style_name(st)
+            ));
+            parsed.window_style = st;
+        }
+    }
+    if let Some(lock) = changes.lock_out_base_panel {
+        let v = u32::from(lock);
+        if (parsed.lock_out_base_panel != 0) != lock {
+            ch.push(format!("lock_out_base_panel: {} → {lock}", parsed.lock_out_base_panel != 0));
+            parsed.lock_out_base_panel = v;
+        }
+    }
+    if let Some(desc) = &changes.description {
+        if parsed.description != *desc {
+            ch.push(format!("description: {:?} → {:?}", parsed.description, desc));
+            parsed.description = desc.clone();
+        }
+    }
+
+    if ch.is_empty() {
+        return Ok(EditedPopupWindow { window: target.clone(), changes: ch, applied: false });
+    }
+
+    let encoded = parsed.encode();
+    let rt = PageListProps::parse(&encoded)
+        .ok_or("internal error: edited PageListProperties failed round-trip verification")?;
+    if rt != parsed {
+        return Err("internal error: edited PageListProperties round-trip mismatch".into());
+    }
+
+    if !dry_run {
+        crate::swx::write_stream(cfb, &props_path, &encoded).map_err(|e| e.to_string())?;
+    }
+
+    let updated = PopupWindowInfo {
+        storage: target.storage.clone(),
+        dir: target.dir.clone(),
+        name: parsed.name,
+        name_id: parsed.name_id,
+        window_id: parsed.window_id,
+        description: parsed.description,
+        top: parsed.top,
+        left: parsed.left,
+        width: parsed.width,
+        height: parsed.height,
+        mode: parsed.mode,
+        always_on_top: parsed.always_on_top != 0,
+        window_style: parsed.window_style,
+        lock_out_base_panel: parsed.lock_out_base_panel != 0,
+    };
+    Ok(EditedPopupWindow { window: updated, changes: ch, applied: !dry_run })
 }
 
 /// Panels in a group or folder `dir` and, recursively, in its subfolders.
@@ -298,6 +685,7 @@ fn walk(
     group: &'static str,
     folders: &[String],
     window: Option<&(String, u32)>,
+    window_size: Option<(u32, u32)>,
     count_objects: bool,
     out: &mut Vec<ScreenFile>,
 ) {
@@ -310,7 +698,17 @@ fn walk(
         } else {
             0
         };
-        out.push(ScreenFile { group, folders: folders.to_vec(), name, id, window: window.cloned(), dir: pdir, objects });
+        out.push(ScreenFile {
+            group,
+            folders: folders.to_vec(),
+            name,
+            id,
+            window: window.cloned(),
+            window_width: window_size.map(|(w, _)| w),
+            window_height: window_size.map(|(_, h)| h),
+            dir: pdir,
+            objects,
+        });
     }
     for folder in list("FolderList") {
         let fdir = format!("{dir}/{folder}");
@@ -323,7 +721,7 @@ fn walk(
             .unwrap_or_else(|| folder.clone());
         let mut inner = folders.to_vec();
         inner.push(name);
-        walk(streams, &fdir, group, &inner, window, count_objects, out);
+        walk(streams, &fdir, group, &inner, window, window_size, count_objects, out);
     }
 }
 
@@ -331,18 +729,22 @@ fn collect_screens(streams: &BTreeMap<String, &[u8]>, count_objects: bool) -> Ve
     let mut out = Vec::new();
     // Target component that holds the screens (`/Targets/Target 1/Component 1`).
     let Some(comp) = streams.keys().find_map(|p| p.split_once("/WindowList/BasePanelsList/").map(|(c, _)| c.to_owned())) else { return out };
-    walk(streams, &format!("{comp}/WindowList/BasePanelsList"), BASE, &[], None, count_objects, &mut out);
-    walk(streams, &format!("{comp}/WindowList/MasterPanelsNodeStorage"), MASTER, &[], None, count_objects, &mut out);
+    walk(streams, &format!("{comp}/WindowList/BasePanelsList"), BASE, &[], None, None, count_objects, &mut out);
+    walk(streams, &format!("{comp}/WindowList/MasterPanelsNodeStorage"), MASTER, &[], None, None, count_objects, &mut out);
     let popups = format!("{comp}/PopupWindowList");
     for w in streams.get(&format!("{popups}/PopupWindows")).map(|b| strings_in(b, 0)).unwrap_or_default() {
         let wdir = format!("{popups}/{w}");
         let Some(props) = streams.get(&format!("{wdir}/PageListProperties")) else { continue };
-        let (name, wid) = match parse_page_list_props(props) {
-            Some((_, wid, n, _, _)) => (n, wid),
-            None => (w.clone(), u32_at(props, 8).unwrap_or_default()),
+        let (name, wid, wsize) = if let Some(p) = PageListProps::parse(props) {
+            (p.name, p.window_id, (p.width > 0 && p.height > 0).then_some((p.width, p.height)))
+        } else {
+            match parse_page_list_props(props) {
+                Some((_, wid, n, _, _)) => (n, wid, u32_at(props, 26).zip(u32_at(props, 30)).filter(|&(w, h)| w > 0 && h > 0)),
+                None => (w.clone(), u32_at(props, 8).unwrap_or_default(), None),
+            }
         };
         let window = (name, wid);
-        walk(streams, &wdir, POPUP, &[], Some(&window), count_objects, &mut out);
+        walk(streams, &wdir, POPUP, &[], Some(&window), wsize, count_objects, &mut out);
     }
     out
 }
@@ -451,6 +853,82 @@ fn resolve_label_texts(labels: &hmi::LabelStorage, lang: Option<&LangTable>, out
     }
 }
 
+fn resolve_label_font_summary(labels: &hmi::LabelStorage, lang: Option<&LangTable>) -> Option<String> {
+    for l in &labels.labels {
+        if let Some(list) = &l.texts {
+            if let Some(item) = list.items.first() {
+                let lf = item.font.as_ref().unwrap_or(&item.base_font);
+                let mut w = crate::widgets::bin::Writer::new();
+                lf.write(&mut w);
+                if let Ok(f) = shapes::Font::from_bytes(&w.o) {
+                    return Some(f.summary());
+                }
+            }
+        } else if l.string_id != u32::MAX {
+            if let Some(lt) = lang {
+                if let Some(bytes) = lt.font_of(l.string_id).or_else(|| lt.language_font(0)) {
+                    if let Ok(f) = shapes::Font::from_bytes(&bytes) {
+                        return Some(f.summary());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the active font summary (`font=...`) for text-bearing widgets, if available.
+fn resolved_class_font(n: &Node, lang: Option<&LangTable>) -> Option<String> {
+    let data = n.class_data();
+    let sum = match n.kind().as_str() {
+        "Text" => {
+            if let Ok(t) = shapes::Text::parse(data) {
+                if let Some(f) = t
+                    .languages
+                    .as_ref()
+                    .and_then(|ll| ll.entries.first())
+                    .map(|e| e.font.as_ref().unwrap_or(&e.language_font))
+                {
+                    Some(f.summary())
+                } else if t.string_id != u32::MAX {
+                    lang.and_then(|lt| lt.font_of(t.string_id).or_else(|| lt.language_font(0)))
+                        .and_then(|b| shapes::Font::from_bytes(&b).ok())
+                        .map(|f| f.summary())
+                } else {
+                    None
+                }
+            } else if data.len() >= 50 && data.get(..4) == Some(&10u32.to_le_bytes()[..]) {
+                let save_flags = data.get(50..54).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                if save_flags & 1 == 0 {
+                    let id = u32::from_le_bytes(data[46..50].try_into().unwrap());
+                    if id != u32::MAX {
+                        lang.and_then(|lt| lt.font_of(id).or_else(|| lt.language_font(0)))
+                            .and_then(|b| shapes::Font::from_bytes(&b).ok())
+                            .map(|f| f.summary())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        "Switch" => switch::Switch::parse(data).ok().and_then(|s| resolve_label_font_summary(&s.labels, lang)),
+        "Lamp" => lamp::Lamp::parse(data).ok().and_then(|l| resolve_label_font_summary(&l.labels, lang)),
+        "DataDisplay" => display::DataDisplay::parse(data).ok().and_then(|d| resolve_label_font_summary(&d.labels, lang)),
+        "BarGraph" => crate::widgets::bargraph::BarGraph::parse(data)
+            .ok()
+            .and_then(|bg| resolve_label_font_summary(&bg.labels, lang)),
+        "Meter" => crate::widgets::meter::Meter::parse(data)
+            .ok()
+            .and_then(|m| resolve_label_font_summary(&m.labels, lang)),
+        _ => None,
+    }?;
+    Some(format!("font={sum}"))
+}
+
 /// Resolves texts stored by `string_id` in `LangManagerData` according to the object class in `.SwxCF`.
 fn resolved_class_texts(n: &Node, lang: Option<&LangTable>) -> Vec<String> {
     let mut out = Vec::new();
@@ -546,7 +1024,8 @@ fn classify_offline(resolved: Vec<String>, raw_strings: Vec<String>) -> (Vec<Str
             || s.contains("{F,")
             || vars.iter().any(|v| v == trimmed);
         if !internal && !trimmed.is_empty() && !texts.contains(&s) {
-            if s.starts_with("numeric=")
+            if s.starts_with("font=")
+                || s.starts_with("numeric=")
                 || s.starts_with("length=")
                 || s.starts_with("interlock=")
                 || s.starts_with("visibility=")
@@ -628,7 +1107,11 @@ fn node_to_panel_object(
         }
         None => {
             let resolved = resolved_class_texts(n, lang);
-            let (s, v) = classify_offline(resolved, n.strings());
+            let mut raw = n.strings();
+            if let Some(font_s) = resolved_class_font(n, lang) {
+                raw.push(font_s);
+            }
+            let (s, v) = classify_offline(resolved, raw);
             (s, v, None, Vec::new())
         }
     };
@@ -1249,6 +1732,22 @@ pub fn panel_id_references(cfb: &mut Cfb, target_index: usize, panel_ids: &[u32]
             check_ops("WhenTouch", &sw.on_touch);
             check_ops("WhenRelease", &sw.on_release);
             check_ops("WhileTouch", &sw.while_pressed);
+        }
+    }
+    // Also check SecurityManagerStream logout / secured-object panel references.
+    if let Ok(subs) = crate::subsystems::read_subsystems(cfb, target_index) {
+        if let Some(cfg) = subs.security.config {
+            for (label, pid) in [
+                ("Security › Logout (Secured Panel)", cfg.secured_panel_id),
+                ("Security › Logout (Unsecured Panel)", cfg.unsecured_panel_id),
+                ("Security › Secured Object Touch Panel", cfg.secured_object_panel_id),
+            ] {
+                if let Some(pid) = pid {
+                    if panel_ids.contains(&pid) {
+                        refs.push(format!("{label} (P{pid})"));
+                    }
+                }
+            }
         }
     }
     refs.sort();
@@ -3062,5 +3561,82 @@ mod tests {
             assert!(screens_after.iter().filter(|s| s.window == Some(("ModoRenombrado".to_owned(), 3))).count() > 1);
         }
         let _ = checked;
+    }
+
+    #[test]
+    fn edits_popup_window_geometry_and_style_offline_and_renders_at_real_size() {
+        let p = std::path::Path::new(
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz",
+        );
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(p).unwrap();
+        let wins = list_popup_windows(&mut cfb, 0).unwrap();
+        let w = wins.iter().find(|w| w.name == "ComErrorCodes").expect("ComErrorCodes popup");
+        assert_eq!((w.width, w.height, w.mode, w.window_style, w.lock_out_base_panel), (120, 60, 1, 0, false));
+
+        // Exact byte-for-byte roundtrip of original PageListProperties before any edits.
+        let orig_bytes = crate::swx::stream(&mut cfb, &format!("{}/PageListProperties", w.dir)).unwrap();
+        let parsed = PageListProps::parse(&orig_bytes).unwrap();
+        assert_eq!(parsed.encode(), orig_bytes);
+
+        // Render before edit -> automatically uses popup window size 120x60.
+        let r_before = crate::render::render_panel_svg(
+            &mut cfb,
+            0,
+            Some("popup"),
+            "ComErrorCodes",
+            None,
+            &crate::render::RenderOptions::default(),
+        )
+        .unwrap();
+        assert_eq!((r_before.width, r_before.height), (120, 60));
+
+        // Edit geometry, style, lock_out_base_panel, and non-empty description.
+        let changes = PopupWindowEditChanges {
+            width: Some(260),
+            height: Some(150),
+            top: Some(20),
+            left: Some(30),
+            mode: Some(0),
+            always_on_top: Some(true),
+            window_style: Some(2),
+            lock_out_base_panel: Some(true),
+            description: Some("Error details popup".into()),
+        };
+        let edited = edit_popup_window(&mut cfb, 0, "ComErrorCodes", &changes, false).unwrap();
+        assert!(edited.applied);
+        assert_eq!(
+            (
+                edited.window.width,
+                edited.window.height,
+                edited.window.top,
+                edited.window.left,
+                edited.window.mode,
+                edited.window.always_on_top,
+                edited.window.window_style,
+                edited.window.lock_out_base_panel,
+                edited.window.description.as_str(),
+            ),
+            (260, 150, 20, 30, 0, true, 2, true, "Error details popup")
+        );
+
+        // Reopen CFB and verify screens + render reflect 260x150.
+        let bytes = crate::swx::into_bytes(cfb).unwrap();
+        let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+        let screens_after = list_screens(&mut reopened, 0, false);
+        let pop = screens_after.iter().find(|s| s.group == POPUP).unwrap();
+        assert_eq!((pop.window_width, pop.window_height), (Some(260), Some(150)));
+        let r_after = crate::render::render_panel_svg(
+            &mut reopened,
+            0,
+            Some("popup"),
+            "ComErrorCodes",
+            None,
+            &crate::render::RenderOptions::default(),
+        )
+        .unwrap();
+        assert_eq!((r_after.width, r_after.height), (260, 150));
     }
 }

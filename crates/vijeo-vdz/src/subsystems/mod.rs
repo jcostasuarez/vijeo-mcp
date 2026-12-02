@@ -47,7 +47,10 @@ use crate::widgets::bin::{Reader, Writer};
 
 pub use data_logging::{edit_data_logging_offline, read_data_logging, DataLogEditOp, DataLogEditOutcome};
 pub use recipes::{add_recipe_group, edit_recipes_offline, read_recipes, NewRecipeIngredient, RecipeEditOp, RecipeEditOutcome};
-pub use security::{add_group, add_user, read_security, remove_group, remove_user, set_user, vijeo_password_hash};
+pub use security::{
+    add_group, add_user, read_security, remove_group, remove_user, set_security_config, set_user, vijeo_password_hash,
+    SecurityConfigChanges,
+};
 
 pub(super) type Cfb = CompoundFile<Cursor<Vec<u8>>>;
 
@@ -59,7 +62,7 @@ pub(super) const CHUNK_MAGIC: u32 = 0xEFEF_EFEF;
 // ============================================================================
 
 pub use vijeo_core::{
-    DataLogGroup, DataLoggingReport, PasswordPolicy, Recipe, RecipeControl, RecipeGroup, RecipeIngredient, RecipesReport, SecurityGroup, SecurityReport, SecurityUser,
+    DataLogGroup, DataLoggingReport, PasswordPolicy, Recipe, RecipeControl, RecipeGroup, RecipeIngredient, RecipesReport, SecurityConfig, SecurityGroup, SecurityReport, SecurityUser,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -616,6 +619,55 @@ mod tests {
         assert_eq!(report.security.users.len(), 5);
         assert!(report.security.users.iter().any(|u| u.name == "admin" && u.group.as_deref() == Some("ADMINISTRADOR")));
         assert!(report.security.password_policy.is_some());
+        assert!(report.security.config.is_some());
+    }
+
+    #[test]
+    fn set_security_config_edits_logout_panels_and_timeout_with_validation() {
+        let path = corpus("cosas/cosas.SwxCF");
+        if !path.exists() {
+            return;
+        }
+        let mut cfb = swx::open_swx(&path).expect("open cosas.SwxCF");
+        let base_ids: Vec<u32> = crate::screens::list_screens(&mut cfb, 0, false)
+            .into_iter()
+            .filter(|s| s.group == crate::screens::BASE)
+            .map(|s| s.id)
+            .collect();
+        let first_base = *base_ids.first().expect("at least one base panel");
+
+        // Reject nonexistent base panel ID.
+        let bad = SecurityConfigChanges {
+            secured_panel_id: Some(9876),
+            ..Default::default()
+        };
+        assert!(set_security_config(&mut cfb, 0, &bad).is_err());
+
+        // Set logout panels and inactivity timeout.
+        let changes = SecurityConfigChanges {
+            target_security_enabled: Some(true),
+            inactivity_timeout_enabled: Some(true),
+            inactivity_timeout_minutes: Some(15),
+            secured_panel_id: Some(first_base),
+            unsecured_panel_action: Some("no_change".into()),
+            secured_object_action: Some("login_panel".into()),
+            ..Default::default()
+        };
+        let (cfg, log) = set_security_config(&mut cfb, 0, &changes).expect("set_security_config");
+        assert!(!log.is_empty());
+        assert!(cfg.target_security_enabled);
+        assert!(cfg.inactivity_timeout_enabled);
+        assert_eq!(cfg.inactivity_timeout_minutes, 15);
+        assert_eq!(cfg.secured_panel_action, "panel");
+        assert_eq!(cfg.secured_panel_id, Some(first_base));
+        assert_eq!(cfg.unsecured_panel_action, "no_change");
+        assert_eq!(cfg.unsecured_panel_id, None);
+        assert_eq!(cfg.secured_object_action, "login_panel");
+        assert_eq!(cfg.secured_object_panel_id, None);
+
+        // Round-trip via read_security.
+        let rep = read_security(&mut cfb, 0).unwrap();
+        assert_eq!(rep.config, Some(cfg));
     }
 
     #[test]

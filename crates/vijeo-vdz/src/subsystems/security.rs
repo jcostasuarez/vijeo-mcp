@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use vijeo_core::{SecurityGroup, SecurityReport, SecurityUser, PasswordPolicy, VijeoError, VijeoResult};
+use vijeo_core::{
+    PasswordPolicy, SecurityConfig, SecurityGroup, SecurityReport, SecurityUser, VijeoError, VijeoResult,
+    SECURITY_PANEL_LOGIN,
+};
 
 use crate::swx;
 use crate::widgets::bin::{Reader, Writer};
@@ -342,6 +345,59 @@ pub(super) fn serialize_security_manager(mgr: &ParsedSecurityManager) -> Vec<u8>
     w.o
 }
 
+fn decode_security_config(hf: &[u8; 25]) -> SecurityConfig {
+    let target_security_enabled = hf[4] != 0;
+    let inactivity_timeout_enabled = (hf[5] & 1) != 0;
+    let mode = if hf[6] == 1 { "level" } else { "group" }.to_owned();
+    let inactivity_timeout_minutes = u16::from_le_bytes([hf[7], hf[8]]);
+    let unsecured_raw = u32::from_le_bytes([hf[9], hf[10], hf[11], hf[12]]);
+    let secured_raw = u32::from_le_bytes([hf[13], hf[14], hf[15], hf[16]]);
+    let obj_raw = u32::from_le_bytes([hf[17], hf[18], hf[19], hf[20]]);
+
+    let (secured_panel_action, secured_panel_id) = if secured_raw == SECURITY_PANEL_LOGIN || secured_raw == 0 {
+        ("login_panel".to_owned(), None)
+    } else {
+        ("panel".to_owned(), Some(secured_raw))
+    };
+    let (unsecured_panel_action, unsecured_panel_id) = match unsecured_raw {
+        SECURITY_PANEL_LOGIN => ("login_panel".to_owned(), None),
+        0 => ("no_change".to_owned(), None),
+        id => ("panel".to_owned(), Some(id)),
+    };
+    let (secured_object_action, secured_object_panel_id) = match obj_raw {
+        SECURITY_PANEL_LOGIN => ("login_panel".to_owned(), None),
+        0 => ("no_change".to_owned(), None),
+        id => ("panel".to_owned(), Some(id)),
+    };
+    SecurityConfig {
+        target_security_enabled,
+        mode,
+        inactivity_timeout_enabled,
+        inactivity_timeout_minutes,
+        secured_panel_action,
+        secured_panel_id,
+        unsecured_panel_action,
+        unsecured_panel_id,
+        secured_object_action,
+        secured_object_panel_id,
+    }
+}
+
+/// Requested updates to target-level security settings (`SecurityManagerStream` `header_flags[4..21]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityConfigChanges {
+    pub target_security_enabled: Option<bool>,
+    pub mode: Option<String>,
+    pub inactivity_timeout_enabled: Option<bool>,
+    pub inactivity_timeout_minutes: Option<u16>,
+    pub secured_panel_action: Option<String>,
+    pub secured_panel_id: Option<u32>,
+    pub unsecured_panel_action: Option<String>,
+    pub unsecured_panel_id: Option<u32>,
+    pub secured_object_action: Option<String>,
+    pub secured_object_panel_id: Option<u32>,
+}
+
 /// Reads Security / Users configuration for `target_index`.
 ///
 /// Combines `/Document` (`CUserDatabase`) with `/Targets/Target N/.../SecurityManagerStorage/SecurityManagerStream`.
@@ -356,7 +412,7 @@ pub fn read_security(cfb: &mut Cfb, target_index: usize) -> VijeoResult<Security
         .transpose()?;
 
     let mut group_by_uid: HashMap<u32, String> = HashMap::new();
-    let (key_encrypted, groups, password_policy, mgr_enabled_flag, inline_users) = match mgr {
+    let (key_encrypted, groups, config, password_policy, mgr_enabled_flag, inline_users) = match mgr {
         Some(m) => {
             for (uid, gname) in &m.assignments {
                 group_by_uid.insert(*uid, gname.clone());
@@ -366,9 +422,11 @@ pub fn read_security(cfb: &mut Cfb, target_index: usize) -> VijeoResult<Security
             } else {
                 None
             };
-            (m.key_encrypted, m.groups, m.password_policy, m.header_flags[0] != 0, inline)
+            let cfg = decode_security_config(&m.header_flags);
+            let active = m.header_flags[0] != 0 || cfg.target_security_enabled;
+            (m.key_encrypted, m.groups, Some(cfg), m.password_policy, active, inline)
         }
-        None => (String::new(), Vec::new(), None, false, None),
+        None => (String::new(), Vec::new(), None, None, false, None),
     };
 
     let users: Vec<SecurityUser> = if let Some(inlines) = inline_users {
@@ -411,7 +469,7 @@ pub fn read_security(cfb: &mut Cfb, target_index: usize) -> VijeoResult<Security
     };
 
     let enabled = mgr_enabled_flag || !groups.is_empty() || !users.is_empty();
-    Ok(SecurityReport { enabled, key_encrypted, groups, users, password_policy })
+    Ok(SecurityReport { enabled, key_encrypted, groups, users, config, password_policy })
 }
 
 /// Adds a user to `/Document` (`CUserDatabase`) and optionally assigns them to a security group in
@@ -680,5 +738,157 @@ pub fn remove_group(cfb: &mut Cfb, target_index: usize, name: &str) -> VijeoResu
     }
     swx::write_stream(cfb, &mgr_path, &serialize_security_manager(&mgr))?;
     Ok(true)
+}
+
+fn resolve_panel_action_field(
+    field_name: &str,
+    action: Option<&str>,
+    panel_id: Option<u32>,
+    allow_no_change: bool,
+    valid_base_ids: &[u32],
+) -> VijeoResult<Option<u32>> {
+    if action.is_none() && panel_id.is_none() {
+        return Ok(None);
+    }
+    let check_panel = |id: u32| -> VijeoResult<u32> {
+        if id == 0 || id >= 10_000 {
+            return Err(VijeoError::invalid(
+                field_name,
+                format!("panel ID {id} is not a valid base panel ID (expected 1..9999)"),
+            ));
+        }
+        if !valid_base_ids.is_empty() && !valid_base_ids.contains(&id) {
+            return Err(VijeoError::invalid(
+                field_name,
+                format!("base panel P{id} does not exist in target (available: {valid_base_ids:?})"),
+            ));
+        }
+        Ok(id)
+    };
+    match (action.map(|a| a.trim().to_ascii_lowercase()), panel_id) {
+        (Some(a), None) => match a.as_str() {
+            "login_panel" | "loginpanel" | "login" => Ok(Some(SECURITY_PANEL_LOGIN)),
+            "no_change" | "nochange" | "none" if allow_no_change => Ok(Some(0)),
+            "panel" => Err(VijeoError::invalid(
+                field_name,
+                format!("{field_name} action 'panel' requires a panel ID"),
+            )),
+            other => {
+                let allowed = if allow_no_change { "login_panel, no_change, panel" } else { "login_panel, panel" };
+                Err(VijeoError::invalid(field_name, format!("invalid action '{other}' (expected: {allowed})")))
+            }
+        },
+        (None, Some(id)) => Ok(Some(check_panel(id)?)),
+        (Some(a), Some(id)) => match a.as_str() {
+            "panel" => Ok(Some(check_panel(id)?)),
+            other => Err(VijeoError::invalid(
+                field_name,
+                format!("cannot specify panel ID {id} with action '{other}' (use action 'panel' or omit action)"),
+            )),
+        },
+        (None, None) => Ok(None),
+    }
+}
+
+/// Updates target-level security settings in `SecurityManagerStream` (`header_flags[4..21]`):
+/// `target_security_enabled`, `mode`, `inactivity_timeout_enabled`/`minutes`, and logout/touch panels
+/// (`secured_panel_id`, `unsecured_panel_id`, `secured_object_panel_id`).
+/// Validates any specified base panel ID against the target's existing base panels.
+pub fn set_security_config(
+    cfb: &mut Cfb,
+    target_index: usize,
+    changes: &SecurityConfigChanges,
+) -> VijeoResult<(SecurityConfig, Vec<String>)> {
+    let valid_base_ids: Vec<u32> = crate::screens::list_screens(cfb, target_index, false)
+        .into_iter()
+        .filter(|s| s.group == crate::screens::BASE)
+        .map(|s| s.id)
+        .collect();
+
+    let (mgr_path, mut mgr) = ensure_security_manager(cfb, target_index)?;
+    let before = decode_security_config(&mgr.header_flags);
+    let mut log = Vec::new();
+
+    if let Some(en) = changes.target_security_enabled {
+        mgr.header_flags[4] = u8::from(en);
+        if before.target_security_enabled != en {
+            log.push(format!("target_security_enabled: {} → {en}", before.target_security_enabled));
+        }
+    }
+    if let Some(m) = &changes.mode {
+        let val: u8 = match m.trim().to_ascii_lowercase().as_str() {
+            "group" | "0" => 0,
+            "level" | "1" => 1,
+            other => return Err(VijeoError::invalid("mode", format!("invalid security mode '{other}' (expected 'group' or 'level')"))),
+        };
+        let label = if val == 1 { "level" } else { "group" };
+        mgr.header_flags[6] = val;
+        if before.mode != label {
+            log.push(format!("mode: {} → {label}", before.mode));
+        }
+    }
+    if let Some(en) = changes.inactivity_timeout_enabled {
+        mgr.header_flags[5] = (mgr.header_flags[5] & !1) | u8::from(en);
+        if before.inactivity_timeout_enabled != en {
+            log.push(format!("inactivity_timeout_enabled: {} → {en}", before.inactivity_timeout_enabled));
+        }
+    }
+    if let Some(mins) = changes.inactivity_timeout_minutes {
+        if !(1..=1440).contains(&mins) {
+            return Err(VijeoError::invalid(
+                "inactivity_timeout_minutes",
+                format!("inactivity_timeout_minutes {mins} out of range (1..=1440)"),
+            ));
+        }
+        mgr.header_flags[7..9].copy_from_slice(&mins.to_le_bytes());
+        if before.inactivity_timeout_minutes != mins {
+            log.push(format!("inactivity_timeout_minutes: {} → {mins}", before.inactivity_timeout_minutes));
+        }
+    }
+    if let Some(raw) = resolve_panel_action_field(
+        "unsecured_panel",
+        changes.unsecured_panel_action.as_deref(),
+        changes.unsecured_panel_id,
+        true,
+        &valid_base_ids,
+    )? {
+        let old = u32::from_le_bytes(mgr.header_flags[9..13].try_into().unwrap());
+        mgr.header_flags[9..13].copy_from_slice(&raw.to_le_bytes());
+        if old != raw {
+            log.push(format!("unsecured_panel (logout): {old} → {raw}"));
+        }
+    }
+    if let Some(raw) = resolve_panel_action_field(
+        "secured_panel",
+        changes.secured_panel_action.as_deref(),
+        changes.secured_panel_id,
+        false,
+        &valid_base_ids,
+    )? {
+        let old = u32::from_le_bytes(mgr.header_flags[13..17].try_into().unwrap());
+        mgr.header_flags[13..17].copy_from_slice(&raw.to_le_bytes());
+        if old != raw {
+            log.push(format!("secured_panel (logout): {old} → {raw}"));
+        }
+    }
+    if let Some(raw) = resolve_panel_action_field(
+        "secured_object_panel",
+        changes.secured_object_action.as_deref(),
+        changes.secured_object_panel_id,
+        true,
+        &valid_base_ids,
+    )? {
+        let old = u32::from_le_bytes(mgr.header_flags[17..21].try_into().unwrap());
+        mgr.header_flags[17..21].copy_from_slice(&raw.to_le_bytes());
+        if old != raw {
+            log.push(format!("secured_object_panel: {old} → {raw}"));
+        }
+    }
+
+    let encoded = serialize_security_manager(&mgr);
+    let rt = parse_security_manager(&encoded)?;
+    let after = decode_security_config(&rt.header_flags);
+    swx::write_stream(cfb, &mgr_path, &encoded)?;
+    Ok((after, log))
 }
 

@@ -887,6 +887,8 @@ mod tests {
             name: name.to_owned(),
             id,
             window: None,
+            window_width: None,
+            window_height: None,
             dir: format!("/Targets/Target 1/Component 1/WindowList/BasePanelsList/Panel{id}"),
             objects: 0,
         }
@@ -899,6 +901,8 @@ mod tests {
             name: name.to_owned(),
             id,
             window: None,
+            window_width: None,
+            window_height: None,
             dir: format!("/Targets/Target 1/Component 1/WindowList/MasterPanelsNodeStorage/Panel{id}"),
             objects: 0,
         }
@@ -911,6 +915,8 @@ mod tests {
             name: name.to_owned(),
             id,
             window: Some((win.to_owned(), wid)),
+            window_width: None,
+            window_height: None,
             dir: format!("/Targets/Target 1/Component 1/PopupWindowList/UniqueName{wid}/Panel{id}"),
             objects: 0,
         }

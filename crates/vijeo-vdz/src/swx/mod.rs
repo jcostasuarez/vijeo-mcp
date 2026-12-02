@@ -12,6 +12,7 @@
 
 mod drivers;
 mod network;
+mod target_doc;
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
@@ -21,6 +22,7 @@ use vijeo_core::{IoDriverConfig, IoEquipmentConfig, ScanGroupInfo, TargetConfig,
 
 pub use drivers::*;
 pub use network::*;
+pub use target_doc::*;
 
 pub(super) type Cfb = cfb::CompoundFile<Cursor<Vec<u8>>>;
 
@@ -293,6 +295,7 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
             resolution: props.resolution,
             download: props.download,
             splash_file: props.splash_file,
+            startup: props.startup,
             other_values: props.other_values,
             drivers: drivers_cfg,
         });
@@ -713,6 +716,7 @@ mod tests {
                 serial_port: Some("COM3".into()),
                 baud_rate: Some(115200),
                 new_name: Some("HMI_Planta".into()),
+                ..Default::default()
             }),
             drivers: vec![DriverConfigChanges { driver: "MODBUS_TCP".into(), settings: dset }],
             equipment: vec![

@@ -94,6 +94,7 @@ pub(super) struct TargetProps {
     pub(super) resolution: Option<String>,
     pub(super) download: TargetDownload,
     pub(super) splash_file: Option<String>,
+    pub(super) startup: Option<vijeo_core::TargetStartupConfig>,
     pub(super) other_values: Vec<String>,
 }
 
@@ -113,8 +114,16 @@ pub(super) fn target_props(doc: &[u8]) -> TargetProps {
     let strings = mfc_strings(doc);
     let s = |i: usize| strings.get(i).map(|(v, _)| v.clone()).filter(|v| !v.is_empty());
     let labelled = is_labelled(strings.iter().map(|(s, _)| s));
-    let mut props =
-        TargetProps { family: None, description: None, model: None, resolution: None, download: TargetDownload::default(), splash_file: None, other_values: Vec::new() };
+    let mut props = TargetProps {
+        family: None,
+        description: None,
+        model: None,
+        resolution: None,
+        download: TargetDownload::default(),
+        splash_file: None,
+        startup: None,
+        other_values: Vec::new(),
+    };
     let mut rest = 0;
     if labelled {
         let baud = doc.get(strings[7].1..strings[7].1 + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).filter(|b| (300..=1_000_000).contains(b));
@@ -140,6 +149,7 @@ pub(super) fn target_props(doc: &[u8]) -> TargetProps {
             props.other_values.push(v.clone());
         }
     }
+    super::target_doc::refine_target_props(doc, &mut props);
     props
 }
 
@@ -319,6 +329,39 @@ pub struct TargetPropsChanges {
     /// New target name (rewrites its entry in node 0 of `/Services/NameServer`).
     #[serde(default)]
     pub new_name: Option<String>,
+    /// Enable/disable Custom Welcome Screen (`PrimaryTarget/Document`).
+    #[serde(default)]
+    pub welcome_screen_enabled: Option<bool>,
+    /// Custom Welcome Screen file name (e.g. `"Splash.jpg"` or `""`).
+    #[serde(default)]
+    pub welcome_screen_file: Option<String>,
+    /// Enable/disable Target Time Management (`PrimaryTarget/Document`).
+    #[serde(default)]
+    pub time_management_enabled: Option<bool>,
+    /// Time Management mode (`"PLCDialogTable"`, `"ManualConfiguration"`, or `"SNTP"`).
+    #[serde(default)]
+    pub time_management_type: Option<String>,
+    /// Enable/disable Auto Start Time delay.
+    #[serde(default)]
+    pub auto_start_time_enabled: Option<bool>,
+    /// Auto Start Time delay in seconds (`0..=3600`).
+    #[serde(default)]
+    pub auto_start_time_seconds: Option<i16>,
+    /// SNTP server address (requires Document version >= `0x4F`).
+    #[serde(default)]
+    pub sntp_server: Option<String>,
+}
+
+impl TargetPropsChanges {
+    pub fn has_startup_edits(&self) -> bool {
+        self.welcome_screen_enabled.is_some()
+            || self.welcome_screen_file.is_some()
+            || self.time_management_enabled.is_some()
+            || self.time_management_type.is_some()
+            || self.auto_start_time_enabled.is_some()
+            || self.auto_start_time_seconds.is_some()
+            || self.sntp_server.is_some()
+    }
 }
 
 /// Changes to a driver's `DriverConfig` (`Key=Value\r\n` UTF-16): `Some(v)` sets/adds, `None` removes the key.
@@ -655,8 +698,10 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
     let mut expected = t.clone();
     let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
 
+    let has_startup = changes.props.as_ref().is_some_and(TargetPropsChanges::has_startup_edits);
     let need_doc = changes.download.is_some()
         || changes.eth2.is_some()
+        || has_startup
         || changes.props.as_ref().is_some_and(|p| p.description.is_some() || p.download_path.is_some() || p.serial_port.is_some() || p.baud_rate.is_some());
 
     if need_doc {
@@ -778,10 +823,44 @@ pub fn edit_target_extended(c: &mut Cfb, t: &TargetConfig, changes: &ExtendedTar
         for (i, item, field, v) in repl {
             out.push(ConfigChange { item: item.into(), field: field.into(), before: Some(spans[i].0.clone()).filter(|s| !s.is_empty()), after: v });
         }
+        if has_startup {
+            let p = changes.props.as_ref().unwrap();
+            let tm_type = match &p.time_management_type {
+                Some(raw) => Some(
+                    super::target_doc::TargetStartupInfo::parse_time_management_type(raw)
+                        .map_err(|e| VijeoError::invalid("props.time_management_type", e))?,
+                ),
+                None => None,
+            };
+            let startup_edits = super::target_doc::TargetStartupEdits {
+                welcome_screen_enabled: p.welcome_screen_enabled,
+                welcome_screen_file: p.welcome_screen_file.clone(),
+                time_management_enabled: p.time_management_enabled,
+                time_management_type: tm_type,
+                auto_start_time_enabled: p.auto_start_time_enabled,
+                auto_start_time_seconds: p.auto_start_time_seconds,
+                sntp_server: p.sntp_server.clone(),
+            };
+            let before_info = super::target_doc::read_target_startup(&doc_new);
+            let (edited_doc, startup_changes) = super::target_doc::edit_target_startup(&doc_new, &startup_edits)
+                .map_err(|e| VijeoError::invalid("props", e))?;
+            if !startup_changes.is_empty() {
+                let after_info = super::target_doc::read_target_startup(&edited_doc);
+                for desc in startup_changes {
+                    let (field, rest) = desc.split_once(": ").unwrap_or(("startup", desc.as_str()));
+                    let (before, after) = rest.split_once(" → ").map(|(b, a)| (Some(b.to_owned()), a.to_owned())).unwrap_or((None, rest.to_owned()));
+                    let _ = (&before_info, &after_info);
+                    out.push(ConfigChange { item: "startup".into(), field: field.to_owned(), before, after });
+                }
+                doc_new = edited_doc;
+            }
+        }
         if doc_new != doc {
             let props = target_props(&doc_new);
             expected.description = props.description;
             expected.download = props.download;
+            expected.splash_file = props.splash_file;
+            expected.startup = props.startup;
             expected.other_values = props.other_values;
             writes.push((path, doc_new));
         }

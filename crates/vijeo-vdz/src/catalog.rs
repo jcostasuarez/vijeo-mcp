@@ -16,11 +16,26 @@ use vijeo_core::{
     FamilyInfo, Installation, ModelFilter, ModelInfo, ModelProbe, ModelRef, ModelSelector, ProbeOutcome, ResolvedModel, VijeoError, VijeoResult,
 };
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// License bits assumed to be present: all except separate products (e.g., Easy iPC, `0x10000000`).
 /// SCU models require `0x200` and are creatable.
 pub const ASSUMED_LICENSE_MASK: u64 = 0x0FFF_FFFF;
+
+/// Resolved target parameters needed to migrate `PrimaryTarget/Document` to a new hardware model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationTargetSpec {
+    pub family: String,
+    pub model: String,
+    pub hmi_type: String,
+    pub screen_width: u16,
+    pub screen_height: u16,
+    /// `0..N` for modular models (e.g. HMIGTU/HMISTU), or `0xFFFF` for fixed-display models.
+    pub display_unit_index: u16,
+    /// `CTargetColorMode` enum value (`3`=24-bit, `7`=64K, `6`=16-gray, etc.).
+    pub color_mode: Option<u16>,
+    pub dual_ethernet: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
@@ -28,6 +43,8 @@ pub struct Catalog {
     pub models: Vec<ModelInfo>,
     /// Reason why a model is not creatable, keyed by `internal_name`.
     not_creatable: HashMap<String, String>,
+    /// Default `CTargetColorMode` enum value (`0..=12`), keyed by `internal_name` or `internal_name:display_unit`.
+    color_modes: HashMap<String, u16>,
 }
 
 struct Family {
@@ -70,36 +87,80 @@ fn parse_families(xml: &str) -> VijeoResult<Vec<Family>> {
         .collect())
 }
 
-fn parse_models(xml: &str, catalog: &str, family: Option<&Family>) -> VijeoResult<Vec<ModelInfo>> {
+/// Maps Vijeo `<ColorModes>` XML element names to `CTargetColorMode` enum values (`TaylorWBCOM.dll` `DAT_637741b8`),
+/// returning the highest-fidelity color mode supported by the node.
+fn parse_default_color_mode(parent: Node) -> Option<u16> {
+    let cm = child(parent, "ColorModes")?;
+    const PRIORITY: &[(&str, u16)] = &[
+        ("TiColor16M", 3),     // 24 Bit Color Support
+        ("TiColor65536", 7),   // 64K Colors
+        ("TiColor16384B", 4),  // 16K Colors w/ Blink
+        ("TiColor4096B", 5),   // 4K Colors w/ Blink
+        ("TiColor256", 1),     // 256 Colors
+        ("TiColor64B", 0),     // 64 Colors w/ Blink
+        ("TiColor16GB", 6),    // 16 Level Gray Scale w/ Blink
+        ("TiColor16GBI", 9),   // Reverse - 16 Level Gray Scale w/ Blink
+        ("TiColor8B", 11),     // 8 Level Gray Scale w/ Blink
+        ("TiColor8BI", 12),    // Reverse - 8 Level Gray Scale w/ Blink
+        ("TiColor2", 2),       // Monochrome
+        ("TiColor2I", 8),      // Reverse - Monochrome
+    ];
+    for &(tag, code) in PRIORITY {
+        if text(cm, tag).is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn parse_models(xml: &str, catalog: &str, family: Option<&Family>) -> VijeoResult<(Vec<ModelInfo>, HashMap<String, u16>)> {
     let doc = Document::parse(xml).map_err(|e| parse_err(catalog, e))?;
     let mut out = Vec::new();
+    let mut color_modes = HashMap::new();
     for m in doc.root_element().children().filter(|n| n.has_tag_name("Model")) {
         let Some(internal) = text(m, "Identity/InternalName") else { continue };
-        let units: Vec<(String, Option<u32>, Option<u32>)> = path(m, "Display/DisplayUnits")
+        let units: Vec<(String, Option<u32>, Option<u32>, Option<u16>)> = path(m, "Display/DisplayUnits")
             .map(|du| {
                 du.children()
                     .filter(|c| c.has_tag_name("DisplayUnit"))
                     .filter_map(|u| {
-                        Some((text(u, "Name")?, text(u, "ScreenWidth").and_then(|v| v.parse().ok()), text(u, "ScreenHeight").and_then(|v| v.parse().ok())))
+                        Some((
+                            text(u, "Name")?,
+                            text(u, "ScreenWidth").and_then(|v| v.parse().ok()),
+                            text(u, "ScreenHeight").and_then(|v| v.parse().ok()),
+                            parse_default_color_mode(u),
+                        ))
                     })
                     .collect()
             })
             .unwrap_or_default();
+        for (uname, _, _, cm) in &units {
+            if let Some(code) = cm {
+                color_modes.insert(format!("{internal}:{uname}"), *code);
+            }
+        }
         // DefaultDisplayUnit is a 0-based index (verified: 2 -> HMIDT651).
         let default_unit = text(m, "Display/DisplayUnits/DefaultDisplayUnit")
             .and_then(|i| i.parse::<usize>().ok())
             .and_then(|i| units.get(i))
             .or(units.first())
             .cloned();
+        let model_color = default_unit
+            .as_ref()
+            .and_then(|u| u.3)
+            .or_else(|| path(m, "Display").and_then(parse_default_color_mode));
+        if let Some(code) = model_color {
+            color_modes.insert(internal.clone(), code);
+        }
         let (screen_width, screen_height) = match &default_unit {
-            Some((_, w, h)) => (*w, *h),
+            Some((_, w, h, _)) => (*w, *h),
             None => (text(m, "Display/ScreenWidth").and_then(|v| v.parse().ok()), text(m, "Display/ScreenHeight").and_then(|v| v.parse().ok())),
         };
         let download_types = path(m, "Download/DownloadTypes")
             .map(|d| d.children().filter(|c| c.is_element() && c.text().map(str::trim) == Some("true")).map(|c| c.tag_name().name().to_owned()).collect())
             .unwrap_or_default();
         let hmi_type = match &default_unit {
-            Some((u, _, _)) => format!("{internal}:{u}"),
+            Some((u, _, _, _)) => format!("{internal}:{u}"),
             None => internal.clone(),
         };
         out.push(ModelInfo {
@@ -121,7 +182,7 @@ fn parse_models(xml: &str, catalog: &str, family: Option<&Family>) -> VijeoResul
             internal_name: internal,
         });
     }
-    Ok(out)
+    Ok((out, color_modes))
 }
 
 fn creatable_reason(m: &ModelInfo, supported: bool) -> Option<String> {
@@ -172,7 +233,9 @@ impl Catalog {
         let mut cat = Catalog::default();
         for (name, xml) in catalogs {
             let fam = by_catalog.get(name.as_str()).copied();
-            for mut m in parse_models(xml, name, fam)? {
+            let (models, cmodes) = parse_models(xml, name, fam)?;
+            cat.color_modes.extend(cmodes);
+            for mut m in models {
                 match creatable_reason(&m, fam.is_some()) {
                     None => m.creatable = true,
                     Some(r) => {
@@ -345,6 +408,52 @@ impl Catalog {
         m.family_name.clone().or_else(|| self.families.iter().find(|f| f.internal_name == m.family).map(|f| f.name.clone())).unwrap_or_else(|| m.family.clone())
     }
 
+    /// Resolves a [`ModelSelector`] into full binary migration parameters (`family`, `model`,
+    /// resolution, `display_unit_index`, and `color_mode`) for offline `PrimaryTarget/Document` migration.
+    pub fn resolve_migration_target(&self, sel: &ModelSelector) -> VijeoResult<MigrationTargetSpec> {
+        let resolved = self.resolve(sel)?;
+        let m = &resolved.model;
+        let (display_unit_index, unit_res) = if m.display_units.is_empty() {
+            (u16::MAX, None)
+        } else {
+            let unit_name = resolved
+                .hmi_type
+                .split_once(':')
+                .map(|(_, d)| d)
+                .unwrap_or(&m.display_units[0]);
+            let idx = m
+                .display_units
+                .iter()
+                .position(|u| u.eq_ignore_ascii_case(unit_name))
+                .unwrap_or(0) as u16;
+            let parsed_res = parse_resolution_in_parens(unit_name);
+            (idx, parsed_res)
+        };
+        let (w, h) = unit_res
+            .or_else(|| Some((u16::try_from(m.screen_width?).ok()?, u16::try_from(m.screen_height?).ok()?)))
+            .ok_or_else(|| {
+                VijeoError::invalid(
+                    "model",
+                    format!("model '{}' ({}) has no fixed screen resolution in the catalog", m.internal_name, m.name),
+                )
+            })?;
+        let color_mode = self
+            .color_modes
+            .get(&resolved.hmi_type)
+            .or_else(|| self.color_modes.get(&m.internal_name))
+            .copied();
+        Ok(MigrationTargetSpec {
+            family: m.family.clone(),
+            model: m.internal_name.clone(),
+            hmi_type: resolved.hmi_type,
+            screen_width: w,
+            screen_height: h,
+            display_unit_index,
+            color_mode,
+            dual_ethernet: m.dual_ethernet,
+        })
+    }
+
     /// Loads the catalog using an on-disk JSON cache keyed by `probe::catalog_stamp`. If the cache is missing,
     /// stale, or corrupt, decrypts `TargetInfo\*.dat` via [`Catalog::load`] and writes the cache (without
     /// failing if writing is not possible).
@@ -459,6 +568,16 @@ struct CatalogCacheFile {
     families: Vec<CachedFamily>,
     models: Vec<CachedModel>,
     not_creatable: HashMap<String, String>,
+    #[serde(default)]
+    color_modes: HashMap<String, u16>,
+}
+
+fn parse_resolution_in_parens(unit: &str) -> Option<(u16, u16)> {
+    let start = unit.rfind('(')?;
+    let end = unit[start + 1..].find(')')?;
+    let inner = &unit[start + 1..start + 1 + end];
+    let (w, h) = inner.split_once('x').or_else(|| inner.split_once('X'))?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
 fn read_catalog_cache(file: &Path, frame_dir: &Path, product_version: &str, stamp: &str) -> Option<Catalog> {
@@ -499,6 +618,7 @@ fn read_catalog_cache(file: &Path, frame_dir: &Path, product_version: &str, stam
                     })
                     .collect(),
                 not_creatable: c.not_creatable,
+                color_modes: c.color_modes,
             })
         }
         Ok(_) => {
@@ -546,6 +666,7 @@ fn write_catalog_cache(file: &Path, frame_dir: &Path, product_version: &str, sta
             })
             .collect(),
         not_creatable: cat.not_creatable.clone(),
+        color_modes: cat.color_modes.clone(),
     };
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

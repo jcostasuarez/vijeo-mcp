@@ -119,7 +119,7 @@ fn parse_models(xml: &str, catalog: &str, family: Option<&Family>) -> VijeoResul
     let mut color_modes = HashMap::new();
     for m in doc.root_element().children().filter(|n| n.has_tag_name("Model")) {
         let Some(internal) = text(m, "Identity/InternalName") else { continue };
-        let units: Vec<(String, Option<u32>, Option<u32>, Option<u16>)> = path(m, "Display/DisplayUnits")
+        let units: Vec<_> = path(m, "Display/DisplayUnits")
             .map(|du| {
                 du.children()
                     .filter(|c| c.has_tag_name("DisplayUnit"))

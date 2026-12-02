@@ -852,7 +852,7 @@ pub enum VdzBatchStep {
         operations: Vec<VariableEdit>,
     },
     /// Edits network configuration, properties, drivers, and equipment (equivalent to `target_config_set`).
-    Config { changes: ExtendedTargetConfigChanges },
+    Config { changes: Box<ExtendedTargetConfigChanges> },
     /// Creates an empty base panel (optionally inside `folder`) or a new popup window (`kind: "popup"`).
     PanelCreate {
         #[serde(default)]

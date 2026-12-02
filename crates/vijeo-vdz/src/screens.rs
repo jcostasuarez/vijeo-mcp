@@ -679,6 +679,7 @@ pub fn edit_popup_window(
 }
 
 /// Panels in a group or folder `dir` and, recursively, in its subfolders.
+#[allow(clippy::too_many_arguments)]
 fn walk(
     streams: &BTreeMap<String, &[u8]>,
     dir: &str,

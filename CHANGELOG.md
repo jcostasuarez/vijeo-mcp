@@ -2,6 +2,15 @@
 
 All notable changes to `vijeo-mcp` are documented in this file.
 
+## [1.8.0] - 2026-12-03
+
+### P1 Offline Capabilities Suite (83 tools full / 66 offline / 19 compact)
+- **Advanced graphics & layout editing (`panel_edit`, `panel_insert`, `vdz_batch`)**: adds Z-order operations (`bring_to_front`, `send_to_back`, `move_forward`, `move_backward`), on-disk `group` / `ungroup` (`GUID_GROUP` v9), extended `set_properties` (`text_align`/`h_align`/`v_align`, `line_width`, `line_style`, `TouchAnimation` actions & scripts on shapes and images), and offline `NativeList` creation (`message_display` / `image_display`).
+- **Complete AlarmGroup inspection, edit & delete (`vdz_alarm_group_edit`, `vdz_subsystems`, `vdz_batch`)**: decodes and edits `CAlarmGroup` v5 (`new_name`, `description`/label, `history_records`, `log_records`, `alarm_behavior`, `save_to_file`, `data_location`, `save_to_subfolder`, `auto_increment`, `alarm_data_sharing`, `alarm_dynamic_enabled`, `alarm_update_dynamic_text`), adds safe `delete` with `force` variable unbinding, and exposes the `alarms` section in `vdz_subsystems`.
+- **Multi-driver I/O, Driver/ScanGroup CRUD & PLC Dialog Table (`vdz_equipment_add`, `vdz_scangroup_edit`, `vdz_driver_edit`, `vdz_plc_dialog_table`, `vdz_batch`)**: extends equipment cloning/creation beyond Modbus TCP (Modbus RTU/SIO, SoMachine/OMS, and generic driver cloning with `config_overrides`), adds `ScanGroup` `add`/`delete`, adds `Driver` `delete` and cross-VDZ `import`, and implements full binary read/edit of `PLCDialogTable` across all 35 Vijeo 6.3 dialog functions.
+- **UDT edit/delete, in-place variable retype & CSV export (`vdz_variable_edit`, `vdz_variable_export_csv`, `vdz_batch`)**: adds `edit_data_type` (rename UDT, add/remove/rename/retype members while syncing instances, `NameServer`, and block `4008`), `delete_data_type`, in-place `retype` (`BOOL`/`INT`/`DINT`/`UINT`/`UDINT`/`REAL`/`STRING` preserving OID and references), and direct `.vdz` → CSV export compatible with `variables_import` round-trip.
+- **Offline Target Lifecycle & secondary `PrimaryTarget/Document` settings (`vdz_target_lifecycle`, `target_config`, `target_config_set`, `vdz_batch`)**: implements multi-target `list`, deep `clone` (with optional model migration, remapped IDs/GUIDs/`NameServer`/`TagDatabase`, and `DataFilesBackup/T_<N>` copy), and `delete`, plus `secondary` target settings (`eth1`/`eth2` DHCP/DNS, DataLocations, SRAM flush rate, window control flags, `vjda_port`, `remote_save_password`).
+
 ## [1.7.0] - 2026-12-03
 
 ### P0 Offline Capabilities Suite (78 tools full / 61 offline / 19 compact)

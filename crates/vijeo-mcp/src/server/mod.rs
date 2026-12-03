@@ -84,7 +84,13 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_diff", Capability::OfflineVariables),
     ("vdz_doc_export", Capability::OfflineVariables),
     ("vdz_action_edit", Capability::OfflineVariables),
+    ("vdz_scripts", Capability::OfflineVariables),
     ("vdz_subsystems", Capability::OfflineVariables),
+    ("vdz_resource_edit", Capability::OfflineVariables),
+    ("vdz_toolchest", Capability::OfflineVariables),
+    ("vdz_data_files", Capability::OfflineVariables),
+    ("vdz_function_keys", Capability::OfflineVariables),
+    ("vdz_peripherals", Capability::OfflineVariables),
     ("vdz_alarm_group_edit", Capability::OfflineVariables),
     ("vdz_security_user_edit", Capability::OfflineVariables),
     ("vdz_recipes_edit", Capability::OfflineVariables),
@@ -813,7 +819,7 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_language_edit(&p)).await
     }
 
-    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_props_edit`, `panel_move`, `panel_folder_create`, `panel_folder_rename`, `panel_folder_delete`, `panel_import`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_rename`, `equipment_remove`, `scan_group_edit`, `driver_edit`, `plc_dialog_table`, `alarm_group_edit`, `target_lifecycle`, `security_users`, `recipes`, `data_logging`, `popup_window_edit`, `target_migrate`, `languages`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
+    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_props_edit`, `panel_move`, `panel_folder_create`, `panel_folder_rename`, `panel_folder_delete`, `panel_import`, `panel_edit`, `panel_insert` [incl. offline `toolchest_part`], `actions` [incl. native ops], `equipment_add`, `equipment_rename`, `equipment_remove`, `scan_group_edit`, `driver_edit`, `plc_dialog_table`, `alarm_group_edit`, `target_lifecycle`, `security_users`, `recipes`, `data_logging`, `popup_window_edit`, `target_migrate`, `languages`, `resource_edit`, `data_files`, `function_keys`, `peripherals`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_batch(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzBatchRequest>) -> ToolResult<VdzBatchResult> {
         self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_batch(&p)).await
@@ -904,7 +910,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Creates, updates, or deletes global and panel actions (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`) directly in a `.vdz`, resolving OIDs and compiling scripts via `vijeo-script-x86.exe`. Supports `save_as`, `overwrite`, `dry_run`, and `validate: true` (returns `validation_diff`).
+    /// Creates, updates, or deletes global and panel actions (`add_global`, `update_global`, `delete_global`, `add_panel_action`, `update_panel_action`, `delete_panel_action`) directly in a `.vdz`, supporting both full structured native operations (`bit_set`/`set`, `bit_reset`/`reset`, `bit_toggle`/`toggle`, `bit_momentary_on`/`momentary_on`, `bit_momentary_off`/`momentary_off`, `word_set`/`add`/`subtract`/`and`/`or`/`xor`, `string_overwrite`/`add`, `change_panel`, `previous_panel`, `open_popup`, `close_popup`, `play_sound`, `stop_sound`, `beep`, `login`/`logout`, `lock_input`/`unlock_input`, `restart_runtime`/`exit_runtime`, `configuration`, `event_log`, `open_alarm_panel`, `controller_start`/`stop`, `backlight_color`, `set_language`, `set_system_language`, `delay`, `alarm_summary`, `decision`, `other`) and compiled `script` operations via `vijeo-script-x86.exe`. Supports `save_as`, `overwrite`, `dry_run`, and `validate: true` (returns `validation_diff`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_action_edit(&self, Parameters(p): Parameters<VdzActionEditRequest>) -> ToolResult<VdzActionEditResult> {
         self.blocking(move |b| {
@@ -929,7 +935,13 @@ impl VijeoServer {
         .await
     }
 
-    /// Reads target subsystems offline from a `.vdz`/`.SwxCF` (`path`) or open project (`project`): security (groups, users, password policy), recipes (groups, ingredients, recipes), data logging (`data_logging`), and alarm groups (`alarms`). Filter with `section`.
+    /// Lists (`op: "list"`), validates (`op: "validate"`), or recompiles (`op: "recompile"`, with optional `dry_run`/`save_as`/`overwrite`) all scripts in a target (global actions, panel actions, and switches) offline. Reports `supports_user_functions: false` per Vijeo-Designer 6.3 (no standalone User Functions / Script Library subsystem exists in `.SwxCF`).
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_scripts(&self, Parameters(p): Parameters<VdzScriptsRequest>) -> ToolResult<VdzScriptsResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_scripts(&p)).await
+    }
+
+    /// Reads target subsystems offline from a `.vdz`/`.SwxCF` (`path`) or open project (`project`): security (groups, users, password policy), recipes (detailed groups, manager settings, ingredients with variables/limits/editability, recipes), data logging (`data_logging`), alarm groups (`alarms`), and resource libraries (`resources`: `TextLibrary`, `ColorLibrary`, `ImageLibrary`, `FontLibrary`, `managed_bitmaps`). Filter with `section`.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_subsystems(&self, Parameters(p): Parameters<VdzSubsystemsParams>) -> ToolResult<VdzSubsystemsResult> {
         self.blocking(move |b| {
@@ -941,6 +953,36 @@ impl VijeoServer {
             }
         })
         .await
+    }
+
+    /// Creates, edits, or deletes target ResourceLibrary entries (`add_text`, `edit_text`, `delete_text`, `add_color`, `edit_color`, `delete_color`, `add_image`, `edit_image`, `delete_image`) directly in a `.vdz` (`ResourceManagerStream` + `BitmapManagerData` + `LangManagerData`). Image states support `empty`, `existing_bitmap_id`, `existing_bitmap_key`, `import_file` (PNG/JPEG/BMP on disk), or `import_base64`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_resource_edit(&self, Parameters(p): Parameters<VdzResourceEditRequest>) -> ToolResult<VdzResourceEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_resource_edit(&p)).await
+    }
+
+    /// Browses/searches (`op: "list"`, with optional `filter`, `category`, `roots`, `limit`/`offset`) and inspects (`op: "inspect"`, with `part_path` as addressable path or `Category\PartName`/`Category\PartNNN` query) installed Vijeo-Designer 6.3 Toolchest parts offline, returning widget trees, SmartObject definitions, bindable parameters, texts, embedded bitmaps, and `insertable_offline` status.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_toolchest(&self, Parameters(p): Parameters<VdzToolchestRequest>) -> ToolResult<VdzToolchestResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_toolchest(&p)).await
+    }
+
+    /// Lists (`op: "list"`), adds (`op: "add"`), deletes (`op: "delete"`), or edits properties (`op: "edit_properties"`) of target DataFiles (`sound`, `text`, `video`, `browser`, `fep`) directly in a `.vdz`, keeping `.SwxCF` `DataFileList/*` and `.vdz` `DataFilesBackup/T_<N>/*` synchronized. Supports `source_path`, `content_text`, or `content_base64`, plus `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_data_files(&self, Parameters(p): Parameters<VdzDataFilesRequest>) -> ToolResult<VdzDataFilesResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_data_files(&p)).await
+    }
+
+    /// Lists or edits target hardware FunctionKeys (`op: "list"`, `op: "edit_key"` for `F1`..`F26`/`System`/`Print` with `when_touch`/`while_touch`/`when_release` actions, interlock, security group, hold delay, or `remove: true`) and IlluminatedSwitches (`op: "list_illuminated"`, `op: "edit_illuminated"` for switches `1..=5`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_function_keys(&self, Parameters(p): Parameters<VdzFunctionKeysRequest>) -> ToolResult<VdzFunctionKeysResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_function_keys(&p)).await
+    }
+
+    /// Reads (`op: "read"`) or edits (`op: "edit"`) target peripherals offline in a `.vdz`: `backlight_timezone` (backlight saver/timeout/color/brightness, TimeZone & DST, USB keyboard/mouse, panel touch), `email` (SMTP servers and recipient groups), `printer` (serial/LPR/IPP/USB driver, paper size/orientation/margins), and read-only `forms` metadata. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_peripherals(&self, Parameters(p): Parameters<VdzPeripheralsRequest>) -> ToolResult<VdzPeripheralsResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_peripherals(&p)).await
     }
 
     /// Adds (`op: "add"`), edits (`op: "edit"`), or deletes (`op: "delete"`, with optional `force: true` to unbind referencing variables) alarm groups directly in a `.vdz` (`Alarms/AlarmUnitManager`, `Alarms/AlarmUnits`, `TagDatabase`, and `LangManagerData`). Supports all `AlarmGroupChanges` fields (`new_name`, `description`, `history_records`, `log_records`, `alarm_behavior`, `save_to_file`, `data_location`, `save_to_subfolder`, `auto_increment`, `alarm_data_sharing`, `alarm_dynamic_enabled`, `alarm_update_dynamic_text`), `save_as`, `overwrite`, and `dry_run`.
@@ -973,7 +1015,7 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::ConfigEdit, b)?.target_migrate(&p)).await
     }
 
-    /// Creates, modifies, or deletes recipes and recipe groups (`add_recipe`, `set_recipe`, `delete_recipe`, `rename_group`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
+    /// Creates, modifies, or deletes recipes, recipe groups, ingredients, and manager settings (`add_group`, `delete_group`, `edit_group`, `edit_manager`, `add_ingredient`, `remove_ingredient`, `edit_ingredient`, `add_recipe`, `set_recipe`, `delete_recipe`, `rename_group`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_recipes_edit(&self, Parameters(p): Parameters<VdzRecipesEditRequest>) -> ToolResult<VdzRecipesEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_recipes_edit(&p)).await
@@ -1625,7 +1667,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Inserts objects (`create` incl. `message_display`/`image_display` `NativeList` widgets, `from_panel` + `object`, offline `image_path` PNG/JPG/BMP, offline `from_vdz` + `from_panel` cross-VDZ object copy, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
+    /// Inserts objects (`create` incl. `message_display`/`image_display` `NativeList` widgets, `from_panel` + `object`, offline `image_path` PNG/JPG/BMP, offline `from_vdz` + `from_panel` cross-VDZ object copy, offline `toolchest_part` with `x`/`y`/optional `width`/`height`/`name`/`bindings`, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1881,12 +1923,20 @@ mod tests {
             "vdz_plc_dialog_table",
             "vdz_variable_export_csv",
             "vdz_target_lifecycle",
+            "vdz_scripts",
+            "vdz_resource_edit",
+            "vdz_toolchest",
+            "vdz_data_files",
+            "vdz_function_keys",
+            "vdz_peripherals",
             "panel_edit",
             "panel_insert",
             "variables_import",
         ] {
             assert!(off_names.iter().any(|n| n == keep), "--offline-only must keep {keep}");
         }
+        assert_eq!(full_names.len(), 89, "expected 89 tools in full profile");
+        assert_eq!(off_names.len(), 72, "expected 72 tools in offline profile");
     }
 
     #[test]

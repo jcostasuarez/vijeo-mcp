@@ -10,6 +10,7 @@ pub mod langdb;
 pub mod lint;
 pub mod objects;
 pub mod panel_ops;
+pub mod peripherals;
 pub mod probe;
 pub mod render;
 pub mod render_png;

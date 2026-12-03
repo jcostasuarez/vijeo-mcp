@@ -11,6 +11,7 @@ mod xsd;
 pub use backend::{Vd63Backend, Vd63Factory, Vd6xFactory};
 pub use profile::{UiProfile, Vd6xProfile, VD63_PROFILE, VD63_UI_PROFILE};
 pub use vijeo_vdz::{
-    actions, catalog, diff, drivers, format, langdb, lint, objects, panel_ops, probe, render, render_png, reports, screens, script, subsystems, swx, tagdb, usage,
-    validate, validator, varcsv, vdz, vdz_validate, vxml, widgets,
+    actions, catalog, diff, drivers, format, langdb, lint, objects, panel_ops, peripherals, probe, render, render_png,
+    reports, screens, script, subsystems, swx, tagdb, usage, validate, validator, varcsv, vdz, vdz_validate, vxml,
+    widgets,
 };

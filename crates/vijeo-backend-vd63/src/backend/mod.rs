@@ -11,6 +11,7 @@ mod batch;
 mod cache;
 mod file_ops;
 mod offline_ops;
+mod p2_ops;
 mod panel_ui;
 mod project_ops;
 mod report_ops;
@@ -982,14 +983,38 @@ mod tests {
             }),
             security_target_flags: None,
             recipes: Some(RecipesReport {
+                project_identifier: None,
+                download_to: None,
                 groups: vec![RecipeGroup {
                     stream_name: "UniqueName0".into(),
                     id: 1,
                     name: "Mix".into(),
                     label: Some("Mixtures".into()),
                     is_parison: false,
-                    ingredients: vec![RecipeIngredient { index: 0, label_id: 10, label: Some("Water".into()) }],
-                    recipes: vec![Recipe { id: 1, name: "R1".into(), label: None, values: vec!["42".into()] }],
+                    group_type: None,
+                    send_mode: None,
+                    access_rights: None,
+                    recipe_control_id: None,
+                    folder_id: None,
+                    ingredients: vec![RecipeIngredient {
+                        index: 0,
+                        label_id: 10,
+                        label: Some("Water".into()),
+                        variable_id_str: None,
+                        variable: None,
+                        data_type: None,
+                        min: None,
+                        max: None,
+                        editable: None,
+                        sub_index: None,
+                    }],
+                    recipes: vec![Recipe {
+                        id: 1,
+                        name: "R1".into(),
+                        label: None,
+                        access_rights: None,
+                        values: vec!["42".into()],
+                    }],
                 }],
                 controls: vec![RecipeControl { name: "RC1".into(), is_parison: false, control_index: 0 }],
             }),
@@ -1012,6 +1037,7 @@ mod tests {
                 }],
             }),
             alarms: None,
+            resources: None,
         };
 
         let json = serde_json::to_string(&original).expect("serialize VdzSubsystemsResult");

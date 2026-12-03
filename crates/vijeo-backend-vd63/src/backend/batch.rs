@@ -12,10 +12,14 @@ use super::offline_ops::{
     apply_extended_target_settings, apply_initial_panel_id, apply_language_edit_ops_on_cfb,
     apply_plc_dialog_table_on_cfb, apply_scangroup_edit_on_cfb, apply_secondary_target_settings,
     apply_security_user_edit_op, apply_variables_on_cfb, build_panel_props_edit_changes, check_vdz_or_swx_input,
-    clone_panel_dispatch, collect_welcome_screen_data_ops, insert_panel_items_offline, map_action_edit_op,
-    map_datalog_edit_op, map_recipe_edit_op, resolve_clone_source_target, resolve_plc_dialog_table_op,
-    resolve_src_vdz_target_index, select_single_target, swx_changes_from_extended, sync_equipment_remove_in_tagdb,
-    sync_equipment_renames_in_tagdb, target_index,
+    clone_panel_dispatch, collect_welcome_screen_data_ops, insert_panel_items_offline, map_datalog_edit_op,
+    map_recipe_edit_op, resolve_clone_source_target, resolve_plc_dialog_table_op, resolve_src_vdz_target_index,
+    select_single_target, swx_changes_from_extended, sync_equipment_remove_in_tagdb, sync_equipment_renames_in_tagdb,
+    target_index,
+};
+use super::p2_ops::{
+    apply_data_files_on_cfb, apply_function_keys_on_cfb, apply_peripherals_on_cfb, apply_resource_edit_ops_on_cfb,
+    coalesce_data_ops, map_native_action_edit_op,
 };
 use super::{check_vdz_input, Cfb, Vd63Backend};
 
@@ -50,6 +54,10 @@ fn batch_step_kind(step: &VdzBatchStep) -> &'static str {
         VdzBatchStep::PanelFolderDelete { .. } => "panel_folder_delete",
         VdzBatchStep::PanelImport { .. } => "panel_import",
         VdzBatchStep::Languages { .. } => "languages",
+        VdzBatchStep::ResourceEdit(_) => "resource_edit",
+        VdzBatchStep::DataFiles(_) => "data_files",
+        VdzBatchStep::FunctionKeys(_) => "function_keys",
+        VdzBatchStep::Peripherals(_) => "peripherals",
     }
 }
 
@@ -269,12 +277,13 @@ impl Vd63Backend {
             false
         } else {
             report_progress(total_progress, total_progress, "Writing .vdz atomically...");
+            let final_data_ops = coalesce_data_ops(&data_ops);
             if let Some(base_bytes) = base_vdz_bytes {
                 let final_swx = swx::into_bytes(cfb)?;
-                let final_vdz = replace_swx_and_data_files_in_bytes(&base_bytes, &final_swx, &data_ops)?;
+                let final_vdz = replace_swx_and_data_files_in_bytes(&base_bytes, &final_swx, &final_data_ops)?;
                 self.write_verified_vdz_bytes(&dest, &final_vdz)?;
             } else {
-                self.write_modified_vdz_with_data_files(&req.path, &dest, cfb, &data_ops)?;
+                self.write_modified_vdz_with_data_files(&req.path, &dest, cfb, &final_data_ops)?;
             }
             true
         };
@@ -480,8 +489,8 @@ impl Vd63Backend {
                 if operations.is_empty() {
                     return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
-                let ops: Vec<actions::ActionEditOp> = operations.iter().map(map_action_edit_op).collect();
-                let outcome = actions::edit_actions_offline(cfb, cur_k, &ops, Some(&self.inst.frame_dir), false)
+                let ops: Vec<actions::NativeActionEditOp> = operations.iter().map(map_native_action_edit_op).collect();
+                let outcome = actions::edit_native_actions_offline(cfb, cur_k, &ops, Some(&self.inst.frame_dir), false)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 warnings.extend(outcome.warnings);
                 Ok(format!("actions: {} change(s) (global_count={})", outcome.changes.len(), outcome.global_count))
@@ -712,7 +721,8 @@ impl Vd63Backend {
                             base_vdz_bytes.as_deref().unwrap()
                         }
                     };
-                    let current_vdz = replace_swx_and_data_files_in_bytes(base_slice, &swx_bytes, data_ops)?;
+                    let coalesced = coalesce_data_ops(data_ops);
+                    let current_vdz = replace_swx_and_data_files_in_bytes(base_slice, &swx_bytes, &coalesced)?;
                     let src_target = resolve_clone_source_target(&current_vdz, spec.target.as_deref().or(Some(target_name.as_str())))?;
                     let (new_vdz, outcome) = swx::clone_target(&current_vdz, &src_target, new_name, model_spec.as_ref())?;
                     data_ops.clear();
@@ -746,7 +756,8 @@ impl Vd63Backend {
                             base_vdz_bytes.as_deref().unwrap()
                         }
                     };
-                    let current_vdz = replace_swx_and_data_files_in_bytes(base_slice, &swx_bytes, data_ops)?;
+                    let coalesced = coalesce_data_ops(data_ops);
+                    let current_vdz = replace_swx_and_data_files_in_bytes(base_slice, &swx_bytes, &coalesced)?;
                     let (new_vdz, outcome) = swx::delete_target(&current_vdz, del_target)?;
                     data_ops.clear();
                     *cfb = open_cfb_from_vdz_bytes(&new_vdz)?;
@@ -949,6 +960,24 @@ impl Vd63Backend {
                     changes.len(),
                     info.languages.len()
                 ))
+            }
+            VdzBatchStep::ResourceEdit(spec) => {
+                let changes =
+                    apply_resource_edit_ops_on_cfb(cfb, cur_k, &spec.operations, &format!("{step_field}.operations"))?;
+                Ok(format!("resource_edit: {} operation(s) ({})", changes.len(), changes.join("; ")))
+            }
+            VdzBatchStep::DataFiles(spec) => {
+                let out = apply_data_files_on_cfb(cfb, cur_k, spec, &step_field)?;
+                data_ops.extend(out.data_ops);
+                Ok(out.summary)
+            }
+            VdzBatchStep::FunctionKeys(spec) => {
+                let out = apply_function_keys_on_cfb(cfb, cur_k, spec, &step_field)?;
+                Ok(out.summary)
+            }
+            VdzBatchStep::Peripherals(spec) => {
+                let out = apply_peripherals_on_cfb(cfb, cur_k, spec, &step_field)?;
+                Ok(out.summary)
             }
         }
     }
@@ -2242,6 +2271,303 @@ mod tests {
         assert_eq!(sec.sram_data_flush_rate_ms, 500);
         assert!(sec.discard_queued_writes);
         assert!(sec.hide_mouse_cursor);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdz_batch_p2_e2e_all_five_capabilities() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !corpus.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("vijeo-batch-p2-e2e");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work_p2.vdz");
+        std::fs::copy(&corpus, &work).unwrap();
+
+        let backend = Vd63Backend::new_offline(&BackendConfig::default()).unwrap();
+        let cfg = backend.config().unwrap();
+
+        let tc_roots = super::super::p2_ops::resolve_toolchest_roots(&[], None);
+        let has_toolchest = !tc_roots.is_empty()
+            && panel_ops::resolve_toolchest_part_path(&tc_roots, r"DateTime\Date_Display_01").is_ok();
+
+        let mut step_values = vec![
+            // Seed variables for P2 recipes, actions, and function keys.
+            serde_json::json!({
+                "step": "variables",
+                "operations": [
+                    { "op": "add", "name": "P2_Bit", "data_type": "BOOL" },
+                    { "op": "add", "name": "P2_Int", "data_type": "INT" },
+                    { "op": "add", "name": "P2_Str", "data_type": "STRING" }
+                ]
+            }),
+            // P2 #1: Advanced Recipes (add_group, add_ingredient, edit_ingredient, edit_group, edit_manager, add_recipe).
+            serde_json::json!({
+                "step": "recipes",
+                "operations": [
+                    { "op": "add_group", "name": "BatchP2Grp", "label": "Batch P2", "ingredients": [{ "label": "Speed", "variable": "P2_Int" }] },
+                    { "op": "add_ingredient", "group": "BatchP2Grp", "ingredient": { "label": "Note", "variable": "P2_Str", "editable": false } },
+                    { "op": "edit_ingredient", "group": "BatchP2Grp", "ingredient": "Note", "changes": { "editable": true } },
+                    { "op": "edit_group", "group": "BatchP2Grp", "changes": { "send_mode": "unconditional", "access_rights": 5 } },
+                    { "op": "edit_manager", "changes": { "project_identifier": "BATCH_P2", "download_to": "main_drive" } },
+                    { "op": "add_recipe", "group": "BatchP2Grp", "name": "Rec1", "values": ["100", "OK"] }
+                ]
+            }),
+            // P2 #2: Native Actions (mixed native + backward-compatible alias + beep).
+            serde_json::json!({
+                "step": "actions",
+                "operations": [
+                    {
+                        "op": "add_global",
+                        "trigger": { "kind": "event", "event": "OnStartup" },
+                        "description": "BatchP2Native",
+                        "operations": [
+                            { "op": "set", "variable": "P2_Bit" },
+                            { "op": "word_xor", "variable": "P2_Int", "value": "1" },
+                            { "op": "string_overwrite", "variable": "P2_Str", "value": "INIT" },
+                            { "op": "beep" },
+                            { "op": "delay", "ms": "50" }
+                        ]
+                    }
+                ]
+            }),
+            // P2 #3: ResourceLibrary CRUD (text, color, image).
+            serde_json::json!({
+                "step": "resource_edit",
+                "operations": [
+                    { "op": "add_text", "name": "BatchTxt", "states": [{ "text": "Off" }, { "text": "On" }] },
+                    { "op": "edit_text", "name": "BatchTxt", "state_ops": [{ "op": "add", "state": { "text": "Err" } }] },
+                    { "op": "add_color", "name": "BatchClr", "states": [{ "foreground_color": 16777215, "background_color": 65280 }] },
+                    { "op": "add_image", "name": "BatchImg", "states": [{ "image": { "kind": "empty" } }] }
+                ]
+            }),
+            // P2 #5a: DataFiles add + delete coalescing + keep one text file in ZIP!
+            serde_json::json!({
+                "step": "data_files",
+                "op": "add",
+                "category": "text",
+                "alias": "KeepTxt",
+                "file_name": "keep.txt",
+                "content_text": "P2 batch backup payload"
+            }),
+            serde_json::json!({
+                "step": "data_files",
+                "op": "add",
+                "category": "text",
+                "alias": "TempTxt",
+                "file_name": "temp.txt",
+                "content_text": "to be deleted"
+            }),
+            serde_json::json!({
+                "step": "data_files",
+                "op": "delete",
+                "category": "text",
+                "alias": "TempTxt"
+            }),
+            serde_json::json!({
+                "step": "data_files",
+                "op": "edit_properties",
+                "download_to": "main_drive"
+            }),
+            // P2 #5b: FunctionKeys & IlluminatedSwitches.
+            serde_json::json!({
+                "step": "function_keys",
+                "op": "edit_key",
+                "key": "F2",
+                "states": [{ "condition": "when_touch", "actions": [{ "type": "bit_toggle", "variable": "P2_Bit" }] }]
+            }),
+            serde_json::json!({
+                "step": "function_keys",
+                "op": "list_illuminated"
+            }),
+            // P2 #5c: Target Peripherals (backlight_timezone, email, printer).
+            serde_json::json!({
+                "step": "peripherals",
+                "op": "edit",
+                "backlight_timezone": { "backlight_saver_enabled": true, "backlight_timeout_minutes": 15, "timezone_bias_minutes": 180 },
+                "email": { "enabled": true, "servers": [{ "address": "mail.example.local", "port": 25, "sender_name": "HMI", "is_selected": true }] },
+                "printer": { "enabled": true, "printer_type": "pcl", "orientation": "landscape" }
+            }),
+        ];
+
+        // P2 #4: Offline Toolchest part insertion with SmartObject bindings (when Vijeo Toolchest is installed locally).
+        if has_toolchest {
+            step_values.push(serde_json::json!({
+                "step": "panel_insert",
+                "group": "base",
+                "panel": "Start",
+                "items": [{
+                    "toolchest_part": "DateTime\\Date_Display_01",
+                    "x": 15,
+                    "y": 15,
+                    "name": "BatchDate01",
+                    "bindings": {
+                        "DayVariable": "P2_Int",
+                        "MonthVariable": "P2_Int",
+                        "YearVariable": "P2_Int"
+                    }
+                }]
+            }));
+        }
+
+        let expected_steps = step_values.len();
+        let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::Value::Array(step_values)).unwrap();
+
+        let res = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps,
+                save_as: None,
+                overwrite: true,
+                validate_after: true,
+                fail_on_validation_errors: true,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(res.written, "{res:?}");
+        assert_eq!(res.steps_executed, expected_steps);
+
+        // Verify P2 #1 & #3 via vdz_subsystems(All).
+        let subs = cfg.file_subsystems(&work, None, SubsystemSection::All).unwrap();
+        let rec = subs.recipes.expect("recipes");
+        assert_eq!(rec.project_identifier.as_deref(), Some("BATCH_P2"));
+        assert_eq!(rec.download_to.as_deref(), Some("main_drive"));
+        let grp = rec.groups.iter().find(|g| g.name == "BatchP2Grp").expect("BatchP2Grp");
+        assert_eq!(grp.send_mode.as_deref(), Some("unconditional"));
+        assert_eq!(grp.access_rights, Some(5));
+        assert_eq!(grp.ingredients.len(), 2);
+        assert_eq!(grp.ingredients[1].editable, Some(true));
+        let resources = subs.resources.expect("resources");
+        assert!(resources.text_resources.iter().any(|r| r.name == "BatchTxt" && r.states.len() == 3));
+        assert!(resources.color_resources.iter().any(|r| r.name == "BatchClr"));
+        assert!(resources.image_resources.iter().any(|r| r.name == "BatchImg"));
+
+        // Verify P2 #2 via vdz_scripts(List).
+        let scripts = cfg
+            .vdz_scripts(&VdzScriptsRequest {
+                path: work.clone(),
+                target: None,
+                op: VdzScriptsOp::List,
+                save_as: None,
+                overwrite: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(!scripts.supports_user_functions);
+        assert!(scripts.scripts.iter().any(|s| s.source.contains("Sys.beep(false)")));
+
+        // Verify P2 #4 Toolchest object if Toolchest is installed.
+        if has_toolchest {
+            let objs = cfg.file_panel_objects(&work, None, Some("base"), "Start").unwrap();
+            assert!(objs.objects.iter().any(|o| o.name == "BatchDate01"), "{:?}", objs.objects);
+        }
+
+        // Verify P2 #5a DataFiles in BOTH .SwxCF AND output .vdz ZIP (KeepTxt.txt present, TempTxt.txt absent!).
+        let df = cfg
+            .vdz_data_files(&VdzDataFilesRequest {
+                path: work.clone(),
+                target: None,
+                spec: DataFilesSpec {
+                    op: DataFilesOp::List,
+                    category: None,
+                    alias: None,
+                    file_name: None,
+                    source_path: None,
+                    content_text: None,
+                    content_base64: None,
+                    data_file_path: None,
+                    download_to: None,
+                    replace_existing: false,
+                    browser_folder_path: None,
+                    fep_folder_path: None,
+                },
+                save_as: None,
+                overwrite: false,
+                dry_run: false,
+            })
+            .unwrap();
+        let inv = df.inventory.expect("inventory");
+        let entries = inv["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["alias"] == "KeepTxt" && e["has_backup_in_vdz"] == true), "{inv}");
+        assert!(!entries.iter().any(|e| e["alias"] == "TempTxt"), "{inv}");
+        let backups = inv["backup_files"].as_array().unwrap();
+        let keep_zip_path = backups
+            .iter()
+            .find_map(|b| {
+                let p = b["zip_path"].as_str()?;
+                p.ends_with("KeepTxt.txt").then_some(p)
+            })
+            .unwrap_or_else(|| panic!("expected KeepTxt.txt in backup_files: {inv}"));
+        assert!(!backups.iter().any(|b| b["zip_path"].as_str().unwrap().ends_with("TempTxt.txt")), "{inv}");
+        // Vijeo 6.3 Error 2096 requires [Data Files][Text] backups to be UTF-16LE with FF FE BOM.
+        {
+            let f = std::fs::File::open(&work).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            let mut entry = z.by_name(keep_zip_path).unwrap();
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut raw).unwrap();
+            assert!(raw.starts_with(&[0xFF, 0xFE]), "expected UTF-16LE BOM in {keep_zip_path}, got {:02X?}", &raw[..raw.len().min(8)]);
+        }
+
+        // Verify P2 #5b FunctionKeys & IlluminatedSwitches.
+        let fk = cfg
+            .vdz_function_keys(&VdzFunctionKeysRequest {
+                path: work.clone(),
+                target: None,
+                spec: serde_json::from_value(serde_json::json!({ "op": "list" })).unwrap(),
+                save_as: None,
+                overwrite: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(fk.function_keys.unwrap()["keys"].as_array().unwrap().iter().any(|k| k["key"] == "f2"));
+
+        // Verify P2 #5c Target Peripherals.
+        let per = cfg
+            .vdz_peripherals(&VdzPeripheralsRequest {
+                path: work.clone(),
+                target: None,
+                spec: PeripheralsSpec { op: PeripheralsOp::Read, backlight_timezone: None, email: None, printer: None },
+                save_as: None,
+                overwrite: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert_eq!(per.backlight_timezone["backlight"]["timeout_minutes"], 15);
+        assert_eq!(per.email["enabled"], true);
+        assert_eq!(per.printer["enabled"], true);
+
+        // Verify edit_illuminated on a corpus project with IlluminatedSwitchStream (when available).
+        let illum_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/reimportado.vdz");
+        if illum_src.is_file() {
+            let illum_work = dir.join("work_illum.vdz");
+            std::fs::copy(&illum_src, &illum_work).unwrap();
+            let il_res = cfg
+                .vdz_function_keys(&VdzFunctionKeysRequest {
+                    path: illum_work.clone(),
+                    target: None,
+                    spec: serde_json::from_value(serde_json::json!({
+                        "op": "edit_illuminated",
+                        "switch_no": 1,
+                        "lamp_enabled": true,
+                        "lamp_mode": "static",
+                        "static_lamp": { "enabled": true, "color": "green", "blink": "none", "dim": false }
+                    }))
+                    .unwrap(),
+                    save_as: None,
+                    overwrite: true,
+                    dry_run: false,
+                })
+                .unwrap();
+            assert!(il_res.written);
+            assert_eq!(il_res.edited_illuminated.unwrap()["lamp_mode"], "static");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

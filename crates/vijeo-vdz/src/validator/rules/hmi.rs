@@ -697,13 +697,13 @@ fn check_other_op<F>(
 ) where
     F: FnMut(Severity, u32, String),
 {
-    // Delay operation (`0x55` / `0x64` / `0xF4` in eNP_ACTION_TYPE)
-    if matches!(kind, 0x55 | 0x64 | 0xF4) {
+    // Delay operation (`0x64` in eNP_ACTION_TYPE)
+    if kind == 0x64 {
         *seen_delay = true;
     }
 
-    // Backlight Color control (`0xF2` / `0xF3` / `0xF5` / `0xF6` — `Error 2841` & `Error 2842`)
-    if matches!(kind, 0xF2 | 0xF3) {
+    // Backlight Color control (`0xF2` — `Error 2841` & `Error 2842`)
+    if kind == 0xF2 {
         let sub_ctx = if owner == "Actions" { "Actions" } else { "Special" };
         if !caps.supports_backlight_color {
             emit(
@@ -724,8 +724,8 @@ fn check_other_op<F>(
         }
     }
 
-    // Copy Data optional drive path (`Error 2008`)
-    if matches!(kind, 0xEB | 0xEC) && strings.first().is_some_and(|s| s.trim().is_empty()) {
+    // Copy Data optional drive path (`0xE0` / `0xF3` — `Error 2008`)
+    if matches!(kind, 0xE0 | 0xF3) && strings.first().is_some_and(|s| s.trim().is_empty()) {
         emit(
             Severity::Error,
             2008,
@@ -733,8 +733,8 @@ fn check_other_op<F>(
         );
     }
 
-    // Sound operations (`Error 2099`)
-    if matches!(kind, 0x46 | 0x47) && !caps.supports_sound {
+    // Sound operations (`0x3C` / `0x3D` / `0x3E` — `Error 2099`)
+    if matches!(kind, 0x3C..=0x3E) && !caps.supports_sound {
         emit(
             Severity::Error,
             2099,
@@ -742,8 +742,8 @@ fn check_other_op<F>(
         );
     }
 
-    // Video / Snapshot operations (`Error 2603`)
-    if matches!(kind, 0xDC..=0xE3) {
+    // Video / Snapshot operations (`0xC8..=0xD1` — `Error 2603`)
+    if matches!(kind, 0xC8..=0xD1) {
         if !caps.supports_video {
             emit(
                 Severity::Error,
@@ -774,8 +774,8 @@ fn check_other_op<F>(
         }
     }
 
-    // Form print/selection operations (`0x3C` / `0x3D`, `Error 2010`)
-    if matches!(kind, 0x3C | 0x3D) && !caps.has_forms {
+    // Form print/selection operations (`0xEB` / `0xEC`, `Error 2010`)
+    if matches!(kind, 0xEB | 0xEC) && !caps.has_forms {
         emit(
             Severity::Error,
             2010,
@@ -1137,7 +1137,7 @@ mod tests {
         // Delay + PopupClose + MomentaryOn -> Error 2630 + Warning 2350
         diags.clear();
         let ops = vec![
-            make_action(Op::Other { kind: 0x55, exprs: vec![], strings: vec![] }),
+            make_action(Op::Other { kind: 0x64, exprs: vec![], strings: vec![] }),
             make_action(Op::PopupClose("10001".into())),
             make_action(Op::BitMomentaryOn(dummy_expr("Btn"))),
         ];
@@ -1151,7 +1151,7 @@ mod tests {
         diags.clear();
         let ops2 = vec![
             make_action(Op::Other { kind: 0xF2, exprs: vec![], strings: vec!["5".into()] }),
-            make_action(Op::Other { kind: 0xEB, exprs: vec![], strings: vec!["".into()] }),
+            make_action(Op::Other { kind: 0xE0, exprs: vec![], strings: vec!["".into()] }),
             make_action(Op::Other { kind: 0x28, exprs: vec![], strings: vec!["AlarmSummary01".into()] }),
         ];
         let caps_no_bl = HmiCapabilities { supports_backlight_color: false, ..Default::default() };
@@ -1302,7 +1302,7 @@ mod tests {
             interlock: None,
             description: None,
             operations: vec![
-                make_action(Op::Other { kind: 0x55, exprs: vec![], strings: vec![] }),
+                make_action(Op::Other { kind: 0x64, exprs: vec![], strings: vec![] }),
                 make_action(Op::BitMomentaryOn(dummy_expr("xRTCSyncDone"))),
             ],
             interlock_expr: None,

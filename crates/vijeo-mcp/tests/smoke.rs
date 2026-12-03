@@ -690,7 +690,7 @@ fn smoke_wave6_offline_tools() {
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 83, "expected 83 MCP tools, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 89, "expected 89 MCP tools, got {}: {names:?}", names.len());
     for t in [
         "vdz_panel_folder_rename",
         "vdz_popup_window_edit",
@@ -699,7 +699,13 @@ fn smoke_wave6_offline_tools() {
         "vdz_diff",
         "vdz_doc_export",
         "vdz_action_edit",
+        "vdz_scripts",
         "vdz_subsystems",
+        "vdz_resource_edit",
+        "vdz_toolchest",
+        "vdz_data_files",
+        "vdz_function_keys",
+        "vdz_peripherals",
         "vdz_alarm_group_edit",
         "vdz_security_user_edit",
         "vdz_recipes_edit",
@@ -977,7 +983,7 @@ fn smoke_offline_only_mode() {
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 66, "expected 66 tools with --offline-only, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 72, "expected 72 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",
@@ -1902,6 +1908,213 @@ fn smoke_p1_offline_tools() {
         json!({"path": work, "op": "delete", "target": "SmokeClone"}),
     );
     assert!(!err && td["written"] == true && td["deleted"]["deleted_name"] == "SmokeClone", "{td}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smoke_p2_offline_tools() {
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(r"..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz");
+    if !corpus.is_file() {
+        eprintln!("McpCarpetas.vdz missing: skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-p2");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = dir.join("work.vdz");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    let mut c = Client::start_with_args(&["--offline-only"]);
+    let tools = c.request("tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 72, "expected 72 tools in --offline-only: {names:?}");
+
+    // Seed variables for P2 recipes and native actions.
+    let (err, vadd) = c.call(
+        "vdz_variable_edit",
+        json!({
+            "path": work,
+            "edits": [
+                {"op": "add", "name": "P2Flag", "data_type": "BOOL"},
+                {"op": "add", "name": "P2Word", "data_type": "INT"},
+                {"op": "add", "name": "P2Str", "data_type": "STRING"}
+            ]
+        }),
+    );
+    assert!(!err && vadd["written"] == true, "{vadd}");
+
+    // 1. P2 #1: Advanced Recipes CRUD + detailed readout in vdz_subsystems.
+    let (err, rec) = c.call(
+        "vdz_recipes_edit",
+        json!({
+            "path": work,
+            "operations": [
+                {"op": "add_group", "name": "P2Group", "label": "P2 Mix", "ingredients": [{"label": "IngA", "variable": "P2Word"}]},
+                {"op": "add_ingredient", "group": "P2Group", "ingredient": {"label": "IngB", "variable": "P2Str", "min": "0", "max": "100", "editable": false}},
+                {"op": "edit_ingredient", "group": "P2Group", "ingredient": "IngB", "changes": {"max": "250", "editable": true}},
+                {"op": "edit_group", "group": "P2Group", "changes": {"send_mode": "unconditional", "access_rights": 10}},
+                {"op": "edit_manager", "changes": {"project_identifier": "P2_PROJ", "download_to": "main_drive"}}
+            ]
+        }),
+    );
+    assert!(!err && rec["written"] == true, "{rec}");
+    let (err, subs_rec) = c.call("vdz_subsystems", json!({"path": work, "section": "recipes"}));
+    assert!(!err, "{subs_rec}");
+    assert_eq!(subs_rec["recipes"]["project_identifier"], "P2_PROJ", "{subs_rec}");
+    assert_eq!(subs_rec["recipes"]["download_to"], "main_drive", "{subs_rec}");
+    let grp = subs_rec["recipes"]["groups"].as_array().unwrap().iter().find(|g| g["name"] == "P2Group").unwrap();
+    assert_eq!(grp["send_mode"], "unconditional", "{grp}");
+    assert_eq!(grp["access_rights"], 10, "{grp}");
+    assert_eq!(grp["ingredients"].as_array().unwrap().len(), 2, "{grp}");
+    assert_eq!(grp["ingredients"][1]["max"], "250", "{grp}");
+
+    let (err, rec_clean) = c.call(
+        "vdz_recipes_edit",
+        json!({
+            "path": work,
+            "operations": [
+                {"op": "remove_ingredient", "group": "P2Group", "ingredient": 1},
+                {"op": "delete_group", "group": "P2Group"}
+            ]
+        }),
+    );
+    assert!(!err && rec_clean["written"] == true, "{rec_clean}");
+
+    // 2. P2 #2: Native Actions (incl. backward-compatible `set` alias) + vdz_scripts.
+    let (err, act) = c.call(
+        "vdz_action_edit",
+        json!({
+            "path": work,
+            "operations": [
+                {
+                    "op": "add_global",
+                    "trigger": {"kind": "event", "event": "OnStartup"},
+                    "description": "P2Native",
+                    "operations": [
+                        {"op": "set", "variable": "P2Flag"},
+                        {"op": "word_or", "variable": "P2Word", "value": "3"},
+                        {"op": "string_overwrite", "variable": "P2Str", "value": "READY"},
+                        {"op": "beep"},
+                        {"op": "delay", "ms": "100"},
+                        {"op": "set_system_language", "language": "English"}
+                    ]
+                }
+            ]
+        }),
+    );
+    assert!(!err && act["written"] == true, "{act}");
+    let (err, sc_list) = c.call("vdz_scripts", json!({"path": work, "op": "list"}));
+    assert!(!err && sc_list["supports_user_functions"] == false && sc_list["scripts"].is_array(), "{sc_list}");
+
+    // 3. P2 #3: ResourceLibrary CRUD + vdz_subsystems(section="resources").
+    let (err, res_ed) = c.call(
+        "vdz_resource_edit",
+        json!({
+            "path": work,
+            "operations": [
+                {"op": "add_text", "name": "P2Texts", "states": [{"text": "Stopped"}, {"text": "Running"}]},
+                {"op": "edit_text", "name": "P2Texts", "state_ops": [{"op": "add", "state": {"text": "Fault"}}]},
+                {"op": "add_color", "name": "P2Colors", "states": [{"foreground_color": 16777215, "background_color": 255}]},
+                {"op": "add_image", "name": "P2Images", "states": [{"image": {"kind": "empty"}}]}
+            ]
+        }),
+    );
+    assert!(!err && res_ed["written"] == true, "{res_ed}");
+    let (err, subs_res) = c.call("vdz_subsystems", json!({"path": work, "section": "resources"}));
+    assert!(!err, "{subs_res}");
+    assert!(
+        subs_res["resources"]["text_resources"].as_array().unwrap().iter().any(|r| r["name"] == "P2Texts"),
+        "{subs_res}"
+    );
+    assert!(
+        subs_res["resources"]["color_resources"].as_array().unwrap().iter().any(|r| r["name"] == "P2Colors"),
+        "{subs_res}"
+    );
+
+    // 4. P2 #4: Offline Toolchest (guarded when Vijeo Toolchest is installed on the host).
+    let (err, tc_list) = c.call("vdz_toolchest", json!({"op": "list", "category": "DateTime", "limit": 5}));
+    assert!(!err, "{tc_list}");
+    if !tc_list["parts"].as_array().unwrap().is_empty() {
+        let first_path = tc_list["parts"][0]["part_path"].as_str().unwrap();
+        let (err, tc_insp) = c.call("vdz_toolchest", json!({"op": "inspect", "part_path": first_path}));
+        assert!(!err && tc_insp["part"]["insertable_offline"] == true, "{tc_insp}");
+        let (err, tc_ins) = c.call(
+            "panel_insert",
+            json!({
+                "path": work,
+                "group": "base",
+                "panel": "Start",
+                "dry_run": true,
+                "return_objects": false,
+                "items": [{"toolchest_part": "DateTime\\Date_Display_01", "x": 10, "y": 10, "name": "P2Date"}]
+            }),
+        );
+        assert!(!err && tc_ins["written"] == false && !tc_ins["changes"].as_array().unwrap().is_empty(), "{tc_ins}");
+    }
+
+    // 5. P2 #5: DataFiles, FunctionKeys & Target Peripherals.
+    let (err, df_add) = c.call(
+        "vdz_data_files",
+        json!({
+            "path": work,
+            "op": "add",
+            "category": "text",
+            "alias": "P2Readme",
+            "file_name": "p2_readme.txt",
+            "content_text": "Hello P2 DataFile"
+        }),
+    );
+    assert!(!err && df_add["written"] == true, "{df_add}");
+    let (err, df_list) = c.call("vdz_data_files", json!({"path": work, "op": "list"}));
+    assert!(
+        !err && df_list["inventory"]["entries"].as_array().unwrap().iter().any(|e| e["alias"] == "P2Readme" && e["has_backup_in_vdz"] == true),
+        "{df_list}"
+    );
+    let (err, df_del) = c.call(
+        "vdz_data_files",
+        json!({"path": work, "op": "delete", "category": "text", "alias": "P2Readme"}),
+    );
+    assert!(!err && df_del["written"] == true, "{df_del}");
+
+    let (err, fk_ed) = c.call(
+        "vdz_function_keys",
+        json!({
+            "path": work,
+            "op": "edit_key",
+            "key": "F1",
+            "states": [{"condition": "when_touch", "actions": [{"type": "bit_toggle", "variable": "P2Flag"}]}]
+        }),
+    );
+    assert!(!err && fk_ed["written"] == true, "{fk_ed}");
+    let (err, fk_list) = c.call("vdz_function_keys", json!({"path": work, "op": "list"}));
+    assert!(!err && fk_list["function_keys"]["keys"].as_array().unwrap().iter().any(|k| k["key"] == "f1"), "{fk_list}");
+    let (err, il_list) = c.call("vdz_function_keys", json!({"path": work, "op": "list_illuminated"}));
+    assert!(!err && il_list["illuminated_switches"]["switches"].is_array(), "{il_list}");
+
+    let (err, per_ed) = c.call(
+        "vdz_peripherals",
+        json!({
+            "path": work,
+            "op": "edit",
+            "backlight_timezone": {"backlight_saver_enabled": true, "backlight_timeout_minutes": 10, "timezone_bias_minutes": 180},
+            "email": {"enabled": true, "servers": [{"address": "smtp.local", "port": 25, "sender_name": "HMI", "is_selected": true}]},
+            "printer": {"enabled": true, "printer_type": "pcl", "orientation": "landscape"}
+        }),
+    );
+    assert!(!err && per_ed["written"] == true, "{per_ed}");
+    let (err, per_rd) = c.call("vdz_peripherals", json!({"path": work, "op": "read"}));
+    assert!(!err, "{per_rd}");
+    assert_eq!(per_rd["backlight_timezone"]["backlight"]["timeout_minutes"], 10, "{per_rd}");
+    assert_eq!(per_rd["email"]["enabled"], true, "{per_rd}");
+    assert_eq!(per_rd["printer"]["enabled"], true, "{per_rd}");
+    assert!(per_rd["forms"].is_object(), "{per_rd}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

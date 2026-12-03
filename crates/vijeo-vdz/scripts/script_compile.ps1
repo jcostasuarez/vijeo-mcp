@@ -251,7 +251,7 @@ public static class Compiler {
   static readonly string[] SysMethods = {
     "createProcess=(LString,LString)I", "removeProcess=(I)Z", "isPlatform=(I)Z", "exitRuntime=()V",
     "setTime=(I,I,I)Z", "setDate=(I,I,I)Z", "vibrationOn=()V", "vibrationOff=()V", "systemWindowShow=(Z)V",
-    "beep=()V", "logout=()V", "flushAllDataLogging=()V", "dataLoggingFlushAll=()V", "clearAllDataLoggingInMemory=()V",
+    "beep=(Z)V", "logout=()V", "flushAllDataLogging=()V", "dataLoggingFlushAll=()V", "clearAllDataLoggingInMemory=()V",
     "getLastFieldRequested=()I", "getLastFieldUpdated=()I", "getInfoString=(I)LString", "getInfoInt=(I)I",
     "controllerStart=()V", "controllerStop=()V", "login=(LString,LString)V", "validateUser=(LString,LString,LString)V",
     "clearBiometricSwitch=()I", "getTemperature=()I",

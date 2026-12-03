@@ -1092,9 +1092,16 @@ pub struct PanelInsertItem {
     /// Animations on the inserted object (replacing any existing animation of the same kind).
     #[serde(default)]
     pub animations: Vec<AnimationSpec>,
-    /// Toolchest part: `id` from `toolchest_list` (`Library\PartNNN`) or `Library\<object name>`.
+    /// Toolchest part (online `project` mode): `id` from `toolchest_list` (`Library\PartNNN`) or `Library\<object name>`.
     #[serde(default)]
     pub toolchest: Option<String>,
+    /// Offline Toolchest part (offline `path` mode): addressable path (`...\TCParts.tcp#PartNNN`), standalone `.bin`,
+    /// or `Category\PartName` / `Category\PartNNN` query resolved via installed Vijeo 6.3 Toolchest libraries.
+    #[serde(default)]
+    pub toolchest_part: Option<String>,
+    /// With `toolchest_part`: variable and property bindings (`{param_id: value}`) applied during offline Toolchest insertion.
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, String>,
     /// Source panel (in the same target, or in `from_vdz` when `from_vdz` is set) from which object(s) are copied.
     #[serde(default)]
     pub from_panel: Option<String>,

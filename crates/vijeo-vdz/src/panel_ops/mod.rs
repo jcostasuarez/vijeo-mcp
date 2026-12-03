@@ -14,6 +14,7 @@ mod links;
 mod offline_edit;
 mod offline_insert;
 mod status;
+pub mod toolchest;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,12 @@ pub use offline_edit::{
 };
 #[allow(unused_imports)]
 pub use offline_insert::{insert_native_lists_offline, insert_panel_offline, OfflineNativeListInsert};
+#[allow(unused_imports)]
+pub use toolchest::{
+    default_toolchest_dirs, insert_toolchest_part_offline, inspect_toolchest_part, list_toolchest_parts,
+    resolve_toolchest_part_path, ToolchestBindableParam, ToolchestBitmapInfo, ToolchestInsertOptions,
+    ToolchestPartEntry, ToolchestPartInfo, ToolchestPartKind, ToolchestSmartObjectInfo, ToolchestWidgetNode,
+};
 
 /// Result of [`edit_panel_offline`] / [`edit_panel_offline_with_frame`].
 #[allow(dead_code)]

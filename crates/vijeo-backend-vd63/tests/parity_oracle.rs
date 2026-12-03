@@ -204,6 +204,105 @@ fn synthetic_expression_and_rule_parity_regression() {
     assert_eq!(parsed.messages, res.messages);
 }
 
+#[test]
+fn hmi_validator_native_action_opcode_parity_regression() {
+    use vijeo_backend_vd63::actions::{self, ActionTriggerSpec, NativeActionEditOp, NativeOperation};
+    use vijeo_backend_vd63::validator::rules::hmi::{preflight_stored_action, HmiCapabilities};
+    use vijeo_backend_vd63::widgets::action::{Action, Op, ACTION_VERSION};
+
+    let path = corpus_vdz("McpCarpetas.vdz");
+    if !path.is_file() {
+        return;
+    }
+    let mut cfb = vijeo_backend_vd63::swx::open_vdz(&path).unwrap();
+    let tagdb_b = vijeo_backend_vd63::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap();
+    let ns_b = vijeo_backend_vd63::swx::stream(&mut cfb, "/Services/NameServer").unwrap();
+    let mut db = vijeo_backend_vd63::tagdb::TagDb::parse(tagdb_b, ns_b).unwrap();
+    db.select(0).unwrap();
+
+    // Create a baseline StoredAction via public edit_native_actions_offline, then read it back via parse_stream.
+    actions::edit_native_actions_offline(
+        &mut cfb,
+        0,
+        &[NativeActionEditOp::AddGlobal {
+            trigger: ActionTriggerSpec::Event { event: "OnStartup".into() },
+            interlock: None,
+            description: Some("OpcodeParityTest".into()),
+            operations: vec![
+                NativeOperation::SetSystemLanguage { language: "English".into() },
+                NativeOperation::Logout,
+            ],
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let all = vijeo_backend_vd63::swx::all_streams(&mut cfb);
+    let stream_bytes = all
+        .iter()
+        .find(|(p, _)| p.replace('\\', "/").ends_with("/ActionsManagerStorage/ActionsManagerStream"))
+        .map(|(_, b)| b.as_slice())
+        .expect("ActionsManagerStream");
+    let template = actions::parse_stream(stream_bytes)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.description.as_deref() == Some("OpcodeParityTest"))
+        .expect("OpcodeParityTest action");
+
+    let make = |ops: Vec<Op>| {
+        let mut a = template.clone();
+        a.operations = ops
+            .into_iter()
+            .map(|op| Action { version: ACTION_VERSION, reserved: 0, op, internal_id: 1 })
+            .collect();
+        a
+    };
+
+    let caps_strict = HmiCapabilities {
+        supports_backlight_color: false,
+        supports_sound: false,
+        supports_video: false,
+        has_forms: false,
+        ..Default::default()
+    };
+
+    // 0x46/0x47 (SetLanguage / SetSystemLanguage) must NOT trigger Sound Error 2099.
+    let lang_act = make(vec![
+        Op::Other { kind: 0x46, exprs: vec![], strings: vec!["1:".into()] },
+        Op::Other { kind: 0x47, exprs: vec![], strings: vec!["0: English".into()] },
+    ]);
+    assert!(preflight_stored_action("Actions", &lang_act, &db, &caps_strict).is_ok());
+
+    // 0x3C/0x3D/0x3E (Sound) must trigger Error 2099 when supports_sound=false (NOT Form Error 2010).
+    let sound_act = make(vec![Op::Other { kind: 0x3C, exprs: vec![], strings: vec!["beep.wav".into()] }]);
+    let err_sound = preflight_stored_action("Actions", &sound_act, &db, &caps_strict).unwrap_err();
+    assert!(err_sound.contains("Error 2099"), "expected Error 2099, got: {err_sound}");
+
+    // 0xEB/0xEC (Form) must trigger Error 2010 when has_forms=false (NOT Copy Data Error 2008).
+    let form_act = make(vec![Op::Other { kind: 0xEB, exprs: vec![], strings: vec!["Form1".into()] }]);
+    let err_form = preflight_stored_action("Actions", &form_act, &db, &caps_strict).unwrap_err();
+    assert!(err_form.contains("Error 2010"), "expected Error 2010, got: {err_form}");
+
+    // 0xE0/0xF3 (Copy Data) with empty path triggers Error 2008 (and 0xF3 does NOT trigger Backlight Error 2841).
+    let copy_act = make(vec![Op::Other { kind: 0xF3, exprs: vec![], strings: vec!["".into()] }]);
+    let err_copy = preflight_stored_action("Actions", &copy_act, &db, &caps_strict).unwrap_err();
+    assert!(err_copy.contains("Error 2008") && !err_copy.contains("Error 2841"), "got: {err_copy}");
+
+    // 0xC8 (Video) triggers Error 2603 when supports_video=false; 0xDC (Browser) does NOT.
+    let video_act = make(vec![Op::Other { kind: 0xC8, exprs: vec![], strings: vec![] }]);
+    let err_vid = preflight_stored_action("Actions", &video_act, &db, &caps_strict).unwrap_err();
+    assert!(err_vid.contains("Error 2603"), "expected Error 2603, got: {err_vid}");
+    let browser_act = make(vec![Op::Other { kind: 0xDC, exprs: vec![], strings: vec![] }]);
+    assert!(preflight_stored_action("Actions", &browser_act, &db, &caps_strict).is_ok());
+
+    // 0x55 (Logout) is NOT Delay (does not trigger Error 2630); 0x64 (Delay) IS Delay.
+    let logout_act = make(vec![
+        Op::Other { kind: 0x55, exprs: vec![], strings: vec![] },
+        Op::BitMomentaryOn(vijeo_backend_vd63::widgets::expr::Expr::bit_dest("xRTCSyncDone")),
+    ]);
+    assert!(preflight_stored_action("Actions", &logout_act, &db, &HmiCapabilities::default()).is_ok());
+}
+
 /// 100% differential oracle (errors + warnings, codes, severities, contexts, and exact text)
 /// against real `Vijeo-Frame.exe` (`cargo test -p vijeo-backend-vd63 --test parity_oracle -- --ignored --nocapture`).
 #[test]

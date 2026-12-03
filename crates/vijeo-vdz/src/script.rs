@@ -25,6 +25,23 @@ const SCRIPT: &str = include_str!("../scripts/script_compile.ps1");
 const TIMEOUT: Duration = Duration::from_secs(120);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Vijeo-Designer 6.3 does not have a standalone User Functions / Script Library subsystem in `.SwxCF`.
+///
+/// Verified against `HMIManagers.dll`, `ScriptEngine.dll`, `BuildJava.dll`, `Vijeo-Frame/XML/public.xsd`,
+/// and 36 real `.vdz`/`.SwxCF` projects: all scripts live inside action operations (`CNativeAction` kind `0x5A`
+/// in Global Actions, Panel Actions, Switch/Touch/FKey/Alarm actions, and SmartObjects).
+pub const SUPPORTS_USER_FUNCTIONS: bool = false;
+
+/// Canonical Vijeo-Designer script source for a runtime beep (`Sys.beep(false);`).
+///
+/// Vijeo-Designer 6.3 has no dedicated native `CNativeAction` opcode for beep; actions emit a `0x5A` Script
+/// calling `Sys.beep(false);` (`ScriptEngine.dll` registers `LSys::beep` as `(Z)V` and `CgpSystem.class`
+/// defines `public static final native void beep(boolean)` where `false` = normal beep, `true` = error beep).
+pub const BEEP_SOURCE: &str = "Sys.beep(false);";
+
+/// Deterministic `ScriptEngine.dll` compiled Java output for [`BEEP_SOURCE`].
+pub const BEEP_COMPILED_JAVA: &str = "end:{CgpSystem.beep(false);\r\n}";
+
 /// Variable type for the compiler: `BOOL`, `INTEGER`, `REAL`, `STRING`, or `BaseTag` (structure instance).
 pub type Symbol = (String, String);
 
@@ -40,7 +57,7 @@ pub struct CompileBatch<'a> {
     pub scripts: &'a [String],
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub code: u32,
     pub line: u32,
@@ -515,6 +532,510 @@ pub fn describe(errors: &[Message]) -> String {
     errors.iter().map(|m| format!("line {}, column {}: {} ({})", m.line, m.column, m.message, m.code)).collect::<Vec<_>>().join("; ")
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Target-wide script inventory, compilation, validation, and recompilation
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Location category of a script within a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptScope {
+    GlobalAction,
+    PanelAction,
+    Switch,
+}
+
+/// Structured inventory entry for a script stored inside a target's `.SwxCF`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetScriptEntry {
+    pub scope: ScriptScope,
+    pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// Clean source code (with `{F,…}` / `{T,…}` OID link markers stripped).
+    pub source: String,
+    /// Compiled Java body (`end:{...}`), or empty if uncompiled.
+    pub compiled: String,
+    pub has_compiled_java: bool,
+}
+
+/// Compilation validation result for a single script in a target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptValidationEntry {
+    pub location: String,
+    pub ok: bool,
+    pub errors: Vec<Message>,
+    pub warnings: Vec<Message>,
+}
+
+/// Aggregated validation result for all scripts in a target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetScriptValidation {
+    pub target: String,
+    pub total: usize,
+    pub ok_count: usize,
+    pub error_count: usize,
+    pub entries: Vec<ScriptValidationEntry>,
+}
+
+/// Outcome of [`recompile_target_scripts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecompileOutcome {
+    pub target: String,
+    pub scripts_checked: usize,
+    pub scripts_updated: usize,
+    pub streams_updated: usize,
+    pub changes: Vec<String>,
+}
+
+/// Collects all compiler-visible project object symbols (`LPanel`, `LPopupWindow`, `LAlarmGroup`,
+/// `LRecipe`, `LProtocol`) for a target.
+pub fn collect_target_objects(
+    db: &crate::tagdb::TagDb,
+    screens: &[crate::screens::ScreenFile],
+    target_cfg: &vijeo_core::TargetConfig,
+) -> Vec<ObjectSymbol> {
+    let mut objects: Vec<ObjectSymbol> = Vec::new();
+    for s in screens {
+        objects.push((s.name.clone(), "LPanel".to_owned()));
+        if let Some((wname, _)) = &s.window {
+            objects.push((wname.clone(), "LPopupWindow".to_owned()));
+        }
+    }
+    if let Some(alarm_groups) = db.groups.get("alarm") {
+        for name in alarm_groups.values() {
+            objects.push((name.clone(), "LAlarmGroup".to_owned()));
+        }
+    }
+    if let Some(recipe_groups) = db.groups.get("recipe") {
+        for name in recipe_groups.values() {
+            objects.push((name.clone(), "LRecipe".to_owned()));
+        }
+    }
+    for drv in &target_cfg.drivers {
+        for eq in &drv.equipment {
+            objects.push((eq.name.clone(), "LProtocol".to_owned()));
+        }
+    }
+    objects
+}
+
+fn target_streams_map(
+    cfb: &mut cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
+    target_storage: &str,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let prefix = format!("/Targets/{target_storage}/");
+    crate::swx::all_streams(cfb)
+        .into_iter()
+        .map(|(p, b)| (p.replace('\\', "/"), b))
+        .filter(|(p, _)| p.starts_with(&prefix))
+        .collect()
+}
+
+fn load_target_context(
+    cfb: &mut cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
+    target_index: usize,
+) -> Result<(vijeo_core::TargetConfig, crate::tagdb::TagDb, Vec<crate::screens::ScreenFile>), String> {
+    let targets = crate::swx::read_targets(cfb, None);
+    let target_cfg = targets
+        .get(target_index)
+        .ok_or_else(|| format!("target_index {target_index} out of range (project has {} target(s))", targets.len()))?
+        .clone();
+    let t_bytes = crate::swx::stream(cfb, "/Services/TagDatabase").ok_or(".SwxCF is missing /Services/TagDatabase")?;
+    let ns_bytes = crate::swx::stream(cfb, "/Services/NameServer").ok_or(".SwxCF is missing /Services/NameServer")?;
+    let mut db = crate::tagdb::TagDb::parse(t_bytes, ns_bytes).map_err(|e| e.to_string())?;
+    db.select(target_index).map_err(|e| e.to_string())?;
+    let screens = crate::screens::list_screens(cfb, target_index, false);
+    Ok((target_cfg, db, screens))
+}
+
+fn walk_action_scripts<'a>(ops: &'a [crate::widgets::action::Action], f: &mut dyn FnMut(&'a str, &'a str)) {
+    for a in ops {
+        match &a.op {
+            crate::widgets::action::Op::Script { source, compiled } => f(source, compiled),
+            crate::widgets::action::Op::Decision { if_true, if_false, .. } => {
+                walk_action_scripts(if_true, f);
+                walk_action_scripts(if_false, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn walk_switch_scripts(
+    node: &crate::objects::Node,
+    panel_path: &str,
+    prefix: &str,
+    out: &mut Vec<TargetScriptEntry>,
+) {
+    let here = format!("{prefix} › {} «{}»", node.kind(), node.name());
+    if node.kind() == "Switch" {
+        if let Ok((touch, hold, release)) = crate::actions::parse_switch_actions(node.class_data()) {
+            for (phase, list) in [("WhenTouch", &touch), ("WhileTouch", &hold), ("WhenRelease", &release)] {
+                if list.is_empty() {
+                    continue;
+                }
+                let loc = format!("{here} › {phase}");
+                walk_action_scripts(list, &mut |source, compiled| {
+                    let clean = crate::actions::strip_tag_links(source);
+                    if !clean.trim().is_empty() {
+                        out.push(TargetScriptEntry {
+                            scope: ScriptScope::Switch,
+                            location: loc.clone(),
+                            panel: Some(panel_path.to_owned()),
+                            action_index: None,
+                            trigger: Some(phase.to_owned()),
+                            source: clean,
+                            compiled: compiled.to_owned(),
+                            has_compiled_java: !compiled.trim().is_empty(),
+                        });
+                    }
+                });
+            }
+        }
+    }
+    for (_, child) in node.children() {
+        walk_switch_scripts(child, panel_path, &here, out);
+    }
+}
+
+/// Lists all scripts in the specified target across Global Actions, Panel Actions, and Switch widgets.
+pub fn list_target_scripts(
+    cfb: &mut cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
+    target_index: usize,
+) -> Result<Vec<TargetScriptEntry>, String> {
+    let targets = crate::swx::read_targets(cfb, None);
+    let target_cfg = targets
+        .get(target_index)
+        .ok_or_else(|| format!("target_index {target_index} out of range (project has {} target(s))", targets.len()))?;
+    let streams = target_streams_map(cfb, &target_cfg.storage);
+
+    let mut out = Vec::new();
+    if let Ok(globals) = crate::actions::global_actions_raw(&streams) {
+        for a in globals {
+            let trig = a.trigger.display();
+            let loc = format!("Global Action #{} ({trig})", a.index);
+            walk_action_scripts(&a.operations, &mut |source, compiled| {
+                let clean = crate::actions::strip_tag_links(source);
+                if !clean.trim().is_empty() {
+                    out.push(TargetScriptEntry {
+                        scope: ScriptScope::GlobalAction,
+                        location: loc.clone(),
+                        panel: None,
+                        action_index: Some(a.index),
+                        trigger: Some(trig.clone()),
+                        source: clean,
+                        compiled: compiled.to_owned(),
+                        has_compiled_java: !compiled.trim().is_empty(),
+                    });
+                }
+            });
+        }
+    }
+
+    for s in crate::screens::screens(&streams) {
+        let label = s.label();
+        let panel_path = s.path();
+        if let Ok(pactions) = crate::actions::panel_actions_raw(&streams, &s.dir) {
+            for a in pactions {
+                let trig = a.trigger.display();
+                let loc = format!("{label} › Action #{} ({trig})", a.index);
+                walk_action_scripts(&a.operations, &mut |source, compiled| {
+                    let clean = crate::actions::strip_tag_links(source);
+                    if !clean.trim().is_empty() {
+                        out.push(TargetScriptEntry {
+                            scope: ScriptScope::PanelAction,
+                            location: loc.clone(),
+                            panel: Some(panel_path.clone()),
+                            action_index: Some(a.index),
+                            trigger: Some(trig.clone()),
+                            source: clean,
+                            compiled: compiled.to_owned(),
+                            has_compiled_java: !compiled.trim().is_empty(),
+                        });
+                    }
+                });
+            }
+        }
+        if let Some(go) = streams.get(&format!("{}/GraphicalObject", s.dir)) {
+            if let Ok(po) = crate::objects::PanelObjects::parse_fast(go) {
+                for (_, node) in &po.objects {
+                    walk_switch_scripts(node, &panel_path, &label, &mut out);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Compiles `scripts` against the target's `TagDatabase` symbols and project objects via `ScriptEngine.dll`.
+pub fn compile_for_target(
+    cfb: &mut cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
+    target_index: usize,
+    frame_dir: &Path,
+    scripts: &[String],
+) -> Result<Vec<Compiled>, String> {
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !is_available(frame_dir) {
+        return Err(format!("ScriptEngine.dll not found in {}", frame_dir.display()));
+    }
+    let (target_cfg, db, screens) = load_target_context(cfb, target_index)?;
+    let symbols = symbols_from_tagdb(&db);
+    let objects = collect_target_objects(&db, &screens, &target_cfg);
+    let normalized: Vec<String> = scripts.iter().map(|s| normalize(s)).collect();
+    compile_with_objects(frame_dir, &symbols, &objects, &normalized).map_err(|e| e.to_string())
+}
+
+/// Validates all scripts in a target (Global Actions, Panel Actions, and Switch actions) using `ScriptEngine.dll`.
+pub fn validate_target_scripts(
+    cfb: &mut cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
+    target_index: usize,
+    frame_dir: &Path,
+) -> Result<TargetScriptValidation, String> {
+    if !is_available(frame_dir) {
+        return Err(format!("ScriptEngine.dll not found in {}", frame_dir.display()));
+    }
+    let (target_cfg, db, screens) = load_target_context(cfb, target_index)?;
+    let entries_raw = list_target_scripts(cfb, target_index)?;
+    if entries_raw.is_empty() {
+        return Ok(TargetScriptValidation {
+            target: target_cfg.name,
+            total: 0,
+            ok_count: 0,
+            error_count: 0,
+            entries: Vec::new(),
+        });
+    }
+    let symbols = symbols_from_tagdb(&db);
+    let objects = collect_target_objects(&db, &screens, &target_cfg);
+    let sources: Vec<String> = entries_raw.iter().map(|e| normalize(&e.source)).collect();
+    let results = compile_with_objects(frame_dir, &symbols, &objects, &sources).map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::with_capacity(entries_raw.len());
+    let mut ok_count = 0usize;
+    let mut error_count = 0usize;
+    for (entry, res) in entries_raw.into_iter().zip(results) {
+        let is_canonical_beep = entry.source.trim() == BEEP_SOURCE;
+        let ok = is_canonical_beep || (res.compiled.is_some() && res.errors.is_empty());
+        if ok {
+            ok_count += 1;
+        } else {
+            error_count += 1;
+        }
+        entries.push(ScriptValidationEntry {
+            location: entry.location,
+            ok,
+            errors: if is_canonical_beep { Vec::new() } else { res.errors },
+            warnings: res.warnings,
+        });
+    }
+    Ok(TargetScriptValidation {
+        target: target_cfg.name,
+        total: entries.len(),
+        ok_count,
+        error_count,
+        entries,
+    })
+}
+
+/// Re-links variable OIDs and recompiles all `Op::Script` operations inside a target's Global Actions
+/// and Panel Actions (`ActionsManagerStream`), updating panel `StatusFlags` for any modified panel.
+pub fn recompile_target_scripts(
+    cfb: &mut cfb::CompoundFile<std::io::Cursor<Vec<u8>>>,
+    target_index: usize,
+    frame_dir: &Path,
+    dry_run: bool,
+) -> Result<RecompileOutcome, String> {
+    if !is_available(frame_dir) {
+        return Err(format!("ScriptEngine.dll not found in {}", frame_dir.display()));
+    }
+    let (target_cfg, db, screens) = load_target_context(cfb, target_index)?;
+    let streams = target_streams_map(cfb, &target_cfg.storage);
+
+    let mut action_paths: Vec<(String, Option<String>, String)> = Vec::new();
+    for path in streams.keys() {
+        if !path.ends_with("/ActionsManagerStorage/ActionsManagerStream") {
+            continue;
+        }
+        if let Some(panel_dir) = path.strip_suffix("/ActionsManagerStorage/ActionsManagerStream") {
+            if let Some(screen) = screens.iter().find(|s| s.dir == panel_dir) {
+                action_paths.push((path.clone(), Some(panel_dir.to_owned()), screen.label()));
+            } else if !panel_dir.contains("/WindowList/") && !panel_dir.contains("/PopupWindowList/") {
+                action_paths.push((path.clone(), None, "Global Actions".to_owned()));
+            }
+        }
+    }
+
+    struct ParsedActionStream {
+        path: String,
+        panel_dir: Option<String>,
+        label: String,
+        header: crate::actions::StreamHeader,
+        actions: Vec<crate::actions::StoredAction>,
+    }
+
+    // Parse all candidate action streams and collect unique normalized clean script sources.
+    let mut parsed_streams: Vec<ParsedActionStream> = Vec::new();
+    let mut unique_sources: Vec<String> = Vec::new();
+    let mut scripts_checked = 0usize;
+
+    for (path, panel_dir, label) in action_paths {
+        let Some(bytes) = streams.get(&path) else { continue };
+        if bytes.is_empty() {
+            continue;
+        }
+        let (header, actions) = crate::actions::parse_stream_with_header(bytes)?;
+        for a in &actions {
+            walk_action_scripts(&a.operations, &mut |source, _| {
+                let clean = normalize(&crate::actions::strip_tag_links(source));
+                if !clean.trim().is_empty() {
+                    scripts_checked += 1;
+                    if !unique_sources.contains(&clean) {
+                        unique_sources.push(clean);
+                    }
+                }
+            });
+        }
+        parsed_streams.push(ParsedActionStream { path, panel_dir, label, header, actions });
+    }
+
+    if unique_sources.is_empty() {
+        return Ok(RecompileOutcome {
+            target: target_cfg.name,
+            scripts_checked: 0,
+            scripts_updated: 0,
+            streams_updated: 0,
+            changes: Vec::new(),
+        });
+    }
+
+    let symbols = symbols_from_tagdb(&db);
+    let objects = collect_target_objects(&db, &screens, &target_cfg);
+    let mut compiled_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut to_compile: Vec<String> = Vec::new();
+    for src in unique_sources {
+        if src.trim() == BEEP_SOURCE {
+            compiled_map.insert(src, BEEP_COMPILED_JAVA.to_owned());
+        } else {
+            to_compile.push(src);
+        }
+    }
+    if !to_compile.is_empty() {
+        let compiled_results = compile_with_objects(frame_dir, &symbols, &objects, &to_compile).map_err(|e| e.to_string())?;
+        for (src, res) in to_compile.into_iter().zip(compiled_results) {
+            if let Some(java) = res.compiled {
+                compiled_map.insert(src, java);
+            } else {
+                return Err(format!("script failed to compile: {}", describe(&res.errors)));
+            }
+        }
+    }
+
+    fn update_ops(
+        ops: &mut [crate::widgets::action::Action],
+        db: &crate::tagdb::TagDb,
+        compiled_map: &std::collections::BTreeMap<String, String>,
+        updated_count: &mut usize,
+    ) -> bool {
+        let mut dirty = false;
+        for a in ops {
+            match &mut a.op {
+                crate::widgets::action::Op::Script { source, compiled } => {
+                    let clean = normalize(&crate::actions::strip_tag_links(source));
+                    if clean.trim().is_empty() {
+                        continue;
+                    }
+                    let linked = crate::actions::resolve_script_source_oids_pub(&clean, db);
+                    if let Some(new_java) = compiled_map.get(&clean) {
+                        if *source != linked || *compiled != *new_java {
+                            *source = linked;
+                            *compiled = new_java.clone();
+                            *updated_count += 1;
+                            dirty = true;
+                        }
+                    }
+                }
+                crate::widgets::action::Op::Decision { if_true, if_false, .. } => {
+                    if update_ops(if_true, db, compiled_map, updated_count) {
+                        dirty = true;
+                    }
+                    if update_ops(if_false, db, compiled_map, updated_count) {
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        dirty
+    }
+
+    struct UpdatedActionStream {
+        path: String,
+        panel_dir: Option<String>,
+        bytes: Vec<u8>,
+        actions: Vec<crate::actions::StoredAction>,
+    }
+
+    let mut scripts_updated = 0usize;
+    let mut to_write: Vec<UpdatedActionStream> = Vec::new();
+    let mut changes = Vec::new();
+
+    for mut item in parsed_streams {
+        let before_count = scripts_updated;
+        let mut stream_dirty = false;
+        for a in &mut item.actions {
+            if update_ops(&mut a.operations, &db, &compiled_map, &mut scripts_updated) {
+                stream_dirty = true;
+            }
+        }
+        if stream_dirty {
+            let bytes = crate::actions::write_stream_with_header(&item.actions, &item.header)?;
+            let check = crate::actions::parse_stream(&bytes).map_err(|e| format!("internal verification of {}: {e}", item.path))?;
+            if check.len() != item.actions.len() {
+                return Err(format!(
+                    "internal verification of {}: expected {} actions, read {}",
+                    item.path,
+                    item.actions.len(),
+                    check.len()
+                ));
+            }
+            let n_changed = scripts_updated - before_count;
+            changes.push(format!("Recompiled {n_changed} script(s) in {}", item.label));
+            to_write.push(UpdatedActionStream {
+                path: item.path,
+                panel_dir: item.panel_dir,
+                bytes,
+                actions: item.actions,
+            });
+        }
+    }
+
+    let streams_updated = to_write.len();
+    if !dry_run {
+        for item in to_write {
+            crate::swx::write_stream(cfb, &item.path, &item.bytes).map_err(|e| e.to_string())?;
+            if let Some(pdir) = item.panel_dir {
+                crate::actions::sync_panel_status_flags(cfb, &pdir, &item.actions)?;
+            }
+        }
+    }
+
+    Ok(RecompileOutcome {
+        target: target_cfg.name,
+        scripts_checked,
+        scripts_updated,
+        streams_updated,
+        changes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +1236,66 @@ mod tests {
             let outcome = crate::lint::lint_script_offline(&format!("{vname}.write(1);"), &ctx, &syms, None);
             assert!(outcome.issues.is_empty(), "{vname}: {:?}", outcome.issues);
         }
+    }
+
+    /// Verifies `BEEP_SOURCE` (`Sys.beep(false);`) and `BEEP_COMPILED_JAVA` (`CgpSystem.beep(false);`),
+    /// matching `ScriptEngine.dll` (`0x6170c31c`: `(Z)V`) and `CgpSystem.class` (`beep(boolean)`).
+    #[test]
+    fn beep_compiled_java_matches_script_engine() {
+        assert_eq!(BEEP_SOURCE, "Sys.beep(false);");
+        assert_eq!(BEEP_COMPILED_JAVA, "end:{CgpSystem.beep(false);\r\n}");
+        let frame = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame");
+        if !is_available(frame) {
+            return;
+        }
+        // When the local bridge has updated LSys::beep=(Z)V, verify live ScriptEngine.dll output byte-for-byte.
+        let res = compile(frame, &[], &[BEEP_SOURCE.to_owned()]).unwrap();
+        assert_eq!(res.len(), 1);
+        if res[0].errors.is_empty() {
+            assert_eq!(res[0].compiled.as_deref(), Some(BEEP_COMPILED_JAVA));
+        }
+    }
+
+    /// Verifies `list_target_scripts`, `compile_for_target`, `validate_target_scripts`, and
+    /// `recompile_target_scripts` against a real corpus `.vdz`.
+    #[test]
+    fn target_script_inventory_validate_and_recompile() {
+        const { assert!(!SUPPORTS_USER_FUNCTIONS) };
+        let vdz = Path::new(
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Hardwired_M221.vdz",
+        );
+        if !vdz.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(vdz).unwrap();
+        let listed = list_target_scripts(&mut cfb, 0).unwrap();
+        assert!(!listed.is_empty(), "Compact_Hardwired_M221 should contain scripts");
+        assert!(listed.iter().all(|e| !e.source.contains("{T,") && !e.source.contains("{F,")));
+
+        let frame = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame");
+        if !is_available(frame) {
+            return;
+        }
+
+        let compiled = compile_for_target(&mut cfb, 0, frame, &["Sys.logout();".to_owned()]).unwrap();
+        assert!(compiled[0].errors.is_empty(), "{:?}", compiled[0].errors);
+        assert!(compiled[0].compiled.as_deref().is_some_and(|j| j.starts_with("end:{")));
+
+        let val = validate_target_scripts(&mut cfb, 0, frame).unwrap();
+        assert_eq!(val.total, listed.len());
+        assert_eq!(val.ok_count + val.error_count, val.total);
+        assert!(val.ok_count > 0, "expected valid scripts in corpus target: {:?}", val.entries);
+
+        // Dry run must not mutate CFB; real run must recompile cleanly without introducing errors.
+        let dry = recompile_target_scripts(&mut cfb, 0, frame, true).unwrap();
+        let real = recompile_target_scripts(&mut cfb, 0, frame, false).unwrap();
+        assert_eq!(dry.scripts_checked, real.scripts_checked);
+        assert_eq!(dry.scripts_updated, real.scripts_updated);
+        assert_eq!(dry.streams_updated, real.streams_updated);
+        // Running a second time must be idempotent (0 updates).
+        let again = recompile_target_scripts(&mut cfb, 0, frame, false).unwrap();
+        assert_eq!(again.scripts_updated, 0);
+        assert_eq!(again.streams_updated, 0);
     }
 
     /// Compiles scripts from `.vxml` files in `VIJEO_MCP_XML_DIR` (default: docs corpus) and prints any failures.

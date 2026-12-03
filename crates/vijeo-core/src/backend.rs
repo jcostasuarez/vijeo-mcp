@@ -483,6 +483,30 @@ pub trait ConfigOps: Send + Sync {
     fn vdz_target_lifecycle(&self, _req: &VdzTargetLifecycleRequest) -> VijeoResult<VdzTargetLifecycleResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_target_lifecycle not supported".into() })
     }
+    /// Lists, validates, or recompiles target scripts offline (`supports_user_functions: false` in Vijeo 6.3).
+    fn vdz_scripts(&self, _req: &VdzScriptsRequest) -> VijeoResult<VdzScriptsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_scripts not supported".into() })
+    }
+    /// Creates, edits, or deletes ResourceLibrary entries (`TextLibrary`, `ColorLibrary`, `ImageLibrary`) offline in a `.vdz`.
+    fn vdz_resource_edit(&self, _req: &VdzResourceEditRequest) -> VijeoResult<VdzResourceEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_resource_edit not supported".into() })
+    }
+    /// Browses/searches and inspects installed Vijeo 6.3 Toolchest parts offline.
+    fn vdz_toolchest(&self, _req: &VdzToolchestRequest) -> VijeoResult<VdzToolchestResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_toolchest not supported".into() })
+    }
+    /// Lists, adds, deletes, or edits properties of target DataFiles offline in a `.vdz`.
+    fn vdz_data_files(&self, _req: &VdzDataFilesRequest) -> VijeoResult<VdzDataFilesResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_data_files not supported".into() })
+    }
+    /// Lists or edits target FunctionKeys and IlluminatedSwitches offline in a `.vdz`.
+    fn vdz_function_keys(&self, _req: &VdzFunctionKeysRequest) -> VijeoResult<VdzFunctionKeysResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_function_keys not supported".into() })
+    }
+    /// Reads or edits target peripherals (`backlight_timezone`, `email`, `printer`, and read-only `forms`) offline in a `.vdz`.
+    fn vdz_peripherals(&self, _req: &VdzPeripheralsRequest) -> VijeoResult<VdzPeripheralsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_peripherals not supported".into() })
+    }
 }
 
 /// Reads from an open project via its exported XML (Export Project).

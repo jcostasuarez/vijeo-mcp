@@ -4,8 +4,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    default_true, DriverEditOp, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, PlcDialogTableOp,
-    ScanGroupOp, ScanRateMode, SwitchAction, TextReplace, ValidationReport, VariableEdit,
+    default_true, AddIngredientSpec, BatchResourceEdit, DataFilesSpec, DriverEditOp, ExtendedTargetConfigChanges,
+    FunctionKeysSpec, IngredientChanges, IngredientSelector, NativeActionOp, PanelEditOp, PanelInsertItem, PanelKind,
+    PeripheralsSpec, PlcDialogTableOp, RecipeGroupChanges, RecipeManagerChanges, ResourceLibrarySummary, ScanGroupOp,
+    ScanRateMode, TextReplace, ValidationReport, VariableEdit,
 };
 
 /// Deserializes `Option<Option<T>>` so that an omitted field yields `None` (unchanged),
@@ -283,7 +285,7 @@ pub enum ActionEditOp {
         interlock: Option<String>,
         #[serde(default)]
         description: Option<String>,
-        operations: Vec<SwitchAction>,
+        operations: Vec<NativeActionOp>,
     },
     /// Updates an existing global action by 1-based index (`ActionInfo::index`).
     UpdateGlobal {
@@ -297,7 +299,7 @@ pub enum ActionEditOp {
         #[serde(default, deserialize_with = "deserialize_double_option")]
         description: Option<Option<String>>,
         #[serde(default)]
-        operations: Option<Vec<SwitchAction>>,
+        operations: Option<Vec<NativeActionOp>>,
     },
     /// Deletes an existing global action by 1-based index.
     DeleteGlobal {
@@ -313,7 +315,7 @@ pub enum ActionEditOp {
         interlock: Option<String>,
         #[serde(default)]
         description: Option<String>,
-        operations: Vec<SwitchAction>,
+        operations: Vec<NativeActionOp>,
     },
     /// Updates an existing panel action by 1-based index.
     UpdatePanelAction {
@@ -328,7 +330,7 @@ pub enum ActionEditOp {
         #[serde(default, deserialize_with = "deserialize_double_option")]
         description: Option<Option<String>>,
         #[serde(default)]
-        operations: Option<Vec<SwitchAction>>,
+        operations: Option<Vec<NativeActionOp>>,
     },
     /// Deletes an existing panel action by 1-based index.
     DeletePanelAction {
@@ -392,6 +394,7 @@ pub enum SubsystemSection {
     Recipes,
     DataLogging,
     Alarms,
+    Resources,
 }
 
 /// Sentinel value in `SecurityManagerStream` meaning "Display Login Panel" (`0xFFDE`).
@@ -470,6 +473,10 @@ pub struct PasswordPolicy {
 /// Recipes and recipe groups report for a target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecipesReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_to: Option<String>,
     pub groups: Vec<RecipeGroup>,
     pub controls: Vec<RecipeControl>,
 }
@@ -491,6 +498,16 @@ pub struct RecipeGroup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub is_parison: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_rights: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_control_id: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<u32>,
     pub ingredients: Vec<RecipeIngredient>,
     pub recipes: Vec<Recipe>,
 }
@@ -502,6 +519,20 @@ pub struct RecipeIngredient {
     pub label_id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variable_id_str: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_index: Option<u32>,
 }
 
 /// Individual recipe within a recipe group.
@@ -511,6 +542,8 @@ pub struct Recipe {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_rights: Option<u32>,
     pub values: Vec<String>,
 }
 
@@ -703,6 +736,8 @@ pub struct VdzSubsystemsResult {
     pub data_logging: Option<DataLoggingReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alarms: Option<Vec<AlarmGroupInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceLibrarySummary>,
 }
 
 /// Security user, group, config, and password policy operation in `vdz_security_user_edit`.
@@ -903,6 +938,31 @@ pub enum RecipeEditOp {
         #[serde(default)]
         label: Option<String>,
         ingredients: Vec<RecipeIngredientSpec>,
+    },
+    /// Deletes a recipe group cleanly (stream, manager entry, owned LangManager labels, empty auto-folder).
+    DeleteGroup { group: String },
+    /// Edits recipe group header settings (`name`, `label`, `id`, `send_mode`, `access_rights`, `group_type`, `recipe_control_id`, `data_location`).
+    EditGroup {
+        group: String,
+        changes: Box<RecipeGroupChanges>,
+    },
+    /// Edits target-level `RecipeGroupManager` settings (`project_identifier`, `download_to`).
+    EditManager { changes: RecipeManagerChanges },
+    /// Adds (appends or inserts) an ingredient to an existing recipe group and extends every recipe row.
+    AddIngredient {
+        group: String,
+        ingredient: Box<AddIngredientSpec>,
+    },
+    /// Removes an ingredient (by 0-based index or label) from a recipe group and drops its column from every recipe row.
+    RemoveIngredient {
+        group: String,
+        ingredient: IngredientSelector,
+    },
+    /// Edits an existing ingredient's label, bound variable, data type, limits (`min`/`max`), or editability.
+    EditIngredient {
+        group: String,
+        ingredient: IngredientSelector,
+        changes: Box<IngredientChanges>,
     },
     /// Adds a recipe to an existing recipe group.
     AddRecipe {
@@ -1650,6 +1710,14 @@ pub enum VdzBatchStep {
     },
     /// Manages target languages (`add`, `remove`, `rename`, `set_initial`, `set_active`, `set_default_font`) and batch translations (`import_translations`).
     Languages { operations: Vec<LanguageEditOp> },
+    /// Creates, edits, or deletes ResourceLibrary entries (`TextLibrary`, `ColorLibrary`, `ImageLibrary`) (`step: "resource_edit"`).
+    ResourceEdit(Box<BatchResourceEdit>),
+    /// Lists, adds, deletes, or edits properties of target DataFiles (`step: "data_files"`).
+    DataFiles(Box<DataFilesSpec>),
+    /// Lists or edits target FunctionKeys and IlluminatedSwitches (`step: "function_keys"`).
+    FunctionKeys(Box<FunctionKeysSpec>),
+    /// Reads or edits target peripherals (`backlight_timezone`, `email`, `printer`, `forms`) (`step: "peripherals"`).
+    Peripherals(Box<PeripheralsSpec>),
 }
 
 /// Request for `vdz_popup_window_edit`: edits a popup window's size, position, and style offline.
@@ -1928,6 +1996,7 @@ mod tests {
             "DataLoggingReport",
             "DataLogGroup",
             "AlarmGroupInfo",
+            "ResourceLibrarySummary",
         ] {
             assert!(json.contains(expected), "schema missing strongly-typed definition {expected}");
         }

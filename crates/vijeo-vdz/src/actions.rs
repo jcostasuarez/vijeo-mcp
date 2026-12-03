@@ -24,7 +24,7 @@
 //! u32  0x1CED50DA     (end marker; may be followed by a padding byte ignored by Vijeo)
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::Path;
 
@@ -32,13 +32,12 @@ use cfb::CompoundFile;
 use serde::{Deserialize, Serialize};
 use vijeo_core::{ActionInfo, PanelReport, SwitchAction};
 
-use crate::objects::{Node, PanelObjects};
+use crate::objects::{strings_in, Node, PanelObjects};
 use crate::screens::{self, ScreenFile};
 use crate::tagdb::{prop, Prop, TagDb};
 use crate::widgets::action::{self, Action, Op};
 use crate::widgets::bin::{Reader, Writer, R};
-use crate::widgets::build::{self, RefKind};
-use crate::widgets::expr::Expr;
+use crate::widgets::expr::{Expr, ValueKind};
 use crate::widgets::switch::mask as switch_mask;
 
 const END_MARK: u32 = 0x1CED_50DA;
@@ -224,6 +223,320 @@ pub fn expr_text(e: &Expr) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Complete CNativeAction (`eNP_ACTION_TYPE`) opcode catalog & structured decoding
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Complete `eNP_ACTION_TYPE` opcodes verified against `HMIManagers.dll` (`CNativeAction::Load/Save/SaveXML`).
+pub mod native_kind {
+    // Bit (1 expr)
+    pub const BIT_SET: u32 = 0x00;
+    pub const BIT_RESET: u32 = 0x01;
+    pub const BIT_MOMENTARY_ON: u32 = 0x02;
+    pub const BIT_MOMENTARY_OFF: u32 = 0x03;
+    pub const BIT_TOGGLE: u32 = 0x04;
+
+    // Word (2 exprs)
+    pub const WORD_SET: u32 = 0x0A;
+    pub const WORD_ADD: u32 = 0x0B;
+    pub const WORD_SUBTRACT: u32 = 0x0C;
+    pub const WORD_AND: u32 = 0x0D;
+    pub const WORD_OR: u32 = 0x0E;
+    pub const WORD_XOR: u32 = 0x0F;
+
+    // Panel & Popup
+    pub const PREVIOUS_PANEL: u32 = 0x14;
+    pub const CHANGE_PANEL: u32 = 0x15;
+    pub const POPUP_OPEN_CENTERED: u32 = 0x1E;
+    pub const POPUP_OPEN_WINDOW_CENTERED: u32 = 0x1F;
+    pub const POPUP_OPEN: u32 = 0x20;
+    pub const POPUP_OPEN_WINDOW: u32 = 0x21;
+    pub const POPUP_CLOSE: u32 = 0x22;
+    pub const POPUP_CLOSE_WINDOW: u32 = 0x23;
+
+    // Alarm Summary (0x28..=0x37)
+    pub const ALARM_CURSOR_ON: u32 = 0x28;
+    pub const ALARM_CURSOR_OFF: u32 = 0x29;
+    pub const ALARM_CURSOR_UP: u32 = 0x2A;
+    pub const ALARM_CURSOR_DOWN: u32 = 0x2B;
+    pub const ALARM_PAGE_UP: u32 = 0x2C;
+    pub const ALARM_PAGE_DOWN: u32 = 0x2D;
+    pub const ALARM_JUMP: u32 = 0x2E;
+    pub const ALARM_MOVE_TOP: u32 = 0x2F;
+    pub const ALARM_MOVE_BOTTOM: u32 = 0x30;
+    pub const ALARM_RUN_TOUCH_ACTION: u32 = 0x31;
+    pub const ALARM_ACK: u32 = 0x32;
+    pub const ALARM_CLEAR: u32 = 0x33;
+    pub const ALARM_ACK_ALL: u32 = 0x34;
+    pub const ALARM_CLEAR_ALL: u32 = 0x35;
+    pub const ALARM_DELETE: u32 = 0x36;
+    pub const ALARM_DELETE_ALL: u32 = 0x37;
+
+    // Sound (Special)
+    pub const PLAY_SOUND: u32 = 0x3C;
+    pub const PLAY_SOUND_REPEAT: u32 = 0x3D;
+    pub const STOP_SOUND: u32 = 0x3E;
+
+    // Language (Special)
+    pub const SET_USER_LANGUAGE: u32 = 0x46;
+    pub const SET_SYSTEM_LANGUAGE: u32 = 0x47;
+
+    // System / Security / Runtime (Special, 0 exprs, 0 strings)
+    pub const RESTART_RUNTIME: u32 = 0x50;
+    pub const EXIT_RUNTIME: u32 = 0x51;
+    pub const CONFIGURATION: u32 = 0x52;
+    pub const EVENT_LOG: u32 = 0x53;
+    pub const LOGIN_SCREEN: u32 = 0x54;
+    pub const LOGOUT: u32 = 0x55;
+    pub const LOCK_INPUT: u32 = 0x56;
+    pub const UNLOCK_INPUT: u32 = 0x57;
+
+    // Script (2 strings)
+    pub const SCRIPT: u32 = 0x5A;
+
+    // Delay (1 expr)
+    pub const DELAY: u32 = 0x64;
+
+    // String (2 exprs)
+    pub const STRING_OVERWRITE: u32 = 0x6E;
+    pub const STRING_ADD: u32 = 0x6F;
+
+    // Controller / Backlight / Decision / AlarmPanel / SystemErrorLog
+    pub const CONTROLLER_START: u32 = 0xED;
+    pub const CONTROLLER_STOP: u32 = 0xEE;
+    pub const BACKLIGHT_COLOR: u32 = 0xF2;
+    pub const DECISION: u32 = 0xF7;
+    pub const OPEN_ALARM_PANEL: u32 = 0xFA;
+    pub const SYSTEM_ERROR_LOG: u32 = 0xFB;
+}
+
+/// Official Vijeo-Designer system language codes (`g_sysLangMap` in `HMIManagers.dll`).
+const SYSTEM_LANGUAGES: [(u32, &str); 9] = [
+    (0, "English"),
+    (1, "Japanese"),
+    (2, "French"),
+    (3, "German"),
+    (4, "Italian"),
+    (5, "Spanish"),
+    (6, "Simplified Chinese"),
+    (7, "Portuguese"),
+    (8, "Traditional Chinese"),
+];
+
+/// Returns the official Vijeo-Designer system language name for a numeric code (`0..=8`).
+pub fn system_language_name(code: u32) -> Option<&'static str> {
+    SYSTEM_LANGUAGES.iter().find(|(c, _)| *c == code).map(|(_, n)| *n)
+}
+
+/// Resolves a system language query (numeric code, `"5: Spanish"`, English name, or ISO shorthand)
+/// into `(code, canonical_name)`.
+pub fn parse_system_language(query: &str) -> Result<(u32, &'static str), String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("empty system language".into());
+    }
+    if let Some((head, _)) = q.split_once(':') {
+        if let Ok(code) = head.trim().parse::<u32>() {
+            if let Some(name) = system_language_name(code) {
+                return Ok((code, name));
+            }
+        }
+    }
+    if let Ok(code) = q.parse::<u32>() {
+        return system_language_name(code)
+            .map(|name| (code, name))
+            .ok_or_else(|| format!("unknown system language code {code} (valid: 0..=8)"));
+    }
+    let norm = q.to_ascii_lowercase().replace(['_', '-'], " ");
+    for &(code, name) in &SYSTEM_LANGUAGES {
+        if name.eq_ignore_ascii_case(q) || name.to_ascii_lowercase() == norm {
+            return Ok((code, name));
+        }
+    }
+    let alias = match norm.as_str() {
+        "en" | "eng" => Some(0),
+        "ja" | "jp" | "jpn" => Some(1),
+        "fr" | "fra" | "fre" => Some(2),
+        "de" | "deu" | "ger" => Some(3),
+        "it" | "ita" => Some(4),
+        "es" | "spa" | "espanol" | "español" => Some(5),
+        "zh" | "zh cn" | "zh hans" | "chs" | "chinese" => Some(6),
+        "pt" | "por" | "portugues" | "português" => Some(7),
+        "zh tw" | "zh hant" | "cht" => Some(8),
+        _ => None,
+    };
+    if let Some(code) = alias {
+        return Ok((code, system_language_name(code).unwrap()));
+    }
+    let valid: Vec<String> = SYSTEM_LANGUAGES.iter().map(|(c, n)| format!("{c}: {n}")).collect();
+    Err(format!("unknown system language «{q}» (valid: {})", valid.join(", ")))
+}
+
+/// Alarm Summary operations (`0x28..=0x37`) with canonical XML names from `HMIManagers.dll`.
+const ALARM_SUMMARY_OPS: [(u32, &str); 16] = [
+    (native_kind::ALARM_CURSOR_ON, "CursorOn"),
+    (native_kind::ALARM_CURSOR_OFF, "CursorOff"),
+    (native_kind::ALARM_CURSOR_UP, "CursorUp"),
+    (native_kind::ALARM_CURSOR_DOWN, "CursorDown"),
+    (native_kind::ALARM_PAGE_UP, "PageUp"),
+    (native_kind::ALARM_PAGE_DOWN, "PageDown"),
+    (native_kind::ALARM_JUMP, "Jump"),
+    (native_kind::ALARM_MOVE_TOP, "MoveTop"),
+    (native_kind::ALARM_MOVE_BOTTOM, "MoveBottom"),
+    (native_kind::ALARM_RUN_TOUCH_ACTION, "RunTouchAction"),
+    (native_kind::ALARM_ACK, "ACK"),
+    (native_kind::ALARM_CLEAR, "Clear"),
+    (native_kind::ALARM_ACK_ALL, "ACKAll"),
+    (native_kind::ALARM_CLEAR_ALL, "ClearAll"),
+    (native_kind::ALARM_DELETE, "Delete"),
+    (native_kind::ALARM_DELETE_ALL, "DeleteAll"),
+];
+
+/// Resolves an Alarm Summary operation name (case- and separator-insensitive) to `(opcode, canonical_name)`.
+pub fn parse_alarm_summary_op(name: &str) -> Result<(u32, &'static str), String> {
+    let q = name.trim();
+    let norm = q.to_ascii_lowercase().replace([' ', '_', '-'], "");
+    for &(code, canon) in &ALARM_SUMMARY_OPS {
+        if canon.to_ascii_lowercase() == norm {
+            return Ok((code, canon));
+        }
+    }
+    let alias = match norm.as_str() {
+        "acknowledge" => Some(native_kind::ALARM_ACK),
+        "acknowledgeall" => Some(native_kind::ALARM_ACK_ALL),
+        "top" => Some(native_kind::ALARM_MOVE_TOP),
+        "bottom" => Some(native_kind::ALARM_MOVE_BOTTOM),
+        _ => None,
+    };
+    if let Some(code) = alias {
+        let canon = ALARM_SUMMARY_OPS.iter().find(|(c, _)| *c == code).unwrap().1;
+        return Ok((code, canon));
+    }
+    let valid: Vec<&str> = ALARM_SUMMARY_OPS.iter().map(|(_, n)| *n).collect();
+    Err(format!("unknown alarm summary operation «{q}» (valid: {})", valid.join(", ")))
+}
+
+/// Official operation name for any `eNP_ACTION_TYPE` code (from `HMIManagers.dll`).
+pub fn native_op_name(kind: u32) -> &'static str {
+    use native_kind::*;
+    match kind {
+        BIT_SET => "BitSet",
+        BIT_RESET => "BitReset",
+        BIT_MOMENTARY_ON => "BitMomentaryOn",
+        BIT_MOMENTARY_OFF => "BitMomentaryOff",
+        BIT_TOGGLE => "BitToggle",
+        WORD_SET => "WordSet",
+        WORD_ADD => "WordAdd",
+        WORD_SUBTRACT => "WordSubtract",
+        WORD_AND => "WordAnd",
+        WORD_OR => "WordOr",
+        WORD_XOR => "WordXor",
+        PREVIOUS_PANEL => "PreviousPanel",
+        CHANGE_PANEL => "ChangePanel",
+        POPUP_OPEN_CENTERED => "PopupOpenCentered",
+        POPUP_OPEN_WINDOW_CENTERED => "PopupOpenWindowCentered",
+        POPUP_OPEN => "PopupOpen",
+        POPUP_OPEN_WINDOW => "PopupOpenWindow",
+        POPUP_CLOSE => "PopupClose",
+        POPUP_CLOSE_WINDOW => "PopupCloseWindow",
+        ALARM_CURSOR_ON => "AlarmCursorOn",
+        ALARM_CURSOR_OFF => "AlarmCursorOff",
+        ALARM_CURSOR_UP => "AlarmCursorUp",
+        ALARM_CURSOR_DOWN => "AlarmCursorDown",
+        ALARM_PAGE_UP => "AlarmPageUp",
+        ALARM_PAGE_DOWN => "AlarmPageDown",
+        ALARM_JUMP => "AlarmJump",
+        ALARM_MOVE_TOP => "AlarmMoveTop",
+        ALARM_MOVE_BOTTOM => "AlarmMoveBottom",
+        ALARM_RUN_TOUCH_ACTION => "AlarmRunTouchAction",
+        ALARM_ACK => "AlarmACK",
+        ALARM_CLEAR => "AlarmClear",
+        ALARM_ACK_ALL => "AlarmACKAll",
+        ALARM_CLEAR_ALL => "AlarmClearAll",
+        ALARM_DELETE => "AlarmDelete",
+        ALARM_DELETE_ALL => "AlarmDeleteAll",
+        PLAY_SOUND => "PlaySound",
+        PLAY_SOUND_REPEAT => "PlaySoundRepeat",
+        STOP_SOUND => "StopSound",
+        SET_USER_LANGUAGE => "ChangeUserApplicationLanguage",
+        SET_SYSTEM_LANGUAGE => "ChangeSystemLanguage",
+        RESTART_RUNTIME => "RestartRuntime",
+        EXIT_RUNTIME => "ExitRuntime",
+        CONFIGURATION => "Configuration",
+        EVENT_LOG => "EventLog",
+        LOGIN_SCREEN => "LoginScreen",
+        LOGOUT => "LogOut",
+        LOCK_INPUT => "LockInput",
+        UNLOCK_INPUT => "UnlockInput",
+        SCRIPT => "Script",
+        DELAY => "Delay",
+        STRING_OVERWRITE => "StringOverwrite",
+        STRING_ADD => "StringAdd",
+        0x70 => "InfoIPAddress1",
+        0x71 => "InfoIPAddress2",
+        0x72 => "InfoSubnetMask",
+        0x73 => "InfoDefaultGateway",
+        0x74 => "InfoBuildNumber",
+        0x75 => "InfoVersionNumber",
+        0x76 => "InfoProjectName",
+        0x77 => "InfoTargetName",
+        0x78 => "InfoTargetType",
+        0x79 => "InfoDRAMUsage",
+        0x7A => "InfoFreeSec",
+        0x7B => "InfoFreeRem",
+        0x7C => "InfoFreeMain",
+        0x81 => "InfoMACAddress1",
+        0x82 => "InfoMACAddress2",
+        0x83 => "InfoDNSAddress1",
+        0x84 => "InfoBuildDate",
+        0x85 => "InfoBuildTime",
+        0x86 => "InfoChecksum",
+        0x88 => "InfoStationNumber",
+        0x8A => "InfoSubnetMask2",
+        0x8B => "InfoDefaultGateway2",
+        0x8C => "InfoDNSAddress2",
+        0xC8 => "VideoStart",
+        0xC9 => "VideoStop",
+        0xCA => "VideoPause",
+        0xCB => "VideoResume",
+        0xCC => "VideoRewind",
+        0xCD => "VideoFastForward",
+        0xCE => "VideoRecord",
+        0xCF => "VideoSnapShot",
+        0xD0 => "VideoMute",
+        0xD1 => "VideoVolume",
+        0xDC => "BrowserBack",
+        0xDD => "BrowserForward",
+        0xDE => "BrowserRefresh",
+        0xDF => "BrowserStop",
+        0xE0 => "CopyDataToDrive",
+        0xE1 => "JPEGViewerForward",
+        0xE2 => "JPEGViewerBackward",
+        0xE3 => "JPEGViewerDelete",
+        0xE6 => "DialogTableBitImpulse",
+        0xE7 => "DialogTableBitToggle",
+        0xEB => "PrintFormID",
+        0xEC => "PrintFormIDExpr",
+        CONTROLLER_START => "ControllerStart",
+        CONTROLLER_STOP => "ControllerStop",
+        0xEF => "EmailMessage",
+        0xF0 => "EmailFormID",
+        0xF1 => "TableLookup",
+        BACKLIGHT_COLOR => "BacklightColor",
+        0xF3 => "CopyDataFromDrive",
+        0xF4 => "EventPredefinedMsg",
+        0xF5 => "EventMsgIndexExpr",
+        0xF6 => "VariableInitialization",
+        DECISION => "Decision",
+        0xF8 => "SetIPAddress",
+        0xF9 => "SelfDownload",
+        OPEN_ALARM_PANEL => "OpenAlarmPanel",
+        SYSTEM_ERROR_LOG => "SystemErrorLog",
+        0xFC => "SetIPAddress2",
+        _ => "UnknownOperation",
+    }
+}
+
 /// Short operation name (compatible with `.vxml` XML tags).
 pub fn op_kind_name(op: &Op) -> &'static str {
     match op {
@@ -234,13 +547,28 @@ pub fn op_kind_name(op: &Op) -> &'static str {
         Op::Script { .. } => "Script",
         Op::Decision { .. } => "Decision",
         Op::Other { kind, .. } => match *kind {
-            action::kind::WORD_AND | action::kind::WORD_OR | action::kind::WORD_XOR => "Word",
-            action::kind::STRING_OVERWRITE | action::kind::STRING_ADD => "String",
-            action::kind::CONFIGURATION => "Configuration",
-            0x28..=0x37 => "Recipe",
-            0x3C..=0x3E => "Alarm",
-            0x46 | 0x47 | 0xF2 | 0xF3 => "Special",
-            0x50..=0x57 => "System",
+            native_kind::WORD_AND | native_kind::WORD_OR | native_kind::WORD_XOR => "Word",
+            native_kind::POPUP_OPEN_WINDOW_CENTERED | native_kind::POPUP_OPEN_WINDOW | native_kind::POPUP_CLOSE_WINDOW => "PopupPanel",
+            0x28..=0x37 => "Alarm",
+            0x3C..=0x3E | 0x46 | 0x47 | 0x50..=0x57 | 0xFA | 0xFB => "Special",
+            native_kind::DELAY => "Delay",
+            native_kind::STRING_OVERWRITE | native_kind::STRING_ADD => "String",
+            0x70..=0x7C | 0x81..=0x86 | 0x88 | 0x8A..=0x8C => "Information",
+            0xC8..=0xD1 => "VideoControl",
+            0xDC..=0xDF => "BrowserControl",
+            0xE0 => "CopyDataToDrive",
+            0xE1..=0xE3 => "ImageCaptureViewerControl",
+            0xE6 | 0xE7 => "DialogTableBit",
+            0xEB | 0xEC => "PrintForm",
+            native_kind::CONTROLLER_START | native_kind::CONTROLLER_STOP => "Controller",
+            0xEF | 0xF0 => "Email",
+            0xF1 => "TableLookup",
+            native_kind::BACKLIGHT_COLOR => "BacklightColor",
+            0xF3 => "CopyDataFromDrive",
+            0xF4 | 0xF5 => "EventMessage",
+            0xF6 => "VariableInitialization",
+            0xF8 | 0xFC => "SetIPAddress",
+            0xF9 => "SelfDownload",
             _ => "Operation",
         },
     }
@@ -280,10 +608,296 @@ pub fn format_op(op: &Op) -> String {
             }
         }
         Op::Other { kind, exprs, strings } => {
-            let mut args: Vec<String> = exprs.iter().map(expr_text).collect();
-            args.extend(strings.iter().map(|s| strip_tag_links(s)));
-            format!("{}[0x{kind:X}]({})", op_kind_name(op), args.join(", "))
+            use native_kind::*;
+            let s0 = strings.first().map(|s| strip_tag_links(s)).unwrap_or_default();
+            let e0 = exprs.first().map(expr_text).unwrap_or_default();
+            let e1 = exprs.get(1).map(expr_text).unwrap_or_default();
+            match *kind {
+                WORD_AND => format!("Word(Operation=AND, Destination={e0}, Source={e1})"),
+                WORD_OR => format!("Word(Operation=OR, Destination={e0}, Source={e1})"),
+                WORD_XOR => format!("Word(Operation=XOR, Destination={e0}, Source={e1})"),
+                STRING_OVERWRITE => format!("String(Operation=Overwrite, Destination={e0}, Source={e1})"),
+                STRING_ADD => format!("String(Operation=Add, Destination={e0}, Source={e1})"),
+                POPUP_OPEN_WINDOW_CENTERED => format!("PopupPanel(Operation=Open, Window={s0}, PanelID={e0}, Position=Centered)"),
+                POPUP_OPEN_WINDOW => {
+                    let e2 = exprs.get(2).map(expr_text).unwrap_or_default();
+                    format!("PopupPanel(Operation=Open, Window={s0}, PanelID={e0}, X={e1}, Y={e2})")
+                }
+                POPUP_CLOSE_WINDOW => format!("PopupPanel(Operation=Close, Window={s0})"),
+                0x28..=0x37 => {
+                    let op_nm = ALARM_SUMMARY_OPS.iter().find(|(c, _)| *c == *kind).map(|(_, n)| *n).unwrap_or("Unknown");
+                    if *kind == ALARM_JUMP {
+                        format!("Alarm(Operation={op_nm}, AlarmSummary={s0}, Value={e0})")
+                    } else {
+                        format!("Alarm(Operation={op_nm}, AlarmSummary={s0})")
+                    }
+                }
+                PLAY_SOUND => format!("Special(SpecialFunction=PlaySound, File={s0}, Repeat=false)"),
+                PLAY_SOUND_REPEAT => format!("Special(SpecialFunction=PlaySound, File={s0}, Repeat=true)"),
+                STOP_SOUND => "Special(SpecialFunction=StopSound)".to_owned(),
+                SET_USER_LANGUAGE => {
+                    let lang = s0.trim_end_matches(':');
+                    format!("Special(SpecialFunction=ChangeUserApplicationLanguage, Language={lang})")
+                }
+                SET_SYSTEM_LANGUAGE => format!("Special(SpecialFunction=ChangeSystemLanguage, Language={s0})"),
+                RESTART_RUNTIME | EXIT_RUNTIME | CONFIGURATION | EVENT_LOG | LOGIN_SCREEN | LOGOUT | LOCK_INPUT
+                | UNLOCK_INPUT | OPEN_ALARM_PANEL | SYSTEM_ERROR_LOG => {
+                    format!("Special(SpecialFunction={})", native_op_name(*kind))
+                }
+                DELAY => format!("Delay(Time={e0})"),
+                CONTROLLER_START => "Controller(Operation=Start)".to_owned(),
+                CONTROLLER_STOP => "Controller(Operation=Stop)".to_owned(),
+                BACKLIGHT_COLOR => format!("BacklightColor(Color={s0})"),
+                _ => {
+                    let mut args: Vec<String> = exprs.iter().map(expr_text).collect();
+                    args.extend(strings.iter().map(|s| strip_tag_links(s)));
+                    format!("{}[0x{kind:X}]({})", native_op_name(*kind), args.join(", "))
+                }
+            }
         }
+    }
+}
+
+/// Structured representation of a native (or script) operation inside a Global Action or Panel Action.
+///
+/// Supports both structured readout ([`decode_op`], [`decode_action`]) and offline authoring
+/// ([`edit_native_actions_offline`]) — including pure-native (zero-script) actions and mixed native+script actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum NativeOperation {
+    // Bit operations (0x00..=0x04)
+    BitSet { variable: String },
+    BitReset { variable: String },
+    BitToggle { variable: String },
+    BitMomentaryOn { variable: String },
+    BitMomentaryOff { variable: String },
+
+    // Word operations (0x0A..=0x0F)
+    WordSet { variable: String, value: String },
+    WordAdd { variable: String, value: String },
+    WordSubtract { variable: String, value: String },
+    WordAnd { variable: String, value: String },
+    WordOr { variable: String, value: String },
+    WordXor { variable: String, value: String },
+
+    // String operations (0x6E, 0x6F)
+    StringOverwrite { variable: String, value: String },
+    StringAdd { variable: String, value: String },
+
+    // Panel & Popup navigation
+    ChangePanel { panel: String },
+    PreviousPanel,
+    OpenPopup {
+        popup: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+    },
+    ClosePopup { popup: String },
+
+    // Sound & Beep
+    PlaySound {
+        file: String,
+        #[serde(default)]
+        repeat: bool,
+    },
+    StopSound,
+    /// Runtime beep. Encoded as a deterministic `Sys.beep(false);` script (`0x5A`), since Vijeo-Designer 6.3
+    /// has no dedicated native beep opcode (`CNativeAction`).
+    Beep,
+
+    // System, Security & Runtime control
+    Login,
+    Logout,
+    LockInput,
+    UnlockInput,
+    RestartRuntime,
+    ExitRuntime,
+    Configuration,
+    EventLog,
+    OpenAlarmPanel,
+    ControllerStart,
+    ControllerStop,
+    BacklightColor { color: u32 },
+
+    // Language switching
+    /// Switch user application language (`0x46`). Accepts a target language name or 1-based display number.
+    SetLanguage { language: String },
+    /// Switch HMI system language (`0x47`). Accepts an official name (`"English"`, `"Spanish"`, …) or code (`0..=8`).
+    SetSystemLanguage { language: String },
+
+    // Timing
+    /// Delay operation (`0x64`) in milliseconds (constant or integer variable/expression).
+    Delay { ms: String },
+
+    // Alarm Summary control (`0x28..=0x37`)
+    AlarmSummary {
+        operation: String,
+        alarm_summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jump_value: Option<String>,
+    },
+
+    // Compiled script (`0x5A`)
+    Script {
+        script: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compiled: Option<String>,
+    },
+
+    // Conditional branching (`0xF7`)
+    Decision {
+        condition: String,
+        #[serde(default)]
+        if_true: Vec<NativeOperation>,
+        #[serde(default)]
+        if_false: Vec<NativeOperation>,
+    },
+
+    // Lossless fallback for any other native operation opcode
+    Other {
+        kind: u32,
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exprs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        strings: Vec<String>,
+    },
+}
+
+impl From<&SwitchAction> for NativeOperation {
+    fn from(sa: &SwitchAction) -> Self {
+        match sa {
+            SwitchAction::Set { variable } => NativeOperation::BitSet { variable: variable.clone() },
+            SwitchAction::Reset { variable } => NativeOperation::BitReset { variable: variable.clone() },
+            SwitchAction::Toggle { variable } => NativeOperation::BitToggle { variable: variable.clone() },
+            SwitchAction::MomentaryOn { variable } => NativeOperation::BitMomentaryOn { variable: variable.clone() },
+            SwitchAction::MomentaryOff { variable } => NativeOperation::BitMomentaryOff { variable: variable.clone() },
+            SwitchAction::WordSet { variable, value } => NativeOperation::WordSet { variable: variable.clone(), value: value.clone() },
+            SwitchAction::WordAdd { variable, value } => NativeOperation::WordAdd { variable: variable.clone(), value: value.clone() },
+            SwitchAction::WordSubtract { variable, value } => {
+                NativeOperation::WordSubtract { variable: variable.clone(), value: value.clone() }
+            }
+            SwitchAction::ChangePanel { panel } => NativeOperation::ChangePanel { panel: panel.clone() },
+            SwitchAction::PreviousPanel => NativeOperation::PreviousPanel,
+            SwitchAction::OpenPopup { popup, x, y } => NativeOperation::OpenPopup { popup: popup.clone(), x: *x, y: *y },
+            SwitchAction::ClosePopup { popup } => NativeOperation::ClosePopup { popup: popup.clone() },
+            SwitchAction::Script { script } => NativeOperation::Script { script: script.clone(), compiled: None },
+        }
+    }
+}
+
+/// Structured readout of a [`StoredAction`] with all operations decoded as [`NativeOperation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedAction {
+    pub target: String,
+    pub index: u32,
+    pub trigger_id: u16,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interlock: Option<String>,
+    pub operations: Vec<NativeOperation>,
+}
+
+/// Decodes a binary [`Op`] into a structured [`NativeOperation`].
+pub fn decode_op(op: &Op) -> NativeOperation {
+    match op {
+        Op::BitSet(e) => NativeOperation::BitSet { variable: expr_text(e) },
+        Op::BitReset(e) => NativeOperation::BitReset { variable: expr_text(e) },
+        Op::BitToggle(e) => NativeOperation::BitToggle { variable: expr_text(e) },
+        Op::BitMomentaryOn(e) => NativeOperation::BitMomentaryOn { variable: expr_text(e) },
+        Op::BitMomentaryOff(e) => NativeOperation::BitMomentaryOff { variable: expr_text(e) },
+        Op::WordSet { dest, value } => NativeOperation::WordSet { variable: expr_text(dest), value: expr_text(value) },
+        Op::WordAdd { dest, value } => NativeOperation::WordAdd { variable: expr_text(dest), value: expr_text(value) },
+        Op::WordSubtract { dest, value } => NativeOperation::WordSubtract { variable: expr_text(dest), value: expr_text(value) },
+        Op::ChangePanel(p) => NativeOperation::ChangePanel { panel: format!("P{p}") },
+        Op::PreviousPanel => NativeOperation::PreviousPanel,
+        Op::PopupOpen { x, y, target } => NativeOperation::OpenPopup {
+            popup: format!("P{target}"),
+            x: expr_text(x).parse::<i32>().ok(),
+            y: expr_text(y).parse::<i32>().ok(),
+        },
+        Op::PopupOpenCentered(target) => NativeOperation::OpenPopup { popup: format!("P{target}"), x: None, y: None },
+        Op::PopupClose(target) => NativeOperation::ClosePopup {
+            popup: if target == "-1" { "-1".to_owned() } else { format!("P{target}") },
+        },
+        Op::Script { source, compiled } => {
+            let clean = strip_tag_links(source);
+            let trimmed = clean.trim();
+            if trimmed == crate::script::BEEP_SOURCE || trimmed == "Sys.beep();" {
+                return NativeOperation::Beep;
+            }
+            NativeOperation::Script {
+                script: clean,
+                compiled: (!compiled.trim().is_empty()).then(|| compiled.clone()),
+            }
+        }
+        Op::Decision { cond, if_true, if_false } => NativeOperation::Decision {
+            condition: expr_text(cond),
+            if_true: if_true.iter().map(|a| decode_op(&a.op)).collect(),
+            if_false: if_false.iter().map(|a| decode_op(&a.op)).collect(),
+        },
+        Op::Other { kind, exprs, strings } => {
+            use native_kind::*;
+            let s0 = || strings.first().map(|s| strip_tag_links(s)).unwrap_or_default();
+            let e0 = || exprs.first().map(expr_text).unwrap_or_default();
+            let e1 = || exprs.get(1).map(expr_text).unwrap_or_default();
+            match *kind {
+                WORD_AND if exprs.len() == 2 => NativeOperation::WordAnd { variable: e0(), value: e1() },
+                WORD_OR if exprs.len() == 2 => NativeOperation::WordOr { variable: e0(), value: e1() },
+                WORD_XOR if exprs.len() == 2 => NativeOperation::WordXor { variable: e0(), value: e1() },
+                STRING_OVERWRITE if exprs.len() == 2 => NativeOperation::StringOverwrite { variable: e0(), value: e1() },
+                STRING_ADD if exprs.len() == 2 => NativeOperation::StringAdd { variable: e0(), value: e1() },
+                PLAY_SOUND => NativeOperation::PlaySound { file: s0(), repeat: false },
+                PLAY_SOUND_REPEAT => NativeOperation::PlaySound { file: s0(), repeat: true },
+                STOP_SOUND => NativeOperation::StopSound,
+                SET_USER_LANGUAGE => NativeOperation::SetLanguage { language: s0().trim_end_matches(':').to_owned() },
+                SET_SYSTEM_LANGUAGE => NativeOperation::SetSystemLanguage { language: s0() },
+                RESTART_RUNTIME => NativeOperation::RestartRuntime,
+                EXIT_RUNTIME => NativeOperation::ExitRuntime,
+                CONFIGURATION => NativeOperation::Configuration,
+                EVENT_LOG | SYSTEM_ERROR_LOG => NativeOperation::EventLog,
+                LOGIN_SCREEN => NativeOperation::Login,
+                LOGOUT => NativeOperation::Logout,
+                LOCK_INPUT => NativeOperation::LockInput,
+                UNLOCK_INPUT => NativeOperation::UnlockInput,
+                OPEN_ALARM_PANEL => NativeOperation::OpenAlarmPanel,
+                CONTROLLER_START => NativeOperation::ControllerStart,
+                CONTROLLER_STOP => NativeOperation::ControllerStop,
+                BACKLIGHT_COLOR => NativeOperation::BacklightColor { color: s0().trim().parse::<u32>().unwrap_or(0) },
+                DELAY if exprs.len() == 1 => NativeOperation::Delay { ms: e0() },
+                0x28..=0x37 => {
+                    let op_nm = ALARM_SUMMARY_OPS.iter().find(|(c, _)| *c == *kind).map(|(_, n)| *n).unwrap_or("Unknown");
+                    NativeOperation::AlarmSummary {
+                        operation: op_nm.to_owned(),
+                        alarm_summary: s0(),
+                        jump_value: (*kind == ALARM_JUMP).then(e0),
+                    }
+                }
+                _ => NativeOperation::Other {
+                    kind: *kind,
+                    name: native_op_name(*kind).to_owned(),
+                    exprs: exprs.iter().map(expr_text).collect(),
+                    strings: strings.iter().map(|s| strip_tag_links(s)).collect(),
+                },
+            }
+        }
+    }
+}
+
+/// Converts a [`StoredAction`] into a structured [`DecodedAction`].
+pub fn decode_action(target: &str, a: &StoredAction) -> DecodedAction {
+    DecodedAction {
+        target: target.to_owned(),
+        index: a.index,
+        trigger_id: a.trigger_id,
+        trigger: a.trigger.display(),
+        description: a.description.clone(),
+        interlock: a.interlock.clone(),
+        operations: a.operations.iter().map(|o| decode_op(&o.op)).collect(),
     }
 }
 
@@ -806,6 +1420,11 @@ pub fn global_actions(streams: &BTreeMap<String, Vec<u8>>, target: &str) -> R<Ve
     Ok(global_actions_raw(streams)?.iter().map(|a| to_action_info(target, a)).collect())
 }
 
+/// Global actions of the target with every operation decoded into [`NativeOperation`].
+pub fn global_actions_decoded(streams: &BTreeMap<String, Vec<u8>>, target: &str) -> R<Vec<DecodedAction>> {
+    Ok(global_actions_raw(streams)?.iter().map(|a| decode_action(target, a)).collect())
+}
+
 /// Actions of a specific panel given its storage path (`ScreenFile::dir`).
 pub fn panel_actions_raw(streams: &BTreeMap<String, Vec<u8>>, panel_dir: &str) -> R<Vec<StoredAction>> {
     let path = format!("{panel_dir}/ActionsManagerStorage/ActionsManagerStream");
@@ -813,6 +1432,11 @@ pub fn panel_actions_raw(streams: &BTreeMap<String, Vec<u8>>, panel_dir: &str) -
         Some(b) => parse_stream(b),
         None => Ok(Vec::new()),
     }
+}
+
+/// Actions of a specific panel with every operation decoded into [`NativeOperation`].
+pub fn panel_actions_decoded(streams: &BTreeMap<String, Vec<u8>>, panel_dir: &str, target: &str) -> R<Vec<DecodedAction>> {
+    Ok(panel_actions_raw(streams, panel_dir)?.iter().map(|a| decode_action(target, a)).collect())
 }
 
 /// Offline report of all panels in the target (base, master, and popup) with their panel actions.
@@ -1410,6 +2034,11 @@ fn resolve_expr_oid(e: &mut Expr, db: &TagDb) -> Result<(), String> {
     Ok(())
 }
 
+/// Crate-internal wrapper for [`resolve_script_source_oids`] (used by `script::recompile_target_scripts`).
+pub(crate) fn resolve_script_source_oids_pub(source: &str, db: &TagDb) -> String {
+    resolve_script_source_oids(source, db)
+}
+
 /// Rewrites variable identifiers in script source code into linked `{F,…}.{T,…}` format.
 fn resolve_script_source_oids(source: &str, db: &TagDb) -> String {
     let bytes = source.as_bytes();
@@ -1615,32 +2244,763 @@ fn build_interlock(interlock: Option<&str>, db: &TagDb) -> Result<(Option<String
     Ok((Some(canonical), Some(expr)))
 }
 
-fn build_operations(
-    ops: &[SwitchAction],
+/// Offline CRUD operation on global or panel actions using the full [`NativeOperation`] catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum NativeActionEditOp {
+    /// Adds a global action to the target.
+    AddGlobal {
+        trigger: ActionTriggerSpec,
+        #[serde(default)]
+        interlock: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        operations: Vec<NativeOperation>,
+    },
+    /// Updates an existing global action by 1-based index (`ActionInfo::index`).
+    /// `None` fields retain their current values.
+    UpdateGlobal {
+        index: u32,
+        #[serde(default)]
+        trigger: Option<ActionTriggerSpec>,
+        /// `Some(Some(var))` sets interlock, `Some(None)` clears it, `None` leaves it unchanged.
+        #[serde(default)]
+        interlock: Option<Option<String>>,
+        /// `Some(Some(txt))` sets description, `Some(None)` clears it, `None` leaves it unchanged.
+        #[serde(default)]
+        description: Option<Option<String>>,
+        #[serde(default)]
+        operations: Option<Vec<NativeOperation>>,
+    },
+    /// Deletes an existing global action by 1-based index.
+    DeleteGlobal {
+        index: u32,
+    },
+    /// Adds a panel action (base, master, or popup window).
+    AddPanelAction {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        trigger: ActionTriggerSpec,
+        #[serde(default)]
+        interlock: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        operations: Vec<NativeOperation>,
+    },
+    /// Updates an existing panel action by 1-based index.
+    UpdatePanelAction {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        index: u32,
+        #[serde(default)]
+        trigger: Option<ActionTriggerSpec>,
+        #[serde(default)]
+        interlock: Option<Option<String>>,
+        #[serde(default)]
+        description: Option<Option<String>>,
+        #[serde(default)]
+        operations: Option<Vec<NativeOperation>>,
+    },
+    /// Deletes an existing panel action by 1-based index.
+    DeletePanelAction {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        index: u32,
+    },
+}
+
+impl From<&ActionEditOp> for NativeActionEditOp {
+    fn from(op: &ActionEditOp) -> Self {
+        match op {
+            ActionEditOp::AddGlobal { trigger, interlock, description, operations } => NativeActionEditOp::AddGlobal {
+                trigger: trigger.clone(),
+                interlock: interlock.clone(),
+                description: description.clone(),
+                operations: operations.iter().map(NativeOperation::from).collect(),
+            },
+            ActionEditOp::UpdateGlobal { index, trigger, interlock, description, operations } => NativeActionEditOp::UpdateGlobal {
+                index: *index,
+                trigger: trigger.clone(),
+                interlock: interlock.clone(),
+                description: description.clone(),
+                operations: operations.as_ref().map(|v| v.iter().map(NativeOperation::from).collect()),
+            },
+            ActionEditOp::DeleteGlobal { index } => NativeActionEditOp::DeleteGlobal { index: *index },
+            ActionEditOp::AddPanelAction { group, panel, trigger, interlock, description, operations } => {
+                NativeActionEditOp::AddPanelAction {
+                    group: group.clone(),
+                    panel: panel.clone(),
+                    trigger: trigger.clone(),
+                    interlock: interlock.clone(),
+                    description: description.clone(),
+                    operations: operations.iter().map(NativeOperation::from).collect(),
+                }
+            }
+            ActionEditOp::UpdatePanelAction { group, panel, index, trigger, interlock, description, operations } => {
+                NativeActionEditOp::UpdatePanelAction {
+                    group: group.clone(),
+                    panel: panel.clone(),
+                    index: *index,
+                    trigger: trigger.clone(),
+                    interlock: interlock.clone(),
+                    description: description.clone(),
+                    operations: operations.as_ref().map(|v| v.iter().map(NativeOperation::from).collect()),
+                }
+            }
+            ActionEditOp::DeletePanelAction { group, panel, index } => NativeActionEditOp::DeletePanelAction {
+                group: group.clone(),
+                panel: panel.clone(),
+                index: *index,
+            },
+        }
+    }
+}
+
+/// Returns `(var_id, canonical_name, oid_link, data_type_name)` for a variable in `TagDb`.
+fn resolve_var_with_type(db: &TagDb, name: &str) -> Result<(u32, String, String, String), String> {
+    let (id, canonical, link) = resolve_var_link(db, name)?;
+    let dtype = var_data_type(db, &canonical).unwrap_or_default();
+    Ok((id, canonical, link, dtype))
+}
+
+fn var_data_type(db: &TagDb, name: &str) -> Option<String> {
+    let find_any = |q: &str| db.find_var(q).or_else(|| db.vars.iter().find(|v| v.name.eq_ignore_ascii_case(q)));
+    if let Some(v) = find_any(name) {
+        let code = v.props.iter().find(|p| p.id == prop::TYPE).and_then(Prop::int);
+        return Some(db.data_type_name(code));
+    }
+    if let Some((inst, member)) = name.rsplit_once('.') {
+        if let Some(v) = find_any(inst) {
+            let code = v.props.iter().find(|p| p.id == prop::TYPE).and_then(Prop::int);
+            if let Some(ty) = code.and_then(|c| db.data_type(c)) {
+                if let Some((_, _, mcode)) = ty.members.iter().find(|m| m.1.eq_ignore_ascii_case(member)) {
+                    return Some(db.data_type_name(Some(*mcode)));
+                }
+            }
+            for e in db.elements(v) {
+                let ename = e
+                    .props
+                    .iter()
+                    .find(|p| p.id == prop::NAME)
+                    .and_then(Prop::int)
+                    .and_then(|id| db.names.name(id));
+                if ename.is_some_and(|en| en.eq_ignore_ascii_case(member)) {
+                    let ecode = e.props.iter().find(|p| p.id == prop::TYPE).and_then(Prop::int);
+                    return Some(db.data_type_name(ecode));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_float_var(db: &TagDb, name: &str) -> bool {
+    var_data_type(db, name).is_some_and(|t| matches!(t.to_ascii_uppercase().as_str(), "REAL" | "FLOAT"))
+}
+
+fn parse_int_literal(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<i64>().ok()
+    }
+}
+
+fn float_constant(value: &str, context: &str) -> Expr {
+    Expr {
+        raw: value.to_owned(),
+        compiled: value.to_owned(),
+        compiled2: context.to_owned(),
+        kind: 0,
+        l24: 0x80,
+        l28: 5,
+        l2c: 1,
+        lists: Default::default(),
+        l30: 0x80,
+        flags: 6,
+        placeholders: Vec::new(),
+    }
+}
+
+fn build_word_value_expr(value: &str, dest_compiled: &str, is_float_dest: bool, l28_expr: u32, db: &TagDb) -> Result<Expr, String> {
+    let t = value.trim();
+    if t.is_empty() {
+        return Err("empty word operation value".into());
+    }
+    if parse_int_literal(t).is_some() {
+        return Ok(if is_float_dest {
+            float_constant(t, dest_compiled)
+        } else {
+            Expr::constant(t, dest_compiled)
+        });
+    }
+    if t.parse::<f64>().is_ok() {
+        return Ok(float_constant(t, dest_compiled));
+    }
+    if let Ok((_, canon, _, dtype)) = resolve_var_with_type(db, t) {
+        let mut e = if matches!(dtype.to_ascii_uppercase().as_str(), "REAL" | "FLOAT") {
+            Expr::float_value(&canon)
+        } else {
+            Expr::int_value(&canon)
+        };
+        resolve_expr_oid(&mut e, db)?;
+        return Ok(e);
+    }
+    let kind = if is_float_dest { ValueKind::Float } else { ValueKind::Int };
+    let mut e = Expr::parse_value_with(t, kind, l28_expr, |v| is_float_var(db, v))?;
+    resolve_expr_oid(&mut e, db)?;
+    Ok(e)
+}
+
+fn build_string_dest_expr(canonical: &str, link: String) -> Expr {
+    let tag = format!("TagDB.{canonical}");
+    Expr {
+        raw: link,
+        compiled: tag.clone(),
+        compiled2: tag.clone(),
+        kind: 0,
+        l24: 0x410,
+        l28: 2,
+        l2c: 2,
+        lists: [
+            format!("{canonical}\n"),
+            format!("{tag}\n"),
+            String::new(),
+            format!("{tag}\n"),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        l30: 0x10,
+        flags: 6,
+        placeholders: Vec::new(),
+    }
+}
+
+fn build_string_value_expr(value: &str, dest_compiled: &str, db: &TagDb) -> Expr {
+    let t = value.trim();
+    let is_quoted = t.len() >= 2 && t.starts_with('"') && t.ends_with('"');
+    if !is_quoted {
+        if let Ok((_, canon, link)) = resolve_var_link(db, t) {
+            let tag = format!("TagDB.{canon}");
+            let c = format!("({tag}.getStringValue(0))");
+            return Expr {
+                raw: link,
+                compiled: c.clone(),
+                compiled2: c,
+                kind: 0,
+                l24: 0x100,
+                l28: 5,
+                l2c: 2,
+                lists: [
+                    format!("{canon}\n"),
+                    format!("{tag}\n"),
+                    String::new(),
+                    format!("{tag}\n"),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ],
+                l30: 0x100,
+                flags: 6,
+                placeholders: Vec::new(),
+            };
+        }
+    }
+    let quoted = if is_quoted {
+        t.to_owned()
+    } else {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    };
+    Expr {
+        raw: quoted.clone(),
+        compiled: quoted,
+        compiled2: dest_compiled.to_owned(),
+        kind: 0,
+        l24: 0x100,
+        l28: 5,
+        l2c: 1,
+        lists: Default::default(),
+        l30: 0x100,
+        flags: 6,
+        placeholders: Vec::new(),
+    }
+}
+
+fn resolve_user_language(query: &str, lang_info: Option<&crate::langdb::LanguageTableInfo>) -> Result<String, String> {
+    let q = query.trim().trim_end_matches(':').trim();
+    if q.is_empty() {
+        return Err("empty user language".into());
+    }
+    let info = lang_info.ok_or("target has no LangManagerData stream to resolve user language")?;
+    if let Some(l) = info.languages.iter().find(|l| l.name.eq_ignore_ascii_case(q)) {
+        let num = l.number.unwrap_or((l.index + 1) as u32);
+        return Ok(format!("{num}:"));
+    }
+    let num_str = q.strip_prefix('L').or_else(|| q.strip_prefix('l')).unwrap_or(q);
+    if let Ok(n) = num_str.parse::<u32>() {
+        if let Some(l) = info.languages.iter().find(|l| l.number.unwrap_or((l.index + 1) as u32) == n) {
+            let num = l.number.unwrap_or((l.index + 1) as u32);
+            return Ok(format!("{num}:"));
+        }
+    }
+    let avail: Vec<String> = info
+        .languages
+        .iter()
+        .map(|l| format!("{}: {}", l.number.unwrap_or((l.index + 1) as u32), l.name))
+        .collect();
+    Err(format!("user language «{q}» not found in target (available: {})", avail.join(", ")))
+}
+
+fn collect_native_scripts(ops: &[NativeOperation], frame_present: bool, out: &mut Vec<String>) {
+    for op in ops {
+        match op {
+            NativeOperation::Script { script, compiled } => {
+                if frame_present || compiled.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    out.push(crate::script::normalize(script));
+                }
+            }
+            NativeOperation::Decision { if_true, if_false, .. } => {
+                collect_native_scripts(if_true, frame_present, out);
+                collect_native_scripts(if_false, frame_present, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_native_op(
+    op: &NativeOperation,
     all_screens: &[ScreenFile],
     compiled: &BTreeMap<String, String>,
     db: &TagDb,
+    lang_info: Option<&crate::langdb::LanguageTableInfo>,
+    in_popup: bool,
+) -> Result<Op, String> {
+    use native_kind::*;
+    match op {
+        NativeOperation::BitSet { variable } => {
+            let (_, canon, _) = resolve_var_link(db, variable)?;
+            let mut e = Expr::bit_dest(&canon);
+            resolve_expr_oid(&mut e, db)?;
+            Ok(Op::BitSet(e))
+        }
+        NativeOperation::BitReset { variable } => {
+            let (_, canon, _) = resolve_var_link(db, variable)?;
+            let mut e = Expr::bit_dest(&canon);
+            resolve_expr_oid(&mut e, db)?;
+            Ok(Op::BitReset(e))
+        }
+        NativeOperation::BitToggle { variable } => {
+            let (_, canon, _) = resolve_var_link(db, variable)?;
+            let mut e = Expr::bit_dest(&canon);
+            resolve_expr_oid(&mut e, db)?;
+            Ok(Op::BitToggle(e))
+        }
+        NativeOperation::BitMomentaryOn { variable } => {
+            let (_, canon, _) = resolve_var_link(db, variable)?;
+            let mut e = Expr::bit_dest(&canon);
+            resolve_expr_oid(&mut e, db)?;
+            Ok(Op::BitMomentaryOn(e))
+        }
+        NativeOperation::BitMomentaryOff { variable } => {
+            let (_, canon, _) = resolve_var_link(db, variable)?;
+            let mut e = Expr::bit_dest(&canon);
+            resolve_expr_oid(&mut e, db)?;
+            Ok(Op::BitMomentaryOff(e))
+        }
+        NativeOperation::WordSet { variable, value }
+        | NativeOperation::WordAdd { variable, value }
+        | NativeOperation::WordSubtract { variable, value } => {
+            let (_, canon, _, dtype) = resolve_var_with_type(db, variable)?;
+            let is_float = matches!(dtype.to_ascii_uppercase().as_str(), "REAL" | "FLOAT");
+            let mut dest = Expr::word_dest(&canon);
+            if is_float {
+                dest.l30 = 8;
+            }
+            resolve_expr_oid(&mut dest, db)?;
+            let val = build_word_value_expr(value, &dest.compiled, is_float, 0x1005, db)?;
+            Ok(match op {
+                NativeOperation::WordSet { .. } => Op::WordSet { dest, value: val },
+                NativeOperation::WordAdd { .. } => Op::WordAdd { dest, value: val },
+                _ => Op::WordSubtract { dest, value: val },
+            })
+        }
+        NativeOperation::WordAnd { variable, value }
+        | NativeOperation::WordOr { variable, value }
+        | NativeOperation::WordXor { variable, value } => {
+            let (_, canon, _) = resolve_var_link(db, variable)?;
+            let mut dest = Expr::word_dest(&canon);
+            dest.l24 = 0x404;
+            dest.l30 = 4;
+            resolve_expr_oid(&mut dest, db)?;
+            let val = build_word_value_expr(value, &dest.compiled, false, 5, db)?;
+            let kind = match op {
+                NativeOperation::WordAnd { .. } => WORD_AND,
+                NativeOperation::WordOr { .. } => WORD_OR,
+                _ => WORD_XOR,
+            };
+            Ok(Op::Other { kind, exprs: vec![dest, val], strings: Vec::new() })
+        }
+        NativeOperation::StringOverwrite { variable, value } | NativeOperation::StringAdd { variable, value } => {
+            let (_, canon, link) = resolve_var_link(db, variable)?;
+            let dest = build_string_dest_expr(&canon, link);
+            let src = build_string_value_expr(value, &dest.compiled, db);
+            let kind = match op {
+                NativeOperation::StringOverwrite { .. } => STRING_OVERWRITE,
+                _ => STRING_ADD,
+            };
+            Ok(Op::Other { kind, exprs: vec![dest, src], strings: Vec::new() })
+        }
+        NativeOperation::ChangePanel { panel } => {
+            let s = screens::find_screen(all_screens, Some(screens::BASE), panel)?;
+            Ok(Op::ChangePanel(s.id.to_string()))
+        }
+        NativeOperation::PreviousPanel => Ok(Op::PreviousPanel),
+        NativeOperation::OpenPopup { popup, x, y } => {
+            let s = screens::find_screen(all_screens, Some(screens::POPUP), popup)?;
+            match (x, y) {
+                (Some(xv), Some(yv)) => Ok(Op::PopupOpen {
+                    x: Expr::constant(&xv.to_string(), ""),
+                    y: Expr::constant(&yv.to_string(), ""),
+                    target: s.id.to_string(),
+                }),
+                (None, None) => Ok(Op::PopupOpenCentered(s.id.to_string())),
+                _ => Err("OpenPopup requires both `x` and `y` when specifying a position (omit both for centered)".into()),
+            }
+        }
+        NativeOperation::ClosePopup { popup } => {
+            if in_popup && (popup.trim() == "-1" || popup.trim().eq_ignore_ascii_case("self")) {
+                return Ok(Op::PopupClose("-1".to_owned()));
+            }
+            let s = screens::find_screen(all_screens, Some(screens::POPUP), popup)?;
+            Ok(Op::PopupClose(s.id.to_string()))
+        }
+        NativeOperation::PlaySound { file, repeat } => {
+            let f = file.trim();
+            if f.is_empty() {
+                return Err("PlaySound requires a non-empty sound file name".into());
+            }
+            let kind = if *repeat { PLAY_SOUND_REPEAT } else { PLAY_SOUND };
+            Ok(Op::Other { kind, exprs: Vec::new(), strings: vec![f.to_owned()] })
+        }
+        NativeOperation::StopSound => Ok(Op::Other { kind: STOP_SOUND, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::Beep => Ok(Op::Script {
+            source: crate::script::BEEP_SOURCE.to_owned(),
+            compiled: crate::script::BEEP_COMPILED_JAVA.to_owned(),
+        }),
+        NativeOperation::Login => Ok(Op::Other { kind: LOGIN_SCREEN, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::Logout => Ok(Op::Other { kind: LOGOUT, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::LockInput => Ok(Op::Other { kind: LOCK_INPUT, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::UnlockInput => Ok(Op::Other { kind: UNLOCK_INPUT, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::RestartRuntime => Ok(Op::Other { kind: RESTART_RUNTIME, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::ExitRuntime => Ok(Op::Other { kind: EXIT_RUNTIME, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::Configuration => Ok(Op::Other { kind: CONFIGURATION, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::EventLog => Ok(Op::Other { kind: EVENT_LOG, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::OpenAlarmPanel => Ok(Op::Other { kind: OPEN_ALARM_PANEL, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::ControllerStart => Ok(Op::Other { kind: CONTROLLER_START, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::ControllerStop => Ok(Op::Other { kind: CONTROLLER_STOP, exprs: Vec::new(), strings: Vec::new() }),
+        NativeOperation::BacklightColor { color } => Ok(Op::Other {
+            kind: BACKLIGHT_COLOR,
+            exprs: Vec::new(),
+            strings: vec![color.to_string()],
+        }),
+        NativeOperation::SetLanguage { language } => {
+            let encoded = resolve_user_language(language, lang_info)?;
+            Ok(Op::Other { kind: SET_USER_LANGUAGE, exprs: Vec::new(), strings: vec![encoded] })
+        }
+        NativeOperation::SetSystemLanguage { language } => {
+            let (code, name) = parse_system_language(language)?;
+            Ok(Op::Other {
+                kind: SET_SYSTEM_LANGUAGE,
+                exprs: Vec::new(),
+                strings: vec![format!("{code}: {name}")],
+            })
+        }
+        NativeOperation::Delay { ms } => {
+            let t = ms.trim();
+            if t.is_empty() {
+                return Err("Delay requires a duration in milliseconds (constant or variable)".into());
+            }
+            if let Some(n) = parse_int_literal(t) {
+                if n < 0 {
+                    return Err(format!("Delay duration must be non-negative (got {n})"));
+                }
+            }
+            let expr = build_word_value_expr(t, "", false, 5, db)?;
+            Ok(Op::Other { kind: DELAY, exprs: vec![expr], strings: Vec::new() })
+        }
+        NativeOperation::AlarmSummary { operation, alarm_summary, jump_value } => {
+            let (code, canon) = parse_alarm_summary_op(operation)?;
+            let summary = alarm_summary.trim();
+            if summary.is_empty() {
+                return Err(format!("AlarmSummary ({canon}) requires a non-empty `alarm_summary` object name"));
+            }
+            if code == ALARM_JUMP {
+                let jv = jump_value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("AlarmSummary Jump operation requires `jump_value`")?;
+                let expr = build_word_value_expr(jv, "", false, 5, db)?;
+                Ok(Op::Other { kind: code, exprs: vec![expr], strings: vec![summary.to_owned()] })
+            } else {
+                if jump_value.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    return Err(format!("AlarmSummary ({canon}) does not accept `jump_value` (only Jump does)"));
+                }
+                Ok(Op::Other { kind: code, exprs: Vec::new(), strings: vec![summary.to_owned()] })
+            }
+        }
+        NativeOperation::Script { script, compiled: precompiled } => {
+            let norm = crate::script::normalize(script);
+            let java = if let Some(j) = compiled.get(&norm) {
+                j.clone()
+            } else if let Some(j) = precompiled.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                j.to_owned()
+            } else {
+                return Err("script could not be compiled offline (provide `frame_dir` with ScriptEngine.dll)".into());
+            };
+            Ok(Op::Script {
+                source: resolve_script_source_oids(&norm, db),
+                compiled: java,
+            })
+        }
+        NativeOperation::Decision { condition, if_true, if_false } => {
+            let mut cond = Expr::parse_cond_with(condition, |v| is_float_var(db, v))?;
+            resolve_expr_oid(&mut cond, db)?;
+            let built_true = build_native_operations(if_true, all_screens, compiled, db, lang_info, in_popup)?;
+            let built_false = build_native_operations(if_false, all_screens, compiled, db, lang_info, in_popup)?;
+            Ok(Op::Decision { cond, if_true: built_true, if_false: built_false })
+        }
+        NativeOperation::Other { kind, exprs, strings, .. } => {
+            let (ne, ns) = action::layout(*kind)
+                .ok_or_else(|| format!("unsupported CNativeAction kind {kind:#x}"))?;
+            if exprs.len() != ne || strings.len() != ns {
+                return Err(format!(
+                    "operation kind {kind:#x} ({}) expects {ne} expression(s) and {ns} string(s), got {} and {}",
+                    native_op_name(*kind),
+                    exprs.len(),
+                    strings.len()
+                ));
+            }
+            let mut built_exprs = Vec::with_capacity(ne);
+            for raw in exprs {
+                built_exprs.push(build_word_value_expr(raw, "", false, 5, db)?);
+            }
+            Ok(Op::Other { kind: *kind, exprs: built_exprs, strings: strings.clone() })
+        }
+    }
+}
+
+fn build_native_operations(
+    ops: &[NativeOperation],
+    all_screens: &[ScreenFile],
+    compiled: &BTreeMap<String, String>,
+    db: &TagDb,
+    lang_info: Option<&crate::langdb::LanguageTableInfo>,
     in_popup: bool,
 ) -> Result<Vec<Action>, String> {
-    let lookup = |kind: RefKind, query: &str| -> Result<String, String> {
-        match kind {
-            RefKind::Base => screens::find_screen(all_screens, Some(screens::BASE), query).map(|s| s.id.to_string()),
-            RefKind::Popup => screens::find_screen(all_screens, Some(screens::POPUP), query).map(|s| s.id.to_string()),
-            RefKind::Script => compiled.get(query).cloned().ok_or_else(|| "script could not be compiled offline".into()),
-        }
-    };
     let mut out = Vec::with_capacity(ops.len());
-    for (idx, sa) in ops.iter().enumerate() {
-        let op = match sa {
-            SwitchAction::ClosePopup { popup } if in_popup && (popup.trim() == "-1" || popup.trim().eq_ignore_ascii_case("self")) => {
-                Op::PopupClose("-1".to_owned())
-            }
-            other => build::op(other, &lookup)?,
-        };
-        out.push(Action::new(op, (idx + 1) as u32));
+    for (idx, op) in ops.iter().enumerate() {
+        let built = build_native_op(op, all_screens, compiled, db, lang_info, in_popup)?;
+        out.push(Action::new(built, (idx + 1) as u32));
     }
     resolve_actions_oids(&mut out, db)?;
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Panel `StatusFlags` variable-OID synchronization
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct PanelStatusFlags {
+    flags: u32,
+    version: u16,
+    deps: Vec<String>,
+    tail: Vec<u8>,
+}
+
+impl PanelStatusFlags {
+    fn empty() -> Self {
+        Self { flags: 0, version: 2, deps: Vec::new(), tail: vec![0, 0, 0, 0, 0] }
+    }
+
+    fn parse(b: &[u8]) -> Result<Self, String> {
+        if b.len() < 8 {
+            return Err("StatusFlags is too short".into());
+        }
+        let flags = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        let version = u16::from_le_bytes(b[4..6].try_into().unwrap());
+        let n = u16::from_le_bytes(b[6..8].try_into().unwrap()) as usize;
+        let mut p = 8;
+        let mut deps = Vec::with_capacity(n);
+        for _ in 0..n {
+            if p + 4 > b.len() {
+                return Err("StatusFlags truncated while reading dependencies".into());
+            }
+            let len = u32::from_le_bytes(b[p..p + 4].try_into().unwrap()) as usize;
+            p += 4;
+            if len < 2 || !len.is_multiple_of(2) || p + len > b.len() {
+                return Err("StatusFlags: invalid dependency string".into());
+            }
+            let body = &b[p..p + len];
+            if body[len - 2..] != [0, 0] {
+                return Err("StatusFlags: dependency missing NUL terminator".into());
+            }
+            let units: Vec<u16> = body[..len - 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            deps.push(String::from_utf16(&units).map_err(|_| "StatusFlags: invalid UTF-16".to_owned())?);
+            p += len;
+        }
+        Ok(Self { flags, version, deps, tail: b[p..].to_vec() })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.deps.len() * 16 + self.tail.len());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&(self.deps.len() as u16).to_le_bytes());
+        for s in &self.deps {
+            let mut u: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            u.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&(u.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u);
+        }
+        out.extend_from_slice(&self.tail);
+        out
+    }
+
+    fn update_var_deps(&mut self, var_ids: &[u32]) {
+        let non_vars: Vec<String> = self.deps.iter().filter(|s| !s.starts_with("(1)")).cloned().collect();
+        let mut next = Vec::with_capacity(var_ids.len() + non_vars.len());
+        let mut seen = BTreeSet::new();
+        for &id in var_ids {
+            if seen.insert(id) {
+                next.push(format!("(1){id}"));
+            }
+        }
+        next.extend(non_vars);
+        self.deps = next;
+    }
+}
+
+fn scan_var_ids_in_str(s: &str, out: &mut Vec<u32>, seen: &mut BTreeSet<u32>) {
+    let mut rest = s;
+    while let Some(i) = rest.find("{T,") {
+        rest = &rest[i + 3..];
+        let Some(end) = rest.find('}') else { break };
+        let body = &rest[..end];
+        rest = &rest[end..];
+        if let Some((_, tail)) = body.split_once(":1.") {
+            if let Some((ids, _)) = tail.split_once(',') {
+                if let Some(id) = ids.split('.').next().and_then(|x| x.parse::<u32>().ok()) {
+                    if id != 0 && seen.insert(id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_ops_var_ids(ops: &[Action], out: &mut Vec<u32>, seen: &mut BTreeSet<u32>) {
+    for a in ops {
+        match &a.op {
+            Op::BitSet(e) | Op::BitReset(e) | Op::BitToggle(e) | Op::BitMomentaryOn(e) | Op::BitMomentaryOff(e) => {
+                scan_var_ids_in_str(&e.raw, out, seen);
+            }
+            Op::WordSet { dest, value } | Op::WordAdd { dest, value } | Op::WordSubtract { dest, value } => {
+                scan_var_ids_in_str(&dest.raw, out, seen);
+                scan_var_ids_in_str(&value.raw, out, seen);
+            }
+            Op::PopupOpen { x, y, .. } => {
+                scan_var_ids_in_str(&x.raw, out, seen);
+                scan_var_ids_in_str(&y.raw, out, seen);
+            }
+            Op::Script { source, .. } => scan_var_ids_in_str(source, out, seen),
+            Op::Decision { cond, if_true, if_false } => {
+                scan_var_ids_in_str(&cond.raw, out, seen);
+                collect_ops_var_ids(if_true, out, seen);
+                collect_ops_var_ids(if_false, out, seen);
+            }
+            Op::Other { exprs, strings, .. } => {
+                for e in exprs {
+                    scan_var_ids_in_str(&e.raw, out, seen);
+                }
+                for s in strings {
+                    scan_var_ids_in_str(s, out, seen);
+                }
+            }
+            Op::ChangePanel(_) | Op::PreviousPanel | Op::PopupOpenCentered(_) | Op::PopupClose(_) => {}
+        }
+    }
+}
+
+fn collect_actions_var_ids(actions: &[StoredAction], out: &mut Vec<u32>, seen: &mut BTreeSet<u32>) {
+    for a in actions {
+        if let Some(e) = &a.interlock_expr {
+            scan_var_ids_in_str(&e.raw, out, seen);
+        }
+        if let Some(e) = &a.trigger_expr {
+            scan_var_ids_in_str(&e.raw, out, seen);
+        }
+        collect_ops_var_ids(&a.operations, out, seen);
+    }
+}
+
+fn collect_node_var_ids(n: &Node, out: &mut Vec<u32>, seen: &mut BTreeSet<u32>) {
+    for s in strings_in(&n.own_bytes(), 0) {
+        scan_var_ids_in_str(&s, out, seen);
+    }
+    for (_, c) in n.children() {
+        collect_node_var_ids(c, out, seen);
+    }
+}
+
+/// Synchronizes `<panel_dir>/StatusFlags` variable dependencies (`(1)<oid>`) from both
+/// `<panel_dir>/GraphicalObject` and the updated panel actions, preserving all non-`(1)` entries.
+pub(crate) fn sync_panel_status_flags(
+    cfb: &mut CompoundFile<Cursor<Vec<u8>>>,
+    panel_dir: &str,
+    panel_actions: &[StoredAction],
+) -> Result<(), String> {
+    let status_path = format!("{panel_dir}/StatusFlags");
+    let existing = crate::swx::stream(cfb, &status_path);
+    let mut var_ids = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    if let Some(go) = crate::swx::stream(cfb, &format!("{panel_dir}/GraphicalObject")) {
+        if let Ok(po) = PanelObjects::parse_fast(&go) {
+            for (_, node) in &po.objects {
+                collect_node_var_ids(node, &mut var_ids, &mut seen);
+            }
+        }
+    }
+    collect_actions_var_ids(panel_actions, &mut var_ids, &mut seen);
+
+    if existing.is_none() && var_ids.is_empty() {
+        return Ok(());
+    }
+    let mut sf = match existing {
+        Some(b) if !b.is_empty() => PanelStatusFlags::parse(&b)?,
+        _ => PanelStatusFlags::empty(),
+    };
+    sf.update_var_deps(&var_ids);
+    let encoded = sf.encode();
+    let _ = PanelStatusFlags::parse(&encoded).map_err(|e| format!("internal verification of {status_path}: {e}"))?;
+    ensure_parent_storage(cfb, &status_path)?;
+    crate::swx::write_stream(cfb, &status_path, &encoded).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn compile_action_scripts(
@@ -1664,23 +3024,7 @@ fn compile_action_scripts(
         return Err(format!("ScriptEngine.dll not found in {}", dir.display()));
     }
     let symbols = crate::script::symbols_from_tagdb(db);
-    let mut objects: Vec<crate::script::ObjectSymbol> = Vec::new();
-    for s in all_screens {
-        objects.push((s.name.clone(), "LPanel".to_owned()));
-        if let Some((wname, _)) = &s.window {
-            objects.push((wname.clone(), "LPopupWindow".to_owned()));
-        }
-    }
-    if let Some(alarm_groups) = db.groups.get("alarm") {
-        for name in alarm_groups.values() {
-            objects.push((name.clone(), "LAlarmGroup".to_owned()));
-        }
-    }
-    for drv in &target_cfg.drivers {
-        for eq in &drv.equipment {
-            objects.push((eq.name.clone(), "LProtocol".to_owned()));
-        }
-    }
+    let objects = crate::script::collect_target_objects(db, all_screens, target_cfg);
     let compiled = crate::script::compile_with_objects(dir, &symbols, &objects, &unique).map_err(|e| e.to_string())?;
     let mut out = BTreeMap::new();
     for (src, res) in unique.into_iter().zip(compiled) {
@@ -1713,15 +3057,46 @@ fn find_graphics_component_in_cfb(cfb: &CompoundFile<Cursor<Vec<u8>>>, target_st
         .unwrap_or_else(|| format!("/Targets/{target_storage}/Component 1"))
 }
 
-fn load_action_stream(cfb: &mut CompoundFile<Cursor<Vec<u8>>>, path: &str) -> Result<(u32, Vec<StoredAction>), String> {
+fn load_action_stream(cfb: &mut CompoundFile<Cursor<Vec<u8>>>, path: &str) -> Result<(StreamHeader, Vec<StoredAction>), String> {
     match crate::swx::stream(cfb, path) {
-        Some(bytes) if !bytes.is_empty() => {
-            let version = bytes[0] as u32;
-            let actions = parse_stream(&bytes)?;
-            Ok((version, actions))
-        }
-        _ => Ok((2, Vec::new())),
+        Some(bytes) if !bytes.is_empty() => parse_stream_with_header(&bytes),
+        _ => Ok((StreamHeader::default(), Vec::new())),
     }
+}
+
+fn preflight_action(
+    owner: &str,
+    action: &StoredAction,
+    db: &TagDb,
+    caps: &crate::validator::rules::hmi::HmiCapabilities,
+) -> Result<(), String> {
+    crate::validator::rules::hmi::preflight_stored_action(owner, action, db, caps)
+}
+
+fn target_panel_security_enabled(cfb: &mut CompoundFile<Cursor<Vec<u8>>>, target_storage: &str) -> bool {
+    let prefix = format!("/Targets/{target_storage}/");
+    let path = cfb
+        .walk()
+        .filter(|e| e.is_stream())
+        .map(|e| e.path().to_string_lossy().replace('\\', "/"))
+        .find(|p| p.starts_with(&prefix) && p.ends_with("/SecurityManagerStorage/SecurityManagerStream"));
+    let Some(p) = path else { return false };
+    let Some(bytes) = crate::swx::stream(cfb, &p) else { return false };
+    let mut r = Reader::new(&bytes);
+    if r.u16().is_err() || r.bstr().is_err() {
+        return false;
+    }
+    r.bytes(5).is_ok_and(|hf| hf[4] != 0)
+}
+
+fn ops_contain_login_or_logout(ops: &[NativeOperation]) -> bool {
+    ops.iter().any(|op| match op {
+        NativeOperation::Login | NativeOperation::Logout => true,
+        NativeOperation::Decision { if_true, if_false, .. } => {
+            ops_contain_login_or_logout(if_true) || ops_contain_login_or_logout(if_false)
+        }
+        _ => false,
+    })
 }
 
 fn ensure_parent_storage(cfb: &mut CompoundFile<Cursor<Vec<u8>>>, stream_path: &str) -> Result<(), String> {
@@ -1734,15 +3109,17 @@ fn ensure_parent_storage(cfb: &mut CompoundFile<Cursor<Vec<u8>>>, stream_path: &
     Ok(())
 }
 
-/// Edits global and panel actions (`ActionsManagerStream`) directly in an in-memory `.SwxCF`,
-/// without opening Vijeo-Designer.
+/// Edits global and panel actions (`ActionsManagerStream`) directly in an in-memory `.SwxCF`
+/// using the full [`NativeOperation`] catalog (zero-script native actions and mixed native+script actions).
 ///
-/// Automatically resolves variable OID links (`{F,…}.{T,…}`) against `TagDatabase` and compiles any
-/// `SwitchAction::Script` operation via `ScriptEngine.dll` (`vijeo-script-x86.exe`) when `frame_dir` is provided.
-pub fn edit_actions_offline(
+/// Automatically resolves variable OID links (`{F,…}.{T,…}`) against `TagDatabase`, resolves panel/popup
+/// IDs and user/system languages, compiles any [`NativeOperation::Script`] via `ScriptEngine.dll` when
+/// `frame_dir` is provided, and synchronizes `<panel_dir>/StatusFlags` variable dependencies for every
+/// modified panel.
+pub fn edit_native_actions_offline(
     cfb: &mut CompoundFile<Cursor<Vec<u8>>>,
     target_index: usize,
-    ops: &[ActionEditOp],
+    ops: &[NativeActionEditOp],
     frame_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<ActionEditOutcome, String> {
@@ -1762,17 +3139,25 @@ pub fn edit_actions_offline(
     db.select(target_index).map_err(|e| e.to_string())?;
 
     let all_screens = screens::list_screens(cfb, target_index, false);
+    let lang_info = crate::langdb::load(cfb, target_index)
+        .and_then(|(_, r)| r.ok())
+        .map(|tbl| tbl.list_languages());
 
     // Collect and compile all scripts before mutating anything.
     let mut script_sources = Vec::new();
+    let frame_present = frame_dir.is_some();
     for op in ops {
         let list_opt = match op {
-            ActionEditOp::AddGlobal { operations, .. } | ActionEditOp::AddPanelAction { operations, .. } => Some(operations.as_slice()),
-            ActionEditOp::UpdateGlobal { operations, .. } | ActionEditOp::UpdatePanelAction { operations, .. } => operations.as_deref(),
-            ActionEditOp::DeleteGlobal { .. } | ActionEditOp::DeletePanelAction { .. } => None,
+            NativeActionEditOp::AddGlobal { operations, .. } | NativeActionEditOp::AddPanelAction { operations, .. } => {
+                Some(operations.as_slice())
+            }
+            NativeActionEditOp::UpdateGlobal { operations, .. } | NativeActionEditOp::UpdatePanelAction { operations, .. } => {
+                operations.as_deref()
+            }
+            NativeActionEditOp::DeleteGlobal { .. } | NativeActionEditOp::DeletePanelAction { .. } => None,
         };
         if let Some(list) = list_opt {
-            script_sources.extend(build::scripts(list));
+            collect_native_scripts(list, frame_present, &mut script_sources);
         }
     }
     let compiled_scripts = compile_action_scripts(&db, &all_screens, &target_cfg, &script_sources, frame_dir)?;
@@ -1780,28 +3165,47 @@ pub fn edit_actions_offline(
     let comp_dir = find_graphics_component_in_cfb(cfb, &target_cfg.storage);
     let global_path = format!("{comp_dir}/ActionsManagerStorage/ActionsManagerStream");
 
-    // Map stream_path -> (version, actions, dirty)
-    let mut streams_state: BTreeMap<String, (u32, Vec<StoredAction>, bool)> = BTreeMap::new();
-    let (g_ver, g_acts) = load_action_stream(cfb, &global_path)?;
-    streams_state.insert(global_path.clone(), (g_ver, g_acts, false));
+    // Map stream_path -> (header, actions, panel_dir_opt, dirty)
+    let mut streams_state: BTreeMap<String, (StreamHeader, Vec<StoredAction>, Option<String>, bool)> = BTreeMap::new();
+    let (g_hdr, g_acts) = load_action_stream(cfb, &global_path)?;
+    streams_state.insert(global_path.clone(), (g_hdr, g_acts, None, false));
 
     let mut changes = Vec::new();
     let mut warnings = Vec::new();
     let caps = crate::validator::rules::hmi::capabilities_for_model(target_cfg.model.as_deref());
+    let panel_security_on = target_panel_security_enabled(cfb, &target_cfg.storage);
 
     for (op_idx, op) in ops.iter().enumerate() {
         let ctx_err = |e: String| format!("ops[{op_idx}]: {e}");
+        if !panel_security_on {
+            let has_sec_op = match op {
+                NativeActionEditOp::AddGlobal { operations, .. } | NativeActionEditOp::AddPanelAction { operations, .. } => {
+                    ops_contain_login_or_logout(operations)
+                }
+                NativeActionEditOp::UpdateGlobal { operations, .. } | NativeActionEditOp::UpdatePanelAction { operations, .. } => {
+                    operations.as_deref().is_some_and(ops_contain_login_or_logout)
+                }
+                NativeActionEditOp::DeleteGlobal { .. } | NativeActionEditOp::DeletePanelAction { .. } => false,
+            };
+            if has_sec_op {
+                warnings.push(format!(
+                    "ops[{op_idx}]: Login/Logout operations require target security enabled (set_config target_security_enabled=true); otherwise Vijeo-Designer 6.3 Build All will report Error 2010"
+                ));
+            }
+        }
         match op {
-            ActionEditOp::AddGlobal { trigger, interlock, description, operations } => {
+            NativeActionEditOp::AddGlobal { trigger, interlock, description, operations } => {
                 if operations.is_empty() {
                     warnings.push(format!("ops[{op_idx}]: global action added with no operations"));
                 }
                 let (trig, trig_expr) = build_trigger(trigger, &db).map_err(ctx_err)?;
                 let (il, il_expr) = build_interlock(interlock.as_deref(), &db).map_err(ctx_err)?;
-                let built_ops = build_operations(operations, &all_screens, &compiled_scripts, &db, false).map_err(ctx_err)?;
+                let built_ops =
+                    build_native_operations(operations, &all_screens, &compiled_scripts, &db, lang_info.as_ref(), false)
+                        .map_err(ctx_err)?;
                 let desc = description.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
 
-                let (_, list, dirty) = streams_state.get_mut(&global_path).unwrap();
+                let (_, list, _, dirty) = streams_state.get_mut(&global_path).unwrap();
                 let next_tid = list.iter().map(|a| a.trigger_id).max().unwrap_or(0).saturating_add(1);
                 let new_idx = (list.len() + 1) as u32;
                 let trig_disp = trig.display();
@@ -1819,14 +3223,14 @@ pub fn edit_actions_offline(
                     description_raw: desc,
                     group_name_null: false,
                 };
-                crate::validator::rules::hmi::preflight_stored_action("Actions", &new_action, &db, &caps)
+                preflight_action("Actions", &new_action, &db, &caps)
                     .map_err(ctx_err)?;
                 list.push(new_action);
                 *dirty = true;
                 changes.push(format!("Added global action #{new_idx} ({trig_disp})"));
             }
-            ActionEditOp::UpdateGlobal { index, trigger, interlock, description, operations } => {
-                let (_, list, dirty) = streams_state.get_mut(&global_path).unwrap();
+            NativeActionEditOp::UpdateGlobal { index, trigger, interlock, description, operations } => {
+                let (_, list, _, dirty) = streams_state.get_mut(&global_path).unwrap();
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
@@ -1848,16 +3252,18 @@ pub fn edit_actions_offline(
                     list[pos].description_raw = desc;
                     list[pos].description_null = false;
                 }
-                if let Some(sa_ops) = operations {
-                    list[pos].operations = build_operations(sa_ops, &all_screens, &compiled_scripts, &db, false).map_err(ctx_err)?;
+                if let Some(n_ops) = operations {
+                    list[pos].operations =
+                        build_native_operations(n_ops, &all_screens, &compiled_scripts, &db, lang_info.as_ref(), false)
+                            .map_err(ctx_err)?;
                 }
-                crate::validator::rules::hmi::preflight_stored_action("Actions", &list[pos], &db, &caps)
+                preflight_action("Actions", &list[pos], &db, &caps)
                     .map_err(ctx_err)?;
                 *dirty = true;
                 changes.push(format!("Updated global action #{index} ({})", list[pos].trigger.display()));
             }
-            ActionEditOp::DeleteGlobal { index } => {
-                let (_, list, dirty) = streams_state.get_mut(&global_path).unwrap();
+            NativeActionEditOp::DeleteGlobal { index } => {
+                let (_, list, _, dirty) = streams_state.get_mut(&global_path).unwrap();
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
@@ -1869,7 +3275,7 @@ pub fn edit_actions_offline(
                 *dirty = true;
                 changes.push(format!("Deleted global action #{index} ({})", removed.trigger.display()));
             }
-            ActionEditOp::AddPanelAction { group, panel, trigger, interlock, description, operations } => {
+            NativeActionEditOp::AddPanelAction { group, panel, trigger, interlock, description, operations } => {
                 let screen = screens::find_screen(&all_screens, group.as_deref(), panel).map_err(ctx_err)?.clone();
                 if operations.is_empty() {
                     warnings.push(format!("ops[{op_idx}]: action added to panel «{}» with no operations", screen.path()));
@@ -1877,15 +3283,17 @@ pub fn edit_actions_offline(
                 let (trig, trig_expr) = build_trigger(trigger, &db).map_err(ctx_err)?;
                 let (il, il_expr) = build_interlock(interlock.as_deref(), &db).map_err(ctx_err)?;
                 let in_popup = screen.group == screens::POPUP;
-                let built_ops = build_operations(operations, &all_screens, &compiled_scripts, &db, in_popup).map_err(ctx_err)?;
+                let built_ops =
+                    build_native_operations(operations, &all_screens, &compiled_scripts, &db, lang_info.as_ref(), in_popup)
+                        .map_err(ctx_err)?;
                 let desc = description.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
 
                 let stream_path = format!("{}/ActionsManagerStorage/ActionsManagerStream", screen.dir);
                 if !streams_state.contains_key(&stream_path) {
-                    let (ver, acts) = load_action_stream(cfb, &stream_path).map_err(ctx_err)?;
-                    streams_state.insert(stream_path.clone(), (ver, acts, false));
+                    let (hdr, acts) = load_action_stream(cfb, &stream_path).map_err(ctx_err)?;
+                    streams_state.insert(stream_path.clone(), (hdr, acts, Some(screen.dir.clone()), false));
                 }
-                let (_, list, dirty) = streams_state.get_mut(&stream_path).unwrap();
+                let (_, list, _, dirty) = streams_state.get_mut(&stream_path).unwrap();
                 let next_tid = list.iter().map(|a| a.trigger_id).max().unwrap_or(0).saturating_add(1);
                 let new_idx = (list.len() + 1) as u32;
                 let trig_disp = trig.display();
@@ -1903,21 +3311,21 @@ pub fn edit_actions_offline(
                     description_raw: desc,
                     group_name_null: false,
                 };
-                crate::validator::rules::hmi::preflight_stored_action("Actions", &new_action, &db, &caps)
+                preflight_action(&screen.name, &new_action, &db, &caps)
                     .map_err(ctx_err)?;
                 list.push(new_action);
                 *dirty = true;
                 changes.push(format!("Added action #{new_idx} ({trig_disp}) to panel «{}»", screen.path()));
             }
-            ActionEditOp::UpdatePanelAction { group, panel, index, trigger, interlock, description, operations } => {
+            NativeActionEditOp::UpdatePanelAction { group, panel, index, trigger, interlock, description, operations } => {
                 let screen = screens::find_screen(&all_screens, group.as_deref(), panel).map_err(ctx_err)?.clone();
                 let in_popup = screen.group == screens::POPUP;
                 let stream_path = format!("{}/ActionsManagerStorage/ActionsManagerStream", screen.dir);
                 if !streams_state.contains_key(&stream_path) {
-                    let (ver, acts) = load_action_stream(cfb, &stream_path).map_err(ctx_err)?;
-                    streams_state.insert(stream_path.clone(), (ver, acts, false));
+                    let (hdr, acts) = load_action_stream(cfb, &stream_path).map_err(ctx_err)?;
+                    streams_state.insert(stream_path.clone(), (hdr, acts, Some(screen.dir.clone()), false));
                 }
-                let (_, list, dirty) = streams_state.get_mut(&stream_path).unwrap();
+                let (_, list, _, dirty) = streams_state.get_mut(&stream_path).unwrap();
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
@@ -1939,22 +3347,24 @@ pub fn edit_actions_offline(
                     list[pos].description_raw = desc;
                     list[pos].description_null = false;
                 }
-                if let Some(sa_ops) = operations {
-                    list[pos].operations = build_operations(sa_ops, &all_screens, &compiled_scripts, &db, in_popup).map_err(ctx_err)?;
+                if let Some(n_ops) = operations {
+                    list[pos].operations =
+                        build_native_operations(n_ops, &all_screens, &compiled_scripts, &db, lang_info.as_ref(), in_popup)
+                            .map_err(ctx_err)?;
                 }
-                crate::validator::rules::hmi::preflight_stored_action(&screen.name, &list[pos], &db, &caps)
+                preflight_action(&screen.name, &list[pos], &db, &caps)
                     .map_err(ctx_err)?;
                 *dirty = true;
                 changes.push(format!("Updated action #{index} ({}) on panel «{}»", list[pos].trigger.display(), screen.path()));
             }
-            ActionEditOp::DeletePanelAction { group, panel, index } => {
+            NativeActionEditOp::DeletePanelAction { group, panel, index } => {
                 let screen = screens::find_screen(&all_screens, group.as_deref(), panel).map_err(ctx_err)?.clone();
                 let stream_path = format!("{}/ActionsManagerStorage/ActionsManagerStream", screen.dir);
                 if !streams_state.contains_key(&stream_path) {
-                    let (ver, acts) = load_action_stream(cfb, &stream_path).map_err(ctx_err)?;
-                    streams_state.insert(stream_path.clone(), (ver, acts, false));
+                    let (hdr, acts) = load_action_stream(cfb, &stream_path).map_err(ctx_err)?;
+                    streams_state.insert(stream_path.clone(), (hdr, acts, Some(screen.dir.clone()), false));
                 }
-                let (_, list, dirty) = streams_state.get_mut(&stream_path).unwrap();
+                let (_, list, _, dirty) = streams_state.get_mut(&stream_path).unwrap();
                 let pos = (*index as usize)
                     .checked_sub(1)
                     .filter(|&p| p < list.len())
@@ -1969,33 +3379,65 @@ pub fn edit_actions_offline(
         }
     }
 
-    let global_count = streams_state.get(&global_path).map(|(_, l, _)| l.len()).unwrap_or(0);
+    let global_count = streams_state.get(&global_path).map(|(_, l, _, _)| l.len()).unwrap_or(0);
+
+    struct EncodedActionStream {
+        path: String,
+        panel_dir: Option<String>,
+        bytes: Vec<u8>,
+        actions: Vec<StoredAction>,
+    }
 
     // Serialize and round-trip verify each modified stream before writing to CFB.
-    let mut encoded: Vec<(String, Vec<u8>)> = Vec::new();
-    for (path, (version, list, dirty)) in &mut streams_state {
+    let mut encoded: Vec<EncodedActionStream> = Vec::new();
+    for (path, (header, list, panel_dir, dirty)) in &mut streams_state {
         if !*dirty {
             continue;
         }
         for (i, a) in list.iter_mut().enumerate() {
             a.index = (i + 1) as u32;
         }
-        let bytes = write_stream(list, *version)?;
+        let bytes = write_stream_with_header(list, header)?;
         let check = parse_stream(&bytes).map_err(|e| format!("internal verification of {path}: {e}"))?;
         if check.len() != list.len() {
             return Err(format!("internal verification of {path}: expected {} actions, read {}", list.len(), check.len()));
         }
-        encoded.push((path.clone(), bytes));
+        encoded.push(EncodedActionStream {
+            path: path.clone(),
+            panel_dir: panel_dir.clone(),
+            bytes,
+            actions: list.clone(),
+        });
     }
 
     if !dry_run {
-        for (path, bytes) in encoded {
-            ensure_parent_storage(cfb, &path)?;
-            crate::swx::write_stream(cfb, &path, &bytes).map_err(|e| e.to_string())?;
+        for item in encoded {
+            ensure_parent_storage(cfb, &item.path)?;
+            crate::swx::write_stream(cfb, &item.path, &item.bytes).map_err(|e| e.to_string())?;
+            if let Some(pdir) = item.panel_dir {
+                sync_panel_status_flags(cfb, &pdir, &item.actions)?;
+            }
         }
     }
 
     Ok(ActionEditOutcome { target: target_name, changes, warnings, global_count })
+}
+
+/// Edits global and panel actions (`ActionsManagerStream`) directly in an in-memory `.SwxCF`,
+/// without opening Vijeo-Designer.
+///
+/// Automatically resolves variable OID links (`{F,…}.{T,…}`) against `TagDatabase`, compiles any
+/// `SwitchAction::Script` operation via `ScriptEngine.dll` (`vijeo-script-x86.exe`) when `frame_dir`
+/// is provided, and synchronizes panel `StatusFlags` variable dependencies.
+pub fn edit_actions_offline(
+    cfb: &mut CompoundFile<Cursor<Vec<u8>>>,
+    target_index: usize,
+    ops: &[ActionEditOp],
+    frame_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<ActionEditOutcome, String> {
+    let native_ops: Vec<NativeActionEditOp> = ops.iter().map(NativeActionEditOp::from).collect();
+    edit_native_actions_offline(cfb, target_index, &native_ops, frame_dir, dry_run)
 }
 
 #[cfg(test)]
@@ -2617,5 +4059,572 @@ mod tests {
                 && !r.is_popup),
             "expected TouchAnimation ChangePanel(44) ref"
         );
+    }
+
+    #[test]
+    fn decode_and_format_all_native_operations() {
+        use native_kind::*;
+
+        assert_eq!(parse_system_language("0").unwrap(), (0, "English"));
+        assert_eq!(parse_system_language("5: Spanish").unwrap(), (5, "Spanish"));
+        assert_eq!(parse_system_language("es").unwrap(), (5, "Spanish"));
+        assert_eq!(parse_system_language("Simplified Chinese").unwrap(), (6, "Simplified Chinese"));
+        assert!(parse_system_language("99").is_err());
+        assert!(parse_system_language("Klingon").is_err());
+
+        assert_eq!(parse_alarm_summary_op("ACKAll").unwrap(), (ALARM_ACK_ALL, "ACKAll"));
+        assert_eq!(parse_alarm_summary_op("ack_all").unwrap(), (ALARM_ACK_ALL, "ACKAll"));
+        assert_eq!(parse_alarm_summary_op("jump").unwrap(), (ALARM_JUMP, "Jump"));
+        assert!(parse_alarm_summary_op("NoSuchAlarmOp").is_err());
+
+        let cases: Vec<(Op, NativeOperation, &str, &str)> = vec![
+            (
+                Op::BitSet(Expr::bit_dest("Flag")),
+                NativeOperation::BitSet { variable: "Flag".into() },
+                "Bit",
+                "Bit(Operation=Set, Destination=Flag)",
+            ),
+            (
+                Op::BitReset(Expr::bit_dest("Flag")),
+                NativeOperation::BitReset { variable: "Flag".into() },
+                "Bit",
+                "Bit(Operation=Reset, Destination=Flag)",
+            ),
+            (
+                Op::BitToggle(Expr::bit_dest("Flag")),
+                NativeOperation::BitToggle { variable: "Flag".into() },
+                "Bit",
+                "Bit(Operation=Toggle, Destination=Flag)",
+            ),
+            (
+                Op::BitMomentaryOn(Expr::bit_dest("Flag")),
+                NativeOperation::BitMomentaryOn { variable: "Flag".into() },
+                "Bit",
+                "Bit(Operation=MomentaryON, Destination=Flag)",
+            ),
+            (
+                Op::BitMomentaryOff(Expr::bit_dest("Flag")),
+                NativeOperation::BitMomentaryOff { variable: "Flag".into() },
+                "Bit",
+                "Bit(Operation=MomentaryOFF, Destination=Flag)",
+            ),
+            (
+                Op::WordSet { dest: Expr::word_dest("W"), value: Expr::constant("10", "TagDB.W") },
+                NativeOperation::WordSet { variable: "W".into(), value: "10".into() },
+                "Word",
+                "Word(Operation=Set, Destination=W, Source=10)",
+            ),
+            (
+                Op::Other {
+                    kind: WORD_AND,
+                    exprs: vec![Expr::word_dest("W"), Expr::constant("15", "TagDB.W")],
+                    strings: vec![],
+                },
+                NativeOperation::WordAnd { variable: "W".into(), value: "15".into() },
+                "Word",
+                "Word(Operation=AND, Destination=W, Source=15)",
+            ),
+            (
+                Op::Other {
+                    kind: WORD_OR,
+                    exprs: vec![Expr::word_dest("W"), Expr::constant("4", "TagDB.W")],
+                    strings: vec![],
+                },
+                NativeOperation::WordOr { variable: "W".into(), value: "4".into() },
+                "Word",
+                "Word(Operation=OR, Destination=W, Source=4)",
+            ),
+            (
+                Op::Other {
+                    kind: WORD_XOR,
+                    exprs: vec![Expr::word_dest("W"), Expr::constant("1", "TagDB.W")],
+                    strings: vec![],
+                },
+                NativeOperation::WordXor { variable: "W".into(), value: "1".into() },
+                "Word",
+                "Word(Operation=XOR, Destination=W, Source=1)",
+            ),
+            (
+                Op::Other {
+                    kind: STRING_OVERWRITE,
+                    exprs: vec![Expr::constant("Str1", ""), Expr::constant("\"OK\"", "TagDB.Str1")],
+                    strings: vec![],
+                },
+                NativeOperation::StringOverwrite { variable: "Str1".into(), value: "\"OK\"".into() },
+                "String",
+                "String(Operation=Overwrite, Destination=Str1, Source=\"OK\")",
+            ),
+            (
+                Op::Other {
+                    kind: STRING_ADD,
+                    exprs: vec![Expr::constant("Str1", ""), Expr::constant("\" !\"", "TagDB.Str1")],
+                    strings: vec![],
+                },
+                NativeOperation::StringAdd { variable: "Str1".into(), value: "\" !\"".into() },
+                "String",
+                "String(Operation=Add, Destination=Str1, Source=\" !\")",
+            ),
+            (
+                Op::ChangePanel("2".into()),
+                NativeOperation::ChangePanel { panel: "P2".into() },
+                "Panel",
+                "Panel(Operation=ChangePanel, PanelID=P2)",
+            ),
+            (
+                Op::PreviousPanel,
+                NativeOperation::PreviousPanel,
+                "Panel",
+                "Panel(Operation=PreviousPanel)",
+            ),
+            (
+                Op::PopupOpenCentered("10001".into()),
+                NativeOperation::OpenPopup { popup: "P10001".into(), x: None, y: None },
+                "PopupPanel",
+                "PopupPanel(Operation=Open, PanelID=P10001, Position=Centered)",
+            ),
+            (
+                Op::PopupOpen { x: Expr::constant("50", ""), y: Expr::constant("80", ""), target: "10001".into() },
+                NativeOperation::OpenPopup { popup: "P10001".into(), x: Some(50), y: Some(80) },
+                "PopupPanel",
+                "PopupPanel(Operation=Open, PanelID=P10001, X=50, Y=80)",
+            ),
+            (
+                Op::PopupClose("-1".into()),
+                NativeOperation::ClosePopup { popup: "-1".into() },
+                "PopupPanel",
+                "PopupPanel(Operation=Close, PanelID=P-1)",
+            ),
+            (
+                Op::Other { kind: PLAY_SOUND, exprs: vec![], strings: vec!["chime.wav".into()] },
+                NativeOperation::PlaySound { file: "chime.wav".into(), repeat: false },
+                "Special",
+                "Special(SpecialFunction=PlaySound, File=chime.wav, Repeat=false)",
+            ),
+            (
+                Op::Other { kind: PLAY_SOUND_REPEAT, exprs: vec![], strings: vec!["alarm.wav".into()] },
+                NativeOperation::PlaySound { file: "alarm.wav".into(), repeat: true },
+                "Special",
+                "Special(SpecialFunction=PlaySound, File=alarm.wav, Repeat=true)",
+            ),
+            (
+                Op::Other { kind: STOP_SOUND, exprs: vec![], strings: vec![] },
+                NativeOperation::StopSound,
+                "Special",
+                "Special(SpecialFunction=StopSound)",
+            ),
+            (
+                Op::Script {
+                    source: crate::script::BEEP_SOURCE.into(),
+                    compiled: crate::script::BEEP_COMPILED_JAVA.into(),
+                },
+                NativeOperation::Beep,
+                "Script",
+                "Sys.beep(false);",
+            ),
+            (
+                Op::Other { kind: LOGIN_SCREEN, exprs: vec![], strings: vec![] },
+                NativeOperation::Login,
+                "Special",
+                "Special(SpecialFunction=LoginScreen)",
+            ),
+            (
+                Op::Other { kind: LOGOUT, exprs: vec![], strings: vec![] },
+                NativeOperation::Logout,
+                "Special",
+                "Special(SpecialFunction=LogOut)",
+            ),
+            (
+                Op::Other { kind: LOCK_INPUT, exprs: vec![], strings: vec![] },
+                NativeOperation::LockInput,
+                "Special",
+                "Special(SpecialFunction=LockInput)",
+            ),
+            (
+                Op::Other { kind: UNLOCK_INPUT, exprs: vec![], strings: vec![] },
+                NativeOperation::UnlockInput,
+                "Special",
+                "Special(SpecialFunction=UnlockInput)",
+            ),
+            (
+                Op::Other { kind: RESTART_RUNTIME, exprs: vec![], strings: vec![] },
+                NativeOperation::RestartRuntime,
+                "Special",
+                "Special(SpecialFunction=RestartRuntime)",
+            ),
+            (
+                Op::Other { kind: EXIT_RUNTIME, exprs: vec![], strings: vec![] },
+                NativeOperation::ExitRuntime,
+                "Special",
+                "Special(SpecialFunction=ExitRuntime)",
+            ),
+            (
+                Op::Other { kind: CONFIGURATION, exprs: vec![], strings: vec![] },
+                NativeOperation::Configuration,
+                "Special",
+                "Special(SpecialFunction=Configuration)",
+            ),
+            (
+                Op::Other { kind: EVENT_LOG, exprs: vec![], strings: vec![] },
+                NativeOperation::EventLog,
+                "Special",
+                "Special(SpecialFunction=EventLog)",
+            ),
+            (
+                Op::Other { kind: OPEN_ALARM_PANEL, exprs: vec![], strings: vec![] },
+                NativeOperation::OpenAlarmPanel,
+                "Special",
+                "Special(SpecialFunction=OpenAlarmPanel)",
+            ),
+            (
+                Op::Other { kind: CONTROLLER_START, exprs: vec![], strings: vec![] },
+                NativeOperation::ControllerStart,
+                "Controller",
+                "Controller(Operation=Start)",
+            ),
+            (
+                Op::Other { kind: CONTROLLER_STOP, exprs: vec![], strings: vec![] },
+                NativeOperation::ControllerStop,
+                "Controller",
+                "Controller(Operation=Stop)",
+            ),
+            (
+                Op::Other { kind: BACKLIGHT_COLOR, exprs: vec![], strings: vec!["2".into()] },
+                NativeOperation::BacklightColor { color: 2 },
+                "BacklightColor",
+                "BacklightColor(Color=2)",
+            ),
+            (
+                Op::Other { kind: SET_USER_LANGUAGE, exprs: vec![], strings: vec!["1:".into()] },
+                NativeOperation::SetLanguage { language: "1".into() },
+                "Special",
+                "Special(SpecialFunction=ChangeUserApplicationLanguage, Language=1)",
+            ),
+            (
+                Op::Other { kind: SET_SYSTEM_LANGUAGE, exprs: vec![], strings: vec!["5: Spanish".into()] },
+                NativeOperation::SetSystemLanguage { language: "5: Spanish".into() },
+                "Special",
+                "Special(SpecialFunction=ChangeSystemLanguage, Language=5: Spanish)",
+            ),
+            (
+                Op::Other { kind: DELAY, exprs: vec![Expr::constant("500", "")], strings: vec![] },
+                NativeOperation::Delay { ms: "500".into() },
+                "Delay",
+                "Delay(Time=500)",
+            ),
+            (
+                Op::Other { kind: ALARM_ACK_ALL, exprs: vec![], strings: vec!["AlarmSummary1".into()] },
+                NativeOperation::AlarmSummary {
+                    operation: "ACKAll".into(),
+                    alarm_summary: "AlarmSummary1".into(),
+                    jump_value: None,
+                },
+                "Alarm",
+                "Alarm(Operation=ACKAll, AlarmSummary=AlarmSummary1)",
+            ),
+            (
+                Op::Other {
+                    kind: ALARM_JUMP,
+                    exprs: vec![Expr::constant("3", "")],
+                    strings: vec!["AlarmSummary1".into()],
+                },
+                NativeOperation::AlarmSummary {
+                    operation: "Jump".into(),
+                    alarm_summary: "AlarmSummary1".into(),
+                    jump_value: Some("3".into()),
+                },
+                "Alarm",
+                "Alarm(Operation=Jump, AlarmSummary=AlarmSummary1, Value=3)",
+            ),
+        ];
+
+        for (op, expected_decoded, expected_kind, expected_fmt) in cases {
+            assert_eq!(decode_op(&op), expected_decoded, "decode_op mismatch for {op:?}");
+            assert_eq!(op_kind_name(&op), expected_kind, "op_kind_name mismatch for {op:?}");
+            assert_eq!(format_op(&op), expected_fmt, "format_op mismatch for {op:?}");
+        }
+    }
+
+    #[test]
+    fn offline_native_actions_pure_and_mixed_with_status_flags() {
+        let vdz = std::path::PathBuf::from(EXAMPLES).join("Compact_Hardwired_M221.vdz");
+        if !vdz.is_file() {
+            return;
+        }
+        let frame = Path::new(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame");
+        let frame_opt = crate::script::is_available(frame).then_some(frame);
+
+        let mut cfb = crate::swx::open_vdz(&vdz).unwrap();
+        let baseline_val =
+            crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+
+        let t_bytes = crate::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap();
+        let ns_bytes = crate::swx::stream(&mut cfb, "/Services/NameServer").unwrap();
+        let mut db = TagDb::parse(t_bytes, ns_bytes).unwrap();
+        db.select(0).unwrap();
+        let syms = crate::script::symbols_from_tagdb(&db);
+        let bool_var = syms.iter().find(|(n, t)| t == "BOOL" && !n.starts_with('_')).unwrap().0.clone();
+        let int_var = syms.iter().find(|(n, t)| t == "INTEGER" && !n.starts_with('_')).unwrap().0.clone();
+        let str_var = syms.iter().find(|(n, t)| t == "STRING" && !n.starts_with('_')).map(|(n, _)| n.clone());
+
+        let all_screens = screens::list_screens(&mut cfb, 0, false);
+        let base_panel = all_screens.iter().find(|s| s.group == screens::BASE).unwrap().clone();
+        let popup_panel = all_screens.iter().find(|s| s.group == screens::POPUP).cloned();
+        let lang_info = crate::langdb::load(&mut cfb, 0).unwrap().1.unwrap().list_languages();
+        let first_lang_name = lang_info.languages[0].name.clone();
+        let first_lang_num = lang_info.languages[0].number.unwrap_or(1);
+
+        // Pick a variable NOT currently listed in base_panel's StatusFlags so we can verify StatusFlags sync.
+        let sf_path = format!("{}/StatusFlags", base_panel.dir);
+        let sf_before = PanelStatusFlags::parse(&crate::swx::stream(&mut cfb, &sf_path).unwrap()).unwrap();
+        let non_var_deps_before: Vec<String> = sf_before.deps.iter().filter(|d| !d.starts_with("(1)")).cloned().collect();
+        let unreferenced_var = db
+            .vars
+            .iter()
+            .find(|v| {
+                !v.name.starts_with('_')
+                    && v.id != 0
+                    && !sf_before.deps.iter().any(|d| d == &format!("(1){}", v.id))
+                    && matches!(
+                        db.data_type_name(v.props.iter().find(|p| p.id == prop::TYPE).and_then(Prop::int)).as_str(),
+                        "BOOL" | "INT" | "UINT" | "DINT" | "UDINT"
+                    )
+            })
+            .cloned();
+
+        // 1) Pure native global action (ZERO scripts -> must succeed with frame_dir = None!).
+        let mut native_ops = vec![
+            NativeOperation::ChangePanel { panel: base_panel.name.clone() },
+            NativeOperation::PreviousPanel,
+            NativeOperation::BitSet { variable: bool_var.clone() },
+            NativeOperation::BitReset { variable: bool_var.clone() },
+            NativeOperation::BitToggle { variable: bool_var.clone() },
+            NativeOperation::WordSet { variable: int_var.clone(), value: "100".into() },
+            NativeOperation::WordAdd { variable: int_var.clone(), value: "5".into() },
+            NativeOperation::WordSubtract { variable: int_var.clone(), value: "2".into() },
+            NativeOperation::WordAnd { variable: int_var.clone(), value: "255".into() },
+            NativeOperation::WordOr { variable: int_var.clone(), value: "1".into() },
+            NativeOperation::WordXor { variable: int_var.clone(), value: "3".into() },
+            NativeOperation::StopSound,
+            NativeOperation::Beep,
+            NativeOperation::Login,
+            NativeOperation::Logout,
+            NativeOperation::LockInput,
+            NativeOperation::UnlockInput,
+            NativeOperation::SetLanguage { language: first_lang_name.clone() },
+            NativeOperation::SetSystemLanguage { language: "Spanish".into() },
+            NativeOperation::Delay { ms: "250".into() },
+            NativeOperation::Decision {
+                condition: format!("{int_var} == 100"),
+                if_true: vec![NativeOperation::Beep],
+                if_false: vec![NativeOperation::BitReset { variable: bool_var.clone() }],
+            },
+        ];
+        if let Some(ref sv) = str_var {
+            native_ops.push(NativeOperation::StringOverwrite { variable: sv.clone(), value: "READY".into() });
+            native_ops.push(NativeOperation::StringAdd { variable: sv.clone(), value: "!".into() });
+        }
+        if let Some(ref pop) = popup_panel {
+            native_ops.push(NativeOperation::OpenPopup { popup: pop.name.clone(), x: None, y: None });
+            native_ops.push(NativeOperation::OpenPopup { popup: pop.name.clone(), x: Some(10), y: Some(20) });
+            native_ops.push(NativeOperation::ClosePopup { popup: pop.name.clone() });
+        }
+
+        let edit_pure = vec![NativeActionEditOp::AddGlobal {
+            trigger: ActionTriggerSpec::Event { event: "OnStartup".into() },
+            interlock: None,
+            description: Some("Pure native action (zero JS)".into()),
+            operations: native_ops.clone(),
+        }];
+        let out_pure = edit_native_actions_offline(&mut cfb, 0, &edit_pure, None, false).unwrap();
+        assert_eq!(out_pure.changes.len(), 1);
+
+        let streams_mid: BTreeMap<String, Vec<u8>> =
+            crate::swx::all_streams(&mut cfb).into_iter().map(|(p, b)| (p.replace('\\', "/"), b)).collect();
+        let decoded_globals = global_actions_decoded(&streams_mid, &out_pure.target).unwrap();
+        let added = decoded_globals.last().unwrap();
+        assert_eq!(added.description.as_deref(), Some("Pure native action (zero JS)"));
+        assert_eq!(added.operations.len(), native_ops.len());
+        assert!(added.operations.contains(&NativeOperation::Beep));
+        assert!(added.operations.contains(&NativeOperation::Login));
+        assert!(added.operations.contains(&NativeOperation::Logout));
+        assert!(added.operations.contains(&NativeOperation::SetLanguage { language: first_lang_num.to_string() }));
+        assert!(added.operations.contains(&NativeOperation::SetSystemLanguage { language: "5: Spanish".into() }));
+        assert!(added.operations.contains(&NativeOperation::Delay { ms: "250".into() }));
+
+        // Verify raw OIDs were written for WordAnd / Decision expressions.
+        let raw_added = global_actions_raw(&streams_mid).unwrap().pop().unwrap();
+        let has_word_and_oid = raw_added.operations.iter().any(|a| match &a.op {
+            Op::Other { kind, exprs, .. } if *kind == native_kind::WORD_AND => {
+                exprs[0].l24 == 0x404 && exprs[0].raw.contains("{T,2:1.")
+            }
+            _ => false,
+        });
+        assert!(has_word_and_oid, "WordAnd must have l24=0x404 and real TagDb OID");
+
+        // 2) Add a Panel Action referencing an unreferenced variable -> StatusFlags must gain `(1)<oid>`.
+        if let Some(ref uv) = unreferenced_var {
+            let panel_op = if db.data_type_name(uv.props.iter().find(|p| p.id == prop::TYPE).and_then(Prop::int)) == "BOOL" {
+                NativeOperation::BitToggle { variable: uv.name.clone() }
+            } else {
+                NativeOperation::WordSet { variable: uv.name.clone(), value: "1".into() }
+            };
+            let initial_panel_len = panel_actions_raw(&streams_mid, &base_panel.dir).unwrap().len();
+            edit_native_actions_offline(
+                &mut cfb,
+                0,
+                &[NativeActionEditOp::AddPanelAction {
+                    group: Some(screens::BASE.into()),
+                    panel: base_panel.name.clone(),
+                    trigger: ActionTriggerSpec::Event { event: "OnOpen".into() },
+                    interlock: None,
+                    description: Some("Panel native op for StatusFlags test".into()),
+                    operations: vec![panel_op, NativeOperation::Beep],
+                }],
+                None,
+                false,
+            )
+            .unwrap();
+
+            let sf_after_add = PanelStatusFlags::parse(&crate::swx::stream(&mut cfb, &sf_path).unwrap()).unwrap();
+            let want_dep = format!("(1){}", uv.id);
+            assert!(
+                sf_after_add.deps.contains(&want_dep),
+                "StatusFlags must include panel action variable OID {want_dep}; got {:?}",
+                sf_after_add.deps
+            );
+            let non_var_after: Vec<String> = sf_after_add.deps.iter().filter(|d| !d.starts_with("(1)")).cloned().collect();
+            assert_eq!(non_var_after, non_var_deps_before, "non-(1) StatusFlags entries must be preserved");
+
+            // Delete the added panel action -> `(1)<oid>` must be removed cleanly.
+            edit_native_actions_offline(
+                &mut cfb,
+                0,
+                &[NativeActionEditOp::DeletePanelAction {
+                    group: Some(screens::BASE.into()),
+                    panel: base_panel.name.clone(),
+                    index: (initial_panel_len + 1) as u32,
+                }],
+                None,
+                false,
+            )
+            .unwrap();
+            let sf_after_del = PanelStatusFlags::parse(&crate::swx::stream(&mut cfb, &sf_path).unwrap()).unwrap();
+            assert!(!sf_after_del.deps.contains(&want_dep), "StatusFlags must drop deleted action variable OID");
+        }
+
+        // 3) Mixed native + compiled Script action when Vijeo 6.3 is installed.
+        if frame_opt.is_some() {
+            let mixed = vec![NativeActionEditOp::AddGlobal {
+                trigger: ActionTriggerSpec::Periodic { frequency: 1.0, scheduling: Some("Normal".into()) },
+                interlock: None,
+                description: Some("Mixed native + script".into()),
+                operations: vec![
+                    NativeOperation::BitSet { variable: bool_var.clone() },
+                    NativeOperation::Script {
+                        script: format!("{int_var}.write({int_var}.getIntValue() + 1);"),
+                        compiled: None,
+                    },
+                    NativeOperation::Beep,
+                ],
+            }];
+            edit_native_actions_offline(&mut cfb, 0, &mixed, frame_opt, false).unwrap();
+        }
+
+        // 4) Validation must not introduce any new errors compared to baseline.
+        let after_val =
+            crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert_eq!(
+            after_val.errors, baseline_val.errors,
+            "native actions must not introduce validation errors: {:?}",
+            after_val
+        );
+
+        // 4b) Verify PlaySound (0x3C once / 0x3D repeat) round-trip and decode cleanly.
+        let sound_out = edit_native_actions_offline(
+            &mut cfb,
+            0,
+            &[NativeActionEditOp::AddGlobal {
+                trigger: ActionTriggerSpec::Event { event: "OnStartup".into() },
+                interlock: None,
+                description: Some("Sound ops".into()),
+                operations: vec![
+                    NativeOperation::PlaySound { file: "alert.wav".into(), repeat: false },
+                    NativeOperation::PlaySound { file: "siren.wav".into(), repeat: true },
+                    NativeOperation::StopSound,
+                ],
+            }],
+            None,
+            false,
+        )
+        .unwrap();
+        let streams_sound: BTreeMap<String, Vec<u8>> =
+            crate::swx::all_streams(&mut cfb).into_iter().map(|(p, b)| (p.replace('\\', "/"), b)).collect();
+        let sound_decoded = global_actions_decoded(&streams_sound, &sound_out.target).unwrap();
+        assert_eq!(
+            sound_decoded.last().unwrap().operations,
+            vec![
+                NativeOperation::PlaySound { file: "alert.wav".into(), repeat: false },
+                NativeOperation::PlaySound { file: "siren.wav".into(), repeat: true },
+                NativeOperation::StopSound,
+            ]
+        );
+
+        // 5) Error checks: unknown user language, unknown system language, Jump without value, negative delay.
+        assert!(edit_native_actions_offline(
+            &mut cfb,
+            0,
+            &[NativeActionEditOp::AddGlobal {
+                trigger: ActionTriggerSpec::Event { event: "OnStartup".into() },
+                interlock: None,
+                description: None,
+                operations: vec![NativeOperation::SetLanguage { language: "NoSuchLanguage".into() }],
+            }],
+            None,
+            true,
+        )
+        .is_err());
+        assert!(edit_native_actions_offline(
+            &mut cfb,
+            0,
+            &[NativeActionEditOp::AddGlobal {
+                trigger: ActionTriggerSpec::Event { event: "OnStartup".into() },
+                interlock: None,
+                description: None,
+                operations: vec![NativeOperation::SetSystemLanguage { language: "Klingon".into() }],
+            }],
+            None,
+            true,
+        )
+        .is_err());
+        assert!(edit_native_actions_offline(
+            &mut cfb,
+            0,
+            &[NativeActionEditOp::AddGlobal {
+                trigger: ActionTriggerSpec::Event { event: "OnStartup".into() },
+                interlock: None,
+                description: None,
+                operations: vec![NativeOperation::AlarmSummary {
+                    operation: "Jump".into(),
+                    alarm_summary: "AlarmSummary1".into(),
+                    jump_value: None,
+                }],
+            }],
+            None,
+            true,
+        )
+        .is_err());
+        assert!(edit_native_actions_offline(
+            &mut cfb,
+            0,
+            &[NativeActionEditOp::AddGlobal {
+                trigger: ActionTriggerSpec::Event { event: "OnStartup".into() },
+                interlock: None,
+                description: None,
+                operations: vec![NativeOperation::Delay { ms: "-10".into() }],
+            }],
+            None,
+            true,
+        )
+        .is_err());
     }
 }

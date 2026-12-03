@@ -1048,8 +1048,9 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
         let k = target_index(&names, req.target.as_deref())?;
-        let ops: Vec<actions::ActionEditOp> = req.operations.iter().map(map_action_edit_op).collect();
-        let outcome = actions::edit_actions_offline(&mut cfb, k, &ops, Some(&self.inst.frame_dir), req.dry_run)
+        let ops: Vec<actions::NativeActionEditOp> =
+            req.operations.iter().map(super::p2_ops::map_native_action_edit_op).collect();
+        let outcome = actions::edit_native_actions_offline(&mut cfb, k, &ops, Some(&self.inst.frame_dir), req.dry_run)
             .map_err(|e| VijeoError::invalid("operations", e))?;
         let written = if req.dry_run {
             notes.push("dry_run: nothing was written".into());
@@ -1863,6 +1864,30 @@ impl ConfigOps for Vd63Backend {
             }
         }
     }
+
+    fn vdz_scripts(&self, req: &VdzScriptsRequest) -> VijeoResult<VdzScriptsResult> {
+        self.run_vdz_scripts(req)
+    }
+
+    fn vdz_resource_edit(&self, req: &VdzResourceEditRequest) -> VijeoResult<VdzResourceEditResult> {
+        self.run_vdz_resource_edit(req)
+    }
+
+    fn vdz_toolchest(&self, req: &VdzToolchestRequest) -> VijeoResult<VdzToolchestResult> {
+        self.run_vdz_toolchest(req)
+    }
+
+    fn vdz_data_files(&self, req: &VdzDataFilesRequest) -> VijeoResult<VdzDataFilesResult> {
+        self.run_vdz_data_files(req)
+    }
+
+    fn vdz_function_keys(&self, req: &VdzFunctionKeysRequest) -> VijeoResult<VdzFunctionKeysResult> {
+        self.run_vdz_function_keys(req)
+    }
+
+    fn vdz_peripherals(&self, req: &VdzPeripheralsRequest) -> VijeoResult<VdzPeripheralsResult> {
+        self.run_vdz_peripherals(req)
+    }
 }
 
 pub(super) fn apply_security_user_edit_op(
@@ -2076,37 +2101,7 @@ pub(super) fn collect_welcome_screen_data_ops(
 }
 
 pub(super) fn map_recipe_edit_op(op: &RecipeEditOp) -> subsystems::RecipeEditOp {
-    match op {
-        RecipeEditOp::AddGroup { name, label, ingredients } => subsystems::RecipeEditOp::AddGroup {
-            name: name.clone(),
-            label: label.clone(),
-            ingredients: ingredients
-                .iter()
-                .map(|ing| subsystems::NewRecipeIngredient { label: ing.label.clone(), variable: ing.variable.clone() })
-                .collect(),
-        },
-        RecipeEditOp::AddRecipe { group, name, label, values } => subsystems::RecipeEditOp::AddRecipe {
-            group: group.clone(),
-            name: name.clone(),
-            label: label.clone(),
-            values: values.clone(),
-        },
-        RecipeEditOp::SetRecipe { group, name, label, values } => subsystems::RecipeEditOp::SetRecipe {
-            group: group.clone(),
-            name: name.clone(),
-            label: label.clone(),
-            values: values.clone(),
-        },
-        RecipeEditOp::DeleteRecipe { group, name } => subsystems::RecipeEditOp::DeleteRecipe {
-            group: group.clone(),
-            name: name.clone(),
-        },
-        RecipeEditOp::RenameGroup { group, new_name, label } => subsystems::RecipeEditOp::RenameGroup {
-            group: group.clone(),
-            new_name: new_name.clone(),
-            label: label.clone(),
-        },
-    }
+    super::p2_ops::map_recipe_edit_op_p2(op)
 }
 
 pub(super) fn map_datalog_edit_op(op: &DataLogEditOp) -> subsystems::DataLogEditOp {
@@ -3054,18 +3049,23 @@ fn map_alarm_group(g: tagdb::AlarmGroupInfo) -> AlarmGroupInfo {
 fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {
     let names = swx::target_names(cfb).unwrap_or_default();
     let k = target_index(&names, target)?;
-    let (security, recipes, data_logging, alarms) = match section {
+    let (security, recipes, data_logging, alarms, resources) = match section {
         SubsystemSection::All => {
             let rep = subsystems::read_subsystems(cfb, k)?;
             let al = tagdb::read_alarm_groups(cfb, k)?.into_iter().map(map_alarm_group).collect();
-            (Some(rep.security), Some(rep.recipes), Some(rep.data_logging), Some(al))
+            let res = super::p2_ops::map_resource_summary(rep.resources);
+            (Some(rep.security), Some(rep.recipes), Some(rep.data_logging), Some(al), Some(res))
         }
-        SubsystemSection::Security => (Some(subsystems::read_security(cfb, k)?), None, None, None),
-        SubsystemSection::Recipes => (None, Some(subsystems::read_recipes(cfb, k)?), None, None),
-        SubsystemSection::DataLogging => (None, None, Some(subsystems::read_data_logging(cfb, k)?), None),
+        SubsystemSection::Security => (Some(subsystems::read_security(cfb, k)?), None, None, None, None),
+        SubsystemSection::Recipes => (None, Some(subsystems::read_recipes(cfb, k)?), None, None, None),
+        SubsystemSection::DataLogging => (None, None, Some(subsystems::read_data_logging(cfb, k)?), None, None),
         SubsystemSection::Alarms => {
             let al = tagdb::read_alarm_groups(cfb, k)?.into_iter().map(map_alarm_group).collect();
-            (None, None, None, Some(al))
+            (None, None, None, Some(al), None)
+        }
+        SubsystemSection::Resources => {
+            let res = super::p2_ops::map_resource_summary(subsystems::list_resources(cfb, k)?);
+            (None, None, None, None, Some(res))
         }
     };
     let security_target_flags = if matches!(section, SubsystemSection::All | SubsystemSection::Security) {
@@ -3090,6 +3090,7 @@ fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection)
         recipes,
         data_logging,
         alarms,
+        resources,
     })
 }
 
@@ -3825,6 +3826,7 @@ pub(super) fn insert_panel_items_offline(
     let has_media_or_cross = items.iter().any(|it| {
         it.image_path.is_some()
             || it.from_vdz.is_some()
+            || it.toolchest_part.is_some()
             || it.create.as_ref().is_some_and(|c| matches!(c, NewObject::MessageDisplay { .. } | NewObject::ImageDisplay { .. }))
     });
     if !has_media_or_cross {
@@ -3848,6 +3850,7 @@ pub(super) fn insert_panel_items_offline(
         let res = if let Some(mut spec) = item.create.as_ref().and_then(widgets::build::native_list_spec_from_new_object) {
             if item.image_path.is_some()
                 || item.toolchest.is_some()
+                || item.toolchest_part.is_some()
                 || item.from_panel.is_some()
                 || item.from_vdz.is_some()
                 || item.object.is_some()
@@ -3855,7 +3858,7 @@ pub(super) fn insert_panel_items_offline(
             {
                 return Err(VijeoError::invalid(
                     &field,
-                    "`create` (message_display/image_display) cannot be combined with `image_path`, `toolchest`, `from_panel`, or `from_vdz`",
+                    "`create` (message_display/image_display) cannot be combined with `image_path`, `toolchest`, `toolchest_part`, `from_panel`, or `from_vdz`",
                 ));
             }
             if !item.properties.is_empty() || !item.replace.is_empty() {
@@ -3877,6 +3880,7 @@ pub(super) fn insert_panel_items_offline(
         } else if let Some(img_path) = &item.image_path {
             if item.create.is_some()
                 || item.toolchest.is_some()
+                || item.toolchest_part.is_some()
                 || item.from_panel.is_some()
                 || item.from_vdz.is_some()
                 || item.object.is_some()
@@ -3884,7 +3888,7 @@ pub(super) fn insert_panel_items_offline(
             {
                 return Err(VijeoError::invalid(
                     &field,
-                    "`image_path` cannot be combined with `create`, `toolchest`, `from_panel`, or `from_vdz`",
+                    "`image_path` cannot be combined with `create`, `toolchest`, `toolchest_part`, `from_panel`, or `from_vdz`",
                 ));
             }
             if !item.properties.is_empty() || !item.replace.is_empty() {
@@ -3911,10 +3915,10 @@ pub(super) fn insert_panel_items_offline(
             )
             .map_err(|e| VijeoError::invalid(&field, e))?
         } else if let Some(src_vdz) = &item.from_vdz {
-            if item.create.is_some() || item.toolchest.is_some() {
+            if item.create.is_some() || item.toolchest.is_some() || item.toolchest_part.is_some() {
                 return Err(VijeoError::invalid(
                     &field,
-                    "`from_vdz` cannot be combined with `create` or `toolchest`",
+                    "`from_vdz` cannot be combined with `create`, `toolchest`, or `toolchest_part`",
                 ));
             }
             if item.width.is_some() || item.height.is_some() {
@@ -3954,6 +3958,36 @@ pub(super) fn insert_panel_items_offline(
                 dry_run: step_dry_run,
             };
             panel_ops::copy_objects_from_vdz(cfb, k, group, panel, &opts).map_err(|e| VijeoError::invalid(&field, e))?
+        } else if let Some(tc_query) = &item.toolchest_part {
+            if item.create.is_some()
+                || item.image_path.is_some()
+                || item.toolchest.is_some()
+                || item.from_panel.is_some()
+                || item.from_vdz.is_some()
+                || item.object.is_some()
+                || !item.objects.is_empty()
+            {
+                return Err(VijeoError::invalid(
+                    &field,
+                    "`toolchest_part` cannot be combined with `create`, `image_path`, `toolchest`, `from_panel`, or `from_vdz`",
+                ));
+            }
+            let fd = frame_dir.filter(|p| !p.as_os_str().is_empty());
+            let roots = super::p2_ops::resolve_toolchest_roots(&[], fd);
+            let part_path = super::p2_ops::resolve_toolchest_part(&roots, tc_query, &format!("{field}.toolchest_part"))?;
+            let bindings = super::p2_ops::merge_toolchest_bindings(&item.properties, &item.bindings);
+            let opts = panel_ops::ToolchestInsertOptions {
+                part_path: &part_path,
+                x: item.x,
+                y: item.y,
+                width: item.width,
+                height: item.height,
+                name: item.name.as_deref(),
+                bindings: &bindings,
+                dry_run: step_dry_run,
+            };
+            panel_ops::insert_toolchest_part_offline(cfb, k, group, panel, &opts)
+                .map_err(|e| VijeoError::invalid(&field, e.to_string()))?
         } else {
             panel_ops::insert_panel_offline(cfb, k, group, panel, std::slice::from_ref(item), frame_dir, step_dry_run)
                 .map_err(|e| VijeoError::invalid(&field, e))?
@@ -4121,65 +4155,6 @@ fn map_diff_report(r: diff::VdzDiffReport) -> VdzDiffResult {
         targets_added: r.targets_added,
         targets_removed: r.targets_removed,
         target_diffs: r.target_diffs.into_iter().map(|t| serde_json::to_value(t).unwrap_or_default()).collect(),
-    }
-}
-
-fn map_action_trigger(t: &ActionTriggerSpec) -> actions::ActionTriggerSpec {
-    match t {
-        ActionTriggerSpec::Periodic { frequency, scheduling } => actions::ActionTriggerSpec::Periodic { frequency: *frequency, scheduling: scheduling.clone() },
-        ActionTriggerSpec::WhileOpen { frequency, scheduling } => actions::ActionTriggerSpec::WhileOpen { frequency: *frequency, scheduling: scheduling.clone() },
-        ActionTriggerSpec::Scheduled { schedule_kind, hour, minute, repeat_minutes, days_mask } => actions::ActionTriggerSpec::Scheduled {
-            schedule_kind: schedule_kind.clone(),
-            hour: *hour,
-            minute: *minute,
-            repeat_minutes: *repeat_minutes,
-            days_mask: *days_mask,
-        },
-        ActionTriggerSpec::Conditional { variable, condition } => actions::ActionTriggerSpec::Conditional { variable: variable.clone(), condition: condition.clone() },
-        ActionTriggerSpec::Event { event } => actions::ActionTriggerSpec::Event { event: event.clone() },
-        ActionTriggerSpec::VariableAlarm { variable, condition } => actions::ActionTriggerSpec::VariableAlarm { variable: variable.clone(), condition: condition.clone() },
-        ActionTriggerSpec::AlarmGroup { group_id, group_name, condition } => {
-            actions::ActionTriggerSpec::AlarmGroup { group_id: *group_id, group_name: group_name.clone(), condition: condition.clone() }
-        }
-    }
-}
-
-pub(super) fn map_action_edit_op(op: &ActionEditOp) -> actions::ActionEditOp {
-    match op {
-        ActionEditOp::AddGlobal { trigger, interlock, description, operations } => actions::ActionEditOp::AddGlobal {
-            trigger: map_action_trigger(trigger),
-            interlock: interlock.clone(),
-            description: description.clone(),
-            operations: operations.clone(),
-        },
-        ActionEditOp::UpdateGlobal { index, trigger, interlock, description, operations } => actions::ActionEditOp::UpdateGlobal {
-            index: *index,
-            trigger: trigger.as_ref().map(map_action_trigger),
-            interlock: interlock.clone(),
-            description: description.clone(),
-            operations: operations.clone(),
-        },
-        ActionEditOp::DeleteGlobal { index } => actions::ActionEditOp::DeleteGlobal { index: *index },
-        ActionEditOp::AddPanelAction { group, panel, trigger, interlock, description, operations } => actions::ActionEditOp::AddPanelAction {
-            group: group.clone(),
-            panel: panel.clone(),
-            trigger: map_action_trigger(trigger),
-            interlock: interlock.clone(),
-            description: description.clone(),
-            operations: operations.clone(),
-        },
-        ActionEditOp::UpdatePanelAction { group, panel, index, trigger, interlock, description, operations } => actions::ActionEditOp::UpdatePanelAction {
-            group: group.clone(),
-            panel: panel.clone(),
-            index: *index,
-            trigger: trigger.as_ref().map(map_action_trigger),
-            interlock: interlock.clone(),
-            description: description.clone(),
-            operations: operations.clone(),
-        },
-        ActionEditOp::DeletePanelAction { group, panel, index } => {
-            actions::ActionEditOp::DeletePanelAction { group: group.clone(), panel: panel.clone(), index: *index }
-        }
     }
 }
 
@@ -4494,7 +4469,7 @@ impl Vd63Backend {
         })
     }
 
-    fn open_vdz_or_swx(&self, path: &Path) -> VijeoResult<Cfb> {
+    pub(super) fn open_vdz_or_swx(&self, path: &Path) -> VijeoResult<Cfb> {
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("swxcf")) {
             self.swx_cache.open_swx(path)
         } else {

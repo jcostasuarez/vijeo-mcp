@@ -37,6 +37,7 @@
 
 mod data_logging;
 mod recipes;
+pub mod resources;
 mod security;
 
 use std::io::Cursor;
@@ -53,7 +54,23 @@ pub use crate::tagdb::{
     AlarmUpdateDynamicText,
 };
 pub use data_logging::{edit_data_logging_offline, read_data_logging, DataLogEditOp, DataLogEditOutcome};
-pub use recipes::{add_recipe_group, edit_recipes_offline, read_recipes, NewRecipeIngredient, RecipeEditOp, RecipeEditOutcome};
+pub use recipes::{
+    add_ingredient, add_recipe_group, delete_recipe_group, edit_ingredient, edit_recipe_group, edit_recipe_manager,
+    edit_recipes_offline, read_recipes, read_recipes_detailed, remove_ingredient, AddIngredientSpec,
+    IngredientChanges, IngredientSelector, NewRecipeIngredient, RecipeDetails, RecipeDownloadLocation, RecipeEditOp,
+    RecipeEditOutcome, RecipeGroupChanges, RecipeGroupDeleted, RecipeGroupDetails, RecipeGroupType,
+    RecipeIngredientDetails, RecipeManagerChanges, RecipeSendMode, RecipesDetailedReport,
+};
+pub use resources::{
+    add_color_resource, add_image_resource, add_text_resource, delete_color_resource, delete_image_resource,
+    delete_text_resource, edit_color_resource, edit_image_resource, edit_text_resource, list_resources,
+    list_resources_vdz, parse_bitmap_manager, parse_resource_manager, serialize_bitmap_manager,
+    serialize_resource_manager, ColorResourceEdit, ColorResourceInfo, ColorResourceState, ColorResourceStateOp,
+    ColorStateInput, FontResourceInfo, ImageResourceEdit, ImageResourceInfo, ImageResourceState, ImageResourceStateOp,
+    ImageSource, ImageStateInput, ManagedBitmapInfo, RawBitmapDerived, RawBitmapManager, RawBitmapOriginal, RawBstr,
+    RawColorLibrary, RawImageLibrary, RawImageWidget, RawResourceManager, RawRmRow, RawRmWidget, RawTextLibrary,
+    ResourceLibrarySummary, TextResourceEdit, TextResourceInfo, TextResourceState, TextResourceStateOp, TextStateInput,
+};
 pub use security::{
     add_group, add_group_with_privileges, add_user, decode_group_privileges, read_security,
     read_security_target_flags, remove_group, remove_user, set_group, set_password_policy, set_security_config,
@@ -79,6 +96,7 @@ pub struct SubsystemsReport {
     pub security: SecurityReport,
     pub recipes: RecipesReport,
     pub data_logging: DataLoggingReport,
+    pub resources: ResourceLibrarySummary,
 }
 
 // ============================================================================
@@ -156,12 +174,13 @@ pub(super) fn read_recipe_bstr(r: &mut Reader) -> Result<String, String> {
 // 4. Unified helper
 // ============================================================================
 
-/// Reads Security, Recipes, and Data Logging subsystems for `target_index` in one call.
+/// Reads Security, Recipes, Data Logging, and Resource Library subsystems for `target_index` in one call.
 pub fn read_subsystems(cfb: &mut Cfb, target_index: usize) -> VijeoResult<SubsystemsReport> {
     Ok(SubsystemsReport {
         security: read_security(cfb, target_index)?,
         recipes: read_recipes(cfb, target_index)?,
         data_logging: read_data_logging(cfb, target_index)?,
+        resources: list_resources(cfb, target_index)?,
     })
 }
 

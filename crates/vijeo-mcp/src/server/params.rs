@@ -629,7 +629,7 @@ pub struct PanelInsertParams {
     /// Destination panel (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, `MP:\Panel`, `PW:\Window\Panel`, unique name, or PanelID like `P10001`).
     #[serde(alias = "panel_name")]
     pub panel: String,
-    /// Objects to insert (`create`, `from_panel` + `object`, offline `image_path`, offline `from_vdz` + `from_panel`, or with `project`, `toolchest`).
+    /// Objects to insert (`create`, `from_panel` + `object`, offline `image_path`, offline `from_vdz` + `from_panel`, offline `toolchest_part`, or with `project`, `toolchest`).
     pub items: Vec<PanelInsertItem>,
     /// With `path`: save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
     #[serde(default)]

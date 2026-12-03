@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use vijeo_core::{DataLoggingReport, RecipesReport, SecurityReport, TargetConfig};
 
+use crate::subsystems::{decode_group_privileges, SecurityTargetFlags};
 use crate::tagdb::TagDb;
 use crate::validator::catalog::{self, RawDiagnostic};
 
@@ -17,10 +18,24 @@ pub fn validate_subsystems(
     db: Option<&TagDb>,
     out: &mut Vec<RawDiagnostic>,
 ) {
+    validate_subsystems_with_flags(target, security, None, recipes, data_logging, db, out);
+}
+
+/// Validates Security (including target-level `SecurityTargetFlags` from `header_flags[21..25]`),
+/// Recipes, and Data Logging subsystems for `target`.
+pub fn validate_subsystems_with_flags(
+    target: &TargetConfig,
+    security: Option<&SecurityReport>,
+    security_flags: Option<&SecurityTargetFlags>,
+    recipes: Option<&RecipesReport>,
+    data_logging: Option<&DataLoggingReport>,
+    db: Option<&TagDb>,
+    out: &mut Vec<RawDiagnostic>,
+) {
     let section = catalog::hmi_section(&target.name);
 
     match security {
-        Some(sec) => validate_security(target, sec, &section, out),
+        Some(sec) => validate_security(target, sec, security_flags, &section, out),
         None => out.push(catalog::warn_2131_download_security(&section)),
     }
     if let Some(rec) = recipes {
@@ -31,7 +46,13 @@ pub fn validate_subsystems(
     }
 }
 
-fn validate_security(target: &TargetConfig, sec: &SecurityReport, section: &str, out: &mut Vec<RawDiagnostic>) {
+fn validate_security(
+    target: &TargetConfig,
+    sec: &SecurityReport,
+    security_flags: Option<&SecurityTargetFlags>,
+    section: &str,
+    out: &mut Vec<RawDiagnostic>,
+) {
     if !sec.enabled {
         out.push(catalog::warn_2131_download_security(section));
         return;
@@ -53,18 +74,23 @@ fn validate_security(target: &TargetConfig, sec: &SecurityReport, section: &str,
             || d.name.to_ascii_lowercase().contains("biometric")
     });
 
-    // Security group authentication & download permission checks
+    // Security group authentication & download permission checks.
+    // Verified layout (HMIManagers.dll):
+    // - Target-level download security enable is `header_flags[24]` (`SecurityTargetFlags::download_security`).
+    // - Group download privilege is `raw_flags[4]` (`decode_group_privileges().download_security`).
+    // - Group authentication mode is `raw_flags[5]` in 8-byte project-level mode (`fp_only` / `pwd_or_fp` / `pwd_and_fp`).
+    let download_security_enabled = security_flags.is_some_and(|f| f.download_security);
+    let inline_users_mode = sec.users.iter().any(|u| u.id == 0);
     let mut any_download_group = false;
-    let mut download_security_enabled = false;
     for g in &sec.groups {
-        // raw_flags[0]: download access bit; raw_flags[1]: auth mode (0x02 = fingerprint)
-        if g.raw_flags[0] & 0x01 != 0 {
+        let privs = decode_group_privileges(g, inline_users_mode);
+        if privs.download_security {
             any_download_group = true;
         }
-        if g.raw_flags[0] & 0x02 != 0 {
-            download_security_enabled = true;
-        }
-        let uses_fingerprint = g.raw_flags[1] & 0x02 != 0;
+        let uses_fingerprint = matches!(
+            privs.authentication.as_deref(),
+            Some("fp_only" | "pwd_or_fp" | "pwd_and_fp")
+        );
         if uses_fingerprint && !has_biometric_driver {
             out.push(catalog::err_2124_no_biometric_driver(section, &target.name, "Security", &g.name));
         }

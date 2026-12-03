@@ -261,9 +261,60 @@ pub struct TargetConfig {
     /// Custom Welcome Screen and Time Management settings (`PrimaryTarget/Document`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<TargetStartupConfig>,
+    /// Extended target settings (`PrimaryTarget/Document`: runtime/startup, download/network, WebServer/WebGate, remote management, DataSharing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended: Option<TargetExtendedConfig>,
     /// Remaining unlabeled text values from the target properties, in the order stored.
     pub other_values: Vec<String>,
     pub drivers: Vec<IoDriverConfig>,
+}
+
+/// Extended target properties decoded from `PrimaryTarget/Document` (`version >= 0x45`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetExtendedConfig {
+    /// `PrimaryTarget/Document` binary stream version (e.g. `0x53` = 83 in Vijeo-Designer 6.3).
+    pub version: u32,
+    // Runtime / Startup
+    pub buzzer_enabled: bool,
+    pub startup_delay_seconds: u16,
+    pub code_project_integrity_enabled: bool,
+    /// Corner/key sequence to enter runtime configuration: `"None"`, `"TopLeftCorner"`, `"2Corner"`, `"TopLeft2Corner"`, `"3Corner"`, `"TopLeft3Corner"`, or `"CtrlAltZ"`.
+    pub to_configuration: String,
+    /// Control / HMI time slice mode: `"Control Mode"`, `"Balanced Mode"`, or `"HMI Mode"`.
+    pub control_time_slice: String,
+    // Download / Network
+    /// Download method: `"Ethernet"`, `"FileSystem"`, `"Local"`, `"Serial"`, `"USB"`, or `"SelfDownload"`.
+    pub download_method: String,
+    pub include_editor_project: bool,
+    pub preserve_generated_data: bool,
+    pub set_ip_at_runtime: bool,
+    /// Allow FTP at runtime (present on Document `version >= 0x53`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_ftp_at_runtime: Option<bool>,
+    /// Target host name (`None` when disabled or empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host_name: Option<String>,
+    // WebServer / WebGate
+    pub web_server_enabled: bool,
+    pub web_server_port: u16,
+    pub file_browser_enabled: bool,
+    pub webgate_enabled: bool,
+    pub webgate_initial_panel_id: u32,
+    /// WebGate inactivity timeout in minutes (`None` when disabled; `1..=1440` when enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webgate_inactivity_timeout_min: Option<u16>,
+    // Remote Management / DataSharing
+    pub data_sharing_enabled: bool,
+    pub data_sharing_port: u16,
+    /// Vijeo Design'Air / Remote Display enabled (present on Document `version > 0x46`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_display_enabled: Option<bool>,
+    /// Remote Display view-only mode (present on Document `version > 0x46`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_view_only: Option<bool>,
+    /// Target discovery enabled (present on Document `version > 0x46`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_discovery_enabled: Option<bool>,
 }
 
 /// Target Custom Welcome Screen and Time Management configuration (`PrimaryTarget/Document`).
@@ -589,7 +640,71 @@ pub struct ExtendedEquipmentConfigChanges {
     pub new_name: Option<String>,
 }
 
-/// Extended changes for `target_config_set`: ETH1, ETH2, target properties/rename, `DriverConfig`, and equipment.
+/// Requested edits to extended target properties in `PrimaryTarget/Document`.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct TargetExtendedConfigChanges {
+    // Runtime / Startup
+    #[serde(default)]
+    pub buzzer_enabled: Option<bool>,
+    #[serde(default)]
+    pub startup_delay_seconds: Option<u16>,
+    #[serde(default)]
+    pub code_project_integrity_enabled: Option<bool>,
+    /// `"None"`, `"TopLeftCorner"`, `"2Corner"`, `"TopLeft2Corner"`, `"3Corner"`, `"TopLeft3Corner"`, or `"CtrlAltZ"`.
+    #[serde(default)]
+    pub to_configuration: Option<String>,
+    /// `"Control Mode"`, `"Balanced Mode"`, or `"HMI Mode"`.
+    #[serde(default)]
+    pub control_time_slice: Option<String>,
+    // Download / Network
+    /// `"Ethernet"`, `"FileSystem"`, `"Local"`, `"Serial"`, `"USB"`, or `"SelfDownload"`.
+    #[serde(default)]
+    pub download_method: Option<String>,
+    #[serde(default)]
+    pub include_editor_project: Option<bool>,
+    #[serde(default)]
+    pub preserve_generated_data: Option<bool>,
+    #[serde(default)]
+    pub set_ip_at_runtime: Option<bool>,
+    /// Requires Document `version >= 0x53`.
+    #[serde(default)]
+    pub allow_ftp_at_runtime: Option<bool>,
+    /// Non-empty enables and sets target host name; empty `""` disables and clears it.
+    #[serde(default)]
+    pub target_host_name: Option<String>,
+    // WebServer / WebGate
+    #[serde(default)]
+    pub web_server_enabled: Option<bool>,
+    /// `1..=65535`.
+    #[serde(default)]
+    pub web_server_port: Option<u16>,
+    #[serde(default)]
+    pub file_browser_enabled: Option<bool>,
+    #[serde(default)]
+    pub webgate_enabled: Option<bool>,
+    #[serde(default)]
+    pub webgate_initial_panel_id: Option<u32>,
+    /// `0` disables WebGate inactivity timeout; `1..=1440` enables it with that many minutes.
+    #[serde(default)]
+    pub webgate_inactivity_timeout_min: Option<u16>,
+    // Remote Management / DataSharing
+    #[serde(default)]
+    pub data_sharing_enabled: Option<bool>,
+    /// `1025..=65535`.
+    #[serde(default)]
+    pub data_sharing_port: Option<u16>,
+    /// Requires Document `version > 0x46`.
+    #[serde(default)]
+    pub remote_display_enabled: Option<bool>,
+    /// Requires Document `version > 0x46`.
+    #[serde(default)]
+    pub remote_view_only: Option<bool>,
+    /// Requires Document `version > 0x46`.
+    #[serde(default)]
+    pub target_discovery_enabled: Option<bool>,
+}
+
+/// Extended changes for `target_config_set`: ETH1, ETH2, target properties/rename, extended runtime/WebGate/remote settings, `DriverConfig`, and equipment.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ExtendedTargetConfigChanges {
     #[serde(default)]
@@ -598,6 +713,9 @@ pub struct ExtendedTargetConfigChanges {
     pub eth2: Option<Eth2ConfigChanges>,
     #[serde(default)]
     pub props: Option<TargetPropsConfigChanges>,
+    /// Extended target settings (`PrimaryTarget/Document`: buzzer, startup delay, download method, WebServer, WebGate, DataSharing, Remote Display, etc.).
+    #[serde(default)]
+    pub extended: Option<TargetExtendedConfigChanges>,
     #[serde(default)]
     pub drivers: Vec<DriverConfigChange>,
     #[serde(default)]

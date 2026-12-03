@@ -5,10 +5,12 @@ use vijeo_core::*;
 use crate::{actions, panel_ops, screens, subsystems, swx, validator, vdz};
 
 use super::offline_ops::{
-    apply_initial_panel_id, apply_security_user_edit_op, apply_variables_on_cfb, clone_panel_dispatch,
-    collect_welcome_screen_data_ops, map_action_edit_op, map_datalog_edit_op, map_recipe_edit_op,
-    resolve_scan_group_location, select_single_target, swx_changes_from_extended, sync_equipment_remove_in_tagdb,
-    sync_equipment_renames_in_tagdb, sync_scan_group_rename_in_tagdb, sync_scan_group_to_tagdb, target_index,
+    apply_extended_target_settings, apply_initial_panel_id, apply_language_edit_ops_on_cfb,
+    apply_security_user_edit_op, apply_variables_on_cfb, build_panel_props_edit_changes, check_vdz_or_swx_input,
+    clone_panel_dispatch, collect_welcome_screen_data_ops, insert_panel_items_offline, map_action_edit_op,
+    map_datalog_edit_op, map_recipe_edit_op, resolve_scan_group_location, resolve_src_vdz_target_index,
+    select_single_target, swx_changes_from_extended, sync_equipment_remove_in_tagdb, sync_equipment_renames_in_tagdb,
+    sync_scan_group_rename_in_tagdb, sync_scan_group_to_tagdb, target_index,
 };
 use super::{check_vdz_input, Cfb, Vd63Backend};
 
@@ -34,6 +36,11 @@ fn batch_step_kind(step: &VdzBatchStep) -> &'static str {
         VdzBatchStep::DataLogging { .. } => "data_logging",
         VdzBatchStep::PopupWindowEdit { .. } => "popup_window_edit",
         VdzBatchStep::TargetMigrate { .. } => "target_migrate",
+        VdzBatchStep::PanelPropsEdit { .. } => "panel_props_edit",
+        VdzBatchStep::PanelMove { .. } => "panel_move",
+        VdzBatchStep::PanelFolderDelete { .. } => "panel_folder_delete",
+        VdzBatchStep::PanelImport { .. } => "panel_import",
+        VdzBatchStep::Languages { .. } => "languages",
     }
 }
 
@@ -191,6 +198,7 @@ impl Vd63Backend {
                 if changes.download.is_none()
                     && changes.eth2.is_none()
                     && changes.props.is_none()
+                    && changes.extended.is_none()
                     && changes.drivers.is_empty()
                     && changes.equipment.is_empty()
                 {
@@ -217,6 +225,8 @@ impl Vd63Backend {
                 if let Some(ch) = apply_initial_panel_id(cfb, &t, changes)? {
                     edit.changes.push(ch);
                 }
+                let ext_changes = apply_extended_target_settings(cfb, &t, changes)?;
+                edit.changes.extend(ext_changes);
                 if let Some(new_name) = changes.props.as_ref().and_then(|p| p.new_name.as_deref()) {
                     let trimmed = new_name.trim();
                     if !trimmed.is_empty() {
@@ -229,11 +239,13 @@ impl Vd63Backend {
                 let created = match kind {
                     PanelKind::Base => screens::create_panel(cfb, k, name, folder.as_deref())
                         .map_err(|e| VijeoError::invalid(&step_field, e))?,
+                    PanelKind::Master => screens::create_master_panel(cfb, k, name, folder.as_deref())
+                        .map_err(|e| VijeoError::invalid(&step_field, e))?,
                     PanelKind::Popup => {
                         if folder.as_deref().is_some_and(|f| !f.trim().is_empty()) {
                             return Err(VijeoError::invalid(
                                 &step_field,
-                                "folder is only supported when creating base panels (not popup windows)",
+                                "folder is only supported when creating base or master panels (not popup windows)",
                             ));
                         }
                         screens::create_popup_window(cfb, k, name)
@@ -328,7 +340,7 @@ impl Vd63Backend {
                 if items.is_empty() {
                     return Err(VijeoError::invalid(&step_field, "items is empty"));
                 }
-                let res = panel_ops::insert_panel_offline(
+                let res = insert_panel_items_offline(
                     cfb,
                     k,
                     group.as_deref(),
@@ -336,8 +348,7 @@ impl Vd63Backend {
                     items,
                     Some(&self.inst.frame_dir),
                     false,
-                )
-                .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                )?;
                 warnings.extend(res.warnings);
                 Ok(format!("panel_insert ({}): {} change(s)", res.screen.path(), res.changes.len()))
             }
@@ -531,6 +542,103 @@ impl Vd63Backend {
                     outcome.before_resolution.as_deref().unwrap_or("?"),
                     outcome.after_model,
                     outcome.after_resolution
+                ))
+            }
+            VdzBatchStep::PanelPropsEdit {
+                group,
+                panel,
+                back_color,
+                description,
+                security_group,
+                publish_to_webgate,
+                publish_to,
+                panel_id,
+            } => {
+                let changes_spec = build_panel_props_edit_changes(
+                    back_color.as_deref(),
+                    description.as_deref(),
+                    security_group.as_deref(),
+                    *publish_to_webgate,
+                    publish_to.as_deref(),
+                    *panel_id,
+                )?;
+                let edited = screens::edit_panel_props(cfb, k, group.as_deref(), panel, &changes_spec, false)
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                Ok(format!(
+                    "panel_props_edit ({}): {} change(s)",
+                    edited.panel.path,
+                    edited.changes.len()
+                ))
+            }
+            VdzBatchStep::PanelMove { group, panel, dest_folder } => {
+                let dest = dest_folder.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let moved = screens::move_panel(cfb, k, group.as_deref(), panel, dest)
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                Ok(format!("panel_move: {} → {} (id={})", moved.old_path, moved.path, moved.id))
+            }
+            VdzBatchStep::PanelFolderDelete { group, path, recursive, force } => {
+                let deleted = screens::delete_panel_folder(cfb, k, group.as_deref(), path, *recursive, *force)
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                if !deleted.dangling_references.is_empty() {
+                    warnings.push(format!(
+                        "{step_field}: {} dangling reference(s) left after deleting folder {}",
+                        deleted.dangling_references.len(),
+                        deleted.path
+                    ));
+                }
+                Ok(format!(
+                    "panel_folder_delete: {} ({} panel(s), {} subfolder(s))",
+                    deleted.path,
+                    deleted.deleted_panels.len(),
+                    deleted.deleted_subfolders.len()
+                ))
+            }
+            VdzBatchStep::PanelImport {
+                from_vdz,
+                from_target,
+                from_group,
+                from_panel,
+                name,
+                folder,
+                replace,
+            } => {
+                check_vdz_or_swx_input(&format!("{step_field}.from_vdz"), from_vdz)?;
+                let src_k = resolve_src_vdz_target_index(from_vdz, from_target.as_deref(), &format!("{step_field}.from_target"))?;
+                let replacements: Vec<(String, String)> = replace.iter().map(|r| (r.old.clone(), r.new.clone())).collect();
+                let opts = panel_ops::CrossVdzPanelImportOptions {
+                    src_vdz_path: from_vdz,
+                    src_target_index: src_k,
+                    src_group: from_group.as_deref(),
+                    src_panel: from_panel,
+                    dst_name: name.as_deref(),
+                    dst_folder: folder.as_deref(),
+                    replacements: &replacements,
+                    dry_run: false,
+                };
+                let res = panel_ops::import_panel_from_vdz(cfb, k, &opts)
+                    .map_err(|e| VijeoError::invalid(&step_field, e))?;
+                warnings.extend(res.insert.warnings);
+                let disp = if res.created.group == screens::BASE {
+                    format!("BP:\\{}", res.created.path)
+                } else {
+                    res.created.path
+                };
+                Ok(format!(
+                    "panel_import: {disp} (id={}, {} object(s))",
+                    res.created.id,
+                    res.insert.objects.len()
+                ))
+            }
+            VdzBatchStep::Languages { operations } => {
+                if operations.is_empty() {
+                    return Err(VijeoError::invalid(&step_field, "operations is empty"));
+                }
+                let (changes, info) =
+                    apply_language_edit_ops_on_cfb(cfb, k, operations, &format!("{step_field}.operations"), false)?;
+                Ok(format!(
+                    "languages: {} operation(s) ({} language(s))",
+                    changes.len(),
+                    info.languages.len()
                 ))
             }
         }
@@ -1203,6 +1311,296 @@ mod tests {
         assert_eq!(sc.secured_panel_id, Some(first_base.number));
         assert_eq!(sc.unsecured_panel_action, "no_change");
         assert_eq!(sc.secured_object_action, "login_panel");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal valid 2x2 24-bit Windows BMP for offline image-insert integration testing.
+    fn tiny_bmp_2x2() -> Vec<u8> {
+        let mut b = Vec::with_capacity(70);
+        // BITMAPFILEHEADER (14 bytes)
+        b.extend_from_slice(b"BM");
+        b.extend_from_slice(&70u32.to_le_bytes()); // file size
+        b.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        b.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        // BITMAPINFOHEADER (40 bytes)
+        b.extend_from_slice(&40u32.to_le_bytes()); // header size
+        b.extend_from_slice(&2i32.to_le_bytes()); // width
+        b.extend_from_slice(&2i32.to_le_bytes()); // height
+        b.extend_from_slice(&1u16.to_le_bytes()); // planes
+        b.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        b.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        b.extend_from_slice(&16u32.to_le_bytes()); // image size (2 rows × 8 bytes)
+        b.extend_from_slice(&2835i32.to_le_bytes()); // x ppm
+        b.extend_from_slice(&2835i32.to_le_bytes()); // y ppm
+        b.extend_from_slice(&0u32.to_le_bytes()); // colors used
+        b.extend_from_slice(&0u32.to_le_bytes()); // important colors
+        // 2 rows of 2 BGR pixels + 2 padding bytes per row = 16 bytes
+        b.extend_from_slice(&[0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0, 0]);
+        b.extend_from_slice(&[0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0, 0]);
+        b
+    }
+
+    #[test]
+    fn vdz_batch_p0_end_to_end_security_extended_panels_media_import_languages() {
+        let corpus_dst = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(r"..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz");
+        let corpus_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(r"..\..\docs\reference\vd-6.3\corpus\McpAlarmas.vdz");
+        if !corpus_dst.is_file() || !corpus_src.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vijeo-batch-p0-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work.vdz");
+        std::fs::copy(&corpus_dst, &work).unwrap();
+        let bmp_path = dir.join("logo_test.bmp");
+        std::fs::write(&bmp_path, tiny_bmp_2x2()).unwrap();
+
+        let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
+        let cfg = backend.config().unwrap();
+
+        // Read existing language & first translation row ID before editing.
+        let lang_before = cfg.file_languages(&work, None, true).unwrap();
+        assert_eq!(lang_before.languages.len(), 1);
+        let first_str_id = lang_before
+            .translations
+            .as_ref()
+            .and_then(|rows| rows.first())
+            .map(|r| r.string_id)
+            .expect("expected at least one string_id in LangManagerData");
+
+        // Execute all new P0 batch steps in a single transactional vdz_batch!
+        let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
+            // P0 #2: Security groups (level 2 + privileges), set_group, set_config flags, password policy
+            {
+                "step": "security_users",
+                "operations": [
+                    {
+                        "op": "add_group",
+                        "name": "Operators",
+                        "level": 2,
+                        "download_security": true,
+                        "data_manager_security": "read_write",
+                        "webgate_security": "read_write"
+                    },
+                    {
+                        "op": "set_group",
+                        "name": "Operators",
+                        "new_name": "Supervisors",
+                        "level": 4,
+                        "download_security": true,
+                        "data_manager_security": "read_write_delete"
+                    },
+                    {
+                        "op": "set_config",
+                        "target_security_enabled": true,
+                        "secured_object_display": "gray_out",
+                        "webgate_security": true,
+                        "data_manager_security": "use_security",
+                        "download_security": true
+                    },
+                    {
+                        "op": "set_password_policy",
+                        "expire_after_days": 90,
+                        "max_attempts": 5,
+                        "min_length": 8,
+                        "min_uppercase": 1,
+                        "min_lowercase": 1,
+                        "min_digits_or_special": 1
+                    }
+                ]
+            },
+            // P0 #3: Extended target settings
+            {
+                "step": "config",
+                "changes": {
+                    "extended": {
+                        "buzzer_enabled": false,
+                        "startup_delay_seconds": 5,
+                        "to_configuration": "CtrlAltZ",
+                        "control_time_slice": "HMI Mode",
+                        "download_method": "Ethernet",
+                        "allow_ftp_at_runtime": true,
+                        "target_host_name": "HMI-P0-TEST",
+                        "web_server_enabled": true,
+                        "web_server_port": 8080,
+                        "webgate_enabled": true,
+                        "webgate_inactivity_timeout_min": 20,
+                        "data_sharing_enabled": true,
+                        "data_sharing_port": 6010,
+                        "remote_display_enabled": true,
+                        "remote_view_only": true,
+                        "target_discovery_enabled": true
+                    }
+                }
+            },
+            // P0 #1: Master panel create, folder create, base panel create + move + props edit + folder delete
+            { "step": "panel_create", "kind": "master", "name": "MasterP0" },
+            { "step": "panel_folder_create", "path": "FolderMoveDst" },
+            { "step": "panel_folder_create", "path": "FolderToDelete" },
+            { "step": "panel_create", "kind": "base", "name": "PanelMoved", "folder": "FolderToDelete" },
+            { "step": "panel_move", "group": "base", "panel": "FolderToDelete\\PanelMoved", "dest_folder": "FolderMoveDst" },
+            { "step": "panel_folder_delete", "group": "base", "path": "FolderToDelete", "recursive": false },
+            {
+                "step": "panel_props_edit",
+                "group": "base",
+                "panel": "FolderMoveDst\\PanelMoved",
+                "back_color": "#112233",
+                "description": "Moved P0 panel",
+                "security_group": "Supervisors",
+                "publish_to_webgate": true
+            },
+            // P0 #4: Image insert + cross-VDZ object copy + cross-VDZ whole panel import
+            {
+                "step": "panel_insert",
+                "group": "base",
+                "panel": "FolderMoveDst\\PanelMoved",
+                "items": [
+                    {
+                        "image_path": bmp_path.to_string_lossy(),
+                        "name": "LogoP0",
+                        "x": 10,
+                        "y": 15,
+                        "width": 40,
+                        "height": 40
+                    },
+                    {
+                        "from_vdz": corpus_src.to_string_lossy(),
+                        "from_panel": "Panel1",
+                        "x": 100,
+                        "y": 50
+                    }
+                ]
+            },
+            {
+                "step": "panel_import",
+                "from_vdz": corpus_src.to_string_lossy(),
+                "from_panel": "Panel1",
+                "name": "ImportedAlarmasPanel",
+                "folder": "FolderMoveDst"
+            },
+            // P0 #5: Languages & batch translations
+            {
+                "step": "languages",
+                "operations": [
+                    { "op": "add", "name": "Spanish" },
+                    { "op": "set_active", "language": "Spanish" },
+                    { "op": "set_initial", "language": "Spanish" },
+                    { "op": "set_default_font", "language": "Spanish", "properties": { "font_face": "Arial", "font_size": "12" } },
+                    {
+                        "op": "import_translations",
+                        "rows": [
+                            { "string_id": first_str_id, "texts": { "Spanish": "Texto Traducido P0" } }
+                        ]
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+
+        let res = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps,
+                save_as: None,
+                overwrite: true,
+                validate_after: true,
+                fail_on_validation_errors: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(res.written, "{res:?}");
+        assert_eq!(res.steps_executed, 12);
+
+        // Verify VD2105 did NOT falsely fire (Supervisors has level=4 AND download_security=true).
+        let post_val = res.validation.as_ref().expect("validation report");
+        assert!(
+            !post_val.diagnostics.iter().any(|d| d.code == Some(2105)),
+            "VD2105 must not fire when a group has download_security=true: {:?}",
+            post_val.diagnostics
+        );
+
+        // Verify P0 #2 security persistence.
+        let subs = cfg.file_subsystems(&work, None, SubsystemSection::Security).unwrap();
+        let sec = subs.security.unwrap();
+        assert!(sec.groups.iter().any(|g| g.name == "Supervisors" && g.level == 4), "{:?}", sec.groups);
+        let flags = subs.security_target_flags.expect("security_target_flags");
+        assert_eq!(flags.secured_object_display, "gray_out");
+        assert!(flags.webgate_security);
+        assert_eq!(flags.data_manager_security, "use_security");
+        assert!(flags.download_security);
+        let pol = sec.password_policy.expect("password_policy");
+        assert_eq!((pol.expire_after_days, pol.max_attempts, pol.min_length), (90, 5, 8));
+
+        // Verify P0 #3 extended target settings persistence via target_config.
+        let pcfg = cfg.file_config(&work, None).unwrap();
+        let ext = pcfg.targets[0].extended.as_ref().expect("extended config");
+        assert!(!ext.buzzer_enabled);
+        assert_eq!(ext.startup_delay_seconds, 5);
+        assert_eq!(ext.to_configuration, "CtrlAltZ");
+        assert_eq!(ext.control_time_slice, "HMI Mode");
+        assert_eq!(ext.download_method, "Ethernet");
+        assert_eq!(ext.allow_ftp_at_runtime, Some(true));
+        assert_eq!(ext.target_host_name.as_deref(), Some("HMI-P0-TEST"));
+        assert!(ext.web_server_enabled);
+        assert_eq!(ext.web_server_port, 8080);
+        assert!(ext.webgate_enabled);
+        assert_eq!(ext.webgate_inactivity_timeout_min, Some(20));
+        assert!(ext.data_sharing_enabled);
+        assert_eq!(ext.data_sharing_port, 6010);
+        assert_eq!(ext.remote_display_enabled, Some(true));
+        assert_eq!(ext.remote_view_only, Some(true));
+        assert_eq!(ext.target_discovery_enabled, Some(true));
+
+        // Verify P0 #1 panels (master created, base moved, props read back, folder deleted).
+        let all_screens = cfg.file_screens(&work, None).unwrap();
+        assert!(all_screens.iter().any(|s| s.group == "Master Panels" && s.name == "MasterP0"));
+        assert!(all_screens.iter().any(|s| s.group == "Base Panels" && s.path == "FolderMoveDst\\PanelMoved"));
+        assert!(all_screens.iter().any(|s| s.group == "Base Panels" && s.path == "FolderMoveDst\\ImportedAlarmasPanel"));
+        let props_read = cfg
+            .vdz_panel_props_edit(&VdzPanelPropsEditRequest {
+                path: work.clone(),
+                target: None,
+                group: Some("base".into()),
+                panel: "FolderMoveDst\\PanelMoved".into(),
+                back_color: None,
+                description: None,
+                security_group: None,
+                publish_to_webgate: None,
+                publish_to: None,
+                panel_id: None,
+                save_as: None,
+                overwrite: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(!props_read.written);
+        assert_eq!(props_read.back_color, "112233");
+        assert_eq!(props_read.description, "Moved P0 panel");
+        assert_eq!(props_read.security_group, "Supervisors");
+        assert!(props_read.publish_to_webgate);
+
+        // Verify P0 #4 inserted Image object on PanelMoved.
+        let objs = cfg.file_panel_objects(&work, None, Some("base"), "FolderMoveDst\\PanelMoved").unwrap();
+        assert!(objs.objects.iter().any(|o| o.name == "LogoP0" && o.kind == "Image"), "{:?}", objs.objects);
+
+        // Verify P0 #5 languages & translations persisted.
+        let lang_after = cfg.file_languages(&work, None, true).unwrap();
+        assert_eq!(lang_after.languages.len(), 2);
+        let es = lang_after.languages.iter().find(|l| l.name == "Spanish").expect("Spanish");
+        assert!(es.is_initial && es.is_active);
+        assert!(es.default_font.contains("Arial"), "{}", es.default_font);
+        let row = lang_after
+            .translations
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|r| r.string_id == first_str_id)
+            .unwrap();
+        assert_eq!(row.texts.get("Spanish").map(String::as_str), Some("Texto Traducido P0"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

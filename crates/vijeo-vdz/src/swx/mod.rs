@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use vijeo_core::{IoDriverConfig, IoEquipmentConfig, ScanGroupInfo, TargetConfig, VijeoError, VijeoResult};
+use vijeo_core::{IoDriverConfig, IoEquipmentConfig, ScanGroupInfo, TargetConfig, TargetExtendedConfig, VijeoError, VijeoResult};
 
 pub use drivers::*;
 pub use network::*;
@@ -283,7 +283,9 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
             _ if storages.len() == 1 => first_name.clone().unwrap_or_else(|| storage.clone()),
             _ => storage.clone(),
         };
-        let props = target_props(&stream(c, &format!("{base}/PrimaryTarget/Document")).unwrap_or_default());
+        let doc_bytes = stream(c, &format!("{base}/PrimaryTarget/Document")).unwrap_or_default();
+        let props = target_props(&doc_bytes);
+        let extended = read_target_extended_settings(&doc_bytes).map(target_extended_to_config);
         let drivers_cfg = drivers(c, storage, &base);
         out.push(TargetConfig {
             name,
@@ -296,11 +298,41 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
             download: props.download,
             splash_file: props.splash_file,
             startup: props.startup,
+            extended,
             other_values: props.other_values,
             drivers: drivers_cfg,
         });
     }
     out
+}
+
+/// Converts low-level [`TargetExtendedSettings`] to the strongly-typed [`TargetExtendedConfig`] domain struct.
+pub fn target_extended_to_config(s: TargetExtendedSettings) -> TargetExtendedConfig {
+    TargetExtendedConfig {
+        version: s.version,
+        buzzer_enabled: s.buzzer_enabled,
+        startup_delay_seconds: s.startup_delay_seconds,
+        code_project_integrity_enabled: s.code_project_integrity_enabled,
+        to_configuration: TargetExtendedSettings::to_configuration_name(s.to_configuration).to_owned(),
+        control_time_slice: TargetExtendedSettings::control_time_slice_name(s.control_time_slice).to_owned(),
+        download_method: TargetExtendedSettings::download_method_name(s.download_method).to_owned(),
+        include_editor_project: s.include_editor_project,
+        preserve_generated_data: s.preserve_generated_data,
+        set_ip_at_runtime: s.set_ip_at_runtime,
+        allow_ftp_at_runtime: s.allow_ftp_at_runtime,
+        target_host_name: s.target_host_name,
+        web_server_enabled: s.web_server_enabled,
+        web_server_port: s.web_server_port,
+        file_browser_enabled: s.file_browser_enabled,
+        webgate_enabled: s.webgate_enabled,
+        webgate_initial_panel_id: s.webgate_initial_panel_id,
+        webgate_inactivity_timeout_min: s.webgate_inactivity_timeout_min,
+        data_sharing_enabled: s.data_sharing_enabled,
+        data_sharing_port: s.data_sharing_port,
+        remote_display_enabled: s.remote_display_enabled,
+        remote_view_only: s.remote_view_only,
+        target_discovery_enabled: s.target_discovery_enabled,
+    }
 }
 
 

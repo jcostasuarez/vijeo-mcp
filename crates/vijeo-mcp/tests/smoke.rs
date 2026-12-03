@@ -122,7 +122,7 @@ fn smoke_list_and_catalog() {
     ] {
         assert!(!names.contains(&removed), "duplicate tool {removed} should have been removed");
     }
-    assert!(!names.iter().any(|n| n.starts_with("panel_export") || n.contains("download") || (n.contains("import") && *n != "variables_import")));
+    assert!(!names.iter().any(|n| n.starts_with("panel_export") || n.contains("download") || (n.contains("import") && *n != "variables_import" && *n != "vdz_panel_import")));
 
     // MCP resources (reference guides).
     let res_list = c.request("resources/list", json!({}));
@@ -690,7 +690,7 @@ fn smoke_wave6_offline_tools() {
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 72, "expected 72 MCP tools, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 78, "expected 78 MCP tools, got {}: {names:?}", names.len());
     for t in [
         "vdz_panel_folder_rename",
         "vdz_popup_window_edit",
@@ -972,7 +972,7 @@ fn smoke_offline_only_mode() {
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 55, "expected 55 tools with --offline-only, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 61, "expected 61 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",

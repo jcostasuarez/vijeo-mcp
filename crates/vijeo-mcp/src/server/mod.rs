@@ -65,9 +65,15 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("variable_type_impact", Capability::OfflineVariables),
     ("variable_rename_preview", Capability::OfflineVariables),
     ("vdz_panel_clone", Capability::OfflineVariables),
+    ("vdz_panel_props_edit", Capability::OfflineVariables),
+    ("vdz_panel_move", Capability::OfflineVariables),
     ("vdz_panel_folder_create", Capability::OfflineVariables),
     ("vdz_panel_folder_rename", Capability::OfflineVariables),
+    ("vdz_panel_folder_delete", Capability::OfflineVariables),
+    ("vdz_panel_import", Capability::OfflineVariables),
     ("vdz_popup_window_edit", Capability::OfflineVariables),
+    ("vdz_language_list", Capability::OfflineVariables),
+    ("vdz_language_edit", Capability::OfflineVariables),
     ("vdz_equipment_add", Capability::OfflineVariables),
     ("vdz_equipment_remove", Capability::OfflineVariables),
     ("vdz_scangroup_edit", Capability::OfflineVariables),
@@ -751,7 +757,58 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_folder_rename(&p)).await
     }
 
-    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_folder_create`, `panel_folder_rename`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_rename`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, `data_logging`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
+    /// Reads and/or edits panel `WindowObject` properties (`back_color` `"RRGGBB"`, `description`, `security_group`, `publish_to_webgate` / `publish_to` `"HMIRuntime"`/`"WebGate"`/`"All"`, `panel_id`) directly in a `.vdz`. Omit all edit fields to read current properties without modifying the file. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_panel_props_edit(&self, Parameters(p): Parameters<VdzPanelPropsEditRequest>) -> ToolResult<VdzPanelPropsEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_props_edit(&p)).await
+    }
+
+    /// Moves a base, master, or popup panel to another folder (or to root when `dest_folder` is omitted/empty) directly in a `.vdz` without changing its `PanelID` or `name_id`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_move(&self, Parameters(p): Parameters<VdzPanelMoveRequest>) -> ToolResult<VdzPanelMoveResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_move(&p)).await
+    }
+
+    /// Deletes a panel folder (`Base Panels`, `Master Panels`, or `Popup Windows`) directly in a `.vdz`. Refuses non-empty folders unless `recursive: true`, prevents deleting the last base panel, and checks `PanelID` references unless `force: true`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_folder_delete(&self, Parameters(p): Parameters<VdzPanelFolderDeleteRequest>) -> ToolResult<VdzPanelFolderDeleteResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_folder_delete(&p)).await
+    }
+
+    /// Imports a whole base panel or popup window (including all objects, remapped `LangManagerData` strings & fonts, embedded `BitmapManager` images, and destination variable OID resolution with missing-variable warnings) from another `.vdz` or `.SwxCF` (`from_vdz` + `from_panel`) directly into a `.vdz`. Supports `name`, `folder`, `replace`, `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_import(&self, Parameters(p): Parameters<VdzPanelImportRequest>) -> ToolResult<VdzPanelImportResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_panel_import(&p)).await
+    }
+
+    /// Lists target languages (index, name, description, default font, entry count, initial/active flags) from a `.vdz`/`.SwxCF` (`path`) or open project (`project`). Pass `include_translations: true` (with optional `limit`/`offset`) to export all translation rows (`string_id` → `{language: text}`).
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_language_list(&self, Parameters(p): Parameters<VdzLanguageListParams>) -> ToolResult<VdzLanguageListResult> {
+        self.blocking(move |b| {
+            let cfg = ops(b.config(), Capability::OfflineVariables, b)?;
+            let mut res = match (p.project, &p.path) {
+                (Some(id), None) => cfg.project_languages(ProjectId(id), p.target.as_deref(), p.include_translations, p.sync_from_ui)?,
+                (None, Some(path)) => cfg.file_languages(path, p.target.as_deref(), p.include_translations)?,
+                _ => return Err(VijeoError::invalid("project/path", "specify exactly one of the two")),
+            };
+            if let Some(all_rows) = res.translations.take() {
+                let (rows, total, truncated) = paginate(all_rows, p.offset, p.limit);
+                res.translations = Some(rows);
+                res.translations_total = Some(total);
+                res.translations_truncated = Some(truncated);
+            }
+            Ok(res)
+        })
+        .await
+    }
+
+    /// Manages target languages and batch translations directly in a `.vdz` (`LangManagerData`): `add`, `remove`, `rename`, `set_initial`, `set_active`, `set_default_font`, and `import_translations`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_language_edit(&self, Parameters(p): Parameters<VdzLanguageEditRequest>) -> ToolResult<VdzLanguageEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_language_edit(&p)).await
+    }
+
+    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_props_edit`, `panel_move`, `panel_folder_create`, `panel_folder_rename`, `panel_folder_delete`, `panel_import`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_rename`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, `data_logging`, `popup_window_edit`, `target_migrate`, `languages`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_batch(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzBatchRequest>) -> ToolResult<VdzBatchResult> {
         self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_batch(&p)).await
@@ -869,7 +926,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Creates, modifies, or deletes security users, groups, and target security config (`add`, `set`, `remove`, `add_group`, `remove_group`, `set_config` for logout panels `secured_panel_id`/`unsecured_panel_id`/`secured_object_panel_id`, inactivity timeout, mode, and `target_security_enabled`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
+    /// Creates, modifies, or deletes security users, groups, target security config, and password policy (`add`, `set`, `remove`, `add_group`, `set_group`, `remove_group`, `set_config` incl. logout panels, inactivity timeout, mode, `secured_object_display`, `webgate_security`, `data_manager_security`, `download_security`, and `set_password_policy`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_security_user_edit(&self, Parameters(p): Parameters<VdzSecurityUserEditRequest>) -> ToolResult<VdzSecurityUserEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_security_user_edit(&p)).await
@@ -957,7 +1014,7 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.build(), Capability::Build, b)?.feedback(ProjectId(p.project))).await
     }
 
-    /// Drivers, equipment (with `scan_group_details`: name, storage, `scan_mode`, `scan_interval`, `scan_rate_display`, `scan_rate_ms`, `data_sharing`), and download properties of each target (`project` or `path`).
+    /// Drivers, equipment (with `scan_group_details`: name, storage, `scan_mode`, `scan_interval`, `scan_rate_display`, `scan_rate_ms`, `data_sharing`), download properties, startup/time settings, and extended target settings (`extended`: buzzer, startup delay, download method, WebServer, WebGate, DataSharing, Remote Display) of each target (`project` or `path`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn target_config(&self, Parameters(p): Parameters<TargetConfigParams>) -> ToolResult<ProjectConfig> {
         self.blocking(move |b| {
@@ -971,7 +1028,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edits offline in a `.vdz`: ETH1 (`download`), ETH2 (`eth2`), target properties/rename/initial panel/welcome screen/time management (`props`: `description`, `download_path`, `serial_port`, `baud_rate`, `new_name`, `initial_panel_id`, `welcome_screen_enabled`, `welcome_screen_file`, `welcome_screen_source_path`, `time_management_enabled`, `time_management_type`, `auto_start_time_enabled`, `auto_start_time_seconds`, `sntp_server`), driver settings (`drivers`), and equipment (`equipment`, incl. renaming via `new_name` updating `ProtocolList`/`NameServer`/`TagDatabase`, serial/IEC/backup, and scan rate `scan_mode`/`scan_interval`/`scan_rate_ms` across `fast`/`medium`/`slow`/`user_defined` `MM:SS`). Supports `dry_run` and `validate: true` (returns `validation_diff`).
+    /// Edits offline in a `.vdz`: ETH1 (`download`), ETH2 (`eth2`), target properties/rename/initial panel/welcome screen/time management (`props`), extended target settings (`extended`: buzzer, startup delay, code integrity, to_configuration, control_time_slice, download_method, include_editor_project, preserve_generated_data, set_ip_at_runtime, allow_ftp_at_runtime, target_host_name, web_server_enabled/port, file_browser_enabled, webgate_enabled/initial_panel_id/inactivity_timeout_min, data_sharing_enabled/port, remote_display_enabled/view_only, target_discovery_enabled), driver settings (`drivers`), and equipment (`equipment`, incl. renaming via `new_name`, serial/IEC/backup, and scan rate `scan_mode`/`scan_interval`/`scan_rate_ms`). Supports `dry_run` and `validate: true` (returns `validation_diff`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn target_config_set(&self, Parameters(p): Parameters<TargetConfigSetParams>) -> ToolResult<ConfigEditResult> {
         self.blocking(move |b| {
@@ -1181,7 +1238,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Creates an empty base panel (`kind: "base"`, default) or a new popup window (`kind: "popup"`, with empty inner `Panel1`) offline in a `.vdz` (`path`, with `folder`/`save_as`/`overwrite`/`dry_run`) or in an open project (`project`).
+    /// Creates an empty base panel (`kind: "base"`, default), a new popup window (`kind: "popup"`, with empty inner `Panel1`), or an empty master panel (`kind: "master"`, offline `path` mode) offline in a `.vdz` (`path`, with `folder`/`save_as`/`overwrite`/`dry_run`) or in an open project (`project`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_create(&self, Parameters(p): Parameters<PanelCreateParams>) -> ToolResult<PanelCreateOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1257,7 +1314,11 @@ impl VijeoServer {
                 })
             }
             (None, Some(path)) => {
-                let group = p.group.or_else(|| (p.kind == PanelKind::Popup).then(|| "Popup Windows".to_owned()));
+                let group = p.group.or_else(|| match p.kind {
+                    PanelKind::Popup => Some("Popup Windows".to_owned()),
+                    PanelKind::Master => Some("Master Panels".to_owned()),
+                    PanelKind::Base => None,
+                });
                 let kind = (p.kind == PanelKind::Popup && !p.panel.contains('\\') && !p.panel.contains('/'))
                     .then_some(PanelKind::Popup);
                 let req = VdzPanelRenameRequest {
@@ -1315,7 +1376,11 @@ impl VijeoServer {
                 })
             }
             (None, Some(path)) => {
-                let group = p.group.or_else(|| (p.kind == PanelKind::Popup).then(|| "Popup Windows".to_owned()));
+                let group = p.group.or_else(|| match p.kind {
+                    PanelKind::Popup => Some("Popup Windows".to_owned()),
+                    PanelKind::Master => Some("Master Panels".to_owned()),
+                    PanelKind::Base => None,
+                });
                 let req = VdzPanelDeleteRequest {
                     path,
                     target: p.target,
@@ -1525,7 +1590,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Inserts objects (`create`, `from_panel` + `object`, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
+    /// Inserts objects (`create`, `from_panel` + `object`, offline `image_path` PNG/JPG/BMP, offline `from_vdz` + `from_panel` cross-VDZ object copy, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1770,6 +1835,12 @@ mod tests {
             "panel_delete",
             "vdz_panel_folder_create",
             "vdz_panel_folder_rename",
+            "vdz_panel_folder_delete",
+            "vdz_panel_props_edit",
+            "vdz_panel_move",
+            "vdz_panel_import",
+            "vdz_language_list",
+            "vdz_language_edit",
             "panel_edit",
             "panel_insert",
             "variables_import",

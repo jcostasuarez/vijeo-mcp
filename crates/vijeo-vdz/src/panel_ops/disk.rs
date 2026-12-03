@@ -231,19 +231,93 @@ fn clone_node_lang_strings_with_map(
     lang: &mut LangTable,
     remapped: &mut HashMap<u32, u32>,
 ) -> Result<usize, String> {
+    remap_node_lang_string_ids(node, &mut |id| {
+        if let Some(&mapped) = remapped.get(&id) {
+            return Ok(Some(mapped));
+        }
+        if lang.has(id) {
+            let new_id = lang.clone_entry(id)?;
+            remapped.insert(id, new_id);
+            return Ok(Some(new_id));
+        }
+        Ok(None)
+    })
+}
+
+/// Copies all on-disk `string_id`s referenced by `node` (and its children) from `src_lang`
+/// into `dst_lang`, preserving localized texts AND per-entry `CLanguageFont` v4 overrides,
+/// and rewrites every `string_id` in `node` to its freshly allocated ID in `dst_lang`.
+///
+/// Returns the number of `string_id` references rewritten.
+pub(super) fn copy_node_lang_strings_from(
+    node: &mut Node,
+    src_lang: &LangTable,
+    dst_lang: &mut LangTable,
+    remapped: &mut HashMap<u32, u32>,
+) -> Result<usize, String> {
+    let src_names = src_lang.language_names();
+    let dst_names = dst_lang.language_names();
+    let lang_map: Vec<usize> = dst_names
+        .iter()
+        .enumerate()
+        .map(|(dst_li, dst_name)| {
+            src_names
+                .iter()
+                .position(|sn| sn.eq_ignore_ascii_case(dst_name))
+                .or_else(|| (dst_li < src_lang.languages as usize).then_some(dst_li))
+                .unwrap_or(0)
+        })
+        .collect();
+
+    remap_node_lang_string_ids(node, &mut |src_id| {
+        if let Some(&mapped) = remapped.get(&src_id) {
+            return Ok(Some(mapped));
+        }
+        if !src_lang.has(src_id) {
+            return Ok(None);
+        }
+        let texts_owned: Vec<String> = lang_map
+            .iter()
+            .map(|&src_li| {
+                src_lang
+                    .text_for_language(src_li, src_id)
+                    .or_else(|| src_lang.text(src_id))
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect();
+        let fonts: Vec<Option<Vec<u8>>> = lang_map
+            .iter()
+            .map(|&src_li| {
+                src_lang
+                    .font_of_for_language(src_li, src_id)
+                    .or_else(|| src_lang.font_of(src_id))
+            })
+            .collect();
+        let text_refs: Vec<&str> = texts_owned.iter().map(String::as_str).collect();
+        let new_id = dst_lang.add_localized_with_font(&text_refs, fonts[0].as_deref())?;
+        for (dst_li, f) in fonts.iter().enumerate().skip(1) {
+            if *f != fonts[0] {
+                dst_lang.set_font_for_language(dst_li, new_id, f.as_deref())?;
+            }
+        }
+        remapped.insert(src_id, new_id);
+        Ok(Some(new_id))
+    })
+}
+
+/// Visits every on-disk `string_id` in `node` and its children, invoking `remap(old_id)`.
+/// When `remap` returns `Ok(Some(new_id))`, updates the field in place and counts it.
+pub(super) fn remap_node_lang_string_ids(
+    node: &mut Node,
+    remap: &mut impl FnMut(u32) -> Result<Option<u32>, String>,
+) -> Result<usize, String> {
     let mut count = 0usize;
-    let mut clone_id = |id: &mut u32| -> Result<bool, String> {
+    let mut apply_id = |id: &mut u32| -> Result<bool, String> {
         if *id == u32::MAX {
             return Ok(false);
         }
-        if let Some(&mapped) = remapped.get(id) {
-            *id = mapped;
-            count += 1;
-            return Ok(true);
-        }
-        if lang.has(*id) {
-            let new_id = lang.clone_entry(*id)?;
-            remapped.insert(*id, new_id);
+        if let Some(new_id) = remap(*id)? {
             *id = new_id;
             count += 1;
             return Ok(true);
@@ -254,7 +328,7 @@ fn clone_node_lang_strings_with_map(
         "Text" => {
             let data = node.class_data();
             if let Ok(mut t) = shapes::Text::parse(data) {
-                if t.languages.is_none() && clone_id(&mut t.string_id)? {
+                if t.languages.is_none() && apply_id(&mut t.string_id)? {
                     node.set_class_data(&t.write())?;
                 }
             } else if data.len() >= 50 && data.get(..4) == Some(&10u32.to_le_bytes()[..]) {
@@ -262,7 +336,7 @@ fn clone_node_lang_strings_with_map(
                 let save_flags = data.get(50..54).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
                 if save_flags & 1 == 0 {
                     let mut id = u32::from_le_bytes(data[46..50].try_into().unwrap());
-                    if clone_id(&mut id)? {
+                    if apply_id(&mut id)? {
                         let mut updated = data.to_vec();
                         updated[46..50].copy_from_slice(&id.to_le_bytes());
                         node.set_class_data(&updated)?;
@@ -274,7 +348,7 @@ fn clone_node_lang_strings_with_map(
             if let Ok(mut s) = Switch::parse(node.class_data()) {
                 let mut changed = false;
                 for l in &mut s.labels.labels {
-                    if l.texts.is_none() && clone_id(&mut l.string_id)? {
+                    if l.texts.is_none() && apply_id(&mut l.string_id)? {
                         changed = true;
                     }
                 }
@@ -287,7 +361,7 @@ fn clone_node_lang_strings_with_map(
             if let Ok(mut l) = Lamp::parse(node.class_data()) {
                 let mut changed = false;
                 for lb in &mut l.labels.labels {
-                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                    if lb.texts.is_none() && apply_id(&mut lb.string_id)? {
                         changed = true;
                     }
                 }
@@ -300,12 +374,12 @@ fn clone_node_lang_strings_with_map(
             if let Ok(mut d) = DataDisplay::parse(node.class_data()) {
                 let mut changed = false;
                 if let Some(num) = &mut d.numeric {
-                    if num.unit_texts.is_none() && clone_id(&mut num.unit_id)? {
+                    if num.unit_texts.is_none() && apply_id(&mut num.unit_id)? {
                         changed = true;
                     }
                 }
                 for lb in &mut d.labels.labels {
-                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                    if lb.texts.is_none() && apply_id(&mut lb.string_id)? {
                         changed = true;
                     }
                 }
@@ -318,7 +392,7 @@ fn clone_node_lang_strings_with_map(
             if let Ok(mut bg) = BarGraph::parse(node.class_data()) {
                 let mut changed = false;
                 for lb in &mut bg.labels.labels {
-                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                    if lb.texts.is_none() && apply_id(&mut lb.string_id)? {
                         changed = true;
                     }
                 }
@@ -331,7 +405,7 @@ fn clone_node_lang_strings_with_map(
             if let Ok(mut m) = Meter::parse(node.class_data()) {
                 let mut changed = false;
                 for lb in &mut m.labels.labels {
-                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                    if lb.texts.is_none() && apply_id(&mut lb.string_id)? {
                         changed = true;
                     }
                 }
@@ -344,7 +418,7 @@ fn clone_node_lang_strings_with_map(
             if let Ok(mut a) = AlarmSummary::parse(node.class_data()) {
                 let mut changed = false;
                 for lb in a.labels_mut() {
-                    if lb.texts.is_none() && clone_id(&mut lb.string_id)? {
+                    if lb.texts.is_none() && apply_id(&mut lb.string_id)? {
                         changed = true;
                     }
                 }
@@ -364,7 +438,7 @@ fn clone_node_lang_strings_with_map(
                     let mut changed = false;
                     for p in &mut t.props {
                         if let PropValue::Texts { string_id, texts: None } = &mut p.value {
-                            if clone_id(string_id)? {
+                            if apply_id(string_id)? {
                                 changed = true;
                             }
                         }
@@ -376,7 +450,7 @@ fn clone_node_lang_strings_with_map(
             }
         }
         for (_, c) in children {
-            count += clone_node_lang_strings_with_map(c, lang, remapped)?;
+            count += remap_node_lang_string_ids(c, remap)?;
         }
     }
     Ok(count)
@@ -485,7 +559,7 @@ pub(super) fn own_string_ids(n: &Node) -> Vec<u32> {
     ids
 }
 
-fn collect_all_string_ids(n: &Node, out: &mut Vec<u32>) {
+pub(super) fn collect_all_string_ids(n: &Node, out: &mut Vec<u32>) {
     for id in own_string_ids(n) {
         if !out.contains(&id) {
             out.push(id);

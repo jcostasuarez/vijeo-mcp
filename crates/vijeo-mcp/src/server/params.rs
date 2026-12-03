@@ -482,13 +482,13 @@ pub struct PanelCreateParams {
     /// Target (required with `project`; optional with `path` if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// `base` (default: empty base panel) or `popup` (new popup window with its empty inner `Panel1`). Supported in both offline (`path`) and online (`project`) modes.
+    /// `base` (default: empty base panel), `popup` (new popup window with its empty inner `Panel1`), or `master` (empty master panel, offline `path` mode).
     #[serde(default)]
     pub kind: PanelKind,
     /// Name of the new panel or window (required with `path`; optional with `project`).
     #[serde(default, alias = "panel_name")]
     pub name: Option<String>,
-    /// With `path`: base panel folder where the panel will be created (optional).
+    /// With `path`: base or master panel folder where the panel will be created (optional).
     #[serde(default)]
     pub folder: Option<String>,
     /// With `path`: save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
@@ -629,7 +629,7 @@ pub struct PanelInsertParams {
     /// Destination panel (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`, `MP:\Panel`, `PW:\Window\Panel`, unique name, or PanelID like `P10001`).
     #[serde(alias = "panel_name")]
     pub panel: String,
-    /// Objects to insert (`create`, `from_panel` + `object`, or with `project`, `toolchest`).
+    /// Objects to insert (`create`, `from_panel` + `object`, offline `image_path`, offline `from_vdz` + `from_panel`, or with `project`, `toolchest`).
     pub items: Vec<PanelInsertItem>,
     /// With `path`: save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
@@ -832,4 +832,29 @@ pub struct VdzSubsystemsParams {
     /// Section to read: `all` (default), `security`, `recipes`, or `data_logging`.
     #[serde(default)]
     pub section: vijeo_core::SubsystemSection,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzLanguageListParams {
+    /// Absolute path to the `.vdz` or `.SwxCF` file (offline). Specify either `path` or `project`.
+    #[serde(default, alias = "vdz_path", alias = "file")]
+    pub path: Option<PathBuf>,
+    /// Open project in the MCP. Specify either `path` or `project`.
+    #[serde(default)]
+    pub project: Option<u32>,
+    /// With `project`, if `true`, forces saving the working copy in Vijeo before reading (default `false`).
+    #[serde(default)]
+    pub sync_from_ui: bool,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// If `true`, exports all translation rows (`string_id` → `{language: text}`) sorted by ID.
+    #[serde(default)]
+    pub include_translations: bool,
+    /// Maximum number of translation rows to return when `include_translations: true` (pagination).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Starting offset for translation rows when `include_translations: true` (default 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
 }

@@ -674,6 +674,12 @@ impl PanelOps for Vd63Backend {
         };
         for (i, item) in req.items.iter().enumerate() {
             let field = format!("items[{i}]");
+            if item.image_path.is_some() || item.from_vdz.is_some() {
+                return Err(VijeoError::invalid(
+                    &field,
+                    "`image_path` and `from_vdz` are only supported in offline mode (pass `path` instead of `project`)",
+                ));
+            }
             vars.extend(panel_ops::insert_variables(item));
             let s = match (&item.create, &item.toolchest, &item.from_panel, &item.object) {
                 (Some(o), None, None, None) => {

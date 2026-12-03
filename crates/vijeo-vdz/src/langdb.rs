@@ -1,27 +1,57 @@
 //! Target text table (`<target>/…/LangManager/LangManagerData`), read and written without Vijeo.
 //!
 //! Stores panel texts and variable alarm messages (property 0x0B on each variable holds its text id).
-//! Format observed in 6.3 (Machine Expert Basic examples, real projects, and one created with
-//! Import Variables):
+//! Format (`CLanguageManager::Save` @630d0c20 and `CLanguageInfo` save @630ce5a0 in `HMIManagers.dll`,
+//! confirmed against Machine Expert Basic examples, real projects, and one created with Import Variables):
 //!
 //! ```text
-//! u32 4 | u32 ? | u32 language count (1) | u32 1 | u32 2 | u32 next text id | 6 × u32 |
-//! CLanguageFont (language font) | BSTR language name | u32 2 | u16 0 | u32 n |
-//! n × (u32 id | CLanguageString: u32 2 | BSTR text | u8 has font | [CLanguageFont]) | tail
+//! 0x00 u32 4 (version)
+//! 0x04 u32 initial system language (eSysLanguage: 0 = none, 5 = Spanish in the corpus)
+//! 0x08 u32 ACTIVE user language id        (CLanguageManager+0x0C)
+//! 0x0C u32 INITIAL user language id       (CLanguageManager+0x08)
+//! 0x10 u32 next user language id          (CLanguageManager+0x10, never decremented)
+//! 0x14 u32 next text (string) id          (CLanguageManager+0x14, never decremented)
+//! 0x18 u32 language count
+//! per language (CLanguageInfo):
+//!   u32 3 | u32 language id | u32 language number | u32 locale (eSysLanguage) | u32 digit grouping |
+//!   CLanguageFont (language default font) | BSTR language name | BSTR description | u32 n |
+//!   n × (u32 string id | CLanguageString: u32 2 | BSTR text | u8 has font | [CLanguageFont])
+//! tail: u32 k | k × u32 (system languages in use) | 9 opaque bytes
 //! ```
+//!
+//! The first language's 20-byte head sits at `0x1C..0x30`, so its font starts at `0x30` ([`FONT_AT`]). The
+//! language count was long read from `0x08` (which is the *active language id*, `1` in every single-language
+//! corpus project, so it looked right); the real field is `0x18`. A legacy layout (count at `0x08`, blocks back to
+//! back without the 20-byte head) is still parsed for old synthetic fixtures but is read-only for the
+//! language-management API (`add_language`, `remove_language`, ...).
 //!
 //! BSTR = `u32 byte count including NUL | UTF-16 + NUL` (`u32 0` = empty text). CLanguageFont v4 = `u32 4 | u32 type | u32
 //! style | i32 height | i32 width | BSTR face | i32 GP height | i32 GP width | u32 GP face | u8 charset | i32 AGFA size |
 //! u32 AGFA face` (`objetos/formas.md`). Entries are unordered (serialized from a map); alarm messages created
 //! by Vijeo have no per-entry font and take a new id from the header counter.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::widgets::shapes::Font;
 
 /// Offset of the next text id in the header.
 const NEXT_ID_AT: usize = 0x14;
+/// Offset of the active user language id in the header.
+const ACTIVE_LANG_AT: usize = 0x08;
+/// Offset of the initial user language id in the header.
+const INITIAL_LANG_AT: usize = 0x0C;
+/// Offset of the next user language id in the header.
+const NEXT_LANG_ID_AT: usize = 0x10;
+/// Offset of the language count in the header.
+const LANG_COUNT_AT: usize = 0x18;
+/// Offset of the first language's 20-byte head (`3 | id | number | locale | digit grouping`).
+const FIRST_HEAD_AT: usize = 0x1C;
+/// Size of a per-language head.
+const HEAD_LEN: usize = 20;
 /// Offset of the language font in the header.
 const FONT_AT: usize = 0x30;
-/// Bytes between the language name and the text count.
+/// Bytes between the language name and the text count when the description is empty (legacy fixtures).
+#[cfg(test)]
 const BEFORE_COUNT: [u8; 6] = [2, 0, 0, 0, 0, 0];
 
 fn u32_at(b: &[u8], i: usize) -> Option<u32> {
@@ -114,8 +144,12 @@ pub struct Entry {
 /// Text block for an additional language (`languages > 1`), using the same format as the primary one.
 #[derive(Debug, Clone)]
 pub struct LanguageBlock {
+    /// Start of the block including its 20-byte head (equals `start` in the legacy layout).
+    pub head_at: usize,
+    /// Start of the language `CLanguageFont`.
     pub start: usize,
     pub language: String,
+    pub description: String,
     pub count_at: usize,
     pub entries: Vec<Entry>,
     pub entries_end: usize,
@@ -135,8 +169,10 @@ struct BatchEntry {
 
 #[derive(Debug, Clone)]
 struct BatchBlock {
-    /// Fixed header of the language block (from `start` to `count_at`, including language font, name, and `BEFORE_COUNT`).
+    /// Fixed header of the language block (from the block head to `count_at`, including head, language font, name, and description).
     prefix: Vec<u8>,
+    /// Offset of the language font inside `prefix` (`0` for the first language and legacy layout, 20 otherwise).
+    font_off: usize,
     entries: Vec<Option<BatchEntry>>,
     id_index: HashMap<u32, usize>,
     live_count: usize,
@@ -156,6 +192,8 @@ pub struct LangTable {
     pub b: Vec<u8>,
     pub languages: u32,
     pub language: String,
+    /// Description of the primary language.
+    pub description: String,
     count_at: usize,
     pub entries: Vec<Entry>,
     entries_end: usize,
@@ -163,6 +201,8 @@ pub struct LangTable {
     id_index: HashMap<u32, usize>,
     /// Additional language blocks (`1..languages`) when their format matches the primary block.
     pub extra_languages: Vec<LanguageBlock>,
+    /// `20` for the real layout (per-language heads, count at `0x18`), `0` for the legacy fixture layout.
+    head_len: usize,
     batch_depth: usize,
     batch_state: Option<BatchState>,
 }
@@ -171,14 +211,13 @@ fn bad(what: &str) -> String {
     format!("LangManagerData: unrecognized {what}; texts cannot be read or edited without Vijeo")
 }
 
-/// Parses a language block (`CLanguageFont | BSTR name | BEFORE_COUNT | u32 n | n × Entry`) starting at `start`.
-fn parse_block(b: &[u8], start: usize) -> Result<LanguageBlock, String> {
+/// Parses a language block (`CLanguageFont | BSTR name | BSTR description | u32 n | n × Entry`) whose font starts at
+/// `start`; the block's own head (if any) is the `head_len` bytes before it.
+fn parse_block(b: &[u8], start: usize, head_len: usize) -> Result<LanguageBlock, String> {
     let q = font_end(b, start).ok_or_else(|| bad("language font"))?;
     let (language, q) = bstr(b, q).ok_or_else(|| bad("language name"))?;
-    if b.get(q..q + 6) != Some(&BEFORE_COUNT[..]) {
-        return Err(bad("text list header"));
-    }
-    let count_at = q + 6;
+    let (description, q) = bstr(b, q).ok_or_else(|| bad("text list header"))?;
+    let count_at = q;
     let n = u32_at(b, count_at).ok_or_else(|| bad("text count"))?;
     let mut p = count_at + 4;
     let mut entries = Vec::with_capacity(n as usize);
@@ -200,7 +239,16 @@ fn parse_block(b: &[u8], start: usize) -> Result<LanguageBlock, String> {
         entries.push(Entry { id, at: p, text_at, text_end, end, text, text_null });
         p = end;
     }
-    Ok(LanguageBlock { start, language, count_at, entries, entries_end: p, id_index })
+    Ok(LanguageBlock {
+        head_at: start - head_len,
+        start,
+        language,
+        description,
+        count_at,
+        entries,
+        entries_end: p,
+        id_index,
+    })
 }
 
 fn encode_entry_opt(id: u32, text: &str, text_null: bool, font_tail: &[u8], out: &mut Vec<u8>) -> Entry {
@@ -228,8 +276,15 @@ impl LangTable {
         if u32_at(&b, 0) != Some(4) {
             return Err(bad("version"));
         }
-        let languages = u32_at(&b, 8).ok_or_else(|| bad("header"))?;
-        let first = parse_block(&b, FONT_AT)?;
+        // Real layout: count at 0x18 and the first language's head (version 3) at 0x1C. Anything else is the legacy
+        // fixture layout (count at 0x08, no per-language heads).
+        let real = u32_at(&b, LANG_COUNT_AT).is_some_and(|n| n >= 1) && u32_at(&b, FIRST_HEAD_AT) == Some(3);
+        let (languages, head_len) = if real {
+            (u32_at(&b, LANG_COUNT_AT).ok_or_else(|| bad("header"))?, HEAD_LEN)
+        } else {
+            (u32_at(&b, 8).ok_or_else(|| bad("header"))?, 0)
+        };
+        let first = parse_block(&b, FONT_AT, head_len)?;
         let next = u32_at(&b, NEXT_ID_AT).ok_or_else(|| bad("header"))?;
         if first.entries.iter().any(|e| e.id >= next) {
             return Err(bad("text id counter"));
@@ -242,7 +297,11 @@ impl LangTable {
             let mut cursor = first.entries_end;
             let mut all_ok = true;
             for _ in 1..languages {
-                match parse_block(&b, cursor) {
+                if head_len != 0 && u32_at(&b, cursor) != Some(3) {
+                    all_ok = false;
+                    break;
+                }
+                match parse_block(&b, cursor + head_len, head_len) {
                     Ok(blk) if !blk.entries.iter().any(|e| e.id >= next) => {
                         cursor = blk.entries_end;
                         extra_languages.push(blk);
@@ -261,11 +320,13 @@ impl LangTable {
             b,
             languages,
             language: first.language,
+            description: first.description,
             count_at: first.count_at,
             entries: first.entries,
             entries_end: first.entries_end,
             id_index: first.id_index,
             extra_languages,
+            head_len,
             batch_depth: 0,
             batch_state: None,
         })
@@ -328,7 +389,7 @@ impl LangTable {
         self.editable()?;
         if self.batch_depth == 0 {
             let mut blocks = Vec::with_capacity(self.languages as usize);
-            let make_block = |b: &[u8], start: usize, count_at: usize, entries: &[Entry]| {
+            let make_block = |b: &[u8], start: usize, font_off: usize, count_at: usize, entries: &[Entry]| {
                 let prefix = b[start..count_at].to_vec();
                 let mut be = Vec::with_capacity(entries.len());
                 let mut idx = HashMap::with_capacity(entries.len());
@@ -341,11 +402,11 @@ impl LangTable {
                         font_tail: b[e.text_end..e.end].to_vec(),
                     }));
                 }
-                BatchBlock { prefix, live_count: entries.len(), entries: be, id_index: idx }
+                BatchBlock { prefix, font_off, live_count: entries.len(), entries: be, id_index: idx }
             };
-            blocks.push(make_block(&self.b, FONT_AT, self.count_at, &self.entries));
+            blocks.push(make_block(&self.b, FONT_AT, 0, self.count_at, &self.entries));
             for extra in &self.extra_languages {
-                blocks.push(make_block(&self.b, extra.start, extra.count_at, &extra.entries));
+                blocks.push(make_block(&self.b, extra.head_at, extra.start - extra.head_at, extra.count_at, &extra.entries));
             }
             let last_end = self.extra_languages.last().map(|l| l.entries_end).unwrap_or(self.entries_end);
             self.batch_state = Some(BatchState {
@@ -403,8 +464,17 @@ impl LangTable {
             if bi == 0 {
                 new_first = Some(FirstBlock { count_at, entries, entries_end, id_index });
             } else {
-                let language = self.extra_languages[bi - 1].language.clone();
-                new_extras.push(LanguageBlock { start, language, count_at, entries, entries_end, id_index });
+                let prev = &self.extra_languages[bi - 1];
+                new_extras.push(LanguageBlock {
+                    head_at: start,
+                    start: start + blk.font_off,
+                    language: prev.language.clone(),
+                    description: prev.description.clone(),
+                    count_at,
+                    entries,
+                    entries_end,
+                    id_index,
+                });
             }
         }
         out.extend_from_slice(&st.tail);
@@ -441,6 +511,7 @@ impl LangTable {
             return;
         }
         for blk in self.extra_languages.iter_mut().skip(from_block) {
+            blk.head_at = shift_offset(blk.head_at, delta);
             blk.start = shift_offset(blk.start, delta);
             blk.count_at = shift_offset(blk.count_at, delta);
             blk.entries_end = shift_offset(blk.entries_end, delta);
@@ -496,8 +567,8 @@ impl LangTable {
     pub fn language_font(&self, lang_index: usize) -> Option<Vec<u8>> {
         if let Some(st) = &self.batch_state {
             let blk = st.blocks.get(lang_index)?;
-            let end = font_end(&blk.prefix, 0)?;
-            return Some(blk.prefix[..end].to_vec());
+            let end = font_end(&blk.prefix, blk.font_off)?;
+            return Some(blk.prefix[blk.font_off..end].to_vec());
         }
         let start = if lang_index == 0 {
             FONT_AT
@@ -915,6 +986,473 @@ impl LangTable {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Offline language management and batch translation export/import
+// ---------------------------------------------------------------------------------------------------------
+
+/// One language of the text table, as reported by [`LangTable::list_languages`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LanguageInfo {
+    /// Position in the table (`0` = primary language).
+    pub index: usize,
+    /// Internal language id (`CLanguageInfo+8`, the value stored in the header's initial/active slots);
+    /// `None` in the legacy fixture layout.
+    pub language_id: Option<u32>,
+    /// User language number (`CLanguageInfo+0xC`, XML `UserLanguageID`); `None` in the legacy layout.
+    pub number: Option<u32>,
+    /// Locale (`eSysLanguage`, XML `Locale`); `None` in the legacy layout.
+    pub locale: Option<u32>,
+    pub name: String,
+    pub description: String,
+    /// Summary of the language default font (e.g. `"GP/GPFontModern8x13 8x13 Normal"`).
+    pub default_font: String,
+    pub entry_count: usize,
+    pub is_initial: bool,
+    pub is_active: bool,
+}
+
+/// Language inventory of a text table.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LanguageTableInfo {
+    pub languages: Vec<LanguageInfo>,
+    /// Index of the initial language (`0` if the header id matches no language).
+    pub initial_language_index: usize,
+    /// Index of the active language (`0` if the header id matches no language).
+    pub active_language_index: usize,
+    /// Distinct string ids across all languages.
+    pub total_string_ids: usize,
+}
+
+/// One exported translation row: every language's text for a string id (keyed by language name).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TranslationRow {
+    pub string_id: u32,
+    pub texts: BTreeMap<String, String>,
+}
+
+/// One row to import: texts for an existing string id, keyed by language name (case-insensitive) or index.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TranslationImportRow {
+    pub string_id: u32,
+    pub texts: BTreeMap<String, String>,
+}
+
+/// Result of [`LangTable::import_translations`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TranslationImportStats {
+    /// Language cells whose text actually changed.
+    pub updated_entries: usize,
+    /// Rows whose string id exists in no language (nothing was written for them).
+    pub skipped_missing_ids: usize,
+    /// The ids counted by `skipped_missing_ids`.
+    pub missing_ids: Vec<u32>,
+    /// Cells whose id exists in other languages but not in the addressed one (sparse entry; not created).
+    pub skipped_missing_language_cells: usize,
+    /// Cells already holding the imported text.
+    pub unchanged: usize,
+}
+
+/// A language block while the table is being restructured (add/remove/rename/font change).
+struct ModelBlock {
+    /// Raw head: `[3, language id, language number, locale, digit grouping]`.
+    head: [u32; 5],
+    /// Language default `CLanguageFont` bytes.
+    font: Vec<u8>,
+    name: String,
+    description: String,
+    entries: Vec<BatchEntry>,
+}
+
+/// Whole-table model used by the language-level operations: rebuilt in one pass and verified by re-parsing.
+struct Model {
+    /// Header `0..0x1C` (version, system language, active/initial/next ids, next string id, language count).
+    pre: Vec<u8>,
+    blocks: Vec<ModelBlock>,
+    tail: Vec<u8>,
+}
+
+impl Model {
+    fn serialize(&self) -> Vec<u8> {
+        let mut out = self.pre.clone();
+        put_u32(&mut out, LANG_COUNT_AT, self.blocks.len() as u32);
+        for blk in &self.blocks {
+            for h in blk.head {
+                out.extend(h.to_le_bytes());
+            }
+            out.extend_from_slice(&blk.font);
+            out.extend(bstr_bytes(&blk.name));
+            out.extend(bstr_bytes(&blk.description));
+            out.extend((blk.entries.len() as u32).to_le_bytes());
+            for e in &blk.entries {
+                encode_entry_opt(e.id, &e.text, e.text_null, &e.font_tail, &mut out);
+            }
+        }
+        out.extend_from_slice(&self.tail);
+        out
+    }
+
+    fn id_of(&self, idx: usize) -> u32 {
+        self.blocks[idx].head[1]
+    }
+}
+
+fn validate_language_name(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    if t.is_empty() {
+        return Err("language name cannot be empty".into());
+    }
+    if t.chars().any(char::is_control) {
+        return Err("language name cannot contain control characters".into());
+    }
+    Ok(t.to_owned())
+}
+
+impl LangTable {
+    fn real_layout(&self) -> bool {
+        self.head_len != 0
+    }
+
+    /// Offset of language `idx`'s 20-byte head (real layout only).
+    fn head_pos(&self, idx: usize) -> Option<usize> {
+        if !self.real_layout() {
+            return None;
+        }
+        if idx == 0 {
+            Some(FIRST_HEAD_AT)
+        } else {
+            self.extra_languages.get(idx - 1).map(|l| l.head_at)
+        }
+    }
+
+    /// `(name, description, entries, font start)` of language `idx`.
+    fn block_view(&self, idx: usize) -> Option<(&str, &str, &[Entry], usize)> {
+        if idx == 0 {
+            Some((&self.language, &self.description, &self.entries, FONT_AT))
+        } else {
+            let l = self.extra_languages.get(idx - 1)?;
+            Some((&l.language, &l.description, &l.entries, l.start))
+        }
+    }
+
+    /// Language-management operations act on the committed bytes of a fully recognized real-layout table.
+    fn require_idle_real(&self) -> Result<(), String> {
+        if self.batch_depth > 0 {
+            return Err("language management is not available inside a batch".into());
+        }
+        self.editable()?;
+        if !self.real_layout() {
+            return Err("language management needs the Vijeo 6.3 LangManagerData layout (legacy fixture layout is read-only)".into());
+        }
+        Ok(())
+    }
+
+    /// Resolves a language by case-insensitive name, or by index. Names win over indexes.
+    pub fn find_language(&self, query: &str) -> Result<usize, String> {
+        let names = self.language_names();
+        let q = query.trim();
+        let ql = q.to_lowercase();
+        if let Some(i) = names.iter().position(|n| n.to_lowercase() == ql) {
+            return Ok(i);
+        }
+        if let Ok(i) = q.parse::<usize>() {
+            return if i < names.len() {
+                Ok(i)
+            } else {
+                Err(format!("language index {i} out of range (there are {})", names.len()))
+            };
+        }
+        Err(format!("language '{query}' not found (available: {})", names.join(", ")))
+    }
+
+    /// Inventory of languages and header settings (committed state; not batch-aware).
+    pub fn list_languages(&self) -> LanguageTableInfo {
+        let n = 1 + self.extra_languages.len();
+        let initial_id = self.real_layout().then(|| u32_at(&self.b, INITIAL_LANG_AT)).flatten();
+        let active_id = self.real_layout().then(|| u32_at(&self.b, ACTIVE_LANG_AT)).flatten();
+        let mut languages = Vec::with_capacity(n);
+        let mut ids = HashSet::new();
+        for i in 0..n {
+            let Some((name, description, entries, font_start)) = self.block_view(i) else { continue };
+            ids.extend(entries.iter().map(|e| e.id));
+            let head = self.head_pos(i);
+            let field = |k: usize| head.and_then(|p| u32_at(&self.b, p + 4 * k));
+            let language_id = field(1);
+            let default_font = font_end(&self.b, font_start)
+                .and_then(|e| Font::from_bytes(&self.b[font_start..e]).ok())
+                .map(|f| f.summary())
+                .unwrap_or_default();
+            let flag = |header_id: Option<u32>| match (header_id, language_id) {
+                (Some(h), Some(l)) => h == l,
+                _ => i == 0,
+            };
+            languages.push(LanguageInfo {
+                index: i,
+                language_id,
+                number: field(2),
+                locale: field(3),
+                name: name.to_owned(),
+                description: description.to_owned(),
+                default_font,
+                entry_count: entries.len(),
+                is_initial: flag(initial_id),
+                is_active: flag(active_id),
+            });
+        }
+        let initial_language_index = languages.iter().position(|l| l.is_initial).unwrap_or(0);
+        let active_language_index = languages.iter().position(|l| l.is_active).unwrap_or(0);
+        LanguageTableInfo { languages, initial_language_index, active_language_index, total_string_ids: ids.len() }
+    }
+
+    /// Sets the initial (start-up) user language. Accepts an index or a case-insensitive name.
+    /// Returns the language name.
+    pub fn set_initial_language(&mut self, lang_query: &str) -> Result<String, String> {
+        self.require_idle_real()?;
+        let idx = self.find_language(lang_query)?;
+        let id = self.head_pos(idx).and_then(|p| u32_at(&self.b, p + 4)).ok_or_else(|| bad("language head"))?;
+        put_u32(&mut self.b, INITIAL_LANG_AT, id);
+        Ok(self.language_names()[idx].to_owned())
+    }
+
+    /// Sets the active (editing) user language. Accepts an index or a case-insensitive name.
+    /// Returns the language name.
+    pub fn set_active_language(&mut self, lang_query: &str) -> Result<String, String> {
+        self.require_idle_real()?;
+        let idx = self.find_language(lang_query)?;
+        let id = self.head_pos(idx).and_then(|p| u32_at(&self.b, p + 4)).ok_or_else(|| bad("language head"))?;
+        put_u32(&mut self.b, ACTIVE_LANG_AT, id);
+        Ok(self.language_names()[idx].to_owned())
+    }
+
+    /// Reads every language block into a [`Model`].
+    fn model(&self) -> Result<Model, String> {
+        self.require_idle_real()?;
+        let n = 1 + self.extra_languages.len();
+        let mut blocks = Vec::with_capacity(n);
+        for i in 0..n {
+            let (name, description, entries, font_start) = self.block_view(i).ok_or_else(|| bad("language block"))?;
+            let head_at = self.head_pos(i).ok_or_else(|| bad("language head"))?;
+            let mut head = [0u32; 5];
+            for (k, h) in head.iter_mut().enumerate() {
+                *h = u32_at(&self.b, head_at + 4 * k).ok_or_else(|| bad("language head"))?;
+            }
+            let fend = font_end(&self.b, font_start).ok_or_else(|| bad("language font"))?;
+            blocks.push(ModelBlock {
+                head,
+                font: self.b[font_start..fend].to_vec(),
+                name: name.to_owned(),
+                description: description.to_owned(),
+                entries: entries
+                    .iter()
+                    .map(|e| BatchEntry {
+                        id: e.id,
+                        text: e.text.clone(),
+                        text_null: e.text_null,
+                        font_tail: self.b[e.text_end..e.end].to_vec(),
+                    })
+                    .collect(),
+            });
+        }
+        let last_end = self.extra_languages.last().map_or(self.entries_end, |l| l.entries_end);
+        Ok(Model { pre: self.b[..FIRST_HEAD_AT].to_vec(), blocks, tail: self.b[last_end..].to_vec() })
+    }
+
+    /// Serializes `m`, verifies that it re-parses to the same languages/entries, and adopts it.
+    fn commit_model(&mut self, m: Model) -> Result<(), String> {
+        let parsed = LangTable::parse(m.serialize())?;
+        let n = m.blocks.len();
+        if !parsed.real_layout() || parsed.languages as usize != n || 1 + parsed.extra_languages.len() != n {
+            return Err("language table round-trip failed: language blocks were not re-parsed".into());
+        }
+        for (i, mb) in m.blocks.iter().enumerate() {
+            let (name, description, entries, _) = parsed.block_view(i).ok_or("language table round-trip failed")?;
+            let same = name == mb.name
+                && description == mb.description
+                && entries.len() == mb.entries.len()
+                && entries.iter().zip(&mb.entries).all(|(e, me)| e.id == me.id && e.text == me.text);
+            if !same {
+                return Err(format!("language table round-trip failed for language {i} ('{}')", mb.name));
+            }
+        }
+        *self = parsed;
+        Ok(())
+    }
+
+    /// Renames a language and optionally changes its description. Names must be unique (case-insensitive).
+    pub fn rename_language(&mut self, lang_query: &str, new_name: &str, new_description: Option<&str>) -> Result<(), String> {
+        let idx = self.find_language(lang_query)?;
+        let name = validate_language_name(new_name)?;
+        let lower = name.to_lowercase();
+        if let Some(other) = self.language_names().iter().enumerate().position(|(i, n)| i != idx && n.to_lowercase() == lower) {
+            return Err(format!("a language named '{}' already exists (index {other})", self.language_names()[other]));
+        }
+        let mut m = self.model()?;
+        m.blocks[idx].name = name;
+        if let Some(d) = new_description {
+            if d.chars().any(char::is_control) {
+                return Err("language description cannot contain control characters".into());
+            }
+            m.blocks[idx].description = d.to_owned();
+        }
+        self.commit_model(m)
+    }
+
+    /// Changes a language's default font (`font`, `font_type`, `font_face`, `font_size`, `font_width`,
+    /// `font_style`, `font_bold`, ... as in [`Font::apply_properties`]). Entries with their own font are untouched.
+    /// Returns the summary of the new font.
+    pub fn set_language_default_font(&mut self, lang_query: &str, font_props: &BTreeMap<String, String>) -> Result<String, String> {
+        let idx = self.find_language(lang_query)?;
+        let mut m = self.model()?;
+        let base = Font::from_bytes(&m.blocks[idx].font)?;
+        let font = Font::apply_properties(Some(&base), font_props)?
+            .ok_or("a language default font cannot be cleared (there is nothing to inherit from)")?;
+        m.blocks[idx].font = font.to_bytes();
+        self.commit_model(m)?;
+        Ok(font.summary())
+    }
+
+    /// Appends a new language. Its entries are cloned (text, null-ness and per-entry fonts) from `copy_from`
+    /// (default: language 0); string ids missing there are filled from the first language that has them, so every
+    /// string id has an initial text. The language keeps `copy_from`'s locale and digit grouping, takes the next
+    /// language id/number, and optionally gets a different default font. The result is verified by re-parsing.
+    pub fn add_language(
+        &mut self,
+        name: &str,
+        copy_from: Option<&str>,
+        default_font_props: Option<&BTreeMap<String, String>>,
+    ) -> Result<LanguageInfo, String> {
+        let name = validate_language_name(name)?;
+        let lower = name.to_lowercase();
+        if let Some(i) = self.language_names().iter().position(|n| n.to_lowercase() == lower) {
+            return Err(format!("a language named '{}' already exists (index {i})", self.language_names()[i]));
+        }
+        let src = match copy_from {
+            Some(q) => self.find_language(q)?,
+            None => 0,
+        };
+        let mut m = self.model()?;
+        let next_id = u32_at(&m.pre, NEXT_LANG_ID_AT).ok_or_else(|| bad("header"))?;
+        if next_id == u32::MAX {
+            return Err("no free language id".into());
+        }
+        put_u32(&mut m.pre, NEXT_LANG_ID_AT, next_id + 1);
+        let used: HashSet<u32> = m.blocks.iter().map(|b| b.head[2]).collect();
+        let number = (1..=0x7FFFu32).find(|k| !used.contains(k)).ok_or("no free language number")?;
+        let s = &m.blocks[src];
+        let font = match default_font_props {
+            Some(props) => Font::apply_properties(Some(&Font::from_bytes(&s.font)?), props)?
+                .ok_or("a language default font cannot be cleared (there is nothing to inherit from)")?
+                .to_bytes(),
+            None => s.font.clone(),
+        };
+        let mut entries = s.entries.clone();
+        let mut have: HashSet<u32> = entries.iter().map(|e| e.id).collect();
+        for other in &m.blocks {
+            for e in &other.entries {
+                if have.insert(e.id) {
+                    entries.push(e.clone());
+                }
+            }
+        }
+        let head = [s.head[0], next_id, number, s.head[3], s.head[4]];
+        m.blocks.push(ModelBlock { head, font, name, description: String::new(), entries });
+        self.commit_model(m)?;
+        self.list_languages().languages.pop().ok_or_else(|| "language table is empty".to_string())
+    }
+
+    /// Removes a language (never the last one). If it was the initial/active language, that setting moves to
+    /// the first remaining language. Language-id counters do not decrement. Returns a summary.
+    pub fn remove_language(&mut self, lang_query: &str) -> Result<String, String> {
+        let idx = self.find_language(lang_query)?;
+        let mut m = self.model()?;
+        if m.blocks.len() <= 1 {
+            return Err("cannot remove the last remaining language".into());
+        }
+        let gone = m.id_of(idx);
+        let removed = m.blocks.remove(idx);
+        let first = m.id_of(0);
+        for at in [INITIAL_LANG_AT, ACTIVE_LANG_AT] {
+            if u32_at(&m.pre, at) == Some(gone) {
+                put_u32(&mut m.pre, at, first);
+            }
+        }
+        self.commit_model(m)?;
+        Ok(format!(
+            "removed language '{}' ({} entries); {} language(s) remain",
+            removed.name,
+            removed.entries.len(),
+            self.languages
+        ))
+    }
+
+    /// Keys of the languages in exports: names, disambiguated with `#index` if a name repeats.
+    fn language_keys(&self) -> Vec<String> {
+        let names = self.language_names();
+        let mut seen = HashSet::new();
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| if seen.insert(n.to_lowercase()) { (*n).to_owned() } else { format!("{n}#{i}") })
+            .collect()
+    }
+
+    /// Every string id with its text in each language (keyed by language name), sorted by id
+    /// (committed state; not batch-aware). Languages lacking an id (sparse entries) are absent from its row.
+    pub fn export_translations(&self) -> Vec<TranslationRow> {
+        let keys = self.language_keys();
+        let mut rows: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
+        for (i, key) in keys.iter().enumerate() {
+            let Some((_, _, entries, _)) = self.block_view(i) else { continue };
+            for e in entries {
+                rows.entry(e.id).or_default().insert(key.clone(), e.text.clone());
+            }
+        }
+        rows.into_iter().map(|(string_id, texts)| TranslationRow { string_id, texts }).collect()
+    }
+
+    /// Updates existing string ids in the addressed languages, atomically (one batch). All language names are
+    /// validated first; ids that exist nowhere are reported, not created.
+    pub fn import_translations(&mut self, rows: &[TranslationImportRow]) -> Result<TranslationImportStats, String> {
+        self.editable()?;
+        let keys = self.language_keys();
+        let mut resolved: Vec<Vec<(usize, &str)>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut cells = Vec::with_capacity(row.texts.len());
+            for (lang, text) in &row.texts {
+                let ql = lang.trim().to_lowercase();
+                let idx = match keys.iter().position(|k| k.to_lowercase() == ql) {
+                    Some(i) => i,
+                    None => self.find_language(lang).map_err(|e| format!("string id {}: {e}", row.string_id))?,
+                };
+                cells.push((idx, text.as_str()));
+            }
+            resolved.push(cells);
+        }
+        let n = self.languages as usize;
+        self.batch(|t| {
+            let mut stats = TranslationImportStats::default();
+            for (row, cells) in rows.iter().zip(&resolved) {
+                let id = row.string_id;
+                if !(0..n).any(|i| t.text_for_language(i, id).is_some()) {
+                    stats.skipped_missing_ids += 1;
+                    stats.missing_ids.push(id);
+                    continue;
+                }
+                for &(idx, text) in cells {
+                    match t.text_for_language(idx, id) {
+                        None => stats.skipped_missing_language_cells += 1,
+                        Some(cur) if cur == text => stats.unchanged += 1,
+                        Some(_) => {
+                            t.set_for_language(idx, id, text)?;
+                            stats.updated_entries += 1;
+                        }
+                    }
+                }
+            }
+            Ok(stats)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,5 +1709,395 @@ mod tests {
         assert_eq!(reparsed.text_for_language(1, c1), Some("Título SET 5"));
         assert_eq!(reparsed.text_for_language(1, b1), Some("Batch SET 5"));
         assert!(reparsed.b.ends_with(&[0xDE, 0xAD]));
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Language management and translation export/import
+    // ---------------------------------------------------------------------------------------------------
+
+    fn corpus_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus")
+    }
+
+    /// Loads target 0's text table of a `.vdz`, or `None` if the file is not on this machine.
+    fn load_vdz(p: &std::path::Path) -> Option<LangTable> {
+        if !p.is_file() {
+            return None;
+        }
+        let mut c = crate::swx::open_vdz(p).ok()?;
+        load(&mut c, 0)?.1.ok()
+    }
+
+    /// Text tables of the corpus files present on this machine.
+    fn corpus_tables() -> Vec<(String, LangTable)> {
+        let paths = [
+            corpus_dir().join("McpAlarmas.vdz"),
+            corpus_dir().join("McpCarpetas.vdz"),
+            corpus_dir().join("McpDosTargets.vdz"),
+            std::path::PathBuf::from(MODBUS),
+            std::path::PathBuf::from(r"C:\Trend\BKs\HMI\EZEIZA_SET1_VJD6.3_20261028.vdz"),
+        ];
+        paths.into_iter().filter_map(|p| Some((p.display().to_string(), load_vdz(&p)?))).collect()
+    }
+
+    fn props(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
+        kv.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    /// Real-layout synthetic table (per-language heads, count at 0x18) with two languages and a tail.
+    fn real_fixture() -> LangTable {
+        let mut b = vec![0u8; FIRST_HEAD_AT];
+        put_u32(&mut b, 0, 4);
+        put_u32(&mut b, 4, 5); // initial system language
+        put_u32(&mut b, ACTIVE_LANG_AT, 7); // active language id
+        put_u32(&mut b, INITIAL_LANG_AT, 9); // initial language id
+        put_u32(&mut b, NEXT_LANG_ID_AT, 10);
+        put_u32(&mut b, NEXT_ID_AT, 50);
+        put_u32(&mut b, LANG_COUNT_AT, 2);
+        let font = |face: &str| {
+            let mut f = 4u32.to_le_bytes().to_vec();
+            f.extend([0u8; 16]);
+            f.extend(bstr_bytes(face));
+            f.extend([0u8; 21]);
+            f
+        };
+        for (id, number, name, desc, face, rows) in [
+            (7u32, 1u32, "English", "", "Arial", &[(1u32, "Start"), (2, "Stop"), (3, "Only EN")][..]),
+            (9, 2, "Español", "Idioma base", "Verdana", &[(1, "Inicio"), (2, "Paro")][..]),
+        ] {
+            for h in [3, id, number, 5, 2] {
+                b.extend(u32::to_le_bytes(h));
+            }
+            b.extend(font(face));
+            b.extend(bstr_bytes(name));
+            b.extend(bstr_bytes(desc));
+            b.extend((rows.len() as u32).to_le_bytes());
+            for &(i, t) in rows {
+                encode_entry(i, t, &[0], &mut b);
+            }
+        }
+        b.extend([1, 0, 0, 0, 5, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]); // tail
+        LangTable::parse(b).unwrap()
+    }
+
+    /// Re-parses `t.b` from scratch and checks it equals the in-memory view.
+    fn assert_reparses(t: &LangTable) -> LangTable {
+        let again = LangTable::parse(t.b.clone()).unwrap();
+        assert_eq!(again.languages, t.languages);
+        assert_eq!(again.language_names(), t.language_names());
+        assert_eq!(again.list_languages(), t.list_languages());
+        again
+    }
+
+    #[test]
+    fn real_header_fields_and_inventory() {
+        let t = real_fixture();
+        assert_eq!(t.languages, 2);
+        assert_eq!(t.language_names(), vec!["English", "Español"]);
+        let info = t.list_languages();
+        assert_eq!(info.total_string_ids, 3);
+        assert_eq!((info.initial_language_index, info.active_language_index), (1, 0));
+        let l = &info.languages;
+        assert_eq!((l[0].language_id, l[0].number, l[0].locale), (Some(7), Some(1), Some(5)));
+        assert_eq!((l[1].language_id, l[1].description.as_str()), (Some(9), "Idioma base"));
+        assert_eq!((l[0].entry_count, l[1].entry_count), (3, 2));
+        assert!(l[0].is_active && !l[0].is_initial && l[1].is_initial && !l[1].is_active);
+        assert_eq!(l[0].default_font, "GP/GPFontSansSerif 0x0 Normal");
+        assert_eq!(l[1].default_font, "GP/GPFontSansSerif 0x0 Normal");
+        // Unmodified model re-serializes byte for byte.
+        assert_eq!(t.model().unwrap().serialize(), t.b);
+    }
+
+    #[test]
+    fn set_initial_and_active_by_index_and_name() {
+        let mut t = real_fixture();
+        assert_eq!(t.set_initial_language("english").unwrap(), "English");
+        assert_eq!(t.set_active_language("1").unwrap(), "Español");
+        assert_eq!(u32_at(&t.b, INITIAL_LANG_AT), Some(7));
+        assert_eq!(u32_at(&t.b, ACTIVE_LANG_AT), Some(9));
+        let info = t.list_languages();
+        assert_eq!((info.initial_language_index, info.active_language_index), (0, 1));
+        assert_reparses(&t);
+        assert!(t.set_active_language("French").is_err());
+        assert!(t.set_initial_language("5").is_err());
+    }
+
+    #[test]
+    fn synthetic_add_remove_rename_font_round_trip() {
+        let mut t = real_fixture();
+        let original = t.b.clone();
+        let tail = [1u8, 0, 0, 0, 5, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        // add: clone from language 1 (Español) and fill the sparse id 3 from English.
+        let info = t.add_language("Français", Some("Español"), None).unwrap();
+        assert_eq!((info.index, info.language_id, info.number, info.entry_count), (2, Some(10), Some(3), 3));
+        assert_eq!(t.languages, 3);
+        assert_eq!(u32_at(&t.b, NEXT_LANG_ID_AT), Some(11));
+        assert_eq!(t.text_for_language(2, 1), Some("Inicio"));
+        assert_eq!(t.text_for_language(2, 3), Some("Only EN"));
+        assert!(t.b.ends_with(&tail));
+        assert_reparses(&t);
+        // duplicates are rejected, case-insensitively
+        assert!(t.add_language("FRANÇAIS", None, None).is_err());
+        assert!(t.add_language("   ", None, None).is_err());
+        // rename + description
+        t.rename_language("2", "French", Some("Langue")).unwrap();
+        assert_eq!(t.language_names(), vec!["English", "Español", "French"]);
+        assert_eq!(t.list_languages().languages[2].description, "Langue");
+        assert!(t.rename_language("French", "english", None).is_err());
+        assert_reparses(&t);
+        // default font change on a middle language
+        let s = t.set_language_default_font("Español", &props(&[("font_type", "TrueType"), ("font_face", "Tahoma"), ("font_size", "16"), ("font_bold", "true")])).unwrap();
+        assert_eq!(s, "TrueType/Tahoma 16 Bold");
+        assert_eq!(t.list_languages().languages[1].default_font, s);
+        assert_eq!(t.list_languages().languages[0].default_font, "GP/GPFontSansSerif 0x0 Normal");
+        assert!(t.set_language_default_font("English", &props(&[("font", "inherit")])).is_err());
+        assert!(t.set_language_default_font("English", &props(&[("bogus", "1")])).is_err());
+        assert_reparses(&t);
+        // remove the initial language: initial moves to the first remaining language, counters do not decrement
+        let msg = t.remove_language("Español").unwrap();
+        assert!(msg.contains("Español") && msg.contains("2 language"), "{msg}");
+        assert_eq!(t.language_names(), vec!["English", "French"]);
+        assert_eq!(u32_at(&t.b, INITIAL_LANG_AT), Some(7));
+        assert_eq!(u32_at(&t.b, NEXT_LANG_ID_AT), Some(11));
+        let info = assert_reparses(&t).list_languages();
+        assert_eq!((info.initial_language_index, info.active_language_index), (0, 0));
+        // remove down to the last one, which is refused
+        t.remove_language("French").unwrap();
+        assert!(t.remove_language("English").is_err());
+        assert_eq!(t.languages, 1);
+        // The result differs from the original only in the removed Español block, the header ids and the counter.
+        let mut want = original;
+        let en_end = t.entries_end;
+        assert!(t.b.ends_with(&tail));
+        assert_eq!(&t.b[FIRST_HEAD_AT..en_end], &want[FIRST_HEAD_AT..en_end]);
+        put_u32(&mut want, LANG_COUNT_AT, 1);
+        put_u32(&mut want, NEXT_LANG_ID_AT, 11);
+        put_u32(&mut want, INITIAL_LANG_AT, 7);
+        assert_eq!(&t.b[..FIRST_HEAD_AT], &want[..FIRST_HEAD_AT]);
+        // Removing the first language of a multi-language table works too.
+        let mut t2 = real_fixture();
+        t2.remove_language("0").unwrap();
+        assert_eq!(t2.language_names(), vec!["Español"]);
+        assert_eq!(t2.text(1), Some("Inicio"));
+        assert_eq!(u32_at(&t2.b, ACTIVE_LANG_AT), Some(9));
+        assert_reparses(&t2);
+    }
+
+    #[test]
+    fn synthetic_translation_export_import() {
+        let mut t = real_fixture();
+        let rows = t.export_translations();
+        assert_eq!(rows.iter().map(|r| r.string_id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(rows[0].texts, props(&[("English", "Start"), ("Español", "Inicio")]));
+        assert_eq!(rows[2].texts, props(&[("English", "Only EN")])); // sparse: no Español text
+        let imp = |id: u32, kv: &[(&str, &str)]| TranslationImportRow { string_id: id, texts: props(kv) };
+        let stats = t
+            .import_translations(&[
+                imp(1, &[("english", "Begin"), ("Español", "Inicio")]),
+                imp(2, &[("1", "Parada")]),
+                imp(3, &[("Español", "Solo EN"), ("English", "Only EN")]),
+                imp(99, &[("English", "ghost")]),
+            ])
+            .unwrap();
+        assert_eq!(
+            stats,
+            TranslationImportStats {
+                updated_entries: 2,
+                skipped_missing_ids: 1,
+                missing_ids: vec![99],
+                skipped_missing_language_cells: 1,
+                unchanged: 2
+            }
+        );
+        let again = assert_reparses(&t);
+        assert_eq!(again.text_for_language(0, 1), Some("Begin"));
+        assert_eq!(again.text_for_language(1, 2), Some("Parada"));
+        assert_eq!(again.text_for_language(1, 3), None);
+        assert!(again.b.ends_with(&[5, 6, 7, 8, 9]));
+        // Unknown language: nothing is written.
+        let snapshot = t.b.clone();
+        let err = t.import_translations(&[imp(1, &[("English", "X")]), imp(2, &[("Klingon", "Y")])]).unwrap_err();
+        assert!(err.contains("Klingon"), "{err}");
+        assert_eq!(t.b, snapshot);
+        // Round trip: export → import is a no-op.
+        let exported = t.export_translations();
+        let back: Vec<TranslationImportRow> =
+            exported.into_iter().map(|r| TranslationImportRow { string_id: r.string_id, texts: r.texts }).collect();
+        let stats = t.import_translations(&back).unwrap();
+        assert_eq!((stats.updated_entries, stats.skipped_missing_ids), (0, 0));
+        assert_eq!(t.b, snapshot);
+    }
+
+    #[test]
+    fn legacy_layout_is_read_only_for_language_management() {
+        // The 2-language legacy fixture (count at 0x08, no heads) still parses and lists...
+        let mut header = vec![0u8; FONT_AT];
+        put_u32(&mut header, 0, 4);
+        put_u32(&mut header, 8, 2);
+        put_u32(&mut header, NEXT_ID_AT, 10);
+        let font = || {
+            let mut f = 4u32.to_le_bytes().to_vec();
+            f.extend([0u8; 16]);
+            f.extend(bstr_bytes("Arial"));
+            f.extend([0u8; 21]);
+            f
+        };
+        let mut b = header;
+        for (lang, text) in [("English", "Start"), ("Spanish", "Inicio")] {
+            b.extend(font());
+            b.extend(bstr_bytes(lang));
+            b.extend(BEFORE_COUNT);
+            b.extend(1u32.to_le_bytes());
+            encode_entry(1, text, &[0], &mut b);
+        }
+        let mut t = LangTable::parse(b).unwrap();
+        let info = t.list_languages();
+        assert_eq!(info.languages.len(), 2);
+        assert_eq!(info.languages[0].language_id, None);
+        assert_eq!(t.export_translations().len(), 1);
+        // ...and batch import still works, but structural edits are refused.
+        let stats = t
+            .import_translations(&[TranslationImportRow { string_id: 1, texts: props(&[("Spanish", "Arranque")]) }])
+            .unwrap();
+        assert_eq!(stats.updated_entries, 1);
+        assert_eq!(t.text_for_language(1, 1), Some("Arranque"));
+        assert!(t.add_language("French", None, None).is_err());
+        assert!(t.remove_language("Spanish").is_err());
+        assert!(t.set_active_language("Spanish").is_err());
+        assert!(t.rename_language("Spanish", "Español", None).is_err());
+    }
+
+    /// Header fields confirmed on every corpus file: single language, active = initial = id 1, counters sane.
+    #[test]
+    fn corpus_headers_and_identity_round_trip() {
+        for (name, t) in corpus_tables() {
+            assert!(t.real_layout(), "{name}");
+            assert_eq!(t.languages, 1, "{name}");
+            assert_eq!(u32_at(&t.b, LANG_COUNT_AT), Some(1), "{name}");
+            let info = t.list_languages();
+            assert_eq!(info.languages.len(), 1, "{name}");
+            assert_eq!(info.languages[0].language_id, Some(1), "{name}");
+            assert!(info.languages[0].is_initial && info.languages[0].is_active, "{name}");
+            assert_eq!(info.total_string_ids, t.entries.len(), "{name}");
+            assert!(!info.languages[0].default_font.is_empty(), "{name}");
+            assert_eq!(u32_at(&t.b, NEXT_LANG_ID_AT), Some(2), "{name}");
+            // Rebuilding the table through the model reproduces the stream byte for byte.
+            assert_eq!(t.model().unwrap().serialize(), t.b, "{name}");
+            // Language default font survives from_bytes → to_bytes unchanged.
+            let f = t.language_font(0).unwrap();
+            assert_eq!(Font::from_bytes(&f).unwrap().to_bytes(), f, "{name}");
+        }
+    }
+
+    #[test]
+    fn corpus_add_remove_language_round_trip() {
+        for (name, mut t) in corpus_tables() {
+            let original = t.b.clone();
+            let ids: Vec<u32> = t.entries.iter().map(|e| e.id).collect();
+            let first_name = t.language.clone();
+            let info = t.add_language("English", None, None).unwrap();
+            assert_eq!((info.index, info.language_id, info.number), (1, Some(2), Some(2)), "{name}");
+            assert_eq!(info.entry_count, ids.len(), "{name}");
+            assert_eq!(t.languages, 2, "{name}");
+            let again = assert_reparses(&t);
+            assert_eq!(u32_at(&again.b, LANG_COUNT_AT), Some(2), "{name}");
+            // The first language is untouched and every id has the same initial text in the clone.
+            for e in &t.entries {
+                assert_eq!(again.text_for_language(1, e.id), Some(e.text.as_str()), "{name} id {}", e.id);
+            }
+            assert_eq!(again.language, first_name, "{name}");
+            // Per-entry fonts were cloned verbatim.
+            for e in t.entries.iter().filter(|e| t.b[e.text_end] == 1).take(20) {
+                assert_eq!(again.font_of_for_language(1, e.id), t.font_of(e.id), "{name} id {}", e.id);
+            }
+            // Edits through the existing API keep working on the new language, and a text added now exists in both.
+            let id = t.add("new alarm").unwrap();
+            t.set_for_language(1, id, "nueva alarma").unwrap();
+            assert_eq!(assert_reparses(&t).text_for_language(1, id), Some("nueva alarma"));
+            t.remove(id).unwrap();
+            // Removing the language restores the original bytes (counters never decrement).
+            let msg = t.remove_language("english").unwrap();
+            assert!(msg.contains("1 language"), "{name}: {msg}");
+            let mut want = original;
+            put_u32(&mut want, NEXT_LANG_ID_AT, 3);
+            put_u32(&mut want, NEXT_ID_AT, id + 1);
+            assert_eq!(t.b, want, "{name}");
+            assert!(t.remove_language("0").is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn corpus_default_font_and_initial_active_switch() {
+        for (name, mut t) in corpus_tables() {
+            let before = t.list_languages().languages[0].default_font.clone();
+            let entries_before: Vec<(u32, String)> = t.entries.iter().map(|e| (e.id, e.text.clone())).collect();
+            let fonts_before: Vec<Option<Vec<u8>>> = t.entries.iter().map(|e| t.font_of(e.id)).collect();
+            let s = t
+                .set_language_default_font("0", &props(&[("font_type", "TrueType"), ("font_face", "Segoe UI"), ("font_size", "18"), ("bold", "yes")]))
+                .unwrap();
+            assert_eq!(s, "TrueType/Segoe UI 18 Bold", "{name}");
+            assert_ne!(before, s, "{name}");
+            let again = assert_reparses(&t);
+            assert_eq!(again.list_languages().languages[0].default_font, s, "{name}");
+            assert_eq!(again.entries.iter().map(|e| (e.id, e.text.clone())).collect::<Vec<_>>(), entries_before, "{name}");
+            assert_eq!(again.entries.iter().map(|e| again.font_of(e.id)).collect::<Vec<_>>(), fonts_before, "{name}");
+            // Changing the font of a freshly added language leaves language 0 alone.
+            t.add_language("Deutsch", Some("0"), Some(&props(&[("font_face", "8x13"), ("font_bold", "true")]))).unwrap();
+            let info = assert_reparses(&t).list_languages();
+            assert_eq!(info.languages[0].default_font, s, "{name}");
+            assert_eq!(info.languages[1].default_font, "GP/GPFontModern8x13 8x13 Bold", "{name}");
+            // Initial/active switch.
+            assert_eq!(t.set_initial_language("deutsch").unwrap(), "Deutsch", "{name}");
+            let info = assert_reparses(&t).list_languages();
+            assert_eq!((info.initial_language_index, info.active_language_index), (1, 0), "{name}");
+            assert_eq!(t.set_active_language("1").unwrap(), "Deutsch", "{name}");
+            t.set_initial_language("0").unwrap();
+            let info = assert_reparses(&t).list_languages();
+            assert_eq!((info.initial_language_index, info.active_language_index), (0, 1), "{name}");
+            // Removing the active language moves "active" back to the first language.
+            t.remove_language("Deutsch").unwrap();
+            let info = assert_reparses(&t).list_languages();
+            assert_eq!((info.initial_language_index, info.active_language_index), (0, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn corpus_batch_export_import() {
+        for (name, mut t) in corpus_tables() {
+            let n = t.entries.len();
+            let rows = t.export_translations();
+            assert_eq!(rows.len(), n, "{name}");
+            assert!(rows.windows(2).all(|w| w[0].string_id < w[1].string_id), "{name}");
+            let key = t.language.clone();
+            t.add_language("English", None, None).unwrap();
+            let rows = t.export_translations();
+            assert!(rows.iter().all(|r| r.texts.len() == 2 && r.texts[&key] == r.texts["English"]), "{name}");
+            // Translate every text of the new language in one batch (plus a missing id and an unchanged cell).
+            let mut import: Vec<TranslationImportRow> = rows
+                .iter()
+                .map(|r| TranslationImportRow { string_id: r.string_id, texts: props(&[("English", &format!("[EN] {}", r.texts["English"]))]) })
+                .collect();
+            import.push(TranslationImportRow { string_id: u32::MAX - 1, texts: props(&[("English", "ghost")]) });
+            import[0].texts.insert(key.clone(), rows[0].texts[&key].clone());
+            let first_fonts: Vec<Option<Vec<u8>>> = t.entries.iter().map(|e| t.font_of_for_language(1, e.id)).collect();
+            let stats = t.import_translations(&import).unwrap();
+            assert_eq!(stats.updated_entries, n, "{name}");
+            assert_eq!((stats.skipped_missing_ids, stats.missing_ids.clone()), (1, vec![u32::MAX - 1]), "{name}");
+            assert_eq!(stats.unchanged, 1, "{name}");
+            let again = assert_reparses(&t);
+            for r in &rows {
+                assert_eq!(again.text_for_language(0, r.string_id), Some(r.texts[&key].as_str()), "{name}");
+                assert_eq!(again.text_for_language(1, r.string_id).map(str::to_owned), Some(format!("[EN] {}", r.texts["English"])), "{name}");
+            }
+            // Fonts of the translated entries are preserved and the clone's header stays valid.
+            let fonts_after: Vec<Option<Vec<u8>>> = again.entries.iter().map(|e| again.font_of_for_language(1, e.id)).collect();
+            assert_eq!(first_fonts, fonts_after, "{name}");
+            assert_eq!(again.list_languages().languages[1].entry_count, n, "{name}");
+            // Importing the same rows again changes nothing.
+            let snapshot = t.b.clone();
+            let stats = t.import_translations(&import).unwrap();
+            assert_eq!((stats.updated_entries, stats.unchanged), (0, n + 1), "{name}");
+            assert_eq!(t.b, snapshot, "{name}");
+        }
     }
 }

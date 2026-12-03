@@ -303,6 +303,12 @@ impl TargetOps for Vd63Backend {
 
     fn create_panel(&self, p: ProjectId, target: &str, kind: PanelKind, name: Option<&str>) -> VijeoResult<CreatedPanel> {
         self.require(Capability::PanelCreate)?;
+        if kind == PanelKind::Master {
+            return Err(VijeoError::invalid(
+                "kind",
+                "creating master panels is supported in offline mode (pass `path` instead of `project`)",
+            ));
+        }
         let name = name.map(str::trim).filter(|n| !n.is_empty());
         if let Some(n) = name {
             validate::identifier("name", n)?;
@@ -380,6 +386,12 @@ impl TargetOps for Vd63Backend {
 
     fn rename_panel(&self, p: ProjectId, target: &str, kind: PanelKind, panel: &str, new_name: &str) -> VijeoResult<RenamedPanel> {
         self.require(Capability::PanelManage)?;
+        if kind == PanelKind::Master {
+            return Err(VijeoError::invalid(
+                "kind",
+                "renaming master panels is supported in offline mode (pass `path` instead of `project`)",
+            ));
+        }
         let new = new_name.trim();
         validate::identifier("new_name", new)?;
         if kind == PanelKind::Popup && vijeo_core::validate::is_reserved_word(new) {
@@ -411,6 +423,12 @@ impl TargetOps for Vd63Backend {
 
     fn delete_panel(&self, p: ProjectId, target: &str, kind: PanelKind, panel: &str, force: bool) -> VijeoResult<DeletedPanel> {
         self.require(Capability::PanelManage)?;
+        if kind == PanelKind::Master {
+            return Err(VijeoError::invalid(
+                "kind",
+                "deleting master panels is supported in offline mode (pass `path` instead of `project`)",
+            ));
+        }
         let inst = self.get(p)?;
         let t = select_target(self.targets_of(&inst)?, Some(target))?.remove(0).name;
         let (target_idx, screens) = self.swx_screens_of_target(&inst, &t)?;
@@ -447,11 +465,12 @@ impl TargetOps for Vd63Backend {
     }
 }
 
-/// Screen path as displayed by tools: `BP:\Folder\Panel` or, for popups, `Folder\Window`.
+/// Screen path as displayed by tools: `BP:\Folder\Panel`, `MP:\Folder\Panel`, or, for popups, `Folder\Window`.
 pub(super) fn screen_path(kind: PanelKind, path: &str) -> String {
     match kind {
         PanelKind::Base => format!("BP:\\{path}"),
         PanelKind::Popup => path.to_owned(),
+        PanelKind::Master => format!("MP:\\{path}"),
     }
 }
 
@@ -459,6 +478,7 @@ fn kind_label(kind: PanelKind) -> &'static str {
     match kind {
         PanelKind::Base => "a base panel",
         PanelKind::Popup => "a popup window",
+        PanelKind::Master => "a master panel",
     }
 }
 

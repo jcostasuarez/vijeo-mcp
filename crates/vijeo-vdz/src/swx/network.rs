@@ -456,6 +456,44 @@ pub fn read_eth2(c: &mut Cfb, storage: &str) -> Option<Eth2Config> {
     Some(Eth2Config { ip_address: spans[k].0.clone(), default_gateway: spans[k + 1].0.clone(), subnet_mask: spans[k + 2].0.clone() })
 }
 
+/// Reads extended target settings from `/Targets/<storage>/PrimaryTarget/Document`.
+pub fn read_target_extended_settings_from_cfb(
+    c: &mut Cfb,
+    storage: &str,
+) -> Option<super::target_doc::TargetExtendedSettings> {
+    let doc = stream(c, &format!("/Targets/{storage}/PrimaryTarget/Document"))?;
+    super::target_doc::read_target_extended_settings(&doc)
+}
+
+/// Applies extended target settings edits to `/Targets/<storage>/PrimaryTarget/Document`,
+/// verifying exact structural EOF round-trip integrity before writing back to `c`.
+pub fn edit_target_extended_settings_in_cfb(
+    c: &mut Cfb,
+    storage: &str,
+    edits: &super::target_doc::TargetExtendedSettingsEdits,
+) -> VijeoResult<Vec<ConfigChange>> {
+    let path = format!("/Targets/{storage}/PrimaryTarget/Document");
+    let doc = stream(c, &path)
+        .ok_or_else(|| VijeoError::Internal(format!("target storage '{storage}' has no {path}")))?;
+    let (edited, descs) = super::target_doc::edit_target_extended_settings(&doc, edits)
+        .map_err(|e| VijeoError::invalid("extended_settings", e))?;
+    if edited != doc {
+        write_stream(c, &path, &edited)?;
+    }
+    let changes = descs
+        .into_iter()
+        .map(|desc| {
+            let (field, rest) = desc.split_once(": ").unwrap_or(("extended_settings", desc.as_str()));
+            let (before, after) = rest
+                .split_once(" → ")
+                .map(|(b, a)| (Some(b.to_owned()), a.to_owned()))
+                .unwrap_or((None, rest.to_owned()));
+            ConfigChange { item: "target".into(), field: field.to_owned(), before, after }
+        })
+        .collect();
+    Ok(changes)
+}
+
 /// Edits `Key=Value\r\n` entries in a `DriverConfig` stream while preserving the version, existing
 /// key order, and binary tail (`with_protocol_text`). `Some(v)` sets or adds; `None` removes the key.
 pub fn edit_driver_config(raw: &[u8], updates: &BTreeMap<String, Option<String>>) -> Result<(Vec<u8>, Vec<ConfigChange>), String> {
@@ -1244,6 +1282,57 @@ mod guard_tests {
         assert_ne!(a, c, "word_order / extra Modbus flags must produce distinct profiles");
         assert_ne!(a, d, "binary iec_address_mode tail must produce distinct profiles");
         assert_eq!(c.describe(), "[4]T:0:<ip>:<port>:<unit>:0:0.0.0.0:120:1:4:3:1:0:0 (iec_mode=0)");
+    }
+
+    #[test]
+    fn cfb_extended_settings_roundtrip_preserves_exact_eof() {
+        let p = corpus_vdz("McpAlarmas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let before = read_target_extended_settings_from_cfb(&mut cfb, "Target 1").unwrap();
+        assert_eq!(before.version, 0x53);
+
+        let edits = super::super::target_doc::TargetExtendedSettingsEdits {
+            buzzer_enabled: Some(false),
+            startup_delay_seconds: Some(7),
+            allow_ftp_at_runtime: Some(true),
+            target_host_name: Some("HMI-EZEIZA-01".into()),
+            web_server_enabled: Some(true),
+            web_server_port: Some(8080),
+            webgate_enabled: Some(true),
+            webgate_initial_panel_id: Some(10),
+            webgate_inactivity_timeout_min: Some(30),
+            data_sharing_enabled: Some(true),
+            data_sharing_port: Some(6010),
+            remote_display_enabled: Some(true),
+            remote_view_only: Some(true),
+            target_discovery_enabled: Some(true),
+            ..Default::default()
+        };
+        let changes = edit_target_extended_settings_in_cfb(&mut cfb, "Target 1", &edits).unwrap();
+        assert!(!changes.is_empty());
+
+        let after = read_target_extended_settings_from_cfb(&mut cfb, "Target 1").unwrap();
+        assert!(!after.buzzer_enabled);
+        assert_eq!(after.startup_delay_seconds, 7);
+        assert_eq!(after.allow_ftp_at_runtime, Some(true));
+        assert_eq!(after.target_host_name.as_deref(), Some("HMI-EZEIZA-01"));
+        assert!(after.web_server_enabled);
+        assert_eq!(after.web_server_port, 8080);
+        assert!(after.webgate_enabled);
+        assert_eq!(after.webgate_initial_panel_id, 10);
+        assert_eq!(after.webgate_inactivity_timeout_min, Some(30));
+        assert!(after.data_sharing_enabled);
+        assert_eq!(after.data_sharing_port, 6010);
+        assert_eq!(after.remote_display_enabled, Some(true));
+        assert_eq!(after.remote_view_only, Some(true));
+        assert_eq!(after.target_discovery_enabled, Some(true));
+
+        let doc = stream(&mut cfb, "/Targets/Target 1/PrimaryTarget/Document").unwrap();
+        let layout = super::super::target_doc::parse_target_doc_layout(&doc).unwrap();
+        assert_eq!(layout.parsed_end, doc.len());
     }
 }
 

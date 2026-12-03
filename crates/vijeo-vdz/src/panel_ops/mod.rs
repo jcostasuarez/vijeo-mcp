@@ -8,6 +8,7 @@ use vijeo_core::PanelObject;
 use crate::screens::ScreenFile;
 
 mod clip;
+pub mod cross_vdz;
 mod disk;
 mod links;
 mod offline_edit;
@@ -24,6 +25,11 @@ pub use clip::{
     apply, count, create_insert, differences, edit_property_variables, edit_variables, free_name,
     has_property_edits, insert_property_variables, insert_variables, prepare_insert, realign,
     set_properties, shifted, summary, to_objects,
+};
+#[allow(unused_imports)]
+pub use cross_vdz::{
+    copy_objects_from_vdz, import_panel_from_vdz, insert_image_offline, CrossVdzCopyOptions,
+    CrossVdzPanelImportOptions, CrossVdzPanelImportResult,
 };
 #[allow(unused_imports)]
 pub(crate) use disk::{clone_panel_lang_strings, panel_has_lang_string_ids};

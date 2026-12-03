@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use vijeo_core::{
     PasswordPolicy, SecurityConfig, SecurityGroup, SecurityReport, SecurityUser, VijeoError, VijeoResult,
     SECURITY_PANEL_LOGIN,
@@ -284,27 +285,41 @@ pub(super) fn parse_security_manager(data: &[u8]) -> VijeoResult<ParsedSecurityM
 }
 
 fn parse_password_policy(tail: &[u8]) -> Option<PasswordPolicy> {
-    // Layout: u8(0) | u16(0) | u16(1) | u16 expire_after_days | u16(1) | u32 max_attempts |
-    //         u32 min_length | u32 compare_previous | u32 min_upper | u32 min_lower | u32 min_digit | 0x1CED50DA | u8
+    // Verified layout from HMIManagers.dll (`CSecurityManager::Load` / `Save`, versions 8..=9):
+    //   [0]      u8  usb_media_install (this+0xa0)
+    //   [1..3]   u16 password_manager_enabled (this+0xac)
+    //   [3..5]   u16 expire_after_enabled (this+0xb0)
+    //   [5..7]   u16 expire_after_days (this+0xb4)
+    //   [7..9]   u16 max_attempts_enabled (this+0xb8)
+    //   [9..11]  u16 max_attempts (this+0xbc)
+    //   [11..13] u16 password_strength_enabled (this+0xc0)
+    //   [13..15] u16 min_length (this+0xc4)
+    //   [15..17] u16 compare_previous_enabled (this+0xc8)
+    //   [17..19] u16 compare_previous (this+0xcc)
+    //   [19..21] u16 min_uppercase_enabled (this+0xd0)
+    //   [21..23] u16 min_uppercase (this+0xd4)
+    //   [23..25] u16 min_lowercase_enabled (this+0xd8)
+    //   [25..27] u16 min_lowercase (this+0xdc)
+    //   [27..29] u16 min_digits_enabled (this+0xe0)
+    //   [29..31] u16 min_digits_or_special (this+0xe4)
+    //   [31]     u8  remote_mobile_security (this+0x8c)
+    //   [32]     u8  air_plus_security (this+0x90)
+    //   [33..37] u32 END_MARK (0x1CED_50DA)
+    //   [37..]   optional trailing padding byte(s) (1×u8(0) in VD 6.3 streams)
     if tail.len() < 37 {
         return None;
     }
-    let mut r = Reader::new(tail);
-    let _pad0 = r.u8().ok()?;
-    let _pad1 = r.u16().ok()?;
-    let _u1 = r.u16().ok()?;
-    let expire_after_days = r.u16().ok()?;
-    let _u2 = r.u16().ok()?;
-    let max_attempts = r.u32().ok()?;
-    let min_length = r.u32().ok()?;
-    let compare_previous = r.u32().ok()?;
-    let min_uppercase = r.u32().ok()?;
-    let min_lowercase = r.u32().ok()?;
-    let min_digits_or_special = r.u32().ok()?;
-    let mark = r.u32().ok()?;
+    let mark = u32::from_le_bytes([tail[33], tail[34], tail[35], tail[36]]);
     if mark != END_MARK {
         return None;
     }
+    let expire_after_days = u16::from_le_bytes([tail[5], tail[6]]);
+    let max_attempts = u32::from(u16::from_le_bytes([tail[9], tail[10]]));
+    let min_length = u32::from(u16::from_le_bytes([tail[13], tail[14]]));
+    let compare_previous = u32::from(u16::from_le_bytes([tail[17], tail[18]]));
+    let min_uppercase = u32::from(u16::from_le_bytes([tail[21], tail[22]]));
+    let min_lowercase = u32::from(u16::from_le_bytes([tail[25], tail[26]]));
+    let min_digits_or_special = u32::from(u16::from_le_bytes([tail[29], tail[30]]));
     Some(PasswordPolicy {
         expire_after_days,
         max_attempts,
@@ -383,7 +398,220 @@ fn decode_security_config(hf: &[u8; 25]) -> SecurityConfig {
     }
 }
 
-/// Requested updates to target-level security settings (`SecurityManagerStream` `header_flags[4..21]`).
+/// Decoded target-level security flags stored in `SecurityManagerStream` `header_flags[21..25]`
+/// (plus `usb_media_install` from `tail[0]`).
+///
+/// Verified against `HMIManagers.dll` (`CSecurityManager::Load`/`Save`/`LoadXML`):
+/// - `header_flags[21]` (`+0x84`, `eSM_SECURED_OBJECT`): `0=Normal`, `1=LockIcon`, `2=GrayOut`, `3=Invisible`
+/// - `header_flags[22]` (`+0x88`, `eSM_GLOBAL_VIEW`): `0=SecurityDisabled`, `1=UseSecurity`
+/// - `header_flags[23]` (`+0x94`, `eSM_GLOBAL_TRANSFER`): `0=DenyAccess`, `1=UseSecurity`, `2=Anonymous`
+/// - `header_flags[24]` (`+0x9c`, `eSM_GLOBAL_DOWNLOAD`): `0=SecurityDisabled`, `1=UseSecurity`
+/// - `tail[0]` (`+0xa0`): `USBMediaInstall` (`0=false`, `1=true`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityTargetFlags {
+    /// Display behavior of secured objects (`header_flags[21]`): `"normal"`, `"lock_icon"`, `"gray_out"`, or `"invisible"`.
+    pub secured_object_display: String,
+    /// Target-level WebGate security enabled (`header_flags[22] != 0`).
+    pub webgate_security: bool,
+    /// Target-level Data Manager security (`header_flags[23]`): `"deny_access"`, `"use_security"`, or `"anonymous"`.
+    pub data_manager_security: String,
+    /// Target-level Download security enabled (`header_flags[24] != 0`).
+    pub download_security: bool,
+    /// USB Media Install security flag (`tail[0] != 0`).
+    pub usb_media_install: bool,
+}
+
+fn secured_object_display_label(v: u8) -> &'static str {
+    match v {
+        1 => "lock_icon",
+        2 => "gray_out",
+        3 => "invisible",
+        _ => "normal",
+    }
+}
+
+fn parse_secured_object_display(raw: &str) -> VijeoResult<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "normal" | "0" => Ok(0),
+        "lock_icon" | "lockicon" | "lock" | "1" => Ok(1),
+        "gray_out" | "grayout" | "gray" | "grey_out" | "greyout" | "2" => Ok(2),
+        "invisible" | "hidden" | "3" => Ok(3),
+        other => Err(VijeoError::invalid(
+            "secured_object_display",
+            format!("invalid secured_object_display '{other}' (expected: normal, lock_icon, gray_out, invisible)"),
+        )),
+    }
+}
+
+fn target_data_manager_label(v: u8) -> &'static str {
+    match v {
+        1 => "use_security",
+        2 => "anonymous",
+        _ => "deny_access",
+    }
+}
+
+fn parse_target_data_manager_security(raw: &str) -> VijeoResult<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "deny_access" | "denyaccess" | "deny" | "denied" | "0" => Ok(0),
+        "use_security" | "usesecurity" | "security" | "1" => Ok(1),
+        "anonymous" | "allow_anonymous" | "2" => Ok(2),
+        other => Err(VijeoError::invalid(
+            "data_manager_security",
+            format!("invalid target data_manager_security '{other}' (expected: deny_access, use_security, anonymous)"),
+        )),
+    }
+}
+
+fn group_webgate_label(v: u8) -> &'static str {
+    match v {
+        1 => "read",
+        2 => "read_write",
+        _ => "denied",
+    }
+}
+
+fn parse_group_webgate_security(raw: &str) -> VijeoResult<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "denied" | "none" | "0" => Ok(0),
+        "read" | "readonly" | "read_only" | "1" => Ok(1),
+        "read_write" | "readwrite" | "rw" | "2" => Ok(2),
+        other => Err(VijeoError::invalid(
+            "webgate_security",
+            format!("invalid group webgate_security '{other}' (expected: denied, read, read_write)"),
+        )),
+    }
+}
+
+fn group_data_manager_label(v: u8) -> &'static str {
+    match v {
+        1 => "read",
+        2 => "read_write",
+        3 => "read_write_delete",
+        _ => "denied",
+    }
+}
+
+fn parse_group_data_manager_security(raw: &str) -> VijeoResult<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "denied" | "none" | "0" => Ok(0),
+        "read" | "readonly" | "read_only" | "1" => Ok(1),
+        "read_write" | "readwrite" | "rw" | "2" => Ok(2),
+        "read_write_delete" | "readwritedelete" | "rwd" | "full" | "3" => Ok(3),
+        other => Err(VijeoError::invalid(
+            "data_manager_security",
+            format!(
+                "invalid group data_manager_security '{other}' (expected: denied, read, read_write, read_write_delete)"
+            ),
+        )),
+    }
+}
+
+fn group_auth_label(v: u8) -> &'static str {
+    match v {
+        1 => "fp_only",
+        2 => "pwd_or_fp",
+        3 => "pwd_and_fp",
+        _ => "pwd_only",
+    }
+}
+
+fn parse_group_authentication(raw: &str) -> VijeoResult<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pwd_only" | "pwdonly" | "password" | "password_only" | "0" => Ok(0),
+        "fp_only" | "fponly" | "fingerprint" | "fingerprint_only" | "1" => Ok(1),
+        "pwd_or_fp" | "pwdorfp" | "password_or_fingerprint" | "2" => Ok(2),
+        "pwd_and_fp" | "pwdandfp" | "password_and_fingerprint" | "3" => Ok(3),
+        other => Err(VijeoError::invalid(
+            "authentication",
+            format!("invalid group authentication '{other}' (expected: pwd_only, fp_only, pwd_or_fp, pwd_and_fp)"),
+        )),
+    }
+}
+
+fn decode_security_target_flags(mgr: &ParsedSecurityManager) -> SecurityTargetFlags {
+    SecurityTargetFlags {
+        secured_object_display: secured_object_display_label(mgr.header_flags[21]).to_owned(),
+        webgate_security: mgr.header_flags[22] != 0,
+        data_manager_security: target_data_manager_label(mgr.header_flags[23]).to_owned(),
+        download_security: mgr.header_flags[24] != 0,
+        usb_media_install: mgr.tail.first().copied().unwrap_or(0) != 0,
+    }
+}
+
+/// Decoded privileges and authentication mode for a [`SecurityGroup`].
+///
+/// Verified against `HMIManagers.dll` (`CSecurityGroup::Load`/`Save`/`LoadXML`):
+/// - `raw_flags[0..2]` (`u16 LE`, `+0x08`): `level` (`1..=65535`, default `1`)
+/// - `raw_flags[2]` (`u8`, `+0x0c`, `eSM_VIEW`): `webgate_security` (`0=Denied`, `1=Read`, `2=ReadWrite`)
+/// - `raw_flags[3]` (`u8`, `+0x10`, `eSM_TRANSFER`): `data_manager_security` (`0=Denied`, `1=Read`, `2=ReadWrite`, `3=ReadWriteDelete`)
+/// - `raw_flags[4]` (`u8`, `+0x18`, `eSM_DOWNLOAD`): `download_security` (`0=Denied`, `1=Allowed`)
+/// - Project-level mode (`!inline_users_mode`, 8 bytes):
+///   - `raw_flags[5]` (`u8`, `+0x14`, `eSM_AUTHENTICATION`): `authentication` (`0=PwdOnly`, `1=FpOnly`, `2=PwdOrFp`, `3=PwdAndFp`)
+///   - `raw_flags[6]` (`u8`, `+0x1c`): Vijeo Design'Air (`eSM_AIR`)
+///   - `raw_flags[7]` (`u8`, `+0x20`): Vijeo Design'Air Plus (`eSM_AIRPLUS`)
+/// - Target-level / inline-users mode (`inline_users_mode`, 7 bytes):
+///   - `authentication` is not serialized; `raw_flags[5]` is Vijeo Design'Air and `raw_flags[6]` is Vijeo Design'Air Plus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityGroupPrivileges {
+    pub level: u16,
+    pub webgate_security: String,
+    pub data_manager_security: String,
+    pub download_security: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<String>,
+}
+
+/// Decodes `SecurityGroup::raw_flags` into structured privileges.
+///
+/// Set `inline_users_mode` to `true` for target-level security streams (7-byte group flags)
+/// and `false` for project-level security streams (8-byte group flags).
+pub fn decode_group_privileges(group: &SecurityGroup, inline_users_mode: bool) -> SecurityGroupPrivileges {
+    SecurityGroupPrivileges {
+        level: u16::from_le_bytes([group.raw_flags[0], group.raw_flags[1]]),
+        webgate_security: group_webgate_label(group.raw_flags[2]).to_owned(),
+        data_manager_security: group_data_manager_label(group.raw_flags[3]).to_owned(),
+        download_security: group.raw_flags[4] != 0,
+        authentication: if inline_users_mode {
+            None
+        } else {
+            Some(group_auth_label(group.raw_flags[5]).to_owned())
+        },
+    }
+}
+
+/// Reads target-level security flags (`header_flags[21..25]` and `tail[0]`) for `target_index`.
+///
+/// Returns `Ok(None)` if the target does not have a `SecurityManagerStream`.
+pub fn read_security_target_flags(cfb: &mut Cfb, target_index: usize) -> VijeoResult<Option<SecurityTargetFlags>> {
+    let Some(mgr_path) = find_target_stream(cfb, target_index, "/SecurityManagerStorage/SecurityManagerStream")? else {
+        return Ok(None);
+    };
+    let Some(mgr_bytes) = swx::stream(cfb, &mgr_path) else {
+        return Ok(None);
+    };
+    let mgr = parse_security_manager(&mgr_bytes)?;
+    Ok(Some(decode_security_target_flags(&mgr)))
+}
+
+/// Requested updates to a [`SecurityGroup`] in `SecurityManagerStream`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityGroupChanges {
+    /// New group name (also updates user assignments referencing the old group name).
+    pub new_name: Option<String>,
+    /// Security level (`1..=65535`, stored as `u16 LE` in `raw_flags[0..2]`).
+    pub level: Option<u16>,
+    /// Download privilege (`raw_flags[4]`): `false` = Denied (`0`), `true` = Allowed (`1`).
+    pub download_security: Option<bool>,
+    /// Data Manager privilege (`raw_flags[3]`): `"denied"`, `"read"`, `"read_write"`, or `"read_write_delete"`.
+    pub data_manager_security: Option<String>,
+    /// WebGate privilege (`raw_flags[2]`): `"denied"`, `"read"`, or `"read_write"`.
+    pub webgate_security: Option<String>,
+    /// Authentication mode (`raw_flags[5]`, project-level security only): `"pwd_only"`, `"fp_only"`, `"pwd_or_fp"`, or `"pwd_and_fp"`.
+    pub authentication: Option<String>,
+}
+
+/// Requested updates to target-level security settings (`SecurityManagerStream` `header_flags[4..25]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecurityConfigChanges {
     pub target_security_enabled: Option<bool>,
@@ -396,6 +624,36 @@ pub struct SecurityConfigChanges {
     pub unsecured_panel_id: Option<u32>,
     pub secured_object_action: Option<String>,
     pub secured_object_panel_id: Option<u32>,
+    /// Secured object display mode (`header_flags[21]`): `"normal"`, `"lock_icon"`, `"gray_out"`, or `"invisible"`.
+    pub secured_object_display: Option<String>,
+    /// Target-level WebGate security (`header_flags[22]`): `false` = SecurityDisabled, `true` = UseSecurity.
+    pub webgate_security: Option<bool>,
+    /// Target-level Data Manager security (`header_flags[23]`): `"deny_access"`, `"use_security"`, or `"anonymous"`.
+    pub data_manager_security: Option<String>,
+    /// Target-level Download security (`header_flags[24]`): `false` = SecurityDisabled, `true` = UseSecurity.
+    pub download_security: Option<bool>,
+}
+
+/// Requested updates to [`PasswordPolicy`] in `SecurityManagerStream` tail.
+///
+/// Setting a field to `Some(0)` disables that individual check; setting a positive value within
+/// Vijeo-Designer's valid range enables it and writes the value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasswordPolicyChanges {
+    /// Days before password expires (`0` to disable, or `1..=3650`).
+    pub expire_after_days: Option<u16>,
+    /// Maximum failed login attempts (`0` to disable, or `1..=20`).
+    pub max_attempts: Option<u32>,
+    /// Minimum password length (`0` to disable password strength, or `3..=32`).
+    pub min_length: Option<u32>,
+    /// Number of previous passwords to disallow (`0` to disable, or `1..=10`).
+    pub compare_previous: Option<u32>,
+    /// Minimum uppercase characters (`0` to disable, or `1..=32`).
+    pub min_uppercase: Option<u32>,
+    /// Minimum lowercase characters (`0` to disable, or `1..=32`).
+    pub min_lowercase: Option<u32>,
+    /// Minimum digits or special characters (`0` to disable, or `1..=32`).
+    pub min_digits_or_special: Option<u32>,
 }
 
 /// Reads Security / Users configuration for `target_index`.
@@ -618,25 +876,50 @@ pub fn remove_user(cfb: &mut Cfb, target_index: usize, name: &str) -> VijeoResul
     Ok(true)
 }
 
+fn encode_and_verify_security_manager(mgr: &ParsedSecurityManager) -> VijeoResult<(Vec<u8>, ParsedSecurityManager)> {
+    let encoded = serialize_security_manager(mgr);
+    let rt = parse_security_manager(&encoded)?;
+    let reencoded = serialize_security_manager(&rt);
+    if reencoded != encoded {
+        return Err(VijeoError::Internal(format!(
+            "SecurityManagerStream round-trip verification failed ({} vs {} bytes)",
+            encoded.len(),
+            reencoded.len()
+        )));
+    }
+    Ok((encoded, rt))
+}
+
 fn default_security_manager() -> ParsedSecurityManager {
     let mut header_flags = [0u8; 25];
     // header_flags[0] = 1 -> project-level security enabled (users stored in /Document, 8-byte group flags).
     header_flags[0] = 1;
+    // Match HMIManagers.dll `CSecurityManager::SetDefaults`: mode=Level(1), timeout=10 min, secured_panel=LoginPanel.
+    header_flags[6] = 1;
+    header_flags[7..9].copy_from_slice(&10u16.to_le_bytes());
+    header_flags[13..17].copy_from_slice(&SECURITY_PANEL_LOGIN.to_le_bytes());
 
     let mut w = Writer::new();
-    w.u8(0); // pad0
-    w.u16(0); // pad1
-    w.u16(1); // u1
-    w.u16(0); // expire_after_days
-    w.u16(1); // u2
-    w.u32(0); // max_attempts
-    w.u32(0); // min_length
-    w.u32(0); // compare_previous
-    w.u32(0); // min_uppercase
-    w.u32(0); // min_lowercase
-    w.u32(0); // min_digits_or_special
-    w.u32(END_MARK);
-    w.u8(0);
+    w.u8(0); // [0]      usb_media_install (false)
+    w.u16(0); // [1..3]   password_manager_enabled (false)
+    w.u16(1); // [3..5]   expire_after_enabled (true)
+    w.u16(30); // [5..7]  expire_after_days (30)
+    w.u16(1); // [7..9]   max_attempts_enabled (true)
+    w.u16(3); // [9..11]  max_attempts (3)
+    w.u16(0); // [11..13] password_strength_enabled (false)
+    w.u16(6); // [13..15] min_length (6)
+    w.u16(0); // [15..17] compare_previous_enabled (false)
+    w.u16(3); // [17..19] compare_previous (3)
+    w.u16(0); // [19..21] min_uppercase_enabled (false)
+    w.u16(1); // [21..23] min_uppercase (1)
+    w.u16(0); // [23..25] min_lowercase_enabled (false)
+    w.u16(1); // [25..27] min_lowercase (1)
+    w.u16(0); // [27..29] min_digits_enabled (false)
+    w.u16(1); // [29..31] min_digits_or_special (1)
+    w.u8(0); // [31]     remote_mobile_security (SecurityDisabled)
+    w.u8(0); // [32]     air_plus_security (SecurityDisabled)
+    w.u32(END_MARK); // [33..37]
+    w.u8(0); // [37]     trailing byte matching VD 6.3 streams
     let tail = w.o;
     let password_policy = parse_password_policy(&tail);
 
@@ -686,9 +969,91 @@ fn ensure_security_manager(cfb: &mut Cfb, target_index: usize) -> VijeoResult<(S
     Ok((stream_path, default_security_manager()))
 }
 
+fn apply_group_privileges(
+    group: &mut SecurityGroup,
+    inline_users_mode: bool,
+    changes: &SecurityGroupChanges,
+    log: &mut Vec<String>,
+) -> VijeoResult<()> {
+    if let Some(lvl) = changes.level {
+        if lvl == 0 {
+            return Err(VijeoError::invalid("level", "security level must be in range 1..=65535"));
+        }
+        let old = group.level;
+        group.level = lvl;
+        group.raw_flags[0..2].copy_from_slice(&lvl.to_le_bytes());
+        if old != lvl {
+            log.push(format!("level: {old} → {lvl}"));
+        }
+    }
+    if let Some(wg) = &changes.webgate_security {
+        let val = parse_group_webgate_security(wg)?;
+        let old = group.raw_flags[2];
+        group.raw_flags[2] = val;
+        if old != val {
+            log.push(format!(
+                "webgate_security: {} → {}",
+                group_webgate_label(old),
+                group_webgate_label(val)
+            ));
+        }
+    }
+    if let Some(dm) = &changes.data_manager_security {
+        let val = parse_group_data_manager_security(dm)?;
+        let old = group.raw_flags[3];
+        group.raw_flags[3] = val;
+        if old != val {
+            log.push(format!(
+                "data_manager_security: {} → {}",
+                group_data_manager_label(old),
+                group_data_manager_label(val)
+            ));
+        }
+    }
+    if let Some(dl) = changes.download_security {
+        let val = u8::from(dl);
+        let old = group.raw_flags[4] != 0;
+        group.raw_flags[4] = val;
+        if old != dl {
+            log.push(format!("download_security: {old} → {dl}"));
+        }
+    }
+    if let Some(auth) = &changes.authentication {
+        if inline_users_mode {
+            return Err(VijeoError::invalid(
+                "authentication",
+                "group authentication mode is only supported in project-level security mode",
+            ));
+        }
+        let val = parse_group_authentication(auth)?;
+        let old = group.raw_flags[5];
+        group.raw_flags[5] = val;
+        if old != val {
+            log.push(format!("authentication: {} → {}", group_auth_label(old), group_auth_label(val)));
+        }
+    }
+    Ok(())
+}
+
 /// Adds a security group to `SecurityManagerStream` for `target_index`, initializing the stream
 /// in project-level mode if security was not yet configured on the target.
 pub fn add_group(cfb: &mut Cfb, target_index: usize, name: &str, level: Option<u16>) -> VijeoResult<SecurityGroup> {
+    add_group_with_privileges(cfb, target_index, name, &SecurityGroupChanges { level, ..Default::default() })
+}
+
+/// Adds a security group with explicit privileges (`level`, `webgate_security`,
+/// `data_manager_security`, `download_security`, and project-level `authentication`) to
+/// `SecurityManagerStream` for `target_index`.
+///
+/// Unspecified fields default to Vijeo-Designer's `CSecurityGroup` constructor defaults:
+/// `level = 1`, `webgate_security = "read"`, `data_manager_security = "denied"`,
+/// `download_security = true` (`Allowed`), `authentication = "pwd_only"`.
+pub fn add_group_with_privileges(
+    cfb: &mut Cfb,
+    target_index: usize,
+    name: &str,
+    privileges: &SecurityGroupChanges,
+) -> VijeoResult<SecurityGroup> {
     let name = name.trim();
     if name.is_empty() {
         return Err(VijeoError::Internal("security group name cannot be empty".into()));
@@ -706,13 +1071,101 @@ pub fn add_group(cfb: &mut Cfb, target_index: usize, name: &str, level: Option<u
         mgr.header_flags[0] = 1;
     }
 
-    let lvl = level.unwrap_or(1);
+    // Match HMIManagers.dll `CSecurityGroup::CSecurityGroup` defaults:
+    // level = 1, webgate = Read(1), data_manager = Denied(0), download = Allowed(1), auth = PwdOnly(0).
     let mut raw_flags = [0u8; 8];
-    raw_flags[0..2].copy_from_slice(&lvl.to_le_bytes());
-    let group = SecurityGroup { name: name.to_owned(), level: lvl, raw_flags };
+    raw_flags[0..2].copy_from_slice(&1u16.to_le_bytes());
+    raw_flags[2] = 1;
+    raw_flags[4] = 1;
+    let mut group = SecurityGroup { name: name.to_owned(), level: 1, raw_flags };
+    let mut _log = Vec::new();
+    apply_group_privileges(&mut group, mgr.inline_users_mode, privileges, &mut _log)?;
+
     mgr.groups.push(group.clone());
-    swx::write_stream(cfb, &mgr_path, &serialize_security_manager(&mgr))?;
-    Ok(group)
+    let (encoded, rt) = encode_and_verify_security_manager(&mgr)?;
+    let verified = rt
+        .groups
+        .into_iter()
+        .find(|g| g.name == group.name)
+        .ok_or_else(|| VijeoError::Internal(format!("added security group '{}' missing after round-trip", group.name)))?;
+    swx::write_stream(cfb, &mgr_path, &encoded)?;
+    Ok(verified)
+}
+
+/// Edits an existing security group's name, level, and/or privileges (`download_security`,
+/// `data_manager_security`, `webgate_security`, `authentication`) in `SecurityManagerStream`.
+///
+/// If `changes.new_name` is specified, all user group assignments referencing the old name
+/// (both project-level and target-level/inline) are updated atomically.
+pub fn set_group(
+    cfb: &mut Cfb,
+    target_index: usize,
+    name: &str,
+    changes: &SecurityGroupChanges,
+) -> VijeoResult<(SecurityGroup, Vec<String>)> {
+    let query = name.trim();
+    if query.is_empty() {
+        return Err(VijeoError::invalid("name", "security group name cannot be empty"));
+    }
+    let mgr_path = find_target_stream(cfb, target_index, "/SecurityManagerStorage/SecurityManagerStream")?
+        .ok_or_else(|| VijeoError::Internal("target has no SecurityManagerStream".into()))?;
+    let mgr_bytes =
+        swx::stream(cfb, &mgr_path).ok_or_else(|| VijeoError::Internal("failed to read SecurityManagerStream".into()))?;
+    let mut mgr = parse_security_manager(&mgr_bytes)?;
+
+    let pos = mgr
+        .groups
+        .iter()
+        .position(|g| g.name.eq_ignore_ascii_case(query))
+        .ok_or_else(|| {
+            let hint = vijeo_core::format_suggestions(query, mgr.groups.iter().map(|g| g.name.as_str()));
+            VijeoError::Internal(format!("security group '{query}' not found{hint}"))
+        })?;
+
+    let mut log = Vec::new();
+    let old_name = mgr.groups[pos].name.clone();
+
+    if let Some(raw_new) = &changes.new_name {
+        let new_name = raw_new.trim();
+        if new_name.is_empty() {
+            return Err(VijeoError::invalid("new_name", "new security group name cannot be empty"));
+        }
+        if mgr
+            .groups
+            .iter()
+            .enumerate()
+            .any(|(i, g)| i != pos && g.name.eq_ignore_ascii_case(new_name))
+        {
+            return Err(VijeoError::invalid("new_name", format!("security group '{new_name}' already exists")));
+        }
+        if old_name != new_name {
+            mgr.groups[pos].name = new_name.to_owned();
+            for (_, gname) in &mut mgr.assignments {
+                if gname.eq_ignore_ascii_case(&old_name) {
+                    *gname = new_name.to_owned();
+                }
+            }
+            for u in &mut mgr.inline_users {
+                if u.group.eq_ignore_ascii_case(&old_name) {
+                    u.group = new_name.to_owned();
+                }
+            }
+            log.push(format!("name: {old_name} → {new_name}"));
+        }
+    }
+
+    let inline_mode = mgr.inline_users_mode;
+    apply_group_privileges(&mut mgr.groups[pos], inline_mode, changes, &mut log)?;
+
+    let final_name = mgr.groups[pos].name.clone();
+    let (encoded, rt) = encode_and_verify_security_manager(&mgr)?;
+    let verified = rt
+        .groups
+        .into_iter()
+        .find(|g| g.name == final_name)
+        .ok_or_else(|| VijeoError::Internal(format!("updated security group '{final_name}' missing after round-trip")))?;
+    swx::write_stream(cfb, &mgr_path, &encoded)?;
+    Ok((verified, log))
 }
 
 /// Removes a security group from `SecurityManagerStream` for `target_index` and clears any user
@@ -790,9 +1243,10 @@ fn resolve_panel_action_field(
     }
 }
 
-/// Updates target-level security settings in `SecurityManagerStream` (`header_flags[4..21]`):
-/// `target_security_enabled`, `mode`, `inactivity_timeout_enabled`/`minutes`, and logout/touch panels
-/// (`secured_panel_id`, `unsecured_panel_id`, `secured_object_panel_id`).
+/// Updates target-level security settings in `SecurityManagerStream` (`header_flags[4..25]`):
+/// `target_security_enabled`, `mode`, `inactivity_timeout_enabled`/`minutes`, logout/touch panels
+/// (`secured_panel_id`, `unsecured_panel_id`, `secured_object_panel_id`), and target-level flags
+/// (`secured_object_display`, `webgate_security`, `data_manager_security`, `download_security`).
 /// Validates any specified base panel ID against the target's existing base panels.
 pub fn set_security_config(
     cfb: &mut Cfb,
@@ -884,11 +1338,257 @@ pub fn set_security_config(
             log.push(format!("secured_object_panel: {old} → {raw}"));
         }
     }
+    if let Some(disp) = &changes.secured_object_display {
+        let val = parse_secured_object_display(disp)?;
+        let old = mgr.header_flags[21];
+        mgr.header_flags[21] = val;
+        if old != val {
+            log.push(format!(
+                "secured_object_display: {} → {}",
+                secured_object_display_label(old),
+                secured_object_display_label(val)
+            ));
+        }
+    }
+    if let Some(wg) = changes.webgate_security {
+        let val = u8::from(wg);
+        let old = mgr.header_flags[22] != 0;
+        mgr.header_flags[22] = val;
+        if old != wg {
+            log.push(format!("webgate_security: {old} → {wg}"));
+        }
+    }
+    if let Some(dm) = &changes.data_manager_security {
+        let val = parse_target_data_manager_security(dm)?;
+        let old = mgr.header_flags[23];
+        mgr.header_flags[23] = val;
+        if old != val {
+            log.push(format!(
+                "data_manager_security: {} → {}",
+                target_data_manager_label(old),
+                target_data_manager_label(val)
+            ));
+        }
+    }
+    if let Some(dl) = changes.download_security {
+        let val = u8::from(dl);
+        let old = mgr.header_flags[24] != 0;
+        mgr.header_flags[24] = val;
+        if old != dl {
+            log.push(format!("download_security: {old} → {dl}"));
+        }
+    }
 
-    let encoded = serialize_security_manager(&mgr);
-    let rt = parse_security_manager(&encoded)?;
+    let (encoded, rt) = encode_and_verify_security_manager(&mgr)?;
     let after = decode_security_config(&rt.header_flags);
     swx::write_stream(cfb, &mgr_path, &encoded)?;
     Ok((after, log))
+}
+
+/// Updates password policy fields in `SecurityManagerStream` (`tail[1..31]`) with Vijeo-Designer
+/// range/strength validation and strict binary round-trip verification.
+///
+/// Preserves `usb_media_install` (`tail[0]`), `remote_mobile_security` (`tail[31]`),
+/// `air_plus_security` (`tail[32]`), `END_MARK` (`tail[33..37]`), and any trailing bytes verbatim.
+pub fn set_password_policy(
+    cfb: &mut Cfb,
+    target_index: usize,
+    changes: &PasswordPolicyChanges,
+) -> VijeoResult<(PasswordPolicy, Vec<String>)> {
+    let (mgr_path, mut mgr) = ensure_security_manager(cfb, target_index)?;
+    let before = parse_password_policy(&mgr.tail).ok_or_else(|| {
+        VijeoError::Internal(format!(
+            "SecurityManagerStream tail (len={}) does not contain a valid PasswordPolicy block",
+            mgr.tail.len()
+        ))
+    })?;
+
+    let read_u16 = |buf: &[u8], off: usize| -> u16 { u16::from_le_bytes([buf[off], buf[off + 1]]) };
+    let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+
+    let mut expire_en = read_u16(&mgr.tail, 3);
+    let mut expire_days = before.expire_after_days;
+    let mut attempts_en = read_u16(&mgr.tail, 7);
+    let mut max_attempts = before.max_attempts;
+    let mut strength_en = read_u16(&mgr.tail, 11);
+    let mut min_length = before.min_length;
+    let mut compare_en = read_u16(&mgr.tail, 15);
+    let mut compare_previous = before.compare_previous;
+    let mut upper_en = read_u16(&mgr.tail, 19);
+    let mut min_uppercase = before.min_uppercase;
+    let mut lower_en = read_u16(&mgr.tail, 23);
+    let mut min_lowercase = before.min_lowercase;
+    let mut digits_en = read_u16(&mgr.tail, 27);
+    let mut min_digits = before.min_digits_or_special;
+
+    let mut log = Vec::new();
+
+    if let Some(days) = changes.expire_after_days {
+        if days > 3650 {
+            return Err(VijeoError::invalid(
+                "expire_after_days",
+                format!("expire_after_days {days} out of range (0 to disable, or 1..=3650)"),
+            ));
+        }
+        expire_en = u16::from(days > 0);
+        if expire_days != days {
+            log.push(format!("expire_after_days: {expire_days} → {days}"));
+        }
+        expire_days = days;
+    }
+
+    if let Some(attempts) = changes.max_attempts {
+        if attempts > 20 {
+            return Err(VijeoError::invalid(
+                "max_attempts",
+                format!("max_attempts {attempts} out of range (0 to disable, or 1..=20)"),
+            ));
+        }
+        attempts_en = u16::from(attempts > 0);
+        if max_attempts != attempts {
+            log.push(format!("max_attempts: {max_attempts} → {attempts}"));
+        }
+        max_attempts = attempts;
+    }
+
+    if let Some(len) = changes.min_length {
+        if len != 0 && !(3..=32).contains(&len) {
+            return Err(VijeoError::invalid(
+                "min_length",
+                format!("min_length {len} out of range (0 to disable, or 3..=32)"),
+            ));
+        }
+        strength_en = u16::from(len > 0);
+        if min_length != len {
+            log.push(format!("min_length: {min_length} → {len}"));
+        }
+        min_length = len;
+    }
+
+    if let Some(prev) = changes.compare_previous {
+        if prev > 10 {
+            return Err(VijeoError::invalid(
+                "compare_previous",
+                format!("compare_previous {prev} out of range (0 to disable, or 1..=10)"),
+            ));
+        }
+        compare_en = u16::from(prev > 0);
+        if prev > 0 {
+            strength_en = 1;
+        }
+        if compare_previous != prev {
+            log.push(format!("compare_previous: {compare_previous} → {prev}"));
+        }
+        compare_previous = prev;
+    }
+
+    if let Some(up) = changes.min_uppercase {
+        if up > 32 {
+            return Err(VijeoError::invalid(
+                "min_uppercase",
+                format!("min_uppercase {up} out of range (0 to disable, or 1..=32)"),
+            ));
+        }
+        upper_en = u16::from(up > 0);
+        if up > 0 {
+            strength_en = 1;
+        }
+        if min_uppercase != up {
+            log.push(format!("min_uppercase: {min_uppercase} → {up}"));
+        }
+        min_uppercase = up;
+    }
+
+    if let Some(lo) = changes.min_lowercase {
+        if lo > 32 {
+            return Err(VijeoError::invalid(
+                "min_lowercase",
+                format!("min_lowercase {lo} out of range (0 to disable, or 1..=32)"),
+            ));
+        }
+        lower_en = u16::from(lo > 0);
+        if lo > 0 {
+            strength_en = 1;
+        }
+        if min_lowercase != lo {
+            log.push(format!("min_lowercase: {min_lowercase} → {lo}"));
+        }
+        min_lowercase = lo;
+    }
+
+    if let Some(dig) = changes.min_digits_or_special {
+        if dig > 32 {
+            return Err(VijeoError::invalid(
+                "min_digits_or_special",
+                format!("min_digits_or_special {dig} out of range (0 to disable, or 1..=32)"),
+            ));
+        }
+        digits_en = u16::from(dig > 0);
+        if dig > 0 {
+            strength_en = 1;
+        }
+        if min_digits != dig {
+            log.push(format!("min_digits_or_special: {min_digits} → {dig}"));
+        }
+        min_digits = dig;
+    }
+
+    // Match HMIManagers.dll `CSecurityManager::IsValidPasswordStrengthSetting` (and VD2130).
+    if strength_en != 0 {
+        let active_upper = if upper_en != 0 { min_uppercase } else { 0 };
+        let active_lower = if lower_en != 0 { min_lowercase } else { 0 };
+        let active_digits = if digits_en != 0 { min_digits } else { 0 };
+        let active_sum = active_upper + active_lower + active_digits;
+        if active_sum > 32 || (min_length > 0 && active_sum > min_length) {
+            return Err(VijeoError::invalid(
+                "password_policy",
+                format!(
+                    "sum of minimum character counts ({active_upper} upper + {active_lower} lower + {active_digits} digits = {active_sum}) exceeds min_length ({min_length})"
+                ),
+            ));
+        }
+    }
+
+    let manager_en = u16::from(expire_en != 0 || attempts_en != 0 || strength_en != 0);
+    write_u16(&mut mgr.tail, 1, manager_en);
+    write_u16(&mut mgr.tail, 3, expire_en);
+    write_u16(&mut mgr.tail, 5, expire_days);
+    write_u16(&mut mgr.tail, 7, attempts_en);
+    write_u16(&mut mgr.tail, 9, max_attempts as u16);
+    write_u16(&mut mgr.tail, 11, strength_en);
+    write_u16(&mut mgr.tail, 13, min_length as u16);
+    write_u16(&mut mgr.tail, 15, compare_en);
+    write_u16(&mut mgr.tail, 17, compare_previous as u16);
+    write_u16(&mut mgr.tail, 19, upper_en);
+    write_u16(&mut mgr.tail, 21, min_uppercase as u16);
+    write_u16(&mut mgr.tail, 23, lower_en);
+    write_u16(&mut mgr.tail, 25, min_lowercase as u16);
+    write_u16(&mut mgr.tail, 27, digits_en);
+    write_u16(&mut mgr.tail, 29, min_digits as u16);
+
+    let expected = PasswordPolicy {
+        expire_after_days: expire_days,
+        max_attempts,
+        min_length,
+        compare_previous,
+        min_uppercase,
+        min_lowercase,
+        min_digits_or_special: min_digits,
+    };
+    mgr.password_policy = Some(expected.clone());
+
+    let (encoded, rt) = encode_and_verify_security_manager(&mgr)?;
+    let verified = rt.password_policy.ok_or_else(|| {
+        VijeoError::Internal("PasswordPolicy missing after SecurityManagerStream round-trip".into())
+    })?;
+    if verified != expected {
+        return Err(VijeoError::Internal(format!(
+            "PasswordPolicy round-trip mismatch: expected {expected:?}, got {verified:?}"
+        )));
+    }
+    swx::write_stream(cfb, &mgr_path, &encoded)?;
+    Ok((verified, log))
 }
 

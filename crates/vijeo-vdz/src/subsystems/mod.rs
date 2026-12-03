@@ -8,7 +8,10 @@
 //!   3×`u32`, `f32`, `u32`):
 //!   `next_user_id: u32 | user_count: u32 | user_count × (id: u32, name: CString, desc: CString, password_hash: CString) | fp_count: u32 | ...`
 //! - **`/Targets/Target N/Component M/SecurityManagerStorage/SecurityManagerStream`** (`HMIManagers.dll`, `CSecurityManager`):
-//!   `version: u16 (8..=9) | key_encrypted: BSTR | header_flags: [u8; 25] | group_count: u8 | group_count × (name: BSTR, flags: [u8; 8]) | user_count: u8 | user_count × (user_id: u32, group_name: BSTR) | u16(0) | PasswordPolicy | 0x1CED50DA | u8`
+//!   `version: u16 (8..=9) | key_encrypted: BSTR | header_flags: [u8; 25] | group_count: u8 | group_count × (name: BSTR, flags: [u8; 7..=8]) | user_count: u8 | users | tail (38B)`
+//!   - `header_flags[21..25]`: `secured_object_display` (`0=Normal, 1=LockIcon, 2=GrayOut, 3=Invisible`), `webgate_security` (`0..=1`), `data_manager_security` (`0=DenyAccess, 1=UseSecurity, 2=Anonymous`), `download_security` (`0..=1`).
+//!   - Group `raw_flags`: `[0..2]` `level: u16 LE`, `[2]` `webgate_security` (`0=Denied, 1=Read, 2=ReadWrite`), `[3]` `data_manager_security` (`0=Denied, 1=Read, 2=ReadWrite, 3=ReadWriteDelete`), `[4]` `download_security` (`0=Denied, 1=Allowed`), `[5]` `authentication` (`0=PwdOnly, 1=FpOnly, 2=PwdOrFp, 3=PwdAndFp`, project-level 8B mode only), followed by 2×`u8` (Design'Air / Design'Air Plus).
+//!   - `tail`: `u8 usb_media_install | u16 mgr_en | 7×(u16 en, u16 val) password policy | u8 remote_mobile | u8 air_plus | 0x1CED50DA | u8(0)`.
 //! - **Password hash** (`PFUtility.dll`, `CPFUtility::GetSecurityHash`):
 //!   Empty password is stored as `""`. Non-empty password is hashed with SHA-1 over the low byte of
 //!   each UTF-16 code unit using custom IV `(0x59A52301, 0xEFC24989, 0x98EADCF4, 0x703C5413, 0xE3D2EFF0)`,
@@ -48,8 +51,10 @@ use crate::widgets::bin::{Reader, Writer};
 pub use data_logging::{edit_data_logging_offline, read_data_logging, DataLogEditOp, DataLogEditOutcome};
 pub use recipes::{add_recipe_group, edit_recipes_offline, read_recipes, NewRecipeIngredient, RecipeEditOp, RecipeEditOutcome};
 pub use security::{
-    add_group, add_user, read_security, remove_group, remove_user, set_security_config, set_user, vijeo_password_hash,
-    SecurityConfigChanges,
+    add_group, add_group_with_privileges, add_user, decode_group_privileges, read_security,
+    read_security_target_flags, remove_group, remove_user, set_group, set_password_policy, set_security_config,
+    set_user, vijeo_password_hash, PasswordPolicyChanges, SecurityConfigChanges, SecurityGroupChanges,
+    SecurityGroupPrivileges, SecurityTargetFlags,
 };
 
 pub(super) type Cfb = CompoundFile<Cursor<Vec<u8>>>;
@@ -775,5 +780,422 @@ mod tests {
         let mgr_bytes = swx::stream(&mut cfb, &mgr_path).unwrap();
         let parsed_mgr = parse_security_manager(&mgr_bytes).unwrap();
         assert_eq!(serialize_security_manager(&parsed_mgr), mgr_bytes);
+    }
+
+    #[test]
+    fn set_group_and_add_group_with_privileges_project_level_cosas() {
+        let path = corpus("cosas/cosas.SwxCF");
+        if !path.is_file() {
+            return;
+        }
+        let mut cfb = swx::open_swx(&path).expect("open cosas.SwxCF");
+
+        // Verify decoded default privileges in cosas.SwxCF (project-level 8-byte flags).
+        let sec_before = read_security(&mut cfb, 0).unwrap();
+        let g4 = sec_before.groups.iter().find(|g| g.name == "SecurityGroup04").unwrap();
+        let priv4 = decode_group_privileges(g4, false);
+        assert_eq!(priv4.level, 1);
+        assert_eq!(priv4.webgate_security, "read");
+        assert_eq!(priv4.data_manager_security, "denied");
+        assert!(priv4.download_security);
+        assert_eq!(priv4.authentication.as_deref(), Some("pwd_only"));
+
+        // Edit SecurityGroup04: rename + update all privilege bytes + authentication.
+        let (updated, log) = set_group(
+            &mut cfb,
+            0,
+            "securitygroup04",
+            &SecurityGroupChanges {
+                new_name: Some("Admins".into()),
+                level: Some(99),
+                download_security: Some(false),
+                data_manager_security: Some("ReadWriteDelete".into()),
+                webgate_security: Some("ReadWrite".into()),
+                authentication: Some("PwdOrFp".into()),
+            },
+        )
+        .expect("set_group");
+        assert_eq!(log.len(), 6);
+        assert_eq!(updated.name, "Admins");
+        assert_eq!(updated.level, 99);
+        assert_eq!(updated.raw_flags[0..2], 99u16.to_le_bytes());
+        assert_eq!(updated.raw_flags[2], 2); // WebGate ReadWrite
+        assert_eq!(updated.raw_flags[3], 3); // DataManager ReadWriteDelete
+        assert_eq!(updated.raw_flags[4], 0); // Download Denied
+        assert_eq!(updated.raw_flags[5], 2); // Auth PwdOrFp
+
+        // Users previously assigned to SecurityGroup04 must now point to Admins.
+        let sec_after = read_security(&mut cfb, 0).unwrap();
+        let u1 = sec_after.users.iter().find(|u| u.name == "user1").unwrap();
+        let u2 = sec_after.users.iter().find(|u| u.name == "user2").unwrap();
+        assert_eq!(u1.group.as_deref(), Some("Admins"));
+        assert_eq!(u2.group.as_deref(), Some("Admins"));
+
+        // add_group_with_privileges creates a group with custom flags.
+        let added = add_group_with_privileges(
+            &mut cfb,
+            0,
+            "Engineers",
+            &SecurityGroupChanges {
+                level: Some(42),
+                download_security: Some(true),
+                data_manager_security: Some("read_write".into()),
+                webgate_security: Some("denied".into()),
+                authentication: Some("pwd_and_fp".into()),
+                ..Default::default()
+            },
+        )
+        .expect("add_group_with_privileges");
+        let added_priv = decode_group_privileges(&added, false);
+        assert_eq!(added_priv.level, 42);
+        assert_eq!(added_priv.webgate_security, "denied");
+        assert_eq!(added_priv.data_manager_security, "read_write");
+        assert!(added_priv.download_security);
+        assert_eq!(added_priv.authentication.as_deref(), Some("pwd_and_fp"));
+
+        // Validation errors.
+        assert!(set_group(&mut cfb, 0, "Admins", &SecurityGroupChanges { level: Some(0), ..Default::default() }).is_err());
+        assert!(set_group(&mut cfb, 0, "Admins", &SecurityGroupChanges { new_name: Some("Engineers".into()), ..Default::default() }).is_err());
+        assert!(set_group(&mut cfb, 0, "Admins", &SecurityGroupChanges { new_name: Some("   ".into()), ..Default::default() }).is_err());
+        assert!(set_group(&mut cfb, 0, "Admins", &SecurityGroupChanges { data_manager_security: Some("bogus".into()), ..Default::default() }).is_err());
+        assert!(set_group(&mut cfb, 0, "Admins", &SecurityGroupChanges { webgate_security: Some("bogus".into()), ..Default::default() }).is_err());
+        assert!(set_group(&mut cfb, 0, "NoSuchGroup", &SecurityGroupChanges { level: Some(5), ..Default::default() }).is_err());
+
+        // Strict binary round-trip verification.
+        let mgr_path = find_target_stream(&cfb, 0, "/SecurityManagerStorage/SecurityManagerStream").unwrap().unwrap();
+        let mgr_bytes = swx::stream(&mut cfb, &mgr_path).unwrap();
+        let parsed = parse_security_manager(&mgr_bytes).unwrap();
+        assert_eq!(serialize_security_manager(&parsed), mgr_bytes);
+    }
+
+    #[test]
+    fn set_security_config_header_flags_21_to_25_and_target_flags_roundtrip() {
+        let path = corpus("cosas/cosas.SwxCF");
+        if !path.is_file() {
+            return;
+        }
+        let mut cfb = swx::open_swx(&path).expect("open cosas.SwxCF");
+
+        let before = read_security_target_flags(&mut cfb, 0).unwrap().expect("target flags");
+        assert_eq!(before.secured_object_display, "normal");
+        assert!(!before.webgate_security);
+        assert_eq!(before.data_manager_security, "deny_access");
+        assert!(!before.download_security);
+
+        let changes = SecurityConfigChanges {
+            secured_object_display: Some("gray_out".into()),
+            webgate_security: Some(true),
+            data_manager_security: Some("use_security".into()),
+            download_security: Some(true),
+            ..Default::default()
+        };
+        let (_cfg, log) = set_security_config(&mut cfb, 0, &changes).expect("set_security_config");
+        assert_eq!(log.len(), 4);
+
+        let after = read_security_target_flags(&mut cfb, 0).unwrap().expect("target flags after");
+        assert_eq!(after.secured_object_display, "gray_out");
+        assert!(after.webgate_security);
+        assert_eq!(after.data_manager_security, "use_security");
+        assert!(after.download_security);
+
+        // Verify all enum variants for secured_object_display and data_manager_security.
+        for (input, expected) in [
+            ("Normal", "normal"),
+            ("LockIcon", "lock_icon"),
+            ("GrayOut", "gray_out"),
+            ("Invisible", "invisible"),
+        ] {
+            set_security_config(
+                &mut cfb,
+                0,
+                &SecurityConfigChanges { secured_object_display: Some(input.into()), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(read_security_target_flags(&mut cfb, 0).unwrap().unwrap().secured_object_display, expected);
+        }
+        for (input, expected) in [("DenyAccess", "deny_access"), ("UseSecurity", "use_security"), ("Anonymous", "anonymous")] {
+            set_security_config(
+                &mut cfb,
+                0,
+                &SecurityConfigChanges { data_manager_security: Some(input.into()), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(read_security_target_flags(&mut cfb, 0).unwrap().unwrap().data_manager_security, expected);
+        }
+
+        // Invalid enum values rejected.
+        assert!(set_security_config(
+            &mut cfb,
+            0,
+            &SecurityConfigChanges { secured_object_display: Some("blink".into()), ..Default::default() }
+        )
+        .is_err());
+        assert!(set_security_config(
+            &mut cfb,
+            0,
+            &SecurityConfigChanges { data_manager_security: Some("open".into()), ..Default::default() }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn set_password_policy_roundtrip_and_validation() {
+        let path = corpus("cosas/cosas.SwxCF");
+        if !path.is_file() {
+            return;
+        }
+        let mut cfb = swx::open_swx(&path).expect("open cosas.SwxCF");
+
+        let mgr_path = find_target_stream(&cfb, 0, "/SecurityManagerStorage/SecurityManagerStream").unwrap().unwrap();
+        let orig_bytes = swx::stream(&mut cfb, &mgr_path).unwrap();
+        let orig_len = orig_bytes.len();
+
+        // Update all 7 password policy fields including enabling password strength & character rules.
+        // This specifically verifies that enabling strength/character flags (u16=1) does NOT corrupt
+        // max_attempts, min_length, compare_previous, min_uppercase, min_lowercase, or min_digits_or_special.
+        let (policy, log) = set_password_policy(
+            &mut cfb,
+            0,
+            &PasswordPolicyChanges {
+                expire_after_days: Some(90),
+                max_attempts: Some(5),
+                min_length: Some(12),
+                compare_previous: Some(4),
+                min_uppercase: Some(2),
+                min_lowercase: Some(3),
+                min_digits_or_special: Some(2),
+            },
+        )
+        .expect("set_password_policy");
+        assert_eq!(log.len(), 7);
+        assert_eq!(policy.expire_after_days, 90);
+        assert_eq!(policy.max_attempts, 5);
+        assert_eq!(policy.min_length, 12);
+        assert_eq!(policy.compare_previous, 4);
+        assert_eq!(policy.min_uppercase, 2);
+        assert_eq!(policy.min_lowercase, 3);
+        assert_eq!(policy.min_digits_or_special, 2);
+
+        // Read back through read_security and verify stream length & END_MARK/trailing bytes preserved.
+        let sec = read_security(&mut cfb, 0).unwrap();
+        assert_eq!(sec.password_policy, Some(policy));
+        let mutated_bytes = swx::stream(&mut cfb, &mgr_path).unwrap();
+        assert_eq!(mutated_bytes.len(), orig_len);
+        let parsed = parse_security_manager(&mutated_bytes).unwrap();
+        assert_eq!(serialize_security_manager(&parsed), mutated_bytes);
+
+        // Disabling individual checks with 0 works and round-trips cleanly.
+        let (disabled, _) = set_password_policy(
+            &mut cfb,
+            0,
+            &PasswordPolicyChanges {
+                expire_after_days: Some(0),
+                max_attempts: Some(0),
+                min_length: Some(0),
+                compare_previous: Some(0),
+                min_uppercase: Some(0),
+                min_lowercase: Some(0),
+                min_digits_or_special: Some(0),
+            },
+        )
+        .expect("disable all policy checks");
+        assert_eq!(disabled.expire_after_days, 0);
+        assert_eq!(disabled.max_attempts, 0);
+        assert_eq!(disabled.min_length, 0);
+        assert_eq!(disabled.compare_previous, 0);
+        assert_eq!(disabled.min_uppercase, 0);
+        assert_eq!(disabled.min_lowercase, 0);
+        assert_eq!(disabled.min_digits_or_special, 0);
+
+        // Validation errors: out-of-range values and strength sum > min_length.
+        assert!(set_password_policy(&mut cfb, 0, &PasswordPolicyChanges { expire_after_days: Some(4000), ..Default::default() }).is_err());
+        assert!(set_password_policy(&mut cfb, 0, &PasswordPolicyChanges { max_attempts: Some(25), ..Default::default() }).is_err());
+        assert!(set_password_policy(&mut cfb, 0, &PasswordPolicyChanges { min_length: Some(2), ..Default::default() }).is_err());
+        assert!(set_password_policy(&mut cfb, 0, &PasswordPolicyChanges { min_length: Some(33), ..Default::default() }).is_err());
+        assert!(set_password_policy(&mut cfb, 0, &PasswordPolicyChanges { compare_previous: Some(11), ..Default::default() }).is_err());
+        assert!(set_password_policy(
+            &mut cfb,
+            0,
+            &PasswordPolicyChanges {
+                min_length: Some(4),
+                min_uppercase: Some(2),
+                min_lowercase: Some(2),
+                min_digits_or_special: Some(1),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn real_ezeiza_20261028_target_level_security_decode_and_edit() {
+        let path = PathBuf::from(r"C:\Trend\BKs\HMI\EZEIZA_SET1_VJD6.3_20261028.vdz");
+        if !path.is_file() {
+            return;
+        }
+        let mut cfb = swx::open_vdz(&path).expect("open EZEIZA_SET1_VJD6.3_20261028.vdz");
+
+        // Verify target-level flags decoded from real industrial project.
+        let flags = read_security_target_flags(&mut cfb, 0).unwrap().expect("target flags");
+        assert_eq!(flags.secured_object_display, "lock_icon");
+        assert!(!flags.webgate_security);
+        assert_eq!(flags.data_manager_security, "use_security");
+        assert!(!flags.download_security);
+
+        // Verify 7-byte group privileges on ADMINISTRADOR vs OPERADOR.
+        let sec = read_security(&mut cfb, 0).unwrap();
+        let admin = sec.groups.iter().find(|g| g.name == "ADMINISTRADOR").unwrap();
+        let admin_p = decode_group_privileges(admin, true);
+        assert_eq!(admin_p.level, 15);
+        assert_eq!(admin_p.webgate_security, "read");
+        assert_eq!(admin_p.data_manager_security, "read_write_delete");
+        assert!(admin_p.download_security);
+        assert_eq!(admin_p.authentication, None);
+
+        let oper = sec.groups.iter().find(|g| g.name == "OPERADOR").unwrap();
+        let oper_p = decode_group_privileges(oper, true);
+        assert_eq!(oper_p.level, 1);
+        assert_eq!(oper_p.webgate_security, "read");
+        assert_eq!(oper_p.data_manager_security, "denied");
+        assert!(!oper_p.download_security);
+
+        // Authentication is rejected in inline-users (target-level) mode.
+        assert!(set_group(
+            &mut cfb,
+            0,
+            "OPERADOR",
+            &SecurityGroupChanges { authentication: Some("pwd_or_fp".into()), ..Default::default() }
+        )
+        .is_err());
+
+        // Rename OPERADOR -> OPERADORES and edit privileges; inline user "oper" must follow.
+        let (edited, _) = set_group(
+            &mut cfb,
+            0,
+            "OPERADOR",
+            &SecurityGroupChanges {
+                new_name: Some("OPERADORES".into()),
+                level: Some(2),
+                download_security: Some(true),
+                data_manager_security: Some("read".into()),
+                webgate_security: Some("read_write".into()),
+                authentication: None,
+            },
+        )
+        .expect("set_group on inline-users target");
+        let edited_p = decode_group_privileges(&edited, true);
+        assert_eq!(edited.name, "OPERADORES");
+        assert_eq!(edited_p.level, 2);
+        assert!(edited_p.download_security);
+        assert_eq!(edited_p.data_manager_security, "read");
+        assert_eq!(edited_p.webgate_security, "read_write");
+
+        let sec_after = read_security(&mut cfb, 0).unwrap();
+        let oper_user = sec_after.users.iter().find(|u| u.name == "oper").unwrap();
+        assert_eq!(oper_user.group.as_deref(), Some("OPERADORES"));
+
+        // Edit header_flags[21..25] and password policy on EZEIZA and verify byte-exact round-trip.
+        set_security_config(
+            &mut cfb,
+            0,
+            &SecurityConfigChanges {
+                secured_object_display: Some("invisible".into()),
+                webgate_security: Some(true),
+                data_manager_security: Some("anonymous".into()),
+                download_security: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("set_security_config on EZEIZA");
+        let flags_after = read_security_target_flags(&mut cfb, 0).unwrap().unwrap();
+        assert_eq!(flags_after.secured_object_display, "invisible");
+        assert!(flags_after.webgate_security);
+        assert_eq!(flags_after.data_manager_security, "anonymous");
+        assert!(flags_after.download_security);
+
+        let (pol, _) = set_password_policy(
+            &mut cfb,
+            0,
+            &PasswordPolicyChanges {
+                expire_after_days: Some(60),
+                max_attempts: Some(4),
+                min_length: Some(8),
+                min_uppercase: Some(1),
+                min_lowercase: Some(1),
+                min_digits_or_special: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("set_password_policy on EZEIZA");
+        assert_eq!(pol.expire_after_days, 60);
+        assert_eq!(pol.max_attempts, 4);
+        assert_eq!(pol.min_length, 8);
+
+        let mgr_path = find_target_stream(&cfb, 0, "/SecurityManagerStorage/SecurityManagerStream").unwrap().unwrap();
+        let mgr_bytes = swx::stream(&mut cfb, &mgr_path).unwrap();
+        let parsed = parse_security_manager(&mgr_bytes).unwrap();
+        assert!(parsed.inline_users_mode);
+        assert_eq!(serialize_security_manager(&parsed), mgr_bytes);
+    }
+
+    #[test]
+    fn corpus_vdz_security_roundtrip_and_edits() {
+        let mut candidates: Vec<PathBuf> = vec![
+            corpus("McpAlarmas.vdz"),
+            corpus("McpCarpetas.vdz"),
+            corpus("McpDosTargets.vdz"),
+        ];
+        let examples_dir = PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples");
+        if let Ok(rd) = std::fs::read_dir(&examples_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdz")) {
+                    candidates.push(p);
+                }
+            }
+        }
+
+        for path in candidates {
+            if !path.is_file() {
+                continue;
+            }
+            let mut cfb = swx::open_vdz(&path).expect("open corpus vdz");
+            let g = add_group_with_privileges(
+                &mut cfb,
+                0,
+                "AuditGroup",
+                &SecurityGroupChanges {
+                    level: Some(25),
+                    download_security: Some(true),
+                    data_manager_security: Some("read".into()),
+                    webgate_security: Some("read_write".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("add_group_with_privileges");
+            assert_eq!(g.level, 25);
+
+            let (pol, _) = set_password_policy(
+                &mut cfb,
+                0,
+                &PasswordPolicyChanges {
+                    expire_after_days: Some(45),
+                    max_attempts: Some(5),
+                    min_length: Some(8),
+                    min_uppercase: Some(1),
+                    min_digits_or_special: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("set_password_policy");
+            assert_eq!(pol.expire_after_days, 45);
+            assert_eq!(pol.max_attempts, 5);
+            assert_eq!(pol.min_length, 8);
+
+            let mgr_path = find_target_stream(&cfb, 0, "/SecurityManagerStorage/SecurityManagerStream").unwrap().unwrap();
+            let mgr_bytes = swx::stream(&mut cfb, &mgr_path).unwrap();
+            let parsed = parse_security_manager(&mgr_bytes).unwrap();
+            assert_eq!(serialize_security_manager(&parsed), mgr_bytes, "roundtrip failed for {}", path.display());
+        }
     }
 }

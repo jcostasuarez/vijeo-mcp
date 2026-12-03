@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     default_true, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, ScanRateMode, SwitchAction,
-    ValidationReport, VariableEdit,
+    TextReplace, ValidationReport, VariableEdit,
 };
 
 /// Deserializes `Option<Option<T>>` so that an omitted field yields `None` (unchanged),
@@ -544,6 +544,21 @@ pub struct DataLogGroup {
     pub num_files_to_keep: u16,
 }
 
+/// Decoded target-level security flags (`SecurityManagerStream` `header_flags[21..25]` + `tail[0]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecurityTargetFlagsInfo {
+    /// Display behavior of secured objects: `"normal"`, `"lock_icon"`, `"gray_out"`, or `"invisible"`.
+    pub secured_object_display: String,
+    /// Target-level WebGate security enabled.
+    pub webgate_security: bool,
+    /// Target-level Data Manager security: `"deny_access"`, `"use_security"`, or `"anonymous"`.
+    pub data_manager_security: String,
+    /// Target-level Download security enabled.
+    pub download_security: bool,
+    /// USB Media Install security flag.
+    pub usb_media_install: bool,
+}
+
 /// Result of `vdz_subsystems`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzSubsystemsResult {
@@ -551,13 +566,15 @@ pub struct VdzSubsystemsResult {
     pub section: SubsystemSection,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_target_flags: Option<SecurityTargetFlagsInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipes: Option<RecipesReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_logging: Option<DataLoggingReport>,
 }
 
-/// Security user operation in `vdz_security_user_edit`.
+/// Security user, group, config, and password policy operation in `vdz_security_user_edit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SecurityUserEditOp {
@@ -586,17 +603,52 @@ pub enum SecurityUserEditOp {
     Remove {
         name: String,
     },
-    /// Adds a security group (initializing the target's security manager if missing).
+    /// Adds a security group (initializing the target's security manager if missing) with optional privileges.
     AddGroup {
         name: String,
+        /// Security level (`1..=65535`, default `1`).
         #[serde(default)]
         level: Option<u16>,
+        /// Download privilege (`true` = Allowed [default], `false` = Denied).
+        #[serde(default)]
+        download_security: Option<bool>,
+        /// Data Manager privilege: `"denied"` (default), `"read"`, `"read_write"`, or `"read_write_delete"`.
+        #[serde(default)]
+        data_manager_security: Option<String>,
+        /// WebGate privilege: `"denied"`, `"read"` (default), or `"read_write"`.
+        #[serde(default)]
+        webgate_security: Option<String>,
+        /// Authentication mode (project-level security only): `"pwd_only"` (default), `"fp_only"`, `"pwd_or_fp"`, or `"pwd_and_fp"`.
+        #[serde(default)]
+        authentication: Option<String>,
+    },
+    /// Edits an existing security group's name, level, and/or privileges.
+    SetGroup {
+        name: String,
+        /// New group name (atomically updates all user assignments referencing the old name).
+        #[serde(default)]
+        new_name: Option<String>,
+        /// Security level (`1..=65535`).
+        #[serde(default)]
+        level: Option<u16>,
+        /// Download privilege (`true` = Allowed, `false` = Denied).
+        #[serde(default)]
+        download_security: Option<bool>,
+        /// Data Manager privilege: `"denied"`, `"read"`, `"read_write"`, or `"read_write_delete"`.
+        #[serde(default)]
+        data_manager_security: Option<String>,
+        /// WebGate privilege: `"denied"`, `"read"`, or `"read_write"`.
+        #[serde(default)]
+        webgate_security: Option<String>,
+        /// Authentication mode (project-level security only): `"pwd_only"`, `"fp_only"`, `"pwd_or_fp"`, or `"pwd_and_fp"`.
+        #[serde(default)]
+        authentication: Option<String>,
     },
     /// Removes an existing security group (and clears user assignments to it).
     RemoveGroup {
         name: String,
     },
-    /// Updates target-level security behavior (logout panels, inactivity timeout, target security enable, mode).
+    /// Updates target-level security behavior (logout panels, inactivity timeout, target security enable, mode, and target-level security flags).
     SetConfig {
         #[serde(default)]
         target_security_enabled: Option<bool>,
@@ -625,6 +677,42 @@ pub enum SecurityUserEditOp {
         /// Base panel ID to display when touching a secured object (implies `secured_object_action = "panel"`).
         #[serde(default)]
         secured_object_panel_id: Option<u32>,
+        /// Display mode for secured objects: `"normal"`, `"lock_icon"`, `"gray_out"`, or `"invisible"`.
+        #[serde(default)]
+        secured_object_display: Option<String>,
+        /// Target-level WebGate security (`false` = SecurityDisabled, `true` = UseSecurity).
+        #[serde(default)]
+        webgate_security: Option<bool>,
+        /// Target-level Data Manager security: `"deny_access"`, `"use_security"`, or `"anonymous"`.
+        #[serde(default)]
+        data_manager_security: Option<String>,
+        /// Target-level Download security (`false` = SecurityDisabled, `true` = UseSecurity).
+        #[serde(default)]
+        download_security: Option<bool>,
+    },
+    /// Updates password policy rules (`0` disables an individual rule; positive values within Vijeo ranges enable it).
+    SetPasswordPolicy {
+        /// Days before password expires (`0` to disable, or `1..=3650`).
+        #[serde(default)]
+        expire_after_days: Option<u16>,
+        /// Maximum failed login attempts (`0` to disable, or `1..=20`).
+        #[serde(default)]
+        max_attempts: Option<u32>,
+        /// Minimum password length (`0` to disable password strength, or `3..=32`).
+        #[serde(default)]
+        min_length: Option<u32>,
+        /// Number of previous passwords to disallow (`0` to disable, or `1..=10`).
+        #[serde(default)]
+        compare_previous: Option<u32>,
+        /// Minimum uppercase characters (`0` to disable, or `1..=32`).
+        #[serde(default)]
+        min_uppercase: Option<u32>,
+        /// Minimum lowercase characters (`0` to disable, or `1..=32`).
+        #[serde(default)]
+        min_lowercase: Option<u32>,
+        /// Minimum digits or special characters (`0` to disable, or `1..=32`).
+        #[serde(default)]
+        min_digits_or_special: Option<u32>,
     },
 }
 
@@ -840,6 +928,134 @@ pub struct VdzDataLoggingEditResult {
     pub notes: Vec<String>,
 }
 
+// ---------------------------------------------------------------- vdz_language_list & vdz_language_edit
+
+/// One language in a target's `LangManagerData` text table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LanguageInfo {
+    /// 0-based position in the table (`0` = primary language).
+    pub index: usize,
+    /// Internal language ID (value referenced by initial/active language header slots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_id: Option<u32>,
+    /// User language number (`UserLanguageID`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
+    /// Locale code (`eSysLanguage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<u32>,
+    pub name: String,
+    pub description: String,
+    /// Summary of the language's default font (e.g. `"GP/GPFontModern8x13 8x13 Normal"`).
+    pub default_font: String,
+    pub entry_count: usize,
+    pub is_initial: bool,
+    pub is_active: bool,
+}
+
+/// One translation row: a `string_id` mapped to `{language_name_or_index: text}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TranslationRow {
+    pub string_id: u32,
+    pub texts: std::collections::BTreeMap<String, String>,
+}
+
+/// Result of `vdz_language_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzLanguageListResult {
+    pub target: String,
+    pub languages: Vec<LanguageInfo>,
+    pub initial_language_index: usize,
+    pub active_language_index: usize,
+    pub total_string_ids: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translations: Option<Vec<TranslationRow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translations_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translations_truncated: Option<bool>,
+}
+
+/// Offline language and batch-translation operation in `vdz_language_edit` and `vdz_batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LanguageEditOp {
+    /// Adds a new language, cloning initial entries from `copy_from` (or language 0).
+    Add {
+        name: String,
+        #[serde(default)]
+        copy_from: Option<String>,
+        /// Optional default font properties (`font`, `font_type`, `font_face`, `font_size`, `font_width`, `font_style`, `font_bold`, etc.).
+        #[serde(default)]
+        default_font: Option<std::collections::BTreeMap<String, String>>,
+    },
+    /// Removes a language (cannot remove the last remaining language).
+    Remove {
+        language: String,
+    },
+    /// Renames a language and optionally changes its description.
+    Rename {
+        language: String,
+        new_name: String,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    /// Sets the startup (initial) language by name (case-insensitive) or 0-based index.
+    SetInitial {
+        language: String,
+    },
+    /// Sets the active editing language by name (case-insensitive) or 0-based index.
+    SetActive {
+        language: String,
+    },
+    /// Updates a language's default font (`font`, `font_type`, `font_face`, `font_size`, `font_width`, `font_style`, `font_bold`, etc.).
+    SetDefaultFont {
+        language: String,
+        properties: std::collections::BTreeMap<String, String>,
+    },
+    /// Batch-imports translations for existing string IDs across one or more languages.
+    ImportTranslations {
+        rows: Vec<TranslationRow>,
+    },
+}
+
+/// Request for `vdz_language_edit`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzLanguageEditRequest {
+    /// Absolute path of the `.vdz` file (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Ordered list of language operations (`add`, `remove`, `rename`, `set_initial`, `set_active`, `set_default_font`, `import_translations`).
+    pub operations: Vec<LanguageEditOp>,
+    /// Save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Validate and preview changes without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_language_edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzLanguageEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub changes: Vec<String>,
+    pub languages: Vec<LanguageInfo>,
+    pub initial_language_index: usize,
+    pub active_language_index: usize,
+    pub total_string_ids: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
 // ---------------------------------------------------------------- vdz_batch
 
 /// Single step of an offline transactional batch (`vdz_batch`).
@@ -853,7 +1069,7 @@ pub enum VdzBatchStep {
     },
     /// Edits network configuration, properties, drivers, and equipment (equivalent to `target_config_set`).
     Config { changes: Box<ExtendedTargetConfigChanges> },
-    /// Creates an empty base panel (optionally inside `folder`) or a new popup window (`kind: "popup"`).
+    /// Creates an empty base panel (optionally inside `folder`), a master panel (`kind: "master"`, optionally inside `folder`), or a new popup window (`kind: "popup"`).
     PanelCreate {
         #[serde(default)]
         kind: PanelKind,
@@ -1027,6 +1243,60 @@ pub enum VdzBatchStep {
         #[serde(default)]
         resolution: Option<String>,
     },
+    /// Edits panel `WindowObject` properties (`back_color`, `description`, `security_group`, `publish_to_webgate`/`publish_to`, `panel_id`).
+    PanelPropsEdit {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        #[serde(default)]
+        back_color: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        security_group: Option<String>,
+        #[serde(default)]
+        publish_to_webgate: Option<bool>,
+        #[serde(default)]
+        publish_to: Option<String>,
+        #[serde(default)]
+        panel_id: Option<u32>,
+    },
+    /// Moves a panel across folders (or to root when `dest_folder` is omitted/empty) within Base, Master, or a Popup Window.
+    PanelMove {
+        #[serde(default)]
+        group: Option<String>,
+        panel: String,
+        #[serde(default)]
+        dest_folder: Option<String>,
+    },
+    /// Deletes a panel folder (refuses non-empty unless `recursive: true`; checks references unless `force: true`).
+    PanelFolderDelete {
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(alias = "folder")]
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Imports a whole base panel or popup window from another `.vdz` / `.SwxCF`.
+    PanelImport {
+        from_vdz: PathBuf,
+        #[serde(default)]
+        from_target: Option<String>,
+        #[serde(default)]
+        from_group: Option<String>,
+        from_panel: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        replace: Vec<TextReplace>,
+    },
+    /// Manages target languages (`add`, `remove`, `rename`, `set_initial`, `set_active`, `set_default_font`) and batch translations (`import_translations`).
+    Languages { operations: Vec<LanguageEditOp> },
 }
 
 /// Request for `vdz_popup_window_edit`: edits a popup window's size, position, and style offline.

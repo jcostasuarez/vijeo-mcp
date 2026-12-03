@@ -435,6 +435,34 @@ pub trait ConfigOps: Send + Sync {
     fn target_migrate(&self, _req: &TargetMigrateRequest) -> VijeoResult<TargetMigrateResult> {
         Err(VijeoError::Unsupported { capability: Capability::ConfigEdit, version: String::new(), reason: "target_migrate not supported".into() })
     }
+    /// Reads and/or edits panel `WindowObject` properties offline in a `.vdz`.
+    fn vdz_panel_props_edit(&self, _req: &VdzPanelPropsEditRequest) -> VijeoResult<VdzPanelPropsEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_props_edit not supported".into() })
+    }
+    /// Moves a panel across folders (or to root) within Base, Master, or a Popup Window offline in a `.vdz`.
+    fn vdz_panel_move(&self, _req: &VdzPanelMoveRequest) -> VijeoResult<VdzPanelMoveResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_move not supported".into() })
+    }
+    /// Deletes a panel folder offline in a `.vdz`.
+    fn vdz_panel_folder_delete(&self, _req: &VdzPanelFolderDeleteRequest) -> VijeoResult<VdzPanelFolderDeleteResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_folder_delete not supported".into() })
+    }
+    /// Imports a whole base panel or popup window from another `.vdz` / `.SwxCF` offline.
+    fn vdz_panel_import(&self, _req: &VdzPanelImportRequest) -> VijeoResult<VdzPanelImportResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_import not supported".into() })
+    }
+    /// Lists target languages (and optionally exports all translation rows) from a `.vdz`/`.SwxCF` offline.
+    fn file_languages(&self, _vdz: &Path, _target: Option<&str>, _include_translations: bool) -> VijeoResult<VdzLanguageListResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_languages not supported".into() })
+    }
+    /// Lists target languages (and optionally exports all translation rows) from an open project.
+    fn project_languages(&self, _p: ProjectId, _target: Option<&str>, _include_translations: bool, _sync_from_ui: bool) -> VijeoResult<VdzLanguageListResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_languages not supported".into() })
+    }
+    /// Adds, removes, renames, configures languages and batch-imports translations offline in a `.vdz`.
+    fn vdz_language_edit(&self, _req: &VdzLanguageEditRequest) -> VijeoResult<VdzLanguageEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_language_edit not supported".into() })
+    }
 }
 
 /// Reads from an open project via its exported XML (Export Project).

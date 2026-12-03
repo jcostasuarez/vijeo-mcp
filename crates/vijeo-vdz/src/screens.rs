@@ -118,6 +118,30 @@ pub struct CreatedFolder {
     pub storage_dir: String,
 }
 
+/// Result of [`move_panel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedScreen {
+    pub group: String,
+    pub old_path: String,
+    pub path: String,
+    pub name: String,
+    pub id: u32,
+    pub old_storage_dir: String,
+    pub storage_dir: String,
+}
+
+/// Result of [`delete_panel_folder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedFolder {
+    pub group: String,
+    pub path: String,
+    pub name: String,
+    pub storage_dir: String,
+    pub deleted_panels: Vec<String>,
+    pub deleted_subfolders: Vec<String>,
+    pub dangling_references: Vec<String>,
+}
+
 /// Popup window metadata read directly from `PopupWindowList/PopupWindows` and each `PageListProperties`
 /// (including 0-panel and empty/corrupt-named windows).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +342,225 @@ pub struct EditedPopupWindow {
     pub applied: bool,
 }
 
+/// Converts a Windows COLORREF (`0x00BBGGRR`, R in low byte) to uppercase `"RRGGBB"`.
+pub fn colorref_to_rrggbb(colorref: u32) -> String {
+    let r = (colorref & 0xFF) as u8;
+    let g = ((colorref >> 8) & 0xFF) as u8;
+    let b = ((colorref >> 16) & 0xFF) as u8;
+    format!("{r:02X}{g:02X}{b:02X}")
+}
+
+/// Parses `"#RRGGBB"` or `"RRGGBB"` (case-insensitive) into Windows COLORREF (`0x00BBGGRR`).
+pub fn parse_rrggbb_to_colorref(raw: &str) -> Result<u32, String> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid RGB color '{raw}' (expected 6 hex digits 'RRGGBB' or '#RRGGBB')"));
+    }
+    let r = u32::from_str_radix(&hex[0..2], 16).map_err(|e| format!("invalid red channel in '{raw}': {e}"))?;
+    let g = u32::from_str_radix(&hex[2..4], 16).map_err(|e| format!("invalid green channel in '{raw}': {e}"))?;
+    let b = u32::from_str_radix(&hex[4..6], 16).map_err(|e| format!("invalid blue channel in '{raw}': {e}"))?;
+    Ok(r | (g << 8) | (b << 16))
+}
+
+/// Human-readable name of a panel's `PublishTo` bitmask (`EditorDocument.dll` `0x60e646d0`).
+pub fn publish_to_name(v: u32) -> &'static str {
+    match v {
+        1 => "HMIRuntime",
+        2 => "WebGate",
+        3 => "All",
+        _ => "Unknown",
+    }
+}
+
+/// Parses a panel `PublishTo` value (`"HMIRuntime"`/`1`, `"WebGate"`/`2`, `"All"`/`3`).
+pub fn parse_publish_to(raw: &str) -> Result<u32, String> {
+    match raw.trim().to_ascii_lowercase().replace(['_', '-', ' '], "").as_str() {
+        "hmiruntime" | "hmi" | "1" => Ok(1),
+        "webgate" | "2" => Ok(2),
+        "all" | "both" | "3" => Ok(3),
+        other => Err(format!("invalid publish_to '{other}' (expected 'HMIRuntime', 'WebGate', or 'All')")),
+    }
+}
+
+/// Full binary layout of a panel's `WindowObject` stream (version `0x0B` = 11, verified against
+/// `EditorDocument.dll` `CWindowObject::Save` `FUN_60ce0652`, `CWindowObject::Load` `FUN_60ce7f37`,
+/// `CWindowObject::SaveXML` `FUN_60ce4c2f`, and `CEditorDocument::Save` `FUN_60ca9909`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowObjectProps {
+    pub name_id: u32,
+    pub name: String,
+    pub panel_id: u32,
+    /// Windows COLORREF (`0x00BBGGRR`, R in low byte).
+    pub back_color: u32,
+    pub description: String,
+    /// `PublishTo` bitmask: `1` = `HMIRuntime`, `2` = `WebGate`, `3` = `All`.
+    pub publish_to: u32,
+    /// Raw `FunctionKeySetting` sub-stream ending with `PFUtility` sentinel `0x1CED50DA`.
+    pub function_keys_raw: Vec<u8>,
+    /// 1-byte boolean flag immediately following `FunctionKeySetting` (`CWindowObject` `+0x64`).
+    pub flag_after_fk: u8,
+    /// Assigned `SecurityGroup` name (empty when unrestricted).
+    pub security_group: String,
+    /// Remaining bytes (`CWindowObject` v9-v11 tail + `CEditorDocument::Save` tail), preserved verbatim.
+    pub tail_after_security: Vec<u8>,
+}
+
+impl WindowObjectProps {
+    const STREAM_END_MARK: [u8; 4] = [0xDA, 0x50, 0xED, 0x1C];
+
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if u32_at(b, 0) != Some(0x0B) {
+            return None;
+        }
+        let name_id = u32_at(b, 4)?;
+        let (name, mut p) = bstr_at(b, 8)?;
+        let panel_id = u32_at(b, p)?;
+        let back_color = u32_at(b, p + 4)?;
+        p += 8;
+        let (description, p_after_desc) = bstr_or_empty_at(b, p)?;
+        p = p_after_desc;
+        let publish_to = u32_at(b, p)?;
+        p += 4;
+
+        let fk_start = p;
+        let (fk_end, flag_after_fk, security_group, tail_start) =
+            if b.get(fk_start..fk_start + 6) == Some(&[0x00, 0x00, 0xDA, 0x50, 0xED, 0x1C]) {
+                let fk_end = fk_start + 6;
+                let flag = *b.get(fk_end)?;
+                let (sec, tail_start) = bstr_or_empty_at(b, fk_end + 1)?;
+                if b.len().saturating_sub(tail_start) < 12 {
+                    return None;
+                }
+                (fk_end, flag, sec, tail_start)
+            } else {
+                let mut found = None;
+                let search_from = fk_start.checked_add(2)?;
+                if search_from + 4 <= b.len() {
+                    for idx in search_from..=b.len() - 4 {
+                        if b[idx..idx + 4] == Self::STREAM_END_MARK {
+                            let fk_end = idx + 4;
+                            let Some(&flag) = b.get(fk_end) else { continue };
+                            if flag > 1 {
+                                continue;
+                            }
+                            if let Some((sec, tail_start)) = bstr_or_empty_at(b, fk_end + 1) {
+                                if b.len().saturating_sub(tail_start) >= 12 {
+                                    found = Some((fk_end, flag, sec, tail_start));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                found?
+            };
+
+        Some(Self {
+            name_id,
+            name,
+            panel_id,
+            back_color,
+            description,
+            publish_to,
+            function_keys_raw: b[fk_start..fk_end].to_vec(),
+            flag_after_fk,
+            security_group,
+            tail_after_security: b[tail_start..].to_vec(),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let name_enc = bstr_bytes(&self.name);
+        let desc_enc = bstr_bytes(&self.description);
+        let sec_enc = bstr_bytes(&self.security_group);
+        let mut out = Vec::with_capacity(
+            20 + name_enc.len() + desc_enc.len() + self.function_keys_raw.len() + 1 + sec_enc.len() + self.tail_after_security.len(),
+        );
+        out.extend_from_slice(&0x0Bu32.to_le_bytes());
+        out.extend_from_slice(&self.name_id.to_le_bytes());
+        out.extend_from_slice(&name_enc);
+        out.extend_from_slice(&self.panel_id.to_le_bytes());
+        out.extend_from_slice(&self.back_color.to_le_bytes());
+        out.extend_from_slice(&desc_enc);
+        out.extend_from_slice(&self.publish_to.to_le_bytes());
+        out.extend_from_slice(&self.function_keys_raw);
+        out.push(self.flag_after_fk);
+        out.extend_from_slice(&sec_enc);
+        out.extend_from_slice(&self.tail_after_security);
+        out
+    }
+
+    /// Resets panel-specific fields and object counters for a newly created empty panel.
+    fn reset_for_empty_panel(&mut self, name_id: u32, name: &str, panel_id: u32, back_color: u32) {
+        self.name_id = name_id;
+        self.name = name.to_owned();
+        self.panel_id = panel_id;
+        self.back_color = back_color & 0x00FF_FFFF;
+        self.description.clear();
+        self.publish_to = 1;
+        self.function_keys_raw = vec![0x00, 0x00, 0xDA, 0x50, 0xED, 0x1C];
+        self.flag_after_fk = 0;
+        self.security_group.clear();
+        if self.tail_after_security.len() >= 12 {
+            put_u32(&mut self.tail_after_security, 4, 0);
+            self.tail_after_security[8..10].copy_from_slice(&0u16.to_le_bytes());
+        }
+        if self.tail_after_security.len() >= 53 {
+            put_u32(&mut self.tail_after_security, 41, 0);
+            put_u32(&mut self.tail_after_security, 49, 0);
+        }
+    }
+}
+
+/// Panel properties decoded from `WindowObject` (plus `WindowEditorProperties` and `MasterPanelManagerStream`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelPropsInfo {
+    pub group: String,
+    pub path: String,
+    pub name: String,
+    pub dir: String,
+    pub name_id: u32,
+    pub panel_id: u32,
+    /// Background color formatted as uppercase `"RRGGBB"` (e.g. `"808080"`, `"80FFFF"`).
+    pub back_color: String,
+    /// Raw Windows COLORREF (`0x00BBGGRR`, R in low byte) stored in `WindowObject`.
+    pub back_color_raw: u32,
+    pub description: String,
+    pub security_group: String,
+    /// `PublishTo` bitmask (`1` = `HMIRuntime`, `2` = `WebGate`, `3` = `All`).
+    pub publish_to: u32,
+    /// Whether the WebGate bit (`publish_to & 2 != 0`) is set.
+    pub publish_to_webgate: bool,
+    /// Assigned master panel `PanelID` from `MasterPanelManagerStream` (for `Base Panels`, if linked).
+    pub master_panel_id: Option<u32>,
+    /// Enclosing container's `NameServer` group ID (from parent `WindowEditorProperties`).
+    pub parent_ns_group: Option<u32>,
+}
+
+/// Requested edits to a panel's properties (`WindowObject` + `MasterPanelManagerStream`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PanelPropsEditChanges {
+    /// Background color as Windows COLORREF (`0x00BBGGRR`, masked to `0x00FF_FFFF`).
+    /// Use [`parse_rrggbb_to_colorref`] to convert `"#RRGGBB"` / `"RRGGBB"` hex strings.
+    pub back_color: Option<u32>,
+    pub description: Option<String>,
+    pub security_group: Option<String>,
+    /// Enables or disables the `WebGate` bit (`0x02`) in `PublishTo` (`1`=HMIRuntime, `2`=WebGate, `3`=All).
+    pub publish_to_webgate: Option<bool>,
+    /// Explicit `PublishTo` value (`1` = `HMIRuntime`, `2` = `WebGate`, `3` = `All`).
+    pub publish_to: Option<u32>,
+    /// New `PanelID` (checked for uniqueness and valid group range; updates `WindowObject` and `MasterPanelManagerStream`).
+    pub panel_id: Option<u32>,
+}
+
+/// Result of [`edit_panel_props`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedPanelProps {
+    pub panel: PanelPropsInfo,
+    pub changes: Vec<String>,
+    pub applied: bool,
+}
+
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
 }
@@ -341,6 +584,13 @@ fn bstr_at(b: &[u8], o: usize) -> Option<(String, usize)> {
     }
     let units: Vec<u16> = body[..n - 2].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     Some((String::from_utf16(&units).ok()?, o + 4 + n))
+}
+
+fn bstr_or_empty_at(b: &[u8], o: usize) -> Option<(String, usize)> {
+    if u32_at(b, o) == Some(0) {
+        return Some((String::new(), o + 4));
+    }
+    bstr_at(b, o)
 }
 
 fn bstr_bytes(s: &str) -> Vec<u8> {
@@ -1370,6 +1620,30 @@ impl NsTree {
         self.roots.iter_mut().any(|r| go(r, id))
     }
 
+    /// Moves an existing entry `id` to `dest_group_id` without changing its `id` or `name`.
+    fn move_entry(&mut self, id: u32, dest_group_id: u32) -> Result<(), String> {
+        fn take_entry(n: &mut NsNode, id: u32) -> Option<(u32, String)> {
+            if let Some(pos) = n.entries.iter().position(|(eid, _)| *eid == id) {
+                return Some(n.entries.remove(pos));
+            }
+            for c in &mut n.children {
+                if let Some(hit) = take_entry(c, id) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        if self.find_group_mut(dest_group_id).is_none() {
+            return Err(format!("NameServer: missing destination group {dest_group_id:#x}"));
+        }
+        let Some(entry) = self.roots.iter_mut().find_map(|r| take_entry(r, id)) else {
+            return Err(format!("NameServer: entry {id} not found"));
+        };
+        let dest = self.find_group_mut(dest_group_id).unwrap();
+        dest.entries.push(entry);
+        Ok(())
+    }
+
     fn add_child_group(&mut self, parent_group_id: u32, folder_name: &str) -> Result<(u32, u32), String> {
         let child_group = self.alloc_id();
         let name_id = self.alloc_id();
@@ -2106,15 +2380,21 @@ pub fn delete_panel(cfb: &mut Cfb, target_index: usize, group: Option<&str>, pan
     Ok(DeletedScreen { group: target.group.to_owned(), path: target.path(), name: target.name, id: target.id, dangling_references: refs })
 }
 
-/// Resolves (and optionally creates) `folder_path` under `BasePanelsList`, returning its storage path
-/// (`…/BasePanelsList/Folder0/...`) and whether it is a folder (`true`) or the root (`false`).
-fn resolve_or_create_folder(cfb: &mut Cfb, comp: &str, folder_path: &str, create_missing: bool) -> Result<(String, bool), String> {
-    let base_dir = format!("{comp}/WindowList/BasePanelsList");
+/// Resolves (and optionally creates) `folder_path` under an arbitrary root container (`BasePanelsList`,
+/// `MasterPanelsNodeStorage`, or `PopupWindowList/UniqueNameK`), returning
+/// `(storage_dir, is_folder, resolved_folder_names)`.
+fn resolve_or_create_folder_under(
+    cfb: &mut Cfb,
+    root_dir: &str,
+    folder_path: &str,
+    create_missing: bool,
+) -> Result<(String, bool, Vec<String>), String> {
     let segs: Vec<&str> = folder_path.trim().split(['\\', '/']).map(str::trim).filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
-        return Ok((base_dir, false));
+        return Ok((root_dir.to_owned(), false, Vec::new()));
     }
-    let mut cur_dir = base_dir;
+    let mut cur_dir = root_dir.to_owned();
+    let mut resolved = Vec::with_capacity(segs.len());
     for seg in segs {
         check_screen_identifier(seg)?;
         let fl_path = format!("{cur_dir}/FolderList");
@@ -2128,29 +2408,34 @@ fn resolve_or_create_folder(cfb: &mut Cfb, comp: &str, folder_path: &str, create
             if let Some(wep) = crate::swx::stream(cfb, &format!("{fdir}/WindowEditorProperties")) {
                 if let Some((fname, _)) = bstr_at(&wep, 58) {
                     if fname.eq_ignore_ascii_case(seg) {
-                        hit = Some(fdir);
+                        hit = Some((fdir, fname));
                         break;
                     }
                 }
             }
         }
-        if let Some(fdir) = hit {
+        if let Some((fdir, fname)) = hit {
             cur_dir = fdir;
+            resolved.push(fname);
             continue;
         }
         if !create_missing {
             return Err(format!("panel folder «{seg}» does not exist in «{folder_path}»"));
         }
         // Create a new FolderN under cur_dir.
-        let next_idx = folders
+        let mut next_idx = folders
             .iter()
             .filter_map(|s| s.strip_prefix("Folder").and_then(|n| n.parse::<u32>().ok()))
             .max()
             .map(|m| m + 1)
             .unwrap_or(0);
+        while cfb.exists(format!("{cur_dir}/Folder{next_idx}")) {
+            next_idx += 1;
+        }
         let new_storage = format!("Folder{next_idx}");
         let new_dir = format!("{cur_dir}/{new_storage}");
-        let parent_wep = crate::swx::stream(cfb, &format!("{cur_dir}/WindowEditorProperties")).ok_or_else(|| format!("missing WindowEditorProperties in {cur_dir}"))?;
+        let parent_wep = crate::swx::stream(cfb, &format!("{cur_dir}/WindowEditorProperties"))
+            .ok_or_else(|| format!("missing WindowEditorProperties in {cur_dir}"))?;
         let parent_ns_group = u32_at(&parent_wep, 0).ok_or("parent WindowEditorProperties missing NameServer group")?;
         let mut ns = load_ns(cfb)?;
         let (child_group, name_id) = ns.add_child_group(parent_ns_group, seg)?;
@@ -2164,8 +2449,17 @@ fn resolve_or_create_folder(cfb: &mut Cfb, comp: &str, folder_path: &str, create
         crate::swx::write_stream(cfb, &fl_path, &encode_name_list(&folders, &fl_tail)).map_err(|e| e.to_string())?;
         save_ns(cfb, &ns)?;
         cur_dir = new_dir;
+        resolved.push(seg.to_owned());
     }
-    Ok((cur_dir, true))
+    Ok((cur_dir, true, resolved))
+}
+
+/// Resolves (and optionally creates) `folder_path` under `BasePanelsList`, returning its storage path
+/// (`…/BasePanelsList/Folder0/...`) and whether it is a folder (`true`) or the root (`false`).
+fn resolve_or_create_folder(cfb: &mut Cfb, comp: &str, folder_path: &str, create_missing: bool) -> Result<(String, bool), String> {
+    let base_dir = format!("{comp}/WindowList/BasePanelsList");
+    let (dir, is_folder, _) = resolve_or_create_folder_under(cfb, &base_dir, folder_path, create_missing)?;
+    Ok((dir, is_folder))
 }
 
 /// Creates a folder (or nested hierarchy `A\B`) inside `Base Panels` in `.SwxCF`, without opening Vijeo.
@@ -2712,6 +3006,60 @@ impl MasterPanelManager {
     pub fn master_of(&self, base_id: u32) -> Option<u32> {
         self.links.iter().find(|l| l.base_id == base_id).map(|l| l.master_id)
     }
+
+    pub fn rename_base_id(&mut self, old_id: u32, new_id: u32) -> bool {
+        let mut changed = false;
+        for n in &mut self.nodes {
+            if let MasterPanelNode::Base(id) = n {
+                if *id == old_id {
+                    *id = new_id;
+                    changed = true;
+                }
+            }
+        }
+        for l in &mut self.links {
+            if l.base_id == old_id {
+                l.base_id = new_id;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn rename_master_id(&mut self, old_id: u32, new_id: u32) -> bool {
+        let mut changed = false;
+        for n in &mut self.nodes {
+            if let MasterPanelNode::Master { id, .. } = n {
+                if *id == old_id {
+                    *id = new_id;
+                    changed = true;
+                }
+            }
+        }
+        for l in &mut self.links {
+            if l.master_id == old_id {
+                l.master_id = new_id;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn remove_base_panel(&mut self, panel_id: u32) -> bool {
+        let before_n = self.nodes.len();
+        let before_l = self.links.len();
+        self.nodes.retain(|n| !matches!(n, MasterPanelNode::Base(id) if *id == panel_id));
+        self.links.retain(|l| l.base_id != panel_id);
+        self.nodes.len() != before_n || self.links.len() != before_l
+    }
+
+    pub fn remove_master_panel(&mut self, master_id: u32) -> bool {
+        let before_n = self.nodes.len();
+        let before_l = self.links.len();
+        self.nodes.retain(|n| !matches!(n, MasterPanelNode::Master { id, .. } if *id == master_id));
+        self.links.retain(|l| l.master_id != master_id);
+        self.nodes.len() != before_n || self.links.len() != before_l
+    }
 }
 
 /// Builds `PopupWindowList/UniqueNameK/WindowEditorProperties` (79 bytes, verified against `McpCarpetas.vdz`).
@@ -2886,6 +3234,819 @@ pub fn create_popup_window(cfb: &mut Cfb, target_index: usize, name: &str) -> Re
         name: name.to_owned(),
         id: new_panel_id,
         storage_dir: pdir,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Offline panel properties (read/edit), master panel creation, panel move, and folder delete
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Resolves a panel query across `Base Panels`, `Master Panels`, or `Popup Windows`, also supporting
+/// `W<id>\Panel` and `UniqueNameK\Panel` prefixes for popup windows (including unnamed popups).
+fn resolve_panel_query(
+    cfb: &mut Cfb,
+    target_index: usize,
+    all: &[ScreenFile],
+    group: Option<&str>,
+    panel_query: &str,
+) -> Result<ScreenFile, String> {
+    let g_filter = match group {
+        Some(g) => Some(norm_group(g).ok_or_else(|| format!("invalid group «{g}» (base, master, or popup)"))?),
+        None => None,
+    };
+    match find_screen(all, group, panel_query) {
+        Ok(s) => Ok(s.clone()),
+        Err(orig_err) if (panel_query.contains('\\') || panel_query.contains('/')) && matches!(g_filter, Some(POPUP) | None) => {
+            let norm = panel_query.trim().replace('/', "\\");
+            let norm = norm.trim_matches('\\');
+            if let Some((win_q, rest)) = norm.split_once('\\') {
+                let windows = list_popup_windows(cfb, target_index)?;
+                if let Some(pw) = match_popup_window(&windows, win_q)? {
+                    let prefix = format!("{}/", pw.dir);
+                    let in_win: Vec<&ScreenFile> = all.iter().filter(|s| s.group == POPUP && s.dir.starts_with(&prefix)).collect();
+                    let by_rel: Vec<&ScreenFile> = in_win
+                        .iter()
+                        .copied()
+                        .filter(|s| {
+                            let mut parts = s.folders.clone();
+                            parts.push(s.name.clone());
+                            parts.join("\\").eq_ignore_ascii_case(rest) || s.name.eq_ignore_ascii_case(rest)
+                        })
+                        .collect();
+                    if by_rel.len() == 1 {
+                        return Ok(by_rel[0].clone());
+                    }
+                }
+            }
+            Err(orig_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn build_panel_props_info(
+    cfb: &mut Cfb,
+    target_index: usize,
+    screen: &ScreenFile,
+    wo: &WindowObjectProps,
+) -> PanelPropsInfo {
+    let parent_ns_group = screen
+        .dir
+        .rsplit_once('/')
+        .and_then(|(parent, _)| crate::swx::stream(cfb, &format!("{parent}/WindowEditorProperties")))
+        .and_then(|wep| u32_at(&wep, 0));
+    let master_panel_id = if screen.group == BASE {
+        MasterPanelManager::load(cfb, target_index)
+            .ok()
+            .and_then(|(_, mpm)| mpm.master_of(wo.panel_id))
+    } else {
+        None
+    };
+    PanelPropsInfo {
+        group: screen.group.to_owned(),
+        path: screen.path(),
+        name: wo.name.clone(),
+        dir: screen.dir.clone(),
+        name_id: wo.name_id,
+        panel_id: wo.panel_id,
+        back_color: colorref_to_rrggbb(wo.back_color),
+        back_color_raw: wo.back_color,
+        description: wo.description.clone(),
+        security_group: wo.security_group.clone(),
+        publish_to: wo.publish_to,
+        publish_to_webgate: (wo.publish_to & 2) != 0,
+        master_panel_id,
+        parent_ns_group,
+    }
+}
+
+/// Reads a panel's properties (`back_color`, `description`, `security_group`, `publish_to` / `publish_to_webgate`,
+/// `panel_id`, `master_panel_id`) directly from `WindowObject` (works on Base, Master, and Popup panels).
+pub fn read_panel_props(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel_query: &str,
+) -> Result<PanelPropsInfo, String> {
+    let all = list_screens(cfb, target_index, false);
+    let target = resolve_panel_query(cfb, target_index, &all, group, panel_query)?;
+    let wo_path = format!("{}/WindowObject", target.dir);
+    let raw = crate::swx::stream(cfb, &wo_path).ok_or_else(|| format!("missing WindowObject for «{}»", target.path()))?;
+    let parsed = WindowObjectProps::parse(&raw)
+        .ok_or_else(|| format!("unrecognized WindowObject format for «{}»", target.path()))?;
+    Ok(build_panel_props_info(cfb, target_index, &target, &parsed))
+}
+
+/// Edits panel properties (`back_color`, `description`, `security_group`, `publish_to` / `publish_to_webgate`,
+/// `panel_id`) directly in `WindowObject` (and `MasterPanelManagerStream` when changing `panel_id`),
+/// with strict binary round-trip verification before writing.
+pub fn edit_panel_props(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel_query: &str,
+    changes: &PanelPropsEditChanges,
+    dry_run: bool,
+) -> Result<EditedPanelProps, String> {
+    let all = list_screens(cfb, target_index, false);
+    let target = resolve_panel_query(cfb, target_index, &all, group, panel_query)?;
+
+    if let Some(pub_v) = changes.publish_to {
+        if !(1..=3).contains(&pub_v) {
+            return Err(format!("invalid publish_to {pub_v} (expected 1=HMIRuntime, 2=WebGate, or 3=All)"));
+        }
+        if let Some(wg) = changes.publish_to_webgate {
+            if ((pub_v & 2) != 0) != wg {
+                return Err(format!(
+                    "conflicting publish_to ({}) and publish_to_webgate ({wg})",
+                    publish_to_name(pub_v)
+                ));
+            }
+        }
+    }
+
+    if let Some(new_id) = changes.panel_id {
+        match target.group {
+            BASE if !(1..=9_999).contains(&new_id) => {
+                return Err(format!("base panel_id {new_id} out of range (expected 1..=9999)"));
+            }
+            POPUP if !(10_001..=999_999).contains(&new_id) => {
+                return Err(format!("popup panel_id {new_id} out of range (expected 10001..=999999)"));
+            }
+            MASTER if new_id < 1_000_001 => {
+                return Err(format!("master panel_id {new_id} out of range (expected >= 1000001)"));
+            }
+            _ => {}
+        }
+        if let Some(other) = all.iter().find(|s| s.dir != target.dir && s.id == new_id) {
+            return Err(format!(
+                "PanelID {new_id} is already used by «{}» ({})",
+                other.path(),
+                other.group
+            ));
+        }
+    }
+
+    let wo_path = format!("{}/WindowObject", target.dir);
+    let raw = crate::swx::stream(cfb, &wo_path).ok_or_else(|| format!("missing WindowObject for «{}»", target.path()))?;
+    let mut parsed = WindowObjectProps::parse(&raw)
+        .ok_or_else(|| format!("unrecognized WindowObject format for «{}»", target.path()))?;
+
+    let old_panel_id = parsed.panel_id;
+    let mut ch = Vec::new();
+
+    if let Some(bc) = changes.back_color {
+        let masked = bc & 0x00FF_FFFF;
+        if parsed.back_color != masked {
+            ch.push(format!(
+                "back_color: #{} → #{}",
+                colorref_to_rrggbb(parsed.back_color),
+                colorref_to_rrggbb(masked)
+            ));
+            parsed.back_color = masked;
+        }
+    }
+
+    if let Some(desc) = &changes.description {
+        if parsed.description != *desc {
+            ch.push(format!("description: {:?} → {:?}", parsed.description, desc));
+            parsed.description = desc.clone();
+        }
+    }
+
+    if let Some(sec) = &changes.security_group {
+        if parsed.security_group != *sec {
+            ch.push(format!("security_group: {:?} → {:?}", parsed.security_group, sec));
+            parsed.security_group = sec.clone();
+        }
+    }
+
+    let desired_pub = if let Some(v) = changes.publish_to {
+        Some(v)
+    } else if let Some(wg) = changes.publish_to_webgate {
+        let next = if wg {
+            if parsed.publish_to == 0 { 3 } else { parsed.publish_to | 2 }
+        } else {
+            let cleared = parsed.publish_to & !2;
+            if cleared == 0 { 1 } else { cleared }
+        };
+        Some(next)
+    } else {
+        None
+    };
+
+    if let Some(pub_v) = desired_pub {
+        if parsed.publish_to != pub_v {
+            ch.push(format!(
+                "publish_to: {} → {}",
+                publish_to_name(parsed.publish_to),
+                publish_to_name(pub_v)
+            ));
+            parsed.publish_to = pub_v;
+        }
+    }
+
+    let mut panel_id_changed = false;
+    if let Some(new_id) = changes.panel_id {
+        if parsed.panel_id != new_id {
+            ch.push(format!("panel_id: P{} → P{new_id}", parsed.panel_id));
+            parsed.panel_id = new_id;
+            panel_id_changed = true;
+        }
+    }
+
+    if ch.is_empty() {
+        let info = build_panel_props_info(cfb, target_index, &target, &parsed);
+        return Ok(EditedPanelProps { panel: info, changes: ch, applied: false });
+    }
+
+    // Strict binary round-trip verification of edited WindowObject before mutating CFB.
+    let encoded = parsed.encode();
+    let rt = WindowObjectProps::parse(&encoded)
+        .ok_or("internal error: edited WindowObject failed round-trip verification")?;
+    if rt != parsed {
+        return Err("internal error: edited WindowObject round-trip mismatch".into());
+    }
+
+    // Prepare updated MasterPanelManagerStream if PanelID changed on a Base or Master panel.
+    let mut updated_mpm: Option<(String, Vec<u8>)> = None;
+    if panel_id_changed && matches!(target.group, BASE | MASTER) {
+        if let Ok((mpm_path, mut mpm)) = MasterPanelManager::load(cfb, target_index) {
+            let mutated = match target.group {
+                BASE => mpm.rename_base_id(old_panel_id, parsed.panel_id),
+                MASTER => mpm.rename_master_id(old_panel_id, parsed.panel_id),
+                _ => false,
+            };
+            if mutated {
+                let mpm_bytes = mpm.encode();
+                let mpm_rt = MasterPanelManager::parse(&mpm_bytes)
+                    .map_err(|e| format!("internal error: edited MasterPanelManagerStream failed round-trip: {e}"))?;
+                if mpm_rt != mpm {
+                    return Err("internal error: edited MasterPanelManagerStream round-trip mismatch".into());
+                }
+                updated_mpm = Some((mpm_path, mpm_bytes));
+            }
+        }
+    }
+
+    if !dry_run {
+        crate::swx::write_stream(cfb, &wo_path, &encoded).map_err(|e| e.to_string())?;
+        if let Some((mpm_path, mpm_bytes)) = updated_mpm {
+            crate::swx::write_stream(cfb, &mpm_path, &mpm_bytes).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let mut updated_screen = target;
+    updated_screen.id = parsed.panel_id;
+    let info = build_panel_props_info(cfb, target_index, &updated_screen, &parsed);
+    Ok(EditedPanelProps { panel: info, changes: ch, applied: !dry_run })
+}
+
+/// Creates a clean empty master panel named `name` under `WindowList/MasterPanelsNodeStorage`
+/// (optionally inside `folder`, creating missing subfolders), updating `WindowList`, `WindowObject`,
+/// `WindowEditorProperties`, `GraphicalObject`, `StatusFlags`, `/Services/NameServer`, and
+/// `MasterPanelManagerStream`. Works both on targets with existing master panels and targets with 0 master panels.
+pub fn create_master_panel(
+    cfb: &mut Cfb,
+    target_index: usize,
+    name: &str,
+    folder: Option<&str>,
+) -> Result<CreatedScreen, String> {
+    let name = check_screen_identifier(name)?;
+    let all = list_screens(cfb, target_index, false);
+    if all.iter().any(|s| s.group == MASTER && s.name.eq_ignore_ascii_case(name)) {
+        return Err(format!("a master panel named «{name}» already exists"));
+    }
+
+    let comp = target_component_dir(cfb, target_index)?;
+    let master_root = format!("{comp}/WindowList/MasterPanelsNodeStorage");
+    if crate::swx::stream(cfb, &format!("{master_root}/WindowEditorProperties")).is_none() {
+        return Err(format!("target is missing {master_root}/WindowEditorProperties"));
+    }
+
+    // Pick a template panel (prefer an existing master panel, fallback to any base panel).
+    let template = all
+        .iter()
+        .find(|s| s.group == MASTER)
+        .or_else(|| all.iter().find(|s| s.group == BASE))
+        .ok_or("target has no existing panel to use as WindowObject template")?;
+    let template_wo_raw = crate::swx::stream(cfb, &format!("{}/WindowObject", template.dir))
+        .ok_or("template panel is missing WindowObject")?;
+    let mut wo = WindowObjectProps::parse(&template_wo_raw)
+        .ok_or("template panel has unrecognized WindowObject format")?;
+    let template_ver = crate::swx::stream(cfb, &format!("{}/Version", template.dir))
+        .unwrap_or_else(|| 14u32.to_le_bytes().to_vec());
+    let template_tab = crate::swx::stream(cfb, &format!("{}/TabGroup", template.dir))
+        .unwrap_or_else(|| vec![1, 0, 0, 0, 0, 0, 0]);
+
+    let (dest_dir, is_folder, resolved_folders) = match folder.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => resolve_or_create_folder_under(cfb, &master_root, f, true)?,
+        None => (master_root, false, Vec::new()),
+    };
+
+    let wep_path = format!("{dest_dir}/WindowEditorProperties");
+    let mut wep = crate::swx::stream(cfb, &wep_path).ok_or_else(|| format!("missing {wep_path}"))?;
+    let dest_ns_group = u32_at(&wep, 0).ok_or("WindowEditorProperties missing NameServer group")?;
+    let counter_at = wep_panel_counter_offset(&wep, is_folder)?;
+
+    let wl_path = format!("{dest_dir}/WindowList");
+    let (mut wl_items, wl_tail) = match crate::swx::stream(cfb, &wl_path) {
+        Some(raw) => parse_name_list(&raw)?,
+        None => (Vec::new(), vec![0]),
+    };
+
+    let mut storage_num = u32_at(&wep, counter_at).unwrap_or(0);
+    while wl_items.iter().any(|x| x == &format!("Panel{storage_num}"))
+        || cfb.exists(format!("{dest_dir}/Panel{storage_num}"))
+    {
+        storage_num += 1;
+    }
+    let new_storage = format!("Panel{storage_num}");
+    put_u32(&mut wep, counter_at, storage_num + 1);
+    let new_panel_dir = format!("{dest_dir}/{new_storage}");
+
+    let new_panel_id = all
+        .iter()
+        .filter(|s| s.group == MASTER)
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(1_000_000)
+        + 1;
+
+    let mut ns = load_ns(cfb)?;
+    let new_name_id = ns.add_entry(dest_ns_group, name)?;
+
+    wo.reset_for_empty_panel(new_name_id, name, new_panel_id, 0x0080_8080);
+    let wo_bytes = wo.encode();
+    let wo_rt = WindowObjectProps::parse(&wo_bytes)
+        .ok_or("internal error: generated master panel WindowObject failed round-trip")?;
+    if wo_rt != wo {
+        return Err("internal error: generated master panel WindowObject round-trip mismatch".into());
+    }
+
+    let empty_go = PanelObjects { version: 2, objects: Vec::new(), footer: vec![0, 0, 0, 0, 0] }.stream();
+    PanelObjects::parse(&empty_go)
+        .map_err(|e| format!("internal error: generated empty GraphicalObject failed round-trip: {e}"))?;
+    let empty_sf: [u8; 13] = [6, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    let updated_mpm = if let Ok((mpm_path, mut mpm)) = MasterPanelManager::load(cfb, target_index) {
+        mpm.add_master_panel(new_panel_id);
+        let bytes = mpm.encode();
+        let rt = MasterPanelManager::parse(&bytes)
+            .map_err(|e| format!("internal error: updated MasterPanelManagerStream failed round-trip: {e}"))?;
+        if rt != mpm {
+            return Err("internal error: updated MasterPanelManagerStream round-trip mismatch".into());
+        }
+        Some((mpm_path, bytes))
+    } else {
+        None
+    };
+
+    cfb.create_storage(&new_panel_dir)
+        .map_err(|e| format!("failed to create {new_panel_dir}: {e}"))?;
+    crate::swx::write_stream(cfb, &format!("{new_panel_dir}/Version"), &template_ver).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{new_panel_dir}/TabGroup"), &template_tab).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{new_panel_dir}/StatusFlags"), &empty_sf).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{new_panel_dir}/GraphicalObject"), &empty_go).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{new_panel_dir}/ParisonGraphCount"), &[0u8; 5]).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{new_panel_dir}/PropertyAlias"), &[0u8; 5]).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &format!("{new_panel_dir}/WindowObject"), &wo_bytes).map_err(|e| e.to_string())?;
+
+    wl_items.push(new_storage);
+    crate::swx::write_stream(cfb, &wl_path, &encode_name_list(&wl_items, &wl_tail)).map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &wep_path, &wep).map_err(|e| e.to_string())?;
+    if let Some((mpm_path, mpm_bytes)) = updated_mpm {
+        crate::swx::write_stream(cfb, &mpm_path, &mpm_bytes).map_err(|e| e.to_string())?;
+    }
+    save_ns(cfb, &ns)?;
+
+    let mut path_parts = resolved_folders;
+    path_parts.push(name.to_owned());
+    Ok(CreatedScreen {
+        group: MASTER.to_owned(),
+        path: path_parts.join("\\"),
+        name: name.to_owned(),
+        id: new_panel_id,
+        storage_dir: new_panel_dir,
+    })
+}
+
+/// Moves a panel storage (`PanelK`) between root and subfolders of `Base Panels`, `Master Panels`,
+/// or within its enclosing `Popup Window`. Updates source and destination `WindowList`, destination
+/// `WindowEditorProperties`, copies and removes the CFB storage cleanly, and relocates the panel's
+/// entry in `/Services/NameServer` without changing `PanelID` or `NameServer` ID.
+pub fn move_panel(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel_query: &str,
+    dest_folder: Option<&str>,
+) -> Result<MovedScreen, String> {
+    let all = list_screens(cfb, target_index, false);
+    let src = resolve_panel_query(cfb, target_index, &all, group, panel_query)?;
+    let (src_parent_dir, src_storage_name) = src.dir.rsplit_once('/').ok_or("invalid panel storage path")?;
+    let comp = target_component_dir(cfb, target_index)?;
+
+    let root_dir = match src.group {
+        BASE => format!("{comp}/WindowList/BasePanelsList"),
+        MASTER => format!("{comp}/WindowList/MasterPanelsNodeStorage"),
+        POPUP => popup_window_storage_dir(&src.dir).ok_or("invalid popup window storage path")?,
+        _ => unreachable!(),
+    };
+
+    let (dest_dir, dest_is_folder, resolved_folders) = match dest_folder.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => resolve_or_create_folder_under(cfb, &root_dir, f, true)?,
+        None => (root_dir, false, Vec::new()),
+    };
+
+    if src_parent_dir == dest_dir {
+        return Err(format!("panel «{}» is already in the destination folder", src.path()));
+    }
+
+    // Read all source metadata and streams BEFORE mutating the CFB.
+    let src_wo = crate::swx::stream(cfb, &format!("{}/WindowObject", src.dir))
+        .ok_or("source panel is missing WindowObject")?;
+    let (name_id, _, panel_id, _) = parse_window_object(&src_wo).ok_or("unrecognized WindowObject on source panel")?;
+    let src_streams = crate::vdz::streams_under(cfb, &src.dir);
+    if src_streams.is_empty() {
+        return Err(format!("source panel storage {} has no streams", src.dir));
+    }
+
+    let dest_wep_path = format!("{dest_dir}/WindowEditorProperties");
+    let mut dest_wep = crate::swx::stream(cfb, &dest_wep_path).ok_or_else(|| format!("missing {dest_wep_path}"))?;
+    let dest_ns_group = u32_at(&dest_wep, 0).ok_or("destination WindowEditorProperties missing NameServer group")?;
+    let counter_at = wep_panel_counter_offset(&dest_wep, dest_is_folder)?;
+
+    let dest_wl_path = format!("{dest_dir}/WindowList");
+    let (mut dest_wl_items, dest_wl_tail) = match crate::swx::stream(cfb, &dest_wl_path) {
+        Some(raw) => parse_name_list(&raw)?,
+        None => (Vec::new(), vec![0]),
+    };
+
+    let src_wl_path = format!("{src_parent_dir}/WindowList");
+    let src_wl_raw = crate::swx::stream(cfb, &src_wl_path).ok_or("missing source parent WindowList")?;
+    let (mut src_wl_items, src_wl_tail) = parse_name_list(&src_wl_raw)?;
+    if !src_wl_items.iter().any(|x| x == src_storage_name) {
+        return Err(format!("source WindowList does not contain {src_storage_name}"));
+    }
+
+    let mut ns = load_ns(cfb)?;
+    ns.move_entry(name_id, dest_ns_group)?;
+
+    let mut storage_num = u32_at(&dest_wep, counter_at).unwrap_or(0);
+    while dest_wl_items.iter().any(|x| x == &format!("Panel{storage_num}"))
+        || cfb.exists(format!("{dest_dir}/Panel{storage_num}"))
+    {
+        storage_num += 1;
+    }
+    let new_storage = format!("Panel{storage_num}");
+    put_u32(&mut dest_wep, counter_at, storage_num + 1);
+    let dest_panel_dir = format!("{dest_dir}/{new_storage}");
+
+    // Copy all source panel streams (including nested sub-storages) verbatim.
+    let src_prefix = format!("{}/", src.dir);
+    cfb.create_storage(&dest_panel_dir)
+        .map_err(|e| format!("failed to create {dest_panel_dir}: {e}"))?;
+    for (p, data) in &src_streams {
+        let Some(rel) = p.strip_prefix(&src_prefix) else { continue };
+        let target_p = format!("{dest_panel_dir}/{rel}");
+        if let Some((parent, _)) = target_p.rsplit_once('/') {
+            if parent != dest_panel_dir && !cfb.exists(parent) {
+                cfb.create_storage_all(parent)
+                    .map_err(|e| format!("failed to create {parent}: {e}"))?;
+            }
+        }
+        crate::swx::write_stream(cfb, &target_p, data).map_err(|e| e.to_string())?;
+    }
+
+    // Update destination WindowList + WindowEditorProperties, remove source WindowList entry + storage, save NameServer.
+    dest_wl_items.push(new_storage);
+    crate::swx::write_stream(cfb, &dest_wl_path, &encode_name_list(&dest_wl_items, &dest_wl_tail))
+        .map_err(|e| e.to_string())?;
+    crate::swx::write_stream(cfb, &dest_wep_path, &dest_wep).map_err(|e| e.to_string())?;
+
+    src_wl_items.retain(|x| x != src_storage_name);
+    crate::swx::write_stream(cfb, &src_wl_path, &encode_name_list(&src_wl_items, &src_wl_tail))
+        .map_err(|e| e.to_string())?;
+    cfb.remove_storage_all(&src.dir)
+        .map_err(|e| format!("failed to remove {}: {e}", src.dir))?;
+    save_ns(cfb, &ns)?;
+
+    let mut moved_screen = src.clone();
+    moved_screen.folders = resolved_folders;
+    moved_screen.dir = dest_panel_dir.clone();
+    Ok(MovedScreen {
+        group: src.group.to_owned(),
+        old_path: src.path(),
+        path: moved_screen.path(),
+        name: src.name,
+        id: panel_id,
+        old_storage_dir: src.dir,
+        storage_dir: dest_panel_dir,
+    })
+}
+
+/// Extracts `(ns_group, folder_name, name_id)` from `FolderN/WindowEditorProperties` (tolerable to corrupted names).
+fn folder_wep_meta(b: &[u8]) -> Option<(u32, String, u32)> {
+    let ns_group = u32_at(b, 0)?;
+    if b.len() < 58 + 4 + 17 || u16_at(b, 56) != Some(4) {
+        return None;
+    }
+    let (name, name_end) = if let Some((s, end)) = bstr_at(b, 58) {
+        (s, end)
+    } else {
+        let raw_len = u32_at(b, 58)? as usize;
+        let end = 62usize.checked_add(raw_len)?;
+        if raw_len == 0 || (raw_len >= 2 && raw_len.is_multiple_of(2) && end + 17 == b.len()) {
+            (String::new(), end)
+        } else {
+            return None;
+        }
+    };
+    let name_id = u32_at(b, name_end)?;
+    Some((ns_group, name, name_id))
+}
+
+struct ResolvedFolder {
+    group: &'static str,
+    parent_dir: String,
+    storage_name: String,
+    dir: String,
+    path: String,
+    name: String,
+}
+
+fn resolve_existing_folder(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    folder_path: &str,
+) -> Result<ResolvedFolder, String> {
+    let g = match group {
+        Some(raw) => norm_group(raw).ok_or_else(|| format!("invalid group «{raw}» (base, master, or popup)"))?,
+        None => BASE,
+    };
+    let segs: Vec<&str> = folder_path.trim().split(['\\', '/']).map(str::trim).filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return Err("folder path is empty".into());
+    }
+    let comp = target_component_dir(cfb, target_index)?;
+
+    let (mut cur_dir, folder_segs, prefix_parts): (String, &[&str], Vec<String>) = match g {
+        BASE => (format!("{comp}/WindowList/BasePanelsList"), &segs[..], Vec::new()),
+        MASTER => (format!("{comp}/WindowList/MasterPanelsNodeStorage"), &segs[..], Vec::new()),
+        POPUP => {
+            if segs.len() < 2 {
+                return Err("for popup folders, specify `Window\\Folder`".into());
+            }
+            let popups_dir = format!("{comp}/PopupWindowList");
+            let pw_raw = crate::swx::stream(cfb, &format!("{popups_dir}/PopupWindows"))
+                .ok_or("target has no popup windows")?;
+            let (_, wins, _) = parse_popup_list(&pw_raw)?;
+            let mut matched = None;
+            for w in wins {
+                let wdir = format!("{popups_dir}/{w}");
+                if let Some(props) = crate::swx::stream(cfb, &format!("{wdir}/PageListProperties")) {
+                    let (wname, wid) = match parse_page_list_props(&props) {
+                        Some((_, wid, n, _, _)) => (n, wid),
+                        None => (w.clone(), u32_at(&props, 8).unwrap_or_default()),
+                    };
+                    let wid_match = segs[0]
+                        .strip_prefix(['W', 'w'])
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|id| id == wid);
+                    if (!wname.is_empty() && wname.eq_ignore_ascii_case(segs[0])) || w.eq_ignore_ascii_case(segs[0]) || wid_match {
+                        matched = Some((wdir, if wname.is_empty() { w.clone() } else { wname }));
+                        break;
+                    }
+                }
+            }
+            let (wdir, wname) = matched.ok_or_else(|| format!("popup window «{}» not found", segs[0]))?;
+            (wdir, &segs[1..], vec![wname])
+        }
+        _ => unreachable!(),
+    };
+
+    let mut parent_dir = cur_dir.clone();
+    let mut storage_name = String::new();
+    let mut final_name = String::new();
+    let mut resolved_parts = prefix_parts;
+    for (idx, seg) in folder_segs.iter().enumerate() {
+        let fl_path = format!("{cur_dir}/FolderList");
+        let (folders, _) = match crate::swx::stream(cfb, &fl_path) {
+            Some(raw) => parse_name_list(&raw)?,
+            None => (Vec::new(), vec![0]),
+        };
+        let mut hit = None;
+        for fstorage in &folders {
+            let fdir = format!("{cur_dir}/{fstorage}");
+            let fname = crate::swx::stream(cfb, &format!("{fdir}/WindowEditorProperties"))
+                .and_then(|wep| bstr_at(&wep, 58).map(|(s, _)| s));
+            if fname.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(seg)) || fstorage.eq_ignore_ascii_case(seg) {
+                hit = Some((fdir, fstorage.clone(), fname.unwrap_or_else(|| fstorage.clone())));
+                break;
+            }
+        }
+        let Some((fdir, fstorage, fname)) = hit else {
+            return Err(format!("panel folder «{seg}» does not exist in «{folder_path}»"));
+        };
+        resolved_parts.push(fname.clone());
+        if idx + 1 == folder_segs.len() {
+            parent_dir = cur_dir.clone();
+            storage_name = fstorage;
+            final_name = fname;
+        }
+        cur_dir = fdir;
+    }
+
+    Ok(ResolvedFolder {
+        group: g,
+        parent_dir,
+        storage_name,
+        dir: cur_dir,
+        path: resolved_parts.join("\\"),
+        name: final_name,
+    })
+}
+
+struct SubtreePanel {
+    path: String,
+    id: u32,
+    name_id: Option<u32>,
+}
+
+struct SubtreeFolder {
+    path: String,
+    ns_group: Option<u32>,
+    name_id: Option<u32>,
+}
+
+fn collect_folder_subtree(
+    cfb: &mut Cfb,
+    dir: &str,
+    path_prefix: &str,
+    panels: &mut Vec<SubtreePanel>,
+    subfolders: &mut Vec<SubtreeFolder>,
+) -> Result<(), String> {
+    if let Some(wl_raw) = crate::swx::stream(cfb, &format!("{dir}/WindowList")) {
+        let (items, _) = parse_name_list(&wl_raw)?;
+        for storage in items {
+            let pdir = format!("{dir}/{storage}");
+            if let Some(wo) = crate::swx::stream(cfb, &format!("{pdir}/WindowObject")) {
+                if let Some((nid, pname, pid, _)) = parse_window_object(&wo) {
+                    panels.push(SubtreePanel {
+                        path: format!("{path_prefix}\\{pname}"),
+                        id: pid,
+                        name_id: Some(nid),
+                    });
+                    continue;
+                }
+            }
+            panels.push(SubtreePanel {
+                path: format!("{path_prefix}\\{storage}"),
+                id: 0,
+                name_id: None,
+            });
+        }
+    }
+    if let Some(fl_raw) = crate::swx::stream(cfb, &format!("{dir}/FolderList")) {
+        let (items, _) = parse_name_list(&fl_raw)?;
+        for fstorage in items {
+            let fdir = format!("{dir}/{fstorage}");
+            let meta = crate::swx::stream(cfb, &format!("{fdir}/WindowEditorProperties"))
+                .and_then(|wep| folder_wep_meta(&wep));
+            let (ns_group, fname, name_id) = match meta {
+                Some((g, n, nid)) => (Some(g), if n.is_empty() { fstorage.clone() } else { n }, Some(nid)),
+                None => (None, fstorage.clone(), None),
+            };
+            let subpath = format!("{path_prefix}\\{fname}");
+            subfolders.push(SubtreeFolder { path: subpath.clone(), ns_group, name_id });
+            collect_folder_subtree(cfb, &fdir, &subpath, panels, subfolders)?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes a panel folder from `Base Panels`, `Master Panels`, or `Popup Windows` (for popups,
+/// specify `Window\Folder`). Refuses non-empty folders unless `recursive = true`, refuses if
+/// deleting all base panels in the target, and checks `panel_id_references` unless `force = true`.
+/// Removes the folder from its parent `FolderList`, deletes its CFB storage, and cleans `/Services/NameServer`
+/// (and `MasterPanelManagerStream` for recursively deleted base/master panels).
+pub fn delete_panel_folder(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    folder_path: &str,
+    recursive: bool,
+    force: bool,
+) -> Result<DeletedFolder, String> {
+    let target = resolve_existing_folder(cfb, target_index, group, folder_path)?;
+
+    let mut panels = Vec::new();
+    let mut subfolders = Vec::new();
+    collect_folder_subtree(cfb, &target.dir, &target.path, &mut panels, &mut subfolders)?;
+
+    if (!panels.is_empty() || !subfolders.is_empty()) && !recursive {
+        return Err(format!(
+            "panel folder «{}» is not empty ({} panel(s), {} subfolder(s)); pass recursive=true to delete it and its contents",
+            target.path,
+            panels.len(),
+            subfolders.len()
+        ));
+    }
+
+    if target.group == BASE && !panels.is_empty() {
+        let total_base = list_screens(cfb, target_index, false)
+            .into_iter()
+            .filter(|s| s.group == BASE)
+            .count();
+        if panels.len() >= total_base {
+            return Err(format!(
+                "cannot delete folder «{}»: it contains all remaining base panels in the target",
+                target.path
+            ));
+        }
+    }
+
+    let check_ids: Vec<u32> = panels.iter().filter(|p| p.id != 0).map(|p| p.id).collect();
+    let refs = panel_id_references(cfb, target_index, &check_ids);
+    if !refs.is_empty() && !force {
+        return Err(format!(
+            "folder «{}» contains panel(s) referenced in {} location(s): {} (pass force=true to delete anyway)",
+            target.path,
+            refs.len(),
+            refs.join("; ")
+        ));
+    }
+
+    let parent_fl_path = format!("{}/FolderList", target.parent_dir);
+    let parent_fl_raw = crate::swx::stream(cfb, &parent_fl_path).ok_or("missing parent FolderList")?;
+    let (mut parent_folders, parent_fl_tail) = parse_name_list(&parent_fl_raw)?;
+
+    let target_meta = crate::swx::stream(cfb, &format!("{}/WindowEditorProperties", target.dir))
+        .and_then(|wep| folder_wep_meta(&wep));
+
+    let mut ns = load_ns(cfb)?;
+    for p in &panels {
+        if let Some(nid) = p.name_id {
+            ns.remove_entry(nid);
+        }
+    }
+    for sf in &subfolders {
+        if let Some(nid) = sf.name_id {
+            ns.remove_entry(nid);
+        }
+        if let Some(grp) = sf.ns_group {
+            ns.remove_group(grp);
+        }
+    }
+    if let Some((grp, _, nid)) = target_meta {
+        ns.remove_entry(nid);
+        ns.remove_group(grp);
+    }
+
+    // Clean MasterPanelManagerStream if base/master panels were deleted recursively.
+    let updated_mpm = if !check_ids.is_empty() && matches!(target.group, BASE | MASTER) {
+        if let Ok((mpm_path, mut mpm)) = MasterPanelManager::load(cfb, target_index) {
+            let mut mutated = false;
+            for &pid in &check_ids {
+                let changed = match target.group {
+                    BASE => mpm.remove_base_panel(pid),
+                    MASTER => mpm.remove_master_panel(pid),
+                    _ => false,
+                };
+                mutated |= changed;
+            }
+            if mutated {
+                Some((mpm_path, mpm.encode()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    parent_folders.retain(|x| x != &target.storage_name);
+    crate::swx::write_stream(cfb, &parent_fl_path, &encode_name_list(&parent_folders, &parent_fl_tail))
+        .map_err(|e| e.to_string())?;
+    cfb.remove_storage_all(&target.dir)
+        .map_err(|e| format!("failed to remove {}: {e}", target.dir))?;
+    if let Some((mpm_path, mpm_bytes)) = updated_mpm {
+        crate::swx::write_stream(cfb, &mpm_path, &mpm_bytes).map_err(|e| e.to_string())?;
+    }
+    save_ns(cfb, &ns)?;
+
+    Ok(DeletedFolder {
+        group: target.group.to_owned(),
+        path: target.path,
+        name: target.name,
+        storage_dir: target.dir,
+        deleted_panels: panels.into_iter().map(|p| p.path).collect(),
+        deleted_subfolders: subfolders.into_iter().map(|f| f.path).collect(),
+        dangling_references: refs,
     })
 }
 
@@ -3639,5 +4800,418 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r_after.width, r_after.height), (260, 150));
+    }
+
+    #[test]
+    fn window_object_props_roundtrips_byte_for_byte_across_corpus() {
+        let candidates = [
+            std::path::PathBuf::from(CORPUS).join("../McpAlarmas.vdz"),
+            std::path::PathBuf::from(CORPUS).join("../McpCarpetas.vdz"),
+            std::path::PathBuf::from(CORPUS).join("../McpDosTargets.vdz"),
+            std::path::PathBuf::from(r"C:\Trend\BKs\HMI\EZEIZA_SET1_VJD6.3_20261028.vdz"),
+            std::path::PathBuf::from(EXAMPLES).join("Compact_Modbus SL_M221_Book.vdz"),
+            std::path::PathBuf::from(EXAMPLES).join("Compact_Hardwired_M221.vdz"),
+        ];
+        let mut parsed_count = 0usize;
+        for path in &candidates {
+            if !path.is_file() {
+                continue;
+            }
+            let streams = streams_of(path);
+            for (k, raw) in &streams {
+                if !k.ends_with("/WindowObject") {
+                    continue;
+                }
+                let props = WindowObjectProps::parse(raw)
+                    .unwrap_or_else(|| panic!("failed to parse WindowObject {k} in {}", path.display()));
+                assert_eq!(
+                    props.encode(),
+                    *raw,
+                    "WindowObject round-trip mismatch on {k} in {}",
+                    path.display()
+                );
+                parsed_count += 1;
+            }
+        }
+        if parsed_count > 0 {
+            let ezeiza = std::path::Path::new(r"C:\Trend\BKs\HMI\EZEIZA_SET1_VJD6.3_20261028.vdz");
+            if ezeiza.is_file() {
+                let mut cfb = crate::swx::open_vdz(ezeiza).unwrap();
+                let mp = read_panel_props(&mut cfb, 0, Some("master"), "Modelo_Registro_Acceso_SET1").unwrap();
+                assert_eq!(mp.group, MASTER);
+                assert_eq!(mp.panel_id, 1_000_007);
+                assert_eq!(mp.back_color_raw, 0x00FF_FF80);
+                assert_eq!(mp.back_color, "80FFFF");
+                assert_eq!(mp.description, "Pantalla inicial de presentación");
+                assert_eq!(mp.publish_to, 1);
+                assert!(!mp.publish_to_webgate);
+            }
+        }
+    }
+
+    #[test]
+    fn reads_and_edits_panel_props_across_base_master_and_popup() {
+        let p = std::path::Path::new(CORPUS).join("../McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+
+        // 1. Read initial properties of Base (Start), Master (Standard), and Popup (ComErrorCodes\Panel1).
+        let base_p = read_panel_props(&mut cfb, 0, Some("base"), "Start").unwrap();
+        assert_eq!(base_p.panel_id, 1);
+        assert_eq!(base_p.back_color, "DDDDDD");
+        assert_eq!(base_p.back_color_raw, 0x00DD_DDDD);
+        assert_eq!(base_p.publish_to, 1);
+        assert!(!base_p.publish_to_webgate);
+        assert!(base_p.master_panel_id.is_some());
+
+        let master_p = read_panel_props(&mut cfb, 0, Some("master"), "Standard").unwrap();
+        assert_eq!(master_p.group, MASTER);
+        assert_eq!(master_p.back_color, "808080");
+
+        let popup_p = read_panel_props(&mut cfb, 0, Some("popup"), "ComErrorCodes\\Panel1").unwrap();
+        assert_eq!(popup_p.group, POPUP);
+        assert_eq!(popup_p.panel_id, 10_001);
+
+        // 2. Dry-run does not modify WindowObject bytes.
+        let wo_before = crate::swx::stream(&mut cfb, &format!("{}/WindowObject", base_p.dir)).unwrap();
+        let color_rgb = parse_rrggbb_to_colorref("#123456").unwrap();
+        assert_eq!(color_rgb, 0x0056_3412);
+        assert_eq!(colorref_to_rrggbb(color_rgb), "123456");
+        let dry = edit_panel_props(
+            &mut cfb,
+            0,
+            Some("base"),
+            "Start",
+            &PanelPropsEditChanges {
+                back_color: Some(color_rgb),
+                description: Some("Main overview".into()),
+                security_group: Some("Operators".into()),
+                publish_to_webgate: Some(true),
+                publish_to: None,
+                panel_id: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(!dry.applied);
+        assert_eq!(dry.changes.len(), 4);
+        assert_eq!(crate::swx::stream(&mut cfb, &format!("{}/WindowObject", base_p.dir)).unwrap(), wo_before);
+
+        // 3. Apply edits to Base panel (including PanelID update synced with MasterPanelManagerStream).
+        let unref_panel = read_panel_props(&mut cfb, 0, Some("base"), "Folder1\\Panel5").unwrap();
+        let old_base_id = unref_panel.panel_id;
+        let edited_base = edit_panel_props(
+            &mut cfb,
+            0,
+            Some("base"),
+            "Folder1\\Panel5",
+            &PanelPropsEditChanges {
+                back_color: Some(color_rgb),
+                description: Some("Diagnostic screen".into()),
+                security_group: Some("Maintenance".into()),
+                publish_to_webgate: Some(true),
+                publish_to: None,
+                panel_id: Some(777),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(edited_base.applied);
+        assert_eq!(edited_base.panel.back_color, "123456");
+        assert_eq!(edited_base.panel.back_color_raw, 0x0056_3412);
+        assert_eq!(edited_base.panel.description, "Diagnostic screen");
+        assert_eq!(edited_base.panel.security_group, "Maintenance");
+        assert_eq!(edited_base.panel.publish_to, 3);
+        assert!(edited_base.panel.publish_to_webgate);
+        assert_eq!(edited_base.panel.panel_id, 777);
+
+        let (_, mpm) = MasterPanelManager::load(&mut cfb, 0).unwrap();
+        assert!(mpm.nodes.iter().any(|n| matches!(n, MasterPanelNode::Base(777))));
+        assert!(!mpm.nodes.iter().any(|n| matches!(n, MasterPanelNode::Base(id) if *id == old_base_id)));
+
+        // Toggle WebGate back off -> returns to HMIRuntime (1).
+        let off = edit_panel_props(
+            &mut cfb,
+            0,
+            Some("base"),
+            "Folder1\\Panel5",
+            &PanelPropsEditChanges { publish_to_webgate: Some(false), ..Default::default() },
+            false,
+        )
+        .unwrap();
+        assert_eq!(off.panel.publish_to, 1);
+        assert!(!off.panel.publish_to_webgate);
+
+        // 4. Edit Master panel PanelID -> updates MasterPanelManagerStream nodes AND links!
+        let old_master_id = master_p.panel_id;
+        let linked_bases_before: Vec<u32> = mpm
+            .links
+            .iter()
+            .filter(|l| l.master_id == old_master_id)
+            .map(|l| l.base_id)
+            .collect();
+        assert!(!linked_bases_before.is_empty());
+        let edited_master = edit_panel_props(
+            &mut cfb,
+            0,
+            Some("master"),
+            "Standard",
+            &PanelPropsEditChanges {
+                back_color: Some(parse_rrggbb_to_colorref("102030").unwrap()),
+                description: Some("Shared master header".into()),
+                panel_id: Some(1_000_099),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(edited_master.applied);
+        assert_eq!(edited_master.panel.panel_id, 1_000_099);
+        let (_, mpm_after) = MasterPanelManager::load(&mut cfb, 0).unwrap();
+        assert!(mpm_after.nodes.iter().any(|n| matches!(n, MasterPanelNode::Master { id: 1_000_099, .. })));
+        for bid in &linked_bases_before {
+            assert_eq!(mpm_after.master_of(*bid), Some(1_000_099));
+        }
+
+        // 5. Validation errors: duplicate PanelID, out-of-range PanelID, conflicting publish flags.
+        assert!(edit_panel_props(
+            &mut cfb,
+            0,
+            Some("base"),
+            "Start",
+            &PanelPropsEditChanges { panel_id: Some(777), ..Default::default() },
+            false,
+        )
+        .is_err());
+        assert!(edit_panel_props(
+            &mut cfb,
+            0,
+            Some("base"),
+            "Start",
+            &PanelPropsEditChanges { panel_id: Some(10_005), ..Default::default() },
+            false,
+        )
+        .is_err());
+        assert!(edit_panel_props(
+            &mut cfb,
+            0,
+            Some("master"),
+            "Standard",
+            &PanelPropsEditChanges { panel_id: Some(50), ..Default::default() },
+            false,
+        )
+        .is_err());
+        assert!(edit_panel_props(
+            &mut cfb,
+            0,
+            Some("base"),
+            "Start",
+            &PanelPropsEditChanges { publish_to: Some(1), publish_to_webgate: Some(true), ..Default::default() },
+            false,
+        )
+        .is_err());
+
+        // 6. Edit Popup panel properties and verify full CFB reopen round-trip.
+        let edited_pop = edit_panel_props(
+            &mut cfb,
+            0,
+            Some("popup"),
+            "ComErrorCodes\\Panel1",
+            &PanelPropsEditChanges {
+                back_color: Some(parse_rrggbb_to_colorref("AABBCC").unwrap()),
+                description: Some("Popup desc".into()),
+                security_group: Some("Admin".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(edited_pop.applied);
+
+        let bytes = crate::swx::into_bytes(cfb).unwrap();
+        let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+        let rt_base = read_panel_props(&mut reopened, 0, Some("base"), "Folder1\\Panel5").unwrap();
+        assert_eq!((rt_base.panel_id, rt_base.back_color.as_str(), rt_base.description.as_str(), rt_base.security_group.as_str()), (777, "123456", "Diagnostic screen", "Maintenance"));
+        let rt_master = read_panel_props(&mut reopened, 0, Some("master"), "Standard").unwrap();
+        assert_eq!((rt_master.panel_id, rt_master.back_color.as_str(), rt_master.description.as_str()), (1_000_099, "102030", "Shared master header"));
+        let rt_pop = read_panel_props(&mut reopened, 0, Some("popup"), "ComErrorCodes\\Panel1").unwrap();
+        assert_eq!((rt_pop.back_color.as_str(), rt_pop.description.as_str(), rt_pop.security_group.as_str()), ("AABBCC", "Popup desc", "Admin"));
+    }
+
+    #[test]
+    fn creates_empty_master_panels_at_root_and_subfolder_across_corpus() {
+        for fixture in [
+            std::path::PathBuf::from(CORPUS).join("../McpAlarmas.vdz"),
+            std::path::PathBuf::from(CORPUS).join("../McpCarpetas.vdz"),
+            std::path::PathBuf::from(r"C:\Trend\BKs\HMI\EZEIZA_SET1_VJD6.3_20261028.vdz"),
+        ] {
+            if !fixture.is_file() {
+                continue;
+            }
+            let mut cfb = crate::swx::open_vdz(&fixture).unwrap();
+            let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+            let before_masters = list_screens(&mut cfb, 0, false).into_iter().filter(|s| s.group == MASTER).count();
+
+            // 1. Create empty master panel at root.
+            let m_root = create_master_panel(&mut cfb, 0, "MasterHeader", None).unwrap();
+            assert_eq!(m_root.group, MASTER);
+            assert_eq!(m_root.path, "MasterHeader");
+            assert!(m_root.id >= 1_000_001);
+
+            // Reject case-insensitive duplicate.
+            assert!(create_master_panel(&mut cfb, 0, "masterheader", None).is_err());
+
+            // 2. Create empty master panel inside nested subfolder.
+            let m_sub = create_master_panel(&mut cfb, 0, "MasterFooter", Some("Shared\\Nav")).unwrap();
+            assert_eq!(m_sub.group, MASTER);
+            assert_eq!(m_sub.path, "Shared\\Nav\\MasterFooter");
+            assert_eq!(m_sub.id, m_root.id + 1);
+
+            // Verify readable objects (0), clean properties, MasterPanelManager registration, and NameServer.
+            let objs = read_panel_objects(&mut cfb, 0, Some("master"), "MasterHeader").unwrap();
+            assert_eq!(objs.count, 0);
+            let props = read_panel_props(&mut cfb, 0, Some("master"), "Shared\\Nav\\MasterFooter").unwrap();
+            assert_eq!(props.back_color, "808080");
+            assert!(props.description.is_empty());
+            assert!(props.security_group.is_empty());
+            assert_eq!(props.publish_to, 1);
+
+            if let Ok((_, mpm)) = MasterPanelManager::load(&mut cfb, 0) {
+                assert!(mpm.nodes.iter().any(|n| matches!(n, MasterPanelNode::Master { id, .. } if *id == m_root.id)));
+                assert!(mpm.nodes.iter().any(|n| matches!(n, MasterPanelNode::Master { id, .. } if *id == m_sub.id)));
+            }
+
+            // Can insert an object into the newly created master panel offline.
+            let items: Vec<vijeo_core::PanelInsertItem> = serde_json::from_value(serde_json::json!([
+                { "create": { "type": "text", "text": "Header" }, "x": 10, "y": 5, "name": "TxtHeader" }
+            ]))
+            .unwrap();
+            let ins = crate::panel_ops::insert_panel_offline(&mut cfb, 0, Some("master"), "MasterHeader", &items, None, false).unwrap();
+            assert!(ins.applied);
+            assert_eq!(ins.objects.len(), 1);
+
+            // Full CFB reopen + validation passes with 0 new errors.
+            let bytes = crate::swx::into_bytes(cfb).unwrap();
+            let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+            let after_masters = list_screens(&mut reopened, 0, false).into_iter().filter(|s| s.group == MASTER).count();
+            assert_eq!(after_masters, before_masters + 2);
+            let after_val = crate::vdz_validate::validate_cfb(&mut reopened, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+            assert_eq!(after_val.errors, before_val.errors, "{}: {:?}", fixture.display(), after_val.diagnostics);
+        }
+    }
+
+    #[test]
+    fn moves_panels_across_base_master_and_popup_preserving_ids_and_objects() {
+        let p = std::path::Path::new(CORPUS).join("../McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+
+        // 1. Base panel: move Energy (root) -> Plant\Power -> root, preserving PanelID, name_id, and objects.
+        let energy_before = read_panel_props(&mut cfb, 0, Some("base"), "Energy").unwrap();
+        let energy_objs_before = read_panel_objects(&mut cfb, 0, Some("base"), "Energy").unwrap().count;
+        let moved1 = move_panel(&mut cfb, 0, Some("base"), "Energy", Some("Plant\\Power")).unwrap();
+        assert_eq!(moved1.old_path, "Energy");
+        assert_eq!(moved1.path, "Plant\\Power\\Energy");
+        assert_eq!(moved1.id, energy_before.panel_id);
+        assert!(!cfb.exists(&moved1.old_storage_dir));
+        assert!(cfb.exists(&moved1.storage_dir));
+
+        let energy_mid = read_panel_props(&mut cfb, 0, Some("base"), "Plant\\Power\\Energy").unwrap();
+        assert_eq!(energy_mid.panel_id, energy_before.panel_id);
+        assert_eq!(energy_mid.name_id, energy_before.name_id);
+        assert_eq!(read_panel_objects(&mut cfb, 0, Some("base"), "Plant\\Power\\Energy").unwrap().count, energy_objs_before);
+
+        // Moving to the same folder is rejected.
+        assert!(move_panel(&mut cfb, 0, Some("base"), "Plant\\Power\\Energy", Some("Plant\\Power")).is_err());
+
+        // Move back to root.
+        let moved_back = move_panel(&mut cfb, 0, Some("base"), "Plant\\Power\\Energy", None).unwrap();
+        assert_eq!(moved_back.path, "Energy");
+        assert_eq!(moved_back.id, energy_before.panel_id);
+
+        // 2. Master panel: move Standard -> Templates -> root.
+        let std_before = read_panel_props(&mut cfb, 0, Some("master"), "Standard").unwrap();
+        let std_moved = move_panel(&mut cfb, 0, Some("master"), "Standard", Some("Templates")).unwrap();
+        assert_eq!(std_moved.path, "Templates\\Standard");
+        assert_eq!(std_moved.id, std_before.panel_id);
+        let std_mid = read_panel_props(&mut cfb, 0, Some("master"), "Templates\\Standard").unwrap();
+        assert_eq!(std_mid.name_id, std_before.name_id);
+
+        // 3. Popup panel: move ComErrorCodes\Panel1 -> SubPop -> root.
+        let pop_before = read_panel_props(&mut cfb, 0, Some("popup"), "ComErrorCodes\\Panel1").unwrap();
+        let pop_moved = move_panel(&mut cfb, 0, Some("popup"), "ComErrorCodes\\Panel1", Some("SubPop")).unwrap();
+        assert_eq!(pop_moved.path, "SubPop\\ComErrorCodes\\Panel1");
+        assert_eq!(pop_moved.id, pop_before.panel_id);
+        let pop_mid = read_panel_props(&mut cfb, 0, Some("popup"), "SubPop\\ComErrorCodes\\Panel1").unwrap();
+        assert_eq!(pop_mid.name_id, pop_before.name_id);
+        let pop_back = move_panel(&mut cfb, 0, Some("popup"), "SubPop\\ComErrorCodes\\Panel1", None).unwrap();
+        assert_eq!(pop_back.path, "ComErrorCodes\\Panel1");
+
+        // Reopen CFB and verify 0 new validation errors.
+        let bytes = crate::swx::into_bytes(cfb).unwrap();
+        let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+        let after_val = crate::vdz_validate::validate_cfb(&mut reopened, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert_eq!(after_val.errors, before_val.errors, "new validation errors: {:?}", after_val.diagnostics);
+    }
+
+    #[test]
+    fn deletes_panel_folders_enforcing_empty_recursive_and_reference_guards() {
+        let p = std::path::Path::new(CORPUS).join("../McpCarpetas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+
+        // 1. Non-empty folder (Folder1 contains Panel5 and nested Folder1) refuses when recursive=false.
+        assert!(delete_panel_folder(&mut cfb, 0, Some("base"), "Folder1", false, false).is_err());
+
+        // 2. Empty folder deletes cleanly with recursive=false and removes NameServer entry & group.
+        let empty_f = create_folder(&mut cfb, 0, "Scratch\\EmptyLeaf").unwrap();
+        let leaf_meta = folder_wep_meta(&crate::swx::stream(&mut cfb, &format!("{}/WindowEditorProperties", empty_f.storage_dir)).unwrap()).unwrap();
+        let del_empty = delete_panel_folder(&mut cfb, 0, Some("base"), "Scratch\\EmptyLeaf", false, false).unwrap();
+        assert_eq!(del_empty.name, "EmptyLeaf");
+        assert!(del_empty.deleted_panels.is_empty());
+        assert!(!cfb.exists(&empty_f.storage_dir));
+        let ns_after_empty = load_ns(&mut cfb).unwrap();
+        assert!(ns_after_empty.entry_name(leaf_meta.2).is_none());
+
+        // 3. Create panels inside Scratch\Sub and delete recursively (no external refs).
+        let p1 = create_panel(&mut cfb, 0, "TempA", Some("Scratch\\Sub")).unwrap();
+        let p2 = create_panel(&mut cfb, 0, "TempB", Some("Scratch")).unwrap();
+        let p1_props = read_panel_props(&mut cfb, 0, Some("base"), "Scratch\\Sub\\TempA").unwrap();
+        assert!(delete_panel_folder(&mut cfb, 0, Some("base"), "Scratch", false, false).is_err());
+        let del_rec = delete_panel_folder(&mut cfb, 0, Some("base"), "Scratch", true, false).unwrap();
+        assert_eq!(del_rec.deleted_panels.len(), 2);
+        assert_eq!(del_rec.deleted_subfolders.len(), 1);
+        assert!(del_rec.dangling_references.is_empty());
+        assert!(find_screen(&list_screens(&mut cfb, 0, false), Some("base"), &p1.name).is_err());
+        assert!(find_screen(&list_screens(&mut cfb, 0, false), Some("base"), &p2.name).is_err());
+        assert!(load_ns(&mut cfb).unwrap().entry_name(p1_props.name_id).is_none());
+
+        // 4. Master panel folder recursive delete cleans MasterPanelManagerStream too.
+        let m_sub = create_master_panel(&mut cfb, 0, "TempMaster", Some("MasterGroup")).unwrap();
+        let del_m = delete_panel_folder(&mut cfb, 0, Some("master"), "MasterGroup", true, false).unwrap();
+        assert_eq!(del_m.deleted_panels.len(), 1);
+        let (_, mpm_after_m) = MasterPanelManager::load(&mut cfb, 0).unwrap();
+        assert!(!mpm_after_m.nodes.iter().any(|n| matches!(n, MasterPanelNode::Master { id, .. } if *id == m_sub.id)));
+
+        // Reopen CFB after clean deletes and verify 0 new validation errors.
+        let bytes = crate::swx::into_bytes(cfb).unwrap();
+        let mut reopened = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+        let after_val = crate::vdz_validate::validate_cfb(&mut reopened, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert_eq!(after_val.errors, before_val.errors, "new validation errors: {:?}", after_val.diagnostics);
+
+        // 5. Folder containing a referenced panel (Energy) refuses when force=false, succeeds when force=true.
+        move_panel(&mut reopened, 0, Some("base"), "Energy", Some("RefFolder")).unwrap();
+        assert!(delete_panel_folder(&mut reopened, 0, Some("base"), "RefFolder", true, false).is_err());
+        let del_forced = delete_panel_folder(&mut reopened, 0, Some("base"), "RefFolder", true, true).unwrap();
+        assert!(!del_forced.dangling_references.is_empty());
+        assert_eq!(del_forced.deleted_panels, vec!["RefFolder\\Energy".to_owned()]);
     }
 }

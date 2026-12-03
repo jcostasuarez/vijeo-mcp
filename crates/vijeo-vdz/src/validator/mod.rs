@@ -141,6 +141,7 @@ pub fn collect_cfb(cfb: &mut Cfb, cat: Option<&Catalog>, target_filter: Option<&
             .and_then(|c| target.model.as_deref().and_then(|m| c.dual_ethernet(m)))
             .unwrap_or(false);
         let subs = subsystems::read_subsystems(cfb, *idx).ok();
+        let sec_flags = subsystems::read_security_target_flags(cfb, *idx).ok().flatten();
 
         let has_tag_block = match db.as_mut() {
             Some(tag_db) if *idx < tag_db.targets => tag_db.select(*idx).is_ok(),
@@ -164,9 +165,10 @@ pub fn collect_cfb(cfb: &mut Cfb, cat: Option<&Catalog>, target_filter: Option<&
         if let Some(tag_db) = active_db {
             rules::tagdb::validate_tagdb(target, tag_db, &mut diagnostics);
         }
-        rules::subsystems::validate_subsystems(
+        rules::subsystems::validate_subsystems_with_flags(
             target,
             subs.as_ref().map(|s| &s.security),
+            sec_flags.as_ref(),
             subs.as_ref().map(|s| &s.recipes),
             subs.as_ref().map(|s| &s.data_logging),
             active_db,

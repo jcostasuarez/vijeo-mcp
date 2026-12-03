@@ -78,7 +78,13 @@ impl ConfigOps for Vd63Backend {
     ) -> VijeoResult<ConfigEditResult> {
         self.require(Capability::ConfigEdit)?;
         check_vdz_input("path", vdz)?;
-        if changes.download.is_none() && changes.eth2.is_none() && changes.props.is_none() && changes.drivers.is_empty() && changes.equipment.is_empty() {
+        if changes.download.is_none()
+            && changes.eth2.is_none()
+            && changes.props.is_none()
+            && changes.extended.is_none()
+            && changes.drivers.is_empty()
+            && changes.equipment.is_empty()
+        {
             return Err(VijeoError::invalid("download/equipment", "nothing to change"));
         }
         let (dest, mut notes) = self.prepare_vdz_write(vdz, save_as, overwrite)?;
@@ -111,6 +117,23 @@ impl ConfigOps for Vd63Backend {
         }
         if let Some(ch) = apply_initial_panel_id(&mut cfb, &t, changes)? {
             edit.changes.push(ch);
+        }
+        let ext_changes = apply_extended_target_settings(&mut cfb, &t, changes)?;
+        if !ext_changes.is_empty() {
+            edit.changes.extend(ext_changes);
+            // Refresh expected target doc fields (extended, other_values, startup, etc.) so
+            // round-trip verification matches the updated PrimaryTarget/Document exactly.
+            if let Some(refreshed) = swx::read_targets(&mut cfb, None)
+                .into_iter()
+                .find(|x| x.storage == t.storage)
+            {
+                edit.expected.extended = refreshed.extended;
+                edit.expected.other_values = refreshed.other_values;
+                edit.expected.startup = refreshed.startup;
+                edit.expected.download = refreshed.download;
+                edit.expected.description = refreshed.description;
+                edit.expected.splash_file = refreshed.splash_file;
+            }
         }
         if !data_ops.is_empty() {
             for op in &data_ops {
@@ -418,11 +441,13 @@ impl ConfigOps for Vd63Backend {
         let created = match req.kind {
             PanelKind::Base => screens::create_panel(&mut cfb, k, &req.name, req.folder.as_deref())
                 .map_err(|e| VijeoError::invalid("name", e))?,
+            PanelKind::Master => screens::create_master_panel(&mut cfb, k, &req.name, req.folder.as_deref())
+                .map_err(|e| VijeoError::invalid("name", e))?,
             PanelKind::Popup => {
                 if req.folder.as_deref().is_some_and(|f| !f.trim().is_empty()) {
                     return Err(VijeoError::invalid(
                         "folder",
-                        "folder is only supported when creating base panels (not popup windows)",
+                        "folder is only supported when creating base or master panels (not popup windows)",
                     ));
                 }
                 screens::create_popup_window(&mut cfb, k, &req.name)
@@ -762,7 +787,7 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
         let k = target_index(&names, req.target.as_deref())?;
-        let res = panel_ops::insert_panel_offline(
+        let res = insert_panel_items_offline(
             &mut cfb,
             k,
             req.group.as_deref(),
@@ -770,8 +795,7 @@ impl ConfigOps for Vd63Backend {
             &req.items,
             Some(&self.inst.frame_dir),
             req.dry_run,
-        )
-        .map_err(|e| VijeoError::invalid("items", e))?;
+        )?;
         let written = if req.dry_run || !res.applied {
             if req.dry_run {
                 notes.push("dry_run: nothing was written".into());
@@ -1296,6 +1320,278 @@ impl ConfigOps for Vd63Backend {
             notes,
         })
     }
+
+    fn vdz_panel_props_edit(&self, req: &VdzPanelPropsEditRequest) -> VijeoResult<VdzPanelPropsEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let is_read_only = req.back_color.is_none()
+            && req.description.is_none()
+            && req.security_group.is_none()
+            && req.publish_to_webgate.is_none()
+            && req.publish_to.is_none()
+            && req.panel_id.is_none();
+        let (dest, mut notes) = if is_read_only {
+            (req.path.clone(), Vec::new())
+        } else {
+            self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?
+        };
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        if is_read_only {
+            let info = screens::read_panel_props(&mut cfb, k, req.group.as_deref(), &req.panel)
+                .map_err(|e| VijeoError::invalid("panel", e))?;
+            let panel_path = if info.group == screens::BASE {
+                format!("BP:\\{}", info.path)
+            } else {
+                info.path
+            };
+            return Ok(VdzPanelPropsEditResult {
+                path: dest,
+                written: false,
+                target: names[k].clone(),
+                group: info.group,
+                panel_path,
+                name: info.name,
+                panel_id: info.panel_id,
+                back_color: info.back_color,
+                description: info.description,
+                security_group: info.security_group,
+                publish_to: screens::publish_to_name(info.publish_to).to_owned(),
+                publish_to_webgate: info.publish_to_webgate,
+                master_panel_id: info.master_panel_id,
+                changes: Vec::new(),
+                notes,
+            });
+        }
+        let changes_spec = build_panel_props_edit_changes(
+            req.back_color.as_deref(),
+            req.description.as_deref(),
+            req.security_group.as_deref(),
+            req.publish_to_webgate,
+            req.publish_to.as_deref(),
+            req.panel_id,
+        )?;
+        let edited = screens::edit_panel_props(&mut cfb, k, req.group.as_deref(), &req.panel, &changes_spec, req.dry_run)
+            .map_err(|e| VijeoError::invalid("panel", e))?;
+        let written = if req.dry_run || edited.changes.is_empty() {
+            if req.dry_run {
+                notes.push("dry_run: nothing was written".into());
+            } else {
+                notes.push("already had those values: nothing was written".into());
+            }
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("build it with project_build (path) to verify that Vijeo accepts it".into());
+            true
+        };
+        let info = edited.panel;
+        let panel_path = if info.group == screens::BASE {
+            format!("BP:\\{}", info.path)
+        } else {
+            info.path
+        };
+        Ok(VdzPanelPropsEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: info.group,
+            panel_path,
+            name: info.name,
+            panel_id: info.panel_id,
+            back_color: info.back_color,
+            description: info.description,
+            security_group: info.security_group,
+            publish_to: screens::publish_to_name(info.publish_to).to_owned(),
+            publish_to_webgate: info.publish_to_webgate,
+            master_panel_id: info.master_panel_id,
+            changes: edited.changes,
+            notes,
+        })
+    }
+
+    fn vdz_panel_move(&self, req: &VdzPanelMoveRequest) -> VijeoResult<VdzPanelMoveResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let dest_folder = req.dest_folder.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let moved = screens::move_panel(&mut cfb, k, req.group.as_deref(), &req.panel, dest_folder)
+            .map_err(|e| VijeoError::invalid("panel", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("PanelID does not change: actions that open the panel remain valid".into());
+            true
+        };
+        let panel_path = if moved.group == screens::BASE {
+            format!("BP:\\{}", moved.path)
+        } else {
+            moved.path
+        };
+        let old_path = if moved.group == screens::BASE {
+            format!("BP:\\{}", moved.old_path)
+        } else {
+            moved.old_path
+        };
+        Ok(VdzPanelMoveResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: moved.group,
+            old_path,
+            panel_path,
+            name: moved.name,
+            id: moved.id,
+            notes,
+        })
+    }
+
+    fn vdz_panel_folder_delete(&self, req: &VdzPanelFolderDeleteRequest) -> VijeoResult<VdzPanelFolderDeleteResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let deleted = screens::delete_panel_folder(&mut cfb, k, req.group.as_deref(), &req.folder, req.recursive, req.force)
+            .map_err(|e| VijeoError::invalid("folder", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            if !deleted.dangling_references.is_empty() {
+                notes.push("dangling references remain (dangling_references): project_build will report error 2010 for each".into());
+            }
+            true
+        };
+        Ok(VdzPanelFolderDeleteResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: deleted.group,
+            folder: deleted.path,
+            name: deleted.name,
+            deleted_panels: deleted.deleted_panels,
+            deleted_subfolders: deleted.deleted_subfolders,
+            dangling_references: deleted.dangling_references,
+            notes,
+        })
+    }
+
+    fn vdz_panel_import(&self, req: &VdzPanelImportRequest) -> VijeoResult<VdzPanelImportResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        check_vdz_or_swx_input("from_vdz", &req.from_vdz)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let src_k = resolve_src_vdz_target_index(&req.from_vdz, req.from_target.as_deref(), "from_target")?;
+        let replacements: Vec<(String, String)> = req.replace.iter().map(|r| (r.old.clone(), r.new.clone())).collect();
+        let opts = panel_ops::CrossVdzPanelImportOptions {
+            src_vdz_path: &req.from_vdz,
+            src_target_index: src_k,
+            src_group: req.from_group.as_deref(),
+            src_panel: &req.from_panel,
+            dst_name: req.name.as_deref(),
+            dst_folder: req.folder.as_deref(),
+            replacements: &replacements,
+            dry_run: req.dry_run,
+        };
+        let res = panel_ops::import_panel_from_vdz(&mut cfb, k, &opts)
+            .map_err(|e| VijeoError::invalid("from_panel", e))?;
+        let written = if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("build it with project_build (path) to verify that Vijeo accepts it".into());
+            true
+        };
+        notes.extend(res.insert.notes);
+        let panel_path = if res.created.group == screens::BASE {
+            format!("BP:\\{}", res.created.path)
+        } else {
+            res.created.path
+        };
+        Ok(VdzPanelImportResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            group: res.created.group,
+            panel_path,
+            name: res.created.name,
+            id: res.created.id,
+            objects_imported: res.insert.objects.len(),
+            changes: res.insert.changes,
+            warnings: res.insert.warnings,
+            notes,
+        })
+    }
+
+    fn file_languages(&self, vdz: &Path, target: Option<&str>, include_translations: bool) -> VijeoResult<VdzLanguageListResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_or_swx_input("path", vdz)?;
+        let mut cfb = self.open_vdz_or_swx(vdz)?;
+        languages_of(&mut cfb, target, include_translations)
+    }
+
+    fn project_languages(
+        &self,
+        p: ProjectId,
+        target: Option<&str>,
+        include_translations: bool,
+        sync_from_ui: bool,
+    ) -> VijeoResult<VdzLanguageListResult> {
+        self.require(Capability::OfflineVariables)?;
+        let inst = self.get(p)?;
+        if sync_from_ui || inst.needs_ui_sync.load(Ordering::SeqCst) {
+            inst.with_ui("vdz_language_list", |u| u.save())?;
+            inst.clear_needs_ui_sync();
+            self.swx_cache.invalidate(&inst.swx_path);
+        }
+        let mut cfb = self.swx_cache.open_swx(&inst.swx_path)?;
+        languages_of(&mut cfb, target, include_translations)
+    }
+
+    fn vdz_language_edit(&self, req: &VdzLanguageEditRequest) -> VijeoResult<VdzLanguageEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        if req.operations.is_empty() {
+            return Err(VijeoError::invalid("operations", "no operations specified"));
+        }
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let (changes, info) = apply_language_edit_ops_on_cfb(&mut cfb, k, &req.operations, "operations", req.dry_run)?;
+        let written = if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("build it with project_build (path) to verify that Vijeo accepts it".into());
+            true
+        };
+        Ok(VdzLanguageEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            changes,
+            languages: map_language_infos(info.languages),
+            initial_language_index: info.initial_language_index,
+            active_language_index: info.active_language_index,
+            total_string_ids: info.total_string_ids,
+            notes,
+        })
+    }
 }
 
 pub(super) fn apply_security_user_edit_op(
@@ -1321,9 +1617,49 @@ pub(super) fn apply_security_user_edit_op(
             }
             Ok(format!("removed user \"{}\"", name.trim()))
         }
-        SecurityUserEditOp::AddGroup { name, level } => {
-            let g = subsystems::add_group(cfb, k, name, *level)?;
+        SecurityUserEditOp::AddGroup {
+            name,
+            level,
+            download_security,
+            data_manager_security,
+            webgate_security,
+            authentication,
+        } => {
+            let privs = subsystems::SecurityGroupChanges {
+                new_name: None,
+                level: *level,
+                download_security: *download_security,
+                data_manager_security: data_manager_security.clone(),
+                webgate_security: webgate_security.clone(),
+                authentication: authentication.clone(),
+            };
+            let g = subsystems::add_group_with_privileges(cfb, k, name, &privs)?;
             Ok(format!("added security group \"{}\" (level={})", g.name, g.level))
+        }
+        SecurityUserEditOp::SetGroup {
+            name,
+            new_name,
+            level,
+            download_security,
+            data_manager_security,
+            webgate_security,
+            authentication,
+        } => {
+            let changes = subsystems::SecurityGroupChanges {
+                new_name: new_name.clone(),
+                level: *level,
+                download_security: *download_security,
+                data_manager_security: data_manager_security.clone(),
+                webgate_security: webgate_security.clone(),
+                authentication: authentication.clone(),
+            };
+            let (g, ch) = subsystems::set_group(cfb, k, name, &changes)?;
+            Ok(format!(
+                "updated security group \"{}\" (level={}): {}",
+                g.name,
+                g.level,
+                if ch.is_empty() { "no changes".to_owned() } else { ch.join(", ") }
+            ))
         }
         SecurityUserEditOp::RemoveGroup { name } => {
             let removed = subsystems::remove_group(cfb, k, name)?;
@@ -1343,6 +1679,10 @@ pub(super) fn apply_security_user_edit_op(
             unsecured_panel_id,
             secured_object_action,
             secured_object_panel_id,
+            secured_object_display,
+            webgate_security,
+            data_manager_security,
+            download_security,
         } => {
             let cfg_changes = subsystems::SecurityConfigChanges {
                 target_security_enabled: *target_security_enabled,
@@ -1355,9 +1695,40 @@ pub(super) fn apply_security_user_edit_op(
                 unsecured_panel_id: *unsecured_panel_id,
                 secured_object_action: secured_object_action.clone(),
                 secured_object_panel_id: *secured_object_panel_id,
+                secured_object_display: secured_object_display.clone(),
+                webgate_security: *webgate_security,
+                data_manager_security: data_manager_security.clone(),
+                download_security: *download_security,
             };
             let (_, ch) = subsystems::set_security_config(cfb, k, &cfg_changes)?;
-            Ok(format!("updated security config: {}", ch.join(", ")))
+            Ok(format!(
+                "updated security config: {}",
+                if ch.is_empty() { "no changes".to_owned() } else { ch.join(", ") }
+            ))
+        }
+        SecurityUserEditOp::SetPasswordPolicy {
+            expire_after_days,
+            max_attempts,
+            min_length,
+            compare_previous,
+            min_uppercase,
+            min_lowercase,
+            min_digits_or_special,
+        } => {
+            let pol_changes = subsystems::PasswordPolicyChanges {
+                expire_after_days: *expire_after_days,
+                max_attempts: *max_attempts,
+                min_length: *min_length,
+                compare_previous: *compare_previous,
+                min_uppercase: *min_uppercase,
+                min_lowercase: *min_lowercase,
+                min_digits_or_special: *min_digits_or_special,
+            };
+            let (_, ch) = subsystems::set_password_policy(cfb, k, &pol_changes)?;
+            Ok(format!(
+                "updated password policy: {}",
+                if ch.is_empty() { "no changes".to_owned() } else { ch.join(", ") }
+            ))
         }
     }
 }
@@ -1521,7 +1892,7 @@ pub(super) fn map_datalog_edit_op(op: &DataLogEditOp) -> subsystems::DataLogEdit
     }
 }
 
-fn check_vdz_or_swx_input(field: &str, path: &Path) -> VijeoResult<()> {
+pub(super) fn check_vdz_or_swx_input(field: &str, path: &Path) -> VijeoResult<()> {
     let ok_ext = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdz") || e.eq_ignore_ascii_case("swxcf"));
     if !path.is_absolute() || !ok_ext {
         return Err(VijeoError::invalid(field, "must be the absolute path to a .vdz or .SwxCF file"));
@@ -2307,7 +2678,371 @@ fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection)
         SubsystemSection::Recipes => (None, Some(subsystems::read_recipes(cfb, k)?), None),
         SubsystemSection::DataLogging => (None, None, Some(subsystems::read_data_logging(cfb, k)?)),
     };
-    Ok(VdzSubsystemsResult { target: names[k].clone(), section, security, recipes, data_logging })
+    let security_target_flags = if matches!(section, SubsystemSection::All | SubsystemSection::Security) {
+        subsystems::read_security_target_flags(cfb, k)
+            .ok()
+            .flatten()
+            .map(|f| SecurityTargetFlagsInfo {
+                secured_object_display: f.secured_object_display,
+                webgate_security: f.webgate_security,
+                data_manager_security: f.data_manager_security,
+                download_security: f.download_security,
+                usb_media_install: f.usb_media_install,
+            })
+    } else {
+        None
+    };
+    Ok(VdzSubsystemsResult {
+        target: names[k].clone(),
+        section,
+        security,
+        security_target_flags,
+        recipes,
+        data_logging,
+    })
+}
+
+pub(super) fn apply_extended_target_settings(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    changes: &ExtendedTargetConfigChanges,
+) -> VijeoResult<Vec<ConfigChange>> {
+    let Some(ext) = &changes.extended else {
+        return Ok(Vec::new());
+    };
+    let to_configuration = match &ext.to_configuration {
+        Some(raw) => Some(
+            swx::TargetExtendedSettings::parse_to_configuration(raw)
+                .map_err(|e| VijeoError::invalid("extended.to_configuration", e))?,
+        ),
+        None => None,
+    };
+    let control_time_slice = match &ext.control_time_slice {
+        Some(raw) => Some(
+            swx::TargetExtendedSettings::parse_control_time_slice(raw)
+                .map_err(|e| VijeoError::invalid("extended.control_time_slice", e))?,
+        ),
+        None => None,
+    };
+    let download_method = match &ext.download_method {
+        Some(raw) => Some(
+            swx::TargetExtendedSettings::parse_download_method(raw)
+                .map_err(|e| VijeoError::invalid("extended.download_method", e))?,
+        ),
+        None => None,
+    };
+    let edits = swx::TargetExtendedSettingsEdits {
+        buzzer_enabled: ext.buzzer_enabled,
+        startup_delay_seconds: ext.startup_delay_seconds,
+        code_project_integrity_enabled: ext.code_project_integrity_enabled,
+        to_configuration,
+        control_time_slice,
+        download_method,
+        include_editor_project: ext.include_editor_project,
+        preserve_generated_data: ext.preserve_generated_data,
+        set_ip_at_runtime: ext.set_ip_at_runtime,
+        allow_ftp_at_runtime: ext.allow_ftp_at_runtime,
+        target_host_name: ext.target_host_name.clone(),
+        web_server_enabled: ext.web_server_enabled,
+        web_server_port: ext.web_server_port,
+        file_browser_enabled: ext.file_browser_enabled,
+        webgate_enabled: ext.webgate_enabled,
+        webgate_initial_panel_id: ext.webgate_initial_panel_id,
+        webgate_inactivity_timeout_min: ext.webgate_inactivity_timeout_min,
+        data_sharing_enabled: ext.data_sharing_enabled,
+        data_sharing_port: ext.data_sharing_port,
+        remote_display_enabled: ext.remote_display_enabled,
+        remote_view_only: ext.remote_view_only,
+        target_discovery_enabled: ext.target_discovery_enabled,
+    };
+    if edits.is_empty() {
+        return Ok(Vec::new());
+    }
+    swx::edit_target_extended_settings_in_cfb(cfb, &t.storage, &edits)
+}
+
+pub(super) fn build_panel_props_edit_changes(
+    back_color: Option<&str>,
+    description: Option<&str>,
+    security_group: Option<&str>,
+    publish_to_webgate: Option<bool>,
+    publish_to: Option<&str>,
+    panel_id: Option<u32>,
+) -> VijeoResult<screens::PanelPropsEditChanges> {
+    let parsed_color = match back_color {
+        Some(raw) => Some(screens::parse_rrggbb_to_colorref(raw).map_err(|e| VijeoError::invalid("back_color", e))?),
+        None => None,
+    };
+    let parsed_pub = match publish_to {
+        Some(raw) => Some(screens::parse_publish_to(raw).map_err(|e| VijeoError::invalid("publish_to", e))?),
+        None => None,
+    };
+    Ok(screens::PanelPropsEditChanges {
+        back_color: parsed_color,
+        description: description.map(str::to_owned),
+        security_group: security_group.map(str::to_owned),
+        publish_to_webgate,
+        publish_to: parsed_pub,
+        panel_id,
+    })
+}
+
+pub(super) fn resolve_src_vdz_target_index(src_vdz: &Path, target: Option<&str>, field: &str) -> VijeoResult<usize> {
+    let is_swx = src_vdz.extension().is_some_and(|e| e.eq_ignore_ascii_case("swxcf"));
+    let mut src_cfb = if is_swx { swx::open_swx(src_vdz)? } else { swx::open_vdz(src_vdz)? };
+    let src_names = swx::target_names(&mut src_cfb).unwrap_or_default();
+    if src_names.is_empty() {
+        return Err(VijeoError::invalid(field, format!("source file {} contains no targets", src_vdz.display())));
+    }
+    target_index(&src_names, target)
+}
+
+pub(super) fn insert_panel_items_offline(
+    cfb: &mut Cfb,
+    k: usize,
+    group: Option<&str>,
+    panel: &str,
+    items: &[PanelInsertItem],
+    frame_dir: Option<&Path>,
+    dry_run: bool,
+) -> VijeoResult<panel_ops::OfflinePanelInsertResult> {
+    let has_media_or_cross = items.iter().any(|it| it.image_path.is_some() || it.from_vdz.is_some());
+    if !has_media_or_cross {
+        return panel_ops::insert_panel_offline(cfb, k, group, panel, items, frame_dir, dry_run)
+            .map_err(|e| VijeoError::invalid("items", e));
+    }
+
+    let mut all_changes = Vec::new();
+    let mut all_warnings = Vec::new();
+    let mut all_notes = Vec::new();
+    let mut last_screen = None;
+    let mut last_objects = Vec::new();
+
+    // When `dry_run` is true and there are multiple items, execute on the caller's disposable
+    // in-memory CFB copy so name collisions and combined object lists are accurately validated
+    // across items; the caller never writes to disk on `dry_run`.
+    let step_dry_run = dry_run && items.len() == 1;
+
+    for (i, item) in items.iter().enumerate() {
+        let field = format!("items[{i}]");
+        let res = if let Some(img_path) = &item.image_path {
+            if item.create.is_some()
+                || item.toolchest.is_some()
+                || item.from_panel.is_some()
+                || item.from_vdz.is_some()
+                || item.object.is_some()
+                || !item.objects.is_empty()
+            {
+                return Err(VijeoError::invalid(
+                    &field,
+                    "`image_path` cannot be combined with `create`, `toolchest`, `from_panel`, or `from_vdz`",
+                ));
+            }
+            if !item.properties.is_empty() || !item.replace.is_empty() {
+                return Err(VijeoError::invalid(&field, "`properties` and `replace` do not apply with `image_path`"));
+            }
+            if !img_path.is_file() {
+                return Err(VijeoError::invalid(
+                    format!("{field}.image_path"),
+                    format!("image file does not exist: {}", img_path.display()),
+                ));
+            }
+            panel_ops::insert_image_offline(
+                cfb,
+                k,
+                group,
+                panel,
+                img_path,
+                item.name.as_deref(),
+                item.x,
+                item.y,
+                item.width,
+                item.height,
+                step_dry_run,
+            )
+            .map_err(|e| VijeoError::invalid(&field, e))?
+        } else if let Some(src_vdz) = &item.from_vdz {
+            if item.create.is_some() || item.toolchest.is_some() {
+                return Err(VijeoError::invalid(
+                    &field,
+                    "`from_vdz` cannot be combined with `create` or `toolchest`",
+                ));
+            }
+            if item.width.is_some() || item.height.is_some() {
+                return Err(VijeoError::invalid(&field, "`width` and `height` do not apply with `from_vdz`"));
+            }
+            if !item.properties.is_empty() {
+                return Err(VijeoError::invalid(&field, "`properties` does not apply with `from_vdz`"));
+            }
+            check_vdz_or_swx_input(&format!("{field}.from_vdz"), src_vdz)?;
+            let src_panel = item
+                .from_panel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VijeoError::invalid(format!("{field}.from_panel"), "`from_panel` is required with `from_vdz`"))?;
+            let src_k = resolve_src_vdz_target_index(src_vdz, item.from_vdz_target.as_deref(), &format!("{field}.from_vdz_target"))?;
+            let mut obj_paths: Vec<String> = Vec::new();
+            if let Some(o) = item.object.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj_paths.push(o.to_owned());
+            }
+            for o in &item.objects {
+                let t = o.trim();
+                if !t.is_empty() {
+                    obj_paths.push(t.to_owned());
+                }
+            }
+            let replacements: Vec<(String, String)> = item.replace.iter().map(|r| (r.old.clone(), r.new.clone())).collect();
+            let offset = (item.x != 0 || item.y != 0).then_some((item.x, item.y));
+            let opts = panel_ops::CrossVdzCopyOptions {
+                src_vdz_path: src_vdz,
+                src_target_index: src_k,
+                src_group: item.from_vdz_group.as_deref(),
+                src_panel,
+                object_paths: &obj_paths,
+                replacements: &replacements,
+                offset,
+                dry_run: step_dry_run,
+            };
+            panel_ops::copy_objects_from_vdz(cfb, k, group, panel, &opts).map_err(|e| VijeoError::invalid(&field, e))?
+        } else {
+            panel_ops::insert_panel_offline(cfb, k, group, panel, std::slice::from_ref(item), frame_dir, step_dry_run)
+                .map_err(|e| VijeoError::invalid(&field, e))?
+        };
+        all_changes.extend(res.changes);
+        all_warnings.extend(res.warnings);
+        all_notes.extend(res.notes);
+        last_screen = Some(res.screen);
+        last_objects = res.objects;
+    }
+
+    let screen = last_screen.ok_or_else(|| VijeoError::invalid("items", "nothing to insert"))?;
+    Ok(panel_ops::OfflinePanelInsertResult {
+        screen,
+        applied: !dry_run,
+        changes: all_changes,
+        objects: last_objects,
+        warnings: all_warnings,
+        notes: all_notes,
+    })
+}
+
+pub(super) fn map_language_infos(items: Vec<langdb::LanguageInfo>) -> Vec<LanguageInfo> {
+    items
+        .into_iter()
+        .map(|l| LanguageInfo {
+            index: l.index,
+            language_id: l.language_id,
+            number: l.number,
+            locale: l.locale,
+            name: l.name,
+            description: l.description,
+            default_font: l.default_font,
+            entry_count: l.entry_count,
+            is_initial: l.is_initial,
+            is_active: l.is_active,
+        })
+        .collect()
+}
+
+fn languages_of(cfb: &mut Cfb, target: Option<&str>, include_translations: bool) -> VijeoResult<VdzLanguageListResult> {
+    let names = swx::target_names(cfb).unwrap_or_default();
+    let k = target_index(&names, target)?;
+    let (_, lang_res) = langdb::load(cfb, k)
+        .ok_or_else(|| VijeoError::Internal(format!("target \"{}\" has no LangManagerData stream", names[k])))?;
+    let lang = lang_res.map_err(VijeoError::Internal)?;
+    let info = lang.list_languages();
+    let (translations, translations_total) = if include_translations {
+        let rows: Vec<TranslationRow> = lang
+            .export_translations()
+            .into_iter()
+            .map(|r| TranslationRow { string_id: r.string_id, texts: r.texts })
+            .collect();
+        let total = rows.len();
+        (Some(rows), Some(total))
+    } else {
+        (None, None)
+    };
+    Ok(VdzLanguageListResult {
+        target: names[k].clone(),
+        languages: map_language_infos(info.languages),
+        initial_language_index: info.initial_language_index,
+        active_language_index: info.active_language_index,
+        total_string_ids: info.total_string_ids,
+        translations,
+        translations_total,
+        translations_truncated: include_translations.then_some(false),
+    })
+}
+
+pub(super) fn apply_language_edit_ops_on_cfb(
+    cfb: &mut Cfb,
+    k: usize,
+    operations: &[LanguageEditOp],
+    field_prefix: &str,
+    dry_run: bool,
+) -> VijeoResult<(Vec<String>, langdb::LanguageTableInfo)> {
+    let (lang_path, lang_res) = langdb::load(cfb, k)
+        .ok_or_else(|| VijeoError::Internal("target has no LangManagerData stream".into()))?;
+    let mut lang = lang_res.map_err(VijeoError::Internal)?;
+    let before = lang.b.clone();
+    let mut changes = Vec::new();
+    for (i, op) in operations.iter().enumerate() {
+        let field = format!("{field_prefix}[{i}]");
+        match op {
+            LanguageEditOp::Add { name, copy_from, default_font } => {
+                let added = lang
+                    .add_language(name, copy_from.as_deref(), default_font.as_ref())
+                    .map_err(|e| VijeoError::invalid(&field, e))?;
+                changes.push(format!(
+                    "added language \"{}\" (index={}, entries={})",
+                    added.name, added.index, added.entry_count
+                ));
+            }
+            LanguageEditOp::Remove { language } => {
+                let summary = lang.remove_language(language).map_err(|e| VijeoError::invalid(&field, e))?;
+                changes.push(summary);
+            }
+            LanguageEditOp::Rename { language, new_name, description } => {
+                lang.rename_language(language, new_name, description.as_deref())
+                    .map_err(|e| VijeoError::invalid(&field, e))?;
+                changes.push(format!("renamed language \"{language}\" → \"{new_name}\""));
+            }
+            LanguageEditOp::SetInitial { language } => {
+                let name = lang.set_initial_language(language).map_err(|e| VijeoError::invalid(&field, e))?;
+                changes.push(format!("set initial language → \"{name}\""));
+            }
+            LanguageEditOp::SetActive { language } => {
+                let name = lang.set_active_language(language).map_err(|e| VijeoError::invalid(&field, e))?;
+                changes.push(format!("set active language → \"{name}\""));
+            }
+            LanguageEditOp::SetDefaultFont { language, properties } => {
+                let summary = lang
+                    .set_language_default_font(language, properties)
+                    .map_err(|e| VijeoError::invalid(&field, e))?;
+                changes.push(format!("set default font of \"{language}\" → {summary}"));
+            }
+            LanguageEditOp::ImportTranslations { rows } => {
+                let import_rows: Vec<langdb::TranslationImportRow> = rows
+                    .iter()
+                    .map(|r| langdb::TranslationImportRow { string_id: r.string_id, texts: r.texts.clone() })
+                    .collect();
+                let stats = lang.import_translations(&import_rows).map_err(|e| VijeoError::invalid(&field, e))?;
+                changes.push(format!(
+                    "imported translations: {} updated, {} unchanged, {} missing id(s), {} sparse cell(s)",
+                    stats.updated_entries,
+                    stats.unchanged,
+                    stats.skipped_missing_ids,
+                    stats.skipped_missing_language_cells
+                ));
+            }
+        }
+    }
+    let info = lang.list_languages();
+    if !dry_run && lang.b != before {
+        swx::write_stream(cfb, &lang_path, &lang.b)?;
+    }
+    Ok((changes, info))
 }
 
 fn map_diff_report(r: diff::VdzDiffReport) -> VdzDiffResult {

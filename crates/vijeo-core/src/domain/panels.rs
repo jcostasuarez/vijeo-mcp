@@ -83,13 +83,14 @@ pub struct CreatedPanel {
     pub panel_id: u32,
 }
 
-/// Screen kind: a base panel or a popup window.
+/// Screen kind: a base panel, a popup window, or a master panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelKind {
     #[default]
     Base,
     Popup,
+    Master,
 }
 
 /// Screen renamed by `panel_rename`.
@@ -936,14 +937,27 @@ pub enum AnimationKind {
     Value,
 }
 
-/// Object inserted by `panel_insert`: a Toolchest part, an object from another base panel of the same target,
+/// Object inserted by `panel_insert`: a Toolchest part, an object from another panel (`from_panel`),
+/// a local image file (`image_path`, offline), objects from another `.vdz` (`from_vdz` + `from_panel`, offline),
 /// or a new object (`create`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct PanelInsertItem {
     /// New object created from scratch.
     #[serde(default)]
     pub create: Option<NewObject>,
-    /// With `create`: size (defaults to each type's default size).
+    /// Local PNG, JPEG, or BMP image file on disk to embed as a Vijeo `Image` widget (offline mode).
+    #[serde(default)]
+    pub image_path: Option<PathBuf>,
+    /// Source `.vdz` or `.SwxCF` file path for cross-VDZ object copy (offline mode; use with `from_panel`, and optionally `object`/`objects`, `from_vdz_target`, `from_vdz_group`).
+    #[serde(default)]
+    pub from_vdz: Option<PathBuf>,
+    /// With `from_vdz`: source target name (optional if the source `.vdz` has only one target).
+    #[serde(default)]
+    pub from_vdz_target: Option<String>,
+    /// With `from_vdz`: source panel group (`"base"`, `"popup"`, `"master"`, optional).
+    #[serde(default)]
+    pub from_vdz_group: Option<String>,
+    /// With `create` or `image_path`: size in pixels (defaults to each type's default size or image native size; with `image_path`, specifying only one preserves aspect ratio).
     #[serde(default)]
     pub width: Option<i32>,
     #[serde(default)]
@@ -958,14 +972,19 @@ pub struct PanelInsertItem {
     /// Toolchest part: `id` from `toolchest_list` (`Library\PartNNN`) or `Library\<object name>`.
     #[serde(default)]
     pub toolchest: Option<String>,
-    /// Or a base panel in the same target (as in `project_goto`) from which `object` is copied.
+    /// Source panel (in the same target, or in `from_vdz` when `from_vdz` is set) from which object(s) are copied.
     #[serde(default)]
     pub from_panel: Option<String>,
-    /// With `from_panel`: object path on that panel (`panel_objects`).
+    /// With `from_panel`: single object path on that panel (`panel_objects`).
     #[serde(default)]
     pub object: Option<String>,
-    /// Top-left corner on the destination panel.
+    /// With `from_vdz` + `from_panel`: multiple object paths/names to copy (omit both `object` and `objects` to copy ALL top-level objects from the source panel).
+    #[serde(default)]
+    pub objects: Vec<String>,
+    /// Top-left corner on the destination panel (or `(dx, dy)` offset when using `from_vdz`; defaults to `0`).
+    #[serde(default)]
     pub x: i32,
+    #[serde(default)]
     pub y: i32,
     /// Name of the inserted object (if already taken on the panel, Vijeo assigns another).
     #[serde(default)]
@@ -1319,5 +1338,229 @@ pub struct VdzPanelInsertResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------- offline panel props, move, folder delete, cross-VDZ import
+
+/// Request for `vdz_panel_props_edit`: reads and/or edits panel `WindowObject` properties offline
+/// (`back_color`, `description`, `security_group`, `publish_to_webgate`/`publish_to`, `panel_id`).
+/// Omit all edit fields to read current panel properties without modifying the `.vdz`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelPropsEditRequest {
+    /// Absolute path to the `.vdz` file (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Panel group (`"base"`, `"master"`, or `"popup"`, optional).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel name, path (`BP:\Folder\Panel`, `Folder\Panel`, `Window\Panel`), or PanelID (`P21`).
+    #[serde(alias = "panel_name")]
+    pub panel: String,
+    /// Background color as `"RRGGBB"` or `"#RRGGBB"` (e.g. `"808080"`, `"#FFFFFF"`).
+    #[serde(default)]
+    pub back_color: Option<String>,
+    /// Panel description text.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Assigned security group name (`""` clears restriction).
+    #[serde(default)]
+    pub security_group: Option<String>,
+    /// Enables or disables WebGate publishing (`PublishTo` bit `0x02`).
+    #[serde(default)]
+    pub publish_to_webgate: Option<bool>,
+    /// Explicit `PublishTo` mode: `"HMIRuntime"` (`1`), `"WebGate"` (`2`), or `"All"` (`3`).
+    #[serde(default)]
+    pub publish_to: Option<String>,
+    /// New `PanelID` (validated for group range & uniqueness; syncs `MasterPanelManagerStream`).
+    #[serde(default)]
+    pub panel_id: Option<u32>,
+    /// Save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Preview changes without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_panel_props_edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzPanelPropsEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub panel_path: String,
+    pub name: String,
+    pub panel_id: u32,
+    /// Background color formatted as uppercase `"RRGGBB"`.
+    pub back_color: String,
+    pub description: String,
+    pub security_group: String,
+    /// `"HMIRuntime"`, `"WebGate"`, or `"All"`.
+    pub publish_to: String,
+    pub publish_to_webgate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_panel_id: Option<u32>,
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Request for `vdz_panel_move`: moves a panel across folders (or to root) within Base, Master, or a Popup Window offline.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelMoveRequest {
+    /// Absolute path to the `.vdz` file (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Panel group (`"base"`, `"master"`, or `"popup"`, optional).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Panel name, path (`Folder\Panel`, `Window\Folder\Panel`), or PanelID (`P21`).
+    #[serde(alias = "panel_name")]
+    pub panel: String,
+    /// Destination folder path within the group (or within the popup window); omit or pass `""` to move to root.
+    #[serde(default)]
+    pub dest_folder: Option<String>,
+    /// Save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Preview move without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_panel_move`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzPanelMoveResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub old_path: String,
+    pub panel_path: String,
+    pub name: String,
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Request for `vdz_panel_folder_delete`: deletes an empty or (with `recursive: true`) populated panel folder offline.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelFolderDeleteRequest {
+    /// Absolute path to the `.vdz` file (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Panel group (`"base"` default, `"master"`, or `"popup"`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Folder path (`Folder`, `Parent\Child`, or for popups `Window\Folder`).
+    #[serde(alias = "folder_path")]
+    pub folder: String,
+    /// Required to delete a non-empty folder (deletes contained panels and subfolders).
+    #[serde(default)]
+    pub recursive: bool,
+    /// Delete even if contained panels are still referenced by actions/initial panel (returns `dangling_references`).
+    #[serde(default)]
+    pub force: bool,
+    /// Save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Preview deletion without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_panel_folder_delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzPanelFolderDeleteResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub folder: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_panels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_subfolders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangling_references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Request for `vdz_panel_import`: imports a whole base panel or popup window from another `.vdz`/`.SwxCF` offline.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPanelImportRequest {
+    /// Absolute path to the destination `.vdz` file (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Destination target name (optional if the destination project has only one target).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Absolute path to the source `.vdz` or `.SwxCF` file.
+    pub from_vdz: PathBuf,
+    /// Source target name (optional if the source project has only one target).
+    #[serde(default)]
+    pub from_target: Option<String>,
+    /// Optional source panel group (`"base"`, `"popup"`, `"master"`).
+    #[serde(default)]
+    pub from_group: Option<String>,
+    /// Source panel name, path (`Folder\Panel`, `Window\Panel`), or PanelID (`P21`).
+    pub from_panel: String,
+    /// Optional destination panel/popup name (defaults to source panel/window name).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional destination folder (base panels only).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Optional `(old, new)` text/variable/alarm-group replacements applied to imported objects.
+    #[serde(default)]
+    pub replace: Vec<TextReplace>,
+    /// Save to another `.vdz` file (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Validate and preview without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_panel_import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzPanelImportResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub group: String,
+    pub panel_path: String,
+    pub name: String,
+    pub id: u32,
+    pub objects_imported: usize,
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

@@ -980,6 +980,7 @@ mod tests {
                     min_digits_or_special: 1,
                 }),
             }),
+            security_target_flags: None,
             recipes: Some(RecipesReport {
                 groups: vec![RecipeGroup {
                     stream_name: "UniqueName0".into(),

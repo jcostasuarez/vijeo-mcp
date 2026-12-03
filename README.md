@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/jcostasuarez/vijeo-mcp?label=release)](https://github.com/jcostasuarez/vijeo-mcp/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](#requirements)
 [![Language](https://img.shields.io/badge/Rust-100%25%20native-DEA584)](#architecture-and-building)
-[![MCP](https://img.shields.io/badge/MCP-83%20tools%20%7C%2066%20offline%20%7C%2019%20compact-2ea44f)](#tool-catalog)
+[![MCP](https://img.shields.io/badge/MCP-89%20tools%20%7C%2072%20offline%20%7C%2019%20compact-2ea44f)](#tool-catalog)
 
 A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`rmcp` 3.12), to inspect, validate, render, edit, and build **Vijeo-Designer 6.3** projects from any AI agent.
 
@@ -21,7 +21,7 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 ### 1. Download the Release
 
-Download **`vijeo-mcp-1.8.0.zip`** from [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract it to a fixed directory (for example `C:\tools\vijeo-mcp\`).
+Download **`vijeo-mcp-2.0.0.zip`** from [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract it to a fixed directory (for example `C:\tools\vijeo-mcp\`).
 
 The package contains:
 - `vijeo-mcp.exe` (x64 MCP server, static CRT — no VC++ redistributable required).
@@ -41,10 +41,10 @@ Checks the Vijeo-Designer 6.3 installation, `vijeo-script-x86.exe` (cold and war
 **Claude Code:**
 
 ```bash
-# Full mode (83 tools: offline + Vijeo-Frame automation)
+# Full mode (89 tools: offline + Vijeo-Frame automation)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe
 
-# Offline-only mode (66 tools, lower schema token consumption)
+# Offline-only mode (72 tools, lower schema token consumption)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile offline
 
 # Compact mode (19 essential tools: vdz_overview, vdz_batch, project_validate_offline, vdz_panel_render, reads...)
@@ -131,7 +131,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 
 | Option | Description |
 |---|---|
-| `--profile <full\|offline\|compact>` | Exposed tool profile: `full` (**83**), `offline` (**66**), or `compact` (**19** essential tools) |
+| `--profile <full\|offline\|compact>` | Exposed tool profile: `full` (**89**), `offline` (**72**), or `compact` (**19** essential tools) |
 | `--offline-only` | Compatibility alias for `--profile offline` (hides the 17 online UI tools) |
 | `-V`, `--version` | Prints the `vijeo-mcp` version and exits |
 | `--doctor [--json]` | Environment diagnostics without starting the server (exit `0` if healthy) |
@@ -157,7 +157,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 
 ## Tool Catalog
 
-> **83 tools** in full mode (`--profile full`) · **66 tools** with `--profile offline` / `--offline-only` · **19 tools** with `--profile compact` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
+> **89 tools** in full mode (`--profile full`) · **72 tools** with `--profile offline` / `--offline-only` · **19 tools** with `--profile compact` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
 >
 > Unified tools accept **`path`** (offline on `.vdz`, preferred) or **`project`** (open project in Vijeo-Frame; on reads pass `sync_from_ui: true` only if you edited manually in the Vijeo window).
 

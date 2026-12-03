@@ -2,6 +2,15 @@
 
 All notable changes to `vijeo-mcp` are documented in this file.
 
+## [2.0.0] - 2026-12-03
+
+### Complete Offline Vijeo-Designer 6.3 Suite — P2 Wave (89 tools full / 72 offline / 19 compact)
+- **Advanced Recipes CRUD (`vdz_recipes_edit`, `vdz_subsystems`, `vdz_batch`)**: adds `delete_group`, ingredient CRUD on existing groups (`add_ingredient`, `remove_ingredient`, `edit_ingredient` keeping recipe rows synchronized), `edit_group` (`send_mode`, `access_rights`, `group_type`, `recipe_control_id`, `id`, `label`), and `edit_manager` (`project_identifier`, `download_to`), enriching `vdz_subsystems(recipes)` with full metadata.
+- **Native Actions & Target-Wide Script Tools (`vdz_action_edit`, `vdz_scripts`, `vdz_batch`)**: decodes and edits structured non-script `CNativeAction` operations (`Bit*`, `Word*`, `String*`, `ChangePanel`, `OpenPopup`/`ClosePopup`, `PlaySound`/`StopSound`, `SetLanguage`, `SetSystemLanguage`, `Login`/`Logout`, `Delay`, `Beep`, `Decision`, `AlarmSummary*`, etc.) with automatic panel `StatusFlags` synchronization, fixes 6 stale opcode checks in `validator/rules/hmi.rs`, and adds `vdz_scripts` (`list`, `validate`, `recompile`) across all target scripts.
+- **Offline `ResourceLibrary` CRUD (`vdz_resource_edit`, `vdz_subsystems`, `vdz_batch`)**: full lossless codec and CRUD for `TextResource`, `ColorResource`, and `ImageResource` (including PNG/JPG/BMP disk import into `BitmapManager`), interoperable with `NativeList` (`message_display` / `image_display`).
+- **Offline Toolchest Browser, Inspector & Insertion (`vdz_toolchest`, `panel_insert` `toolchest_part`, `vdz_batch`)**: browses and inspects all 4,481 installed Vijeo-Designer 6.3 `TCParts.tcp` Toolchest parts offline and inserts 4,470 / 4,481 parts (99.75%) directly into `.SwxCF` — including `SOManagerData` SmartObjects with variable `bindings`, automatic v2 → v15 `Image Library` upgrades, `Switches`, and `Lamps`.
+- **Offline `DataFiles`, Physical `FunctionKeys`/`IlluminatedSwitch` & Target Peripherals (`vdz_data_files`, `vdz_function_keys`, `vdz_peripherals`, `vdz_batch`)**: manages `DataFiles` (Sound/Text/Video synced to `DataFilesBackup/T_<N>/` with automatic UTF-16LE+BOM normalization for `.txt`), edits `TargetFunctionKeys` and `IlluminatedSwitch` lamps/actions, reads and edits `MainDocumentData` (Backlight saver/timeout/alarm backlight, TimeZone/DST, USB Keyboard/Mouse), `EmailManager`, `Printer`, and lists `FormsAndGroups`.
+
 ## [1.8.0] - 2026-12-03
 
 ### P1 Offline Capabilities Suite (83 tools full / 66 offline / 19 compact)

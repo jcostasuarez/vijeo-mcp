@@ -829,7 +829,7 @@ pub struct VdzSubsystemsParams {
     /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Section to read: `all` (default), `security`, `recipes`, or `data_logging`.
+    /// Section to read: `all` (default), `security`, `recipes`, `data_logging`, or `alarms`.
     #[serde(default)]
     pub section: vijeo_core::SubsystemSection,
 }

@@ -433,6 +433,42 @@ impl Expr {
         e
     }
 
+    /// Bit destination reference for `TouchAnimation` bit operations (`Touch.ocx`):
+    /// `build = "TagDB.<path>"`, `data_type = 0x406`, `expr_type = 2`, `literal_type = 2`,
+    /// `last_validated_type = 2` (verified byte-for-byte against real Vijeo 6.3 `.vdz` corpus).
+    pub fn bit_dest(path: &str) -> Expr {
+        let tag = format!("TagDB.{path}");
+        let mut e = Expr::unused(0x406, 2);
+        e.raw = raw_ref(path);
+        e.build = tag.clone();
+        e.cfg_build = tag.clone();
+        e.valid_build = 0;
+        e.literal_type = 2;
+        e.used_tags = format!("{path}\n");
+        e.cg_dependence = format!("{tag}\n");
+        e.cg_single_quality = format!("{tag}\n");
+        e.last_validated_type = 2;
+        e
+    }
+
+    /// Word destination reference for `TouchAnimation` word operations (`Touch.ocx`):
+    /// `build = "TagDB.<path>"`, `data_type = 0x40`, `expr_type = 2`, `literal_type = 2`,
+    /// `last_validated_type = 0x40`.
+    pub fn word_dest(path: &str) -> Expr {
+        let tag = format!("TagDB.{path}");
+        let mut e = Expr::unused(0x40, 2);
+        e.raw = raw_ref(path);
+        e.build = tag.clone();
+        e.cfg_build = tag.clone();
+        e.valid_build = 0;
+        e.literal_type = 2;
+        e.used_tags = format!("{path}\n");
+        e.cg_dependence = format!("{tag}\n");
+        e.cg_single_quality = format!("{tag}\n");
+        e.last_validated_type = 0x40;
+        e
+    }
+
     /// Pre-compiled composite expression (`LiteralExprType` 8), matching corpus examples: `raw` with variables as
     /// `{T,2:2.0,Var}`, `build` compiled (`(TagDB.X.getIntValue(0) != 0)` for boolean,
     /// `(TagDB.X.getIntValue(0))` inside a comparison, leading `!` for negation), and `vars` listing each used
@@ -2219,6 +2255,649 @@ pub fn replace_expressions(node: &mut Node, old: &str, new: &str) -> R<usize> {
     Ok(hits)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// TouchAnimation editing (Touch.ocx v12 on Image and graphical shapes)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Bit operation kind for `TouchAnimation` (`TouchOp::Bit.op`, values `0..=4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchBitOp {
+    Set = 0,
+    Reset = 1,
+    Toggle = 2,
+    MomentaryOn = 3,
+    MomentaryOff = 4,
+}
+
+impl TouchBitOp {
+    pub fn to_i16(self) -> i16 {
+        self as i16
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TouchBitOp::Set => "BitSet",
+            TouchBitOp::Reset => "Reset",
+            TouchBitOp::Toggle => "Toggle",
+            TouchBitOp::MomentaryOn => "MomentaryOn",
+            TouchBitOp::MomentaryOff => "MomentaryOff",
+        }
+    }
+}
+
+/// Script trigger timing for `TouchAnimation` (`TouchOp::Script.script_type`, values `0..=2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchScriptTrigger {
+    #[default]
+    WhenTouch = 0,
+    WhileTouch = 1,
+    WhenRelease = 2,
+}
+
+impl TouchScriptTrigger {
+    pub fn to_i16(self) -> i16 {
+        self as i16
+    }
+
+    pub fn parse_str(raw: &str) -> R<TouchScriptTrigger> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "when_touch" | "whentouch" | "on_touch" | "touch" => Ok(TouchScriptTrigger::WhenTouch),
+            "1" | "while_touch" | "whiletouch" | "while_pressed" => Ok(TouchScriptTrigger::WhileTouch),
+            "2" | "when_release" | "whenrelease" | "on_release" | "release" => Ok(TouchScriptTrigger::WhenRelease),
+            other => Err(format!(
+                "invalid touch_script_trigger '{other}' (expected when_touch, while_touch, or when_release)"
+            )),
+        }
+    }
+}
+
+/// Special operation kind for `TouchAnimation` (`TouchOp::Special`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TouchSpecialSpec {
+    ChangePanel { panel: String },
+    PreviousPanel,
+    RestartRuntime,
+    Configuration,
+    ExitRuntime,
+    ChangeSystemLang { lang_id: i16 },
+    ChangeUserLang { lang_id: i16 },
+    PlaySound { file: String, #[serde(default)] repeat: bool },
+    StopSound,
+}
+
+/// A single row to attach to a `TouchAnimation`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TouchActionSpec {
+    Bit {
+        op: TouchBitOp,
+        variable: String,
+        #[serde(default)]
+        condition: Option<String>,
+    },
+    Word {
+        variable: String,
+        value: String,
+        #[serde(default)]
+        condition: Option<String>,
+    },
+    Script {
+        script: String,
+        #[serde(default)]
+        trigger: TouchScriptTrigger,
+        #[serde(default)]
+        condition: Option<String>,
+    },
+    Special {
+        function: TouchSpecialSpec,
+        #[serde(default)]
+        condition: Option<String>,
+    },
+    OpenPopup {
+        popup: String,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        condition: Option<String>,
+    },
+    ClosePopup {
+        /// Popup name/PanelID, or `None` / `"self"` to close the popup containing the object (`0xFFFF`).
+        #[serde(default)]
+        popup: Option<String>,
+        #[serde(default)]
+        condition: Option<String>,
+    },
+}
+
+/// High-level edit specification for a `TouchAnimation` on an `Image` or graphical shape.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TouchAnimationSpec {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub touch_buzzer: Option<bool>,
+    #[serde(default)]
+    pub output_buzzer: Option<bool>,
+    #[serde(default)]
+    pub reverse: Option<bool>,
+    /// When `Some`, replaces all touch rows; when `None`, preserves existing rows.
+    #[serde(default)]
+    pub actions: Option<Vec<TouchActionSpec>>,
+}
+
+/// Returns `true` if `node` supports `TouchAnimation` (`Image` and graphical shapes).
+pub fn supports_touch_animation(node: &Node) -> bool {
+    if node.is_group() {
+        return false;
+    }
+    matches!(
+        node.kind().as_str(),
+        "Image" | "Rectangle" | "Circle" | "Line" | "Polyline" | "Polygon" | "Arc" | "Pie" | "Dot" | "BezierCurve" | "Text"
+    )
+}
+
+/// Returns `true` if `key` is a `TouchAnimation` property key handled by [`set_touch_properties`].
+pub fn is_touch_property_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "touch"
+            | "touch_enable"
+            | "touch_enabled"
+            | "touchenable"
+            | "touchenabled"
+            | "touch_buzzer"
+            | "touchbuzzer"
+            | "touch_output_buzzer"
+            | "output_buzzer"
+            | "outputbuzzer"
+            | "touch_reverse"
+            | "reverse_on_touch"
+            | "reverseontouch"
+            | "touch_action"
+            | "touch_actions"
+            | "touch_op"
+            | "touch_script"
+            | "touch_script_trigger"
+            | "touch_condition"
+    )
+}
+
+/// Removes `TouchAnimation` (`Kind::Touch`) from `node`'s animation extension.
+/// Returns `Ok(true)` if a `TouchAnimation` was present and removed, `Ok(false)` otherwise.
+pub fn remove_touch_animation(node: &mut Node) -> R<bool> {
+    let Some(ext) = node.extension() else {
+        return Ok(false);
+    };
+    let mut anims = parse_ext(ext)?;
+    let before = anims.len();
+    remove(&mut anims, Kind::Touch);
+    if anims.len() == before {
+        return Ok(false);
+    }
+    node.set_extension(&write_ext(&anims)?)?;
+    Ok(true)
+}
+
+/// Parses a single `TouchAnimation` action shorthand string (e.g. `"bit_toggle:Folder.xCmd"`,
+/// `"word_set:Folder.iMode=2"`, `"change_panel:Main"`, `"open_popup:Confirm"`,
+/// `"open_popup:Confirm@100,50"`, `"close_popup:self"`, `"previous_panel"`, `"script:Sys.beep();"`).
+pub fn parse_touch_action_shorthand(raw: &str, condition: Option<&str>) -> R<TouchActionSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("touch_action cannot be empty".into());
+    }
+    let cond = condition.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    if trimmed.starts_with('{') {
+        let mut spec: TouchActionSpec = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid JSON touch_action: {e}"))?;
+        if cond.is_some() {
+            match &mut spec {
+                TouchActionSpec::Bit { condition, .. }
+                | TouchActionSpec::Word { condition, .. }
+                | TouchActionSpec::Script { condition, .. }
+                | TouchActionSpec::Special { condition, .. }
+                | TouchActionSpec::OpenPopup { condition, .. }
+                | TouchActionSpec::ClosePopup { condition, .. } => {
+                    if condition.is_none() {
+                        *condition = cond;
+                    }
+                }
+            }
+        }
+        return Ok(spec);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "previous_panel" | "previouspanel" => {
+            return Ok(TouchActionSpec::Special { function: TouchSpecialSpec::PreviousPanel, condition: cond });
+        }
+        "restart_runtime" | "restartruntime" => {
+            return Ok(TouchActionSpec::Special { function: TouchSpecialSpec::RestartRuntime, condition: cond });
+        }
+        "configuration" => {
+            return Ok(TouchActionSpec::Special { function: TouchSpecialSpec::Configuration, condition: cond });
+        }
+        "exit_runtime" | "exitruntime" => {
+            return Ok(TouchActionSpec::Special { function: TouchSpecialSpec::ExitRuntime, condition: cond });
+        }
+        "stop_sound" | "stopsound" => {
+            return Ok(TouchActionSpec::Special { function: TouchSpecialSpec::StopSound, condition: cond });
+        }
+        "close_popup" | "closepopup" => {
+            return Ok(TouchActionSpec::ClosePopup { popup: None, condition: cond });
+        }
+        _ => {}
+    }
+    let Some((verb, arg)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "invalid touch_action '{trimmed}' (expected verb:arg such as bit_set:Var, bit_reset:Var, bit_toggle:Var, bit_momentary_on:Var, bit_momentary_off:Var, word_set:Var=Value, change_panel:Panel, open_popup:Popup[@x,y], close_popup:Popup|self, script:Code, or previous_panel)"
+        ));
+    };
+    let arg = arg.trim();
+    match verb.trim().to_ascii_lowercase().as_str() {
+        "bit_set" | "set" => Ok(TouchActionSpec::Bit { op: TouchBitOp::Set, variable: arg.to_owned(), condition: cond }),
+        "bit_reset" | "reset" => Ok(TouchActionSpec::Bit { op: TouchBitOp::Reset, variable: arg.to_owned(), condition: cond }),
+        "bit_toggle" | "toggle" => Ok(TouchActionSpec::Bit { op: TouchBitOp::Toggle, variable: arg.to_owned(), condition: cond }),
+        "bit_momentary_on" | "momentary_on" => {
+            Ok(TouchActionSpec::Bit { op: TouchBitOp::MomentaryOn, variable: arg.to_owned(), condition: cond })
+        }
+        "bit_momentary_off" | "momentary_off" => {
+            Ok(TouchActionSpec::Bit { op: TouchBitOp::MomentaryOff, variable: arg.to_owned(), condition: cond })
+        }
+        "word_set" | "word" => {
+            let Some((var, val)) = arg.split_once('=') else {
+                return Err(format!("word_set expects 'word_set:Variable=Value', got '{trimmed}'"));
+            };
+            Ok(TouchActionSpec::Word {
+                variable: var.trim().to_owned(),
+                value: val.trim().to_owned(),
+                condition: cond,
+            })
+        }
+        "script" => Ok(TouchActionSpec::Script {
+            script: arg.to_owned(),
+            trigger: TouchScriptTrigger::WhenTouch,
+            condition: cond,
+        }),
+        "change_panel" | "changepanel" => {
+            if arg.is_empty() {
+                return Err("change_panel requires a panel name or PanelID".into());
+            }
+            Ok(TouchActionSpec::Special {
+                function: TouchSpecialSpec::ChangePanel { panel: arg.to_owned() },
+                condition: cond,
+            })
+        }
+        "open_popup" | "openpopup" => {
+            if arg.is_empty() {
+                return Err("open_popup requires a popup name or PanelID".into());
+            }
+            if let Some((pop, coords)) = arg.split_once('@') {
+                let Some((xs, ys)) = coords.split_once(',') else {
+                    return Err(format!("open_popup position expects '@x,y', got '{trimmed}'"));
+                };
+                let x: i32 = xs.trim().parse().map_err(|_| format!("invalid popup X '{xs}'"))?;
+                let y: i32 = ys.trim().parse().map_err(|_| format!("invalid popup Y '{ys}'"))?;
+                Ok(TouchActionSpec::OpenPopup { popup: pop.trim().to_owned(), x: Some(x), y: Some(y), condition: cond })
+            } else {
+                Ok(TouchActionSpec::OpenPopup { popup: arg.to_owned(), x: None, y: None, condition: cond })
+            }
+        }
+        "close_popup" | "closepopup" => {
+            let popup = if arg.is_empty() || arg.eq_ignore_ascii_case("self") || arg == "-1" {
+                None
+            } else {
+                Some(arg.to_owned())
+            };
+            Ok(TouchActionSpec::ClosePopup { popup, condition: cond })
+        }
+        "play_sound" | "playsound" => {
+            if arg.is_empty() {
+                return Err("play_sound requires a sound file alias".into());
+            }
+            Ok(TouchActionSpec::Special {
+                function: TouchSpecialSpec::PlaySound { file: arg.to_owned(), repeat: false },
+                condition: cond,
+            })
+        }
+        other => Err(format!("unsupported touch_action verb '{other}'")),
+    }
+}
+
+/// Configures or updates the `TouchAnimation` (`Touch.ocx` v12) on an `Image` or graphical shape.
+///
+/// `resolve_panel(is_popup, query)` resolves a base panel (`is_popup == false`) or popup window
+/// (`is_popup == true`) name/path/ID to its numeric 16-bit `PanelID`.
+///
+/// Returns `(change_descriptions, referenced_variables)`.
+pub fn set_touch_animation(
+    node: &mut Node,
+    spec: &TouchAnimationSpec,
+    resolve_panel: &dyn Fn(bool, &str) -> R<u16>,
+) -> R<(Vec<String>, Vec<String>)> {
+    use super::action::touch::{
+        popup_action, popup_position, special_fn, TouchAnimation, TouchOp, TouchPopupPosition, TouchPopupTarget,
+        TouchRow, TouchSpecial, TouchWordSource, VERSION as TOUCH_VERSION,
+    };
+
+    if !supports_touch_animation(node) {
+        return Err(format!(
+            "'{}' ({}) does not support TouchAnimation (supported on Image and graphical shapes; for Switch use set_actions)",
+            node.name(),
+            node.kind()
+        ));
+    }
+
+    let mut ta = match TouchAnimation::from_node(node) {
+        Some(Ok(existing)) => existing,
+        Some(Err(e)) => return Err(format!("failed to parse existing TouchAnimation on '{}': {e}", node.name())),
+        None => TouchAnimation {
+            version: TOUCH_VERSION,
+            extent: Extent::DEFAULT,
+            reverse: false,
+            touch_buzzer: true,
+            output_buzzer: true,
+            enable_touch: true,
+            f_select_version: 2,
+            rows: Vec::new(),
+        },
+    };
+    ta.version = TOUCH_VERSION;
+
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    let mut push_var = |v: &str| {
+        let v = v.trim();
+        if !v.is_empty() && !vars.iter().any(|x| x == v) {
+            vars.push(v.to_owned());
+        }
+    };
+
+    if let Some(en) = spec.enabled {
+        ta.enable_touch = en;
+        changes.push(format!("touch_enable = {en}"));
+    }
+    if let Some(tb) = spec.touch_buzzer {
+        ta.touch_buzzer = tb;
+        changes.push(format!("touch_buzzer = {tb}"));
+    }
+    if let Some(ob) = spec.output_buzzer {
+        ta.output_buzzer = ob;
+        changes.push(format!("touch_output_buzzer = {ob}"));
+    }
+    if let Some(rev) = spec.reverse {
+        ta.reverse = rev;
+        changes.push(format!("touch_reverse = {rev}"));
+    }
+
+    if let Some(actions) = &spec.actions {
+        let mut rows = Vec::with_capacity(actions.len());
+        for (idx, act) in actions.iter().enumerate() {
+            let cond_str = match act {
+                TouchActionSpec::Bit { condition, .. }
+                | TouchActionSpec::Word { condition, .. }
+                | TouchActionSpec::Script { condition, .. }
+                | TouchActionSpec::Special { condition, .. }
+                | TouchActionSpec::OpenPopup { condition, .. }
+                | TouchActionSpec::ClosePopup { condition, .. } => condition.as_deref(),
+            };
+            let (always_condition, condition) = match cond_str.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(cs) => {
+                    let ce = Expr::parse_cond(cs)?;
+                    for v in ce.referenced_vars() {
+                        push_var(&v);
+                    }
+                    (1i16, Some(ce))
+                }
+                None => (0i16, None),
+            };
+
+            let (op, desc) = match act {
+                TouchActionSpec::Bit { op, variable, .. } => {
+                    let v = variable.trim();
+                    if !is_valid_var_path(v) {
+                        return Err(format!("TouchAnimation bit destination '{v}' is not a valid variable path"));
+                    }
+                    push_var(v);
+                    (TouchOp::Bit { op: op.to_i16(), dest: Expr::bit_dest(v) }, format!("{}({v})", op.as_str()))
+                }
+                TouchActionSpec::Word { variable, value, .. } => {
+                    let v = variable.trim();
+                    if !is_valid_var_path(v) {
+                        return Err(format!("TouchAnimation word destination '{v}' is not a valid variable path"));
+                    }
+                    push_var(v);
+                    let val = value.trim();
+                    if val.is_empty() {
+                        return Err("TouchAnimation word value cannot be empty".into());
+                    }
+                    let (src_type, source) = if val.parse::<f64>().is_ok() {
+                        (0i16, TouchWordSource::Constant(val.to_owned()))
+                    } else {
+                        let expr = Expr::parse_value(val, ValueKind::Int)?;
+                        for rv in expr.referenced_vars() {
+                            push_var(&rv);
+                        }
+                        (1i16, TouchWordSource::Expr(expr))
+                    };
+                    (
+                        TouchOp::Word { src_type, dest: Expr::word_dest(v), source },
+                        format!("Word({v} = {val})"),
+                    )
+                }
+                TouchActionSpec::Script { script, trigger, .. } => {
+                    let src = crate::script::normalize(script);
+                    if src.trim().is_empty() {
+                        return Err("TouchAnimation script cannot be empty".into());
+                    }
+                    (
+                        TouchOp::Script { script_type: trigger.to_i16(), source: src },
+                        format!("Script({trigger:?})"),
+                    )
+                }
+                TouchActionSpec::Special { function, .. } => {
+                    let (sp, label) = match function {
+                        TouchSpecialSpec::ChangePanel { panel } => {
+                            let id = resolve_panel(false, panel)?;
+                            (TouchSpecial::ChangePanel(id), format!("ChangePanel(P{id})"))
+                        }
+                        TouchSpecialSpec::PreviousPanel => {
+                            (TouchSpecial::Simple(special_fn::PREVIOUS_PANEL), "PreviousPanel".into())
+                        }
+                        TouchSpecialSpec::RestartRuntime => {
+                            (TouchSpecial::Simple(special_fn::RESTART_RUNTIME), "RestartRuntime".into())
+                        }
+                        TouchSpecialSpec::Configuration => {
+                            (TouchSpecial::Simple(special_fn::CONFIGURATION), "Configuration".into())
+                        }
+                        TouchSpecialSpec::ExitRuntime => {
+                            (TouchSpecial::Simple(special_fn::EXIT_RUNTIME), "ExitRuntime".into())
+                        }
+                        TouchSpecialSpec::ChangeSystemLang { lang_id } => {
+                            (TouchSpecial::ChangeSystemLang(*lang_id), format!("ChangeSystemLang({lang_id})"))
+                        }
+                        TouchSpecialSpec::ChangeUserLang { lang_id } => {
+                            (TouchSpecial::ChangeUserLang(*lang_id), format!("ChangeUserLang({lang_id})"))
+                        }
+                        TouchSpecialSpec::PlaySound { file, repeat } => (
+                            TouchSpecial::PlaySound { play_mode: i16::from(*repeat), file: file.clone() },
+                            format!("PlaySound({file})"),
+                        ),
+                        TouchSpecialSpec::StopSound => {
+                            (TouchSpecial::Simple(special_fn::STOP_SOUND), "StopSound".into())
+                        }
+                    };
+                    (TouchOp::Special(sp), label)
+                }
+                TouchActionSpec::OpenPopup { popup, x, y, .. } => {
+                    let id = resolve_panel(true, popup)?;
+                    let (position, pos_desc) = match (x, y) {
+                        (Some(px), Some(py)) => (
+                            Some(TouchPopupPosition::AtPosition {
+                                x: Expr::number(*px as f64),
+                                y: Expr::number(*py as f64),
+                            }),
+                            format!("@{px},{py}"),
+                        ),
+                        (None, None) => (
+                            Some(TouchPopupPosition::Mode(popup_position::CENTERED)),
+                            "Centered".into(),
+                        ),
+                        _ => return Err("TouchAnimation open_popup requires both x and y, or neither".into()),
+                    };
+                    (
+                        TouchOp::PopupPanel {
+                            action: popup_action::OPEN,
+                            target: TouchPopupTarget::ByPanelId(id),
+                            position,
+                        },
+                        format!("OpenPopup(P{id}, {pos_desc})"),
+                    )
+                }
+                TouchActionSpec::ClosePopup { popup, .. } => {
+                    let (id, label) = match popup.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        None => (u16::MAX, "self".into()),
+                        Some(p) if p.eq_ignore_ascii_case("self") || p == "-1" => (u16::MAX, "self".into()),
+                        Some(p) => {
+                            let id = resolve_panel(true, p)?;
+                            (id, format!("P{id}"))
+                        }
+                    };
+                    (
+                        TouchOp::PopupPanel {
+                            action: popup_action::CLOSE,
+                            target: TouchPopupTarget::ByPanelId(id),
+                            position: None,
+                        },
+                        format!("ClosePopup({label})"),
+                    )
+                }
+            };
+
+            rows.push(TouchRow { always_condition, condition, op, internal_id: idx as i16 });
+            changes.push(format!("touch += {desc}"));
+        }
+        ta.rows = rows;
+    }
+
+    if changes.is_empty() {
+        return Err("no TouchAnimation changes specified".into());
+    }
+
+    ta.set_on_node(node)?;
+    // Verify strict binary round-trip immediately.
+    let reparsed = TouchAnimation::from_node(node)
+        .ok_or("internal verification failed: TouchAnimation missing after write")??;
+    if reparsed != ta {
+        return Err("internal verification failed: TouchAnimation round-trip mismatch".into());
+    }
+    Ok((changes, vars))
+}
+
+/// Applies string-map `TouchAnimation` properties (for `SetProperties`) on an `Image` or graphical shape.
+///
+/// Supported keys:
+/// - `touch` (`clear`/`remove`/`none` to remove, or boolean to toggle enable)
+/// - `touch_enable` / `touch_enabled` (`true`/`false`)
+/// - `touch_buzzer` (`true`/`false`)
+/// - `touch_output_buzzer` / `output_buzzer` (`true`/`false`)
+/// - `touch_reverse` / `reverse_on_touch` (`true`/`false`)
+/// - `touch_action` / `touch_op` (`clear`/`remove`/`none`, shorthand like `bit_toggle:Var`,
+///   `word_set:Var=1`, `change_panel:Main`, `open_popup:Pop[@x,y]`, `close_popup:Pop|self`,
+///   `script:...`, or JSON `TouchActionSpec`)
+/// - `touch_actions` (JSON array of `TouchActionSpec`)
+/// - `touch_script` (raw script source) + optional `touch_script_trigger` (`when_touch`/`while_touch`/`when_release`)
+/// - `touch_condition` (optional boolean condition expression applied to `touch_action` / `touch_script`)
+pub fn set_touch_properties(
+    node: &mut Node,
+    props: &BTreeMap<String, String>,
+    resolve_panel: &dyn Fn(bool, &str) -> R<u16>,
+) -> R<(Vec<String>, Vec<String>)> {
+    if props.is_empty() {
+        return Err("no touch properties specified".into());
+    }
+    let get = |keys: &[&str]| -> Option<&str> {
+        props
+            .iter()
+            .find(|(k, _)| keys.iter().any(|want| k.eq_ignore_ascii_case(want)))
+            .map(|(_, v)| v.as_str())
+    };
+
+    if let Some(raw) = get(&["touch", "touch_action", "touch_op", "touch_actions"]) {
+        let low = raw.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "clear" | "remove" | "none" | "") && props.len() == 1 {
+            let removed = remove_touch_animation(node)?;
+            return Ok((
+                vec![if removed { "touch = (removed)".into() } else { "touch = (none)".into() }],
+                Vec::new(),
+            ));
+        }
+    }
+
+    let mut spec = TouchAnimationSpec::default();
+    let condition = get(&["touch_condition"]).map(str::trim).filter(|s| !s.is_empty());
+    let script_trigger = match get(&["touch_script_trigger"]) {
+        Some(t) => TouchScriptTrigger::parse_str(t)?,
+        None => TouchScriptTrigger::WhenTouch,
+    };
+
+    for (k, v) in props {
+        match k.to_ascii_lowercase().as_str() {
+            "touch" => {
+                let low = v.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "clear" | "remove" | "none") {
+                    remove_touch_animation(node)?;
+                    return Ok((vec!["touch = (removed)".into()], Vec::new()));
+                }
+                spec.enabled = Some(parse_anim_bool(k, v)?);
+            }
+            "touch_enable" | "touch_enabled" | "touchenable" | "touchenabled" => {
+                spec.enabled = Some(parse_anim_bool(k, v)?);
+            }
+            "touch_buzzer" | "touchbuzzer" => {
+                spec.touch_buzzer = Some(parse_anim_bool(k, v)?);
+            }
+            "touch_output_buzzer" | "output_buzzer" | "outputbuzzer" => {
+                spec.output_buzzer = Some(parse_anim_bool(k, v)?);
+            }
+            "touch_reverse" | "reverse_on_touch" | "reverseontouch" => {
+                spec.reverse = Some(parse_anim_bool(k, v)?);
+            }
+            "touch_action" | "touch_op" => {
+                let low = v.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "clear" | "remove" | "none" | "") {
+                    spec.actions = Some(Vec::new());
+                } else {
+                    let act = parse_touch_action_shorthand(v, condition)?;
+                    spec.actions.get_or_insert_with(Vec::new).push(act);
+                }
+            }
+            "touch_actions" => {
+                let list: Vec<TouchActionSpec> = serde_json::from_str(v.trim())
+                    .map_err(|e| format!("invalid JSON touch_actions: {e}"))?;
+                spec.actions.get_or_insert_with(Vec::new).extend(list);
+            }
+            "touch_script" => {
+                let act = TouchActionSpec::Script {
+                    script: v.clone(),
+                    trigger: script_trigger,
+                    condition: condition.map(str::to_owned),
+                };
+                spec.actions.get_or_insert_with(Vec::new).push(act);
+            }
+            "touch_script_trigger" | "touch_condition" => {}
+            other => return Err(format!("unsupported touch property '{other}'")),
+        }
+    }
+
+    set_touch_animation(node, &spec, resolve_panel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2348,5 +3027,135 @@ mod tests {
         assert_eq!((v.data_type, v.integer, v.fraction, v.zero_suppress, v.round_off), (2, 1, 2, false, true));
         assert_eq!(v.value_expr.build, "(TagDB.SET5_PM1_FP.getFloatValue(0))");
         assert_eq!(value_numeric_summary(&node).as_deref(), Some("numeric=Real whole=1 decimals=2"));
+    }
+
+    #[test]
+    fn touch_animation_crud_on_image_and_shapes() {
+        use crate::objects::EMPTY_EXTENSION;
+        use crate::widgets::image::{Image, ImagePayload, GUID_IMAGE};
+        use crate::widgets::shapes::{Color, Rectangle, GUID_RECTANGLE};
+
+        let img = Image {
+            version: 15,
+            original_path: "btn.bmp".into(),
+            trans_flags: 0,
+            mode_flags: 0x18,
+            format_flags: 0x84,
+            extra_flags: 0x0C,
+            reserved: 0,
+            color_depth: 8,
+            transparent_color: Color(0),
+            save_flags: 0,
+            payload: ImagePayload::None,
+            tail_flags: 0,
+            tail_byte: 0,
+            emf_transparent_color: Color(0),
+        };
+        let mut img_node = Node::new_leaf(
+            guid_bytes(GUID_IMAGE).unwrap(),
+            "ImgTouch01",
+            [10, 10, 64, 64],
+            &EMPTY_EXTENSION,
+            &img.write(),
+        )
+        .unwrap();
+        let resolve_panel = |is_popup: bool, q: &str| -> Result<u16, String> {
+            match (is_popup, q) {
+                (false, "Main") => Ok(5),
+                (true, "PopAlarm") => Ok(10002),
+                _ => q.parse::<u16>().map_err(|_| format!("unknown panel {q}")),
+            }
+        };
+
+        // 1. Structured TouchAnimationSpec with Bit + Word + Script + ChangePanel + OpenPopup.
+        let spec = TouchAnimationSpec {
+            enabled: Some(true),
+            reverse: Some(false),
+            touch_buzzer: Some(true),
+            output_buzzer: Some(true),
+            actions: Some(vec![
+                TouchActionSpec::Bit { variable: "CmdStart".into(), op: TouchBitOp::Toggle, condition: None },
+                TouchActionSpec::Word { variable: "SetPt".into(), value: "42".into(), condition: Some("Mode == 1".into()) },
+                TouchActionSpec::Script {
+                    script: "Counter.write(1);".into(),
+                    trigger: TouchScriptTrigger::WhenTouch,
+                    condition: None,
+                },
+                TouchActionSpec::Special {
+                    function: TouchSpecialSpec::ChangePanel { panel: "Main".into() },
+                    condition: None,
+                },
+                TouchActionSpec::OpenPopup {
+                    popup: "PopAlarm".into(),
+                    x: Some(100),
+                    y: Some(50),
+                    condition: None,
+                },
+            ]),
+        };
+        let (ch, vars) = set_touch_animation(&mut img_node, &spec, &resolve_panel).unwrap();
+        assert!(!ch.is_empty());
+        assert!(vars.contains(&"CmdStart".to_owned()));
+        assert!(vars.contains(&"Mode".to_owned()));
+        assert!(vars.contains(&"SetPt".to_owned()));
+
+        let parsed = crate::widgets::image::touch_animation(&img_node).unwrap().unwrap();
+        assert!(parsed.enable_touch);
+        assert_eq!(parsed.rows.len(), 5);
+        assert_eq!(parsed.rows[0].internal_id, 0);
+        assert_eq!(parsed.rows[4].internal_id, 4);
+        assert!(parsed.rows[1].condition.is_some());
+        assert_eq!(parsed.rows[1].always_condition, 1);
+        // Byte-exact roundtrip through extension serialization.
+        let ext = img_node.extension().unwrap();
+        assert_eq!(write_ext(&parse_ext(ext).unwrap()).unwrap(), ext);
+
+        // 2. Property-map editing on a Rectangle shape: disable, set bit shorthand, and remove.
+        let mut rect = Node::new_leaf(
+            guid_bytes(GUID_RECTANGLE).unwrap(),
+            "RectTouch01",
+            [0, 0, 80, 40],
+            &EMPTY_EXTENSION,
+            &Rectangle::default_rectangle(80, 40).write(),
+        )
+        .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("touch_action".into(), "bit_set:PumpRun".into()),
+            ("touch_condition".into(), "InterlockOk".into()),
+            ("touch_buzzer".into(), "false".into()),
+        ]
+        .into();
+        let (ch, tvars) = set_touch_properties(&mut rect, &props, &resolve_panel).unwrap();
+        assert!(!ch.is_empty());
+        assert!(tvars.contains(&"PumpRun".to_owned()));
+        assert!(tvars.contains(&"InterlockOk".to_owned()));
+        let ta = crate::widgets::action::touch::TouchAnimation::from_node(&rect).unwrap().unwrap();
+        assert!(ta.enable_touch);
+        assert!(!ta.touch_buzzer);
+        assert_eq!(ta.rows.len(), 1);
+        assert!(ta.rows[0].condition.is_some());
+
+        // Disable via touch_enabled=false preserves existing rows.
+        let disable: BTreeMap<String, String> = [("touch_enabled".into(), "false".into())].into();
+        set_touch_properties(&mut rect, &disable, &resolve_panel).unwrap();
+        let ta2 = crate::widgets::action::touch::TouchAnimation::from_node(&rect).unwrap().unwrap();
+        assert!(!ta2.enable_touch);
+        assert_eq!(ta2.rows.len(), 1);
+
+        // Remove via touch_action=none.
+        let remove: BTreeMap<String, String> = [("touch_action".into(), "none".into())].into();
+        set_touch_properties(&mut rect, &remove, &resolve_panel).unwrap();
+        assert!(crate::widgets::action::touch::TouchAnimation::from_node(&rect).is_none());
+
+        // Unsupported widget kind (Switch) is rejected.
+        let mut sw_node = Node::new_leaf(
+            guid_bytes("{B99F2DF4-4412-4A42-9A63-BE9B444042EB}").unwrap(),
+            "Sw01",
+            [0, 0, 80, 40],
+            &EMPTY_EXTENSION,
+            &[],
+        )
+        .unwrap();
+        assert!(set_touch_animation(&mut sw_node, &spec, &resolve_panel).is_err());
     }
 }

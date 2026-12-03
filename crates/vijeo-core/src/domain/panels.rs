@@ -260,16 +260,34 @@ pub enum PanelEditOp {
     /// Updates object properties (`{id: value}`), including direct variable rebinding in-place (preserving position, size, styles, text/color resource lists, and updating OIDs + `StatusFlags`):
     /// - SmartObjects (IDs and options from `panel_objects`): variables (`Folder.Var`, empty to clear), `alarm_group`
     ///   (group name or ID), `RRGGBB` colors, combos by value or label, numbers, booleans (`true`/`false`), chars, strings.
-    /// - `NativeList` (TextDisplay / MessageDisplay / ImageDisplay): `variable` (aliases `var`, `tag`, `index_variable`), `interlock`, `visibility`, `blink`, `security_group`.
-    /// - `DataDisplay` (NumericDisplay / StringDisplay): `variable` (aliases `var`, `tag`), numeric formatting (`data_type` `integer`/`float`, `format` `dec`/`hex`/`oct`/`bin` for Integer or `fixed`/`auto`/`scientific` for Float, `whole_digits` `1..=32`, `decimal_digits` `0..=15`, `zero_suppress`, `display_zero`, `digit_grouping`), string `display_length` (`1..=300`), `interlock`, `visibility`, `blink`, `security_group`, `buzzer`, `input_enable`.
-    /// - `Lamp` / `NStateLamp`: `variable` (2-state bit or word lamp) or `bit0`..`bit4` (N-state bit lamp), `visibility`, `blink`.
-    /// - `BarGraph` / `Meter`: `variable`, `min`, `max`, `security_group`, `interlock`, `visibility`.
+    /// - `NativeList` (TextDisplay / MessageDisplay / ImageDisplay): `variable` (aliases `var`, `tag`, `index_variable`), `interlock`, `visibility`, `blink`, `security_group`, `text_align` / `h_align` / `v_align`.
+    /// - `DataDisplay` (NumericDisplay / StringDisplay): `variable` (aliases `var`, `tag`), numeric formatting (`data_type` `integer`/`float`, `format` `dec`/`hex`/`oct`/`bin` for Integer or `fixed`/`auto`/`scientific` for Float, `whole_digits` `1..=32`, `decimal_digits` `0..=15`, `zero_suppress`, `display_zero`, `digit_grouping`), string `display_length` (`1..=300`), `text_align` / `h_align` / `v_align`, `interlock`, `visibility`, `blink`, `security_group`, `buzzer`, `input_enable`.
+    /// - `Lamp` / `NStateLamp`: `variable` (2-state bit or word lamp) or `bit0`..`bit4` (N-state bit lamp), `text_align` / `h_align` / `v_align`, `visibility`, `blink`.
+    /// - `BarGraph` / `Meter`: `variable`, `min`, `max`, `text_align` / `h_align` / `v_align`, `security_group`, `interlock`, `visibility`.
     /// - `TrendGraph`: `channel_1`..`channel_8` (empty disables), `variable` (when 1 active channel), `trigger_clear`, `description`, `interlock`, `visibility`.
     /// - `Switch`: `interlock`, `visibility`, `lamp`, `monitor` (variable or condition expression like `HMI_Local_SET == 5`,
-    ///   empty to clear), `security_group`, `buzzer`, `hold_delay` (for touch actions use `set_actions`).
+    ///   empty to clear), `text_align` / `h_align` / `v_align`, `security_group`, `buzzer`, `hold_delay` (for touch actions use `set_actions`).
     /// - `AlarmSummary`: `alarm_group`, `show_buttons`, `show_column_titles`, `double_line`.
+    /// - Shapes & `Text` (`Rectangle`, `Circle`, `Line`, `Polyline`, `Polygon`, `Arc`, `Text`): `line_width` (`1..=9`), `line_style` (`solid`/`dash`/`dot`/`dash_dot`/`dash_dot_dot`/`invisible` or `0..=5`), `pattern`, `arrows`, `corner_shape`, `line_spacing`, `rotation`, `text_align` / `h_align` / `v_align` (e.g. `left`/`center`/`right`, `top`/`middle`/`bottom`).
+    /// - `TouchAnimation` on shapes, images, and text: `touch_enabled`, `touch_action` / `touch_actions` (e.g. `set:Var`, `reset:Var`, `toggle:Var`, `word:Var=5`, `change_panel:Main`, `open_popup:Pop`, `close_popup:Pop`), `touch_script`, `touch_script_trigger` (`when_touch`/`while_touch`/`when_release`), `touch_condition`, `touch_buzzer`, `touch_output_buzzer`, `touch_reverse`.
     /// - Other leaf widgets with animations (e.g. `Text` with `ValueAnimation`): `variable`, numeric formatting (`data_type` `discrete`/`integer`/`real`/`string`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `round_off`, `display_length`), `input_status`, `interlock`, `visibility`.
     SetProperties { object: String, properties: std::collections::BTreeMap<String, String> },
+    /// Moves `object` to the front of its sibling Z-order (drawn last / on top). Offline `.vdz` mode.
+    BringToFront { object: String },
+    /// Moves `object` to the back of its sibling Z-order (drawn first / behind others). Offline `.vdz` mode.
+    SendToBack { object: String },
+    /// Moves `object` one step forward in its sibling Z-order. Offline `.vdz` mode.
+    MoveForward { object: String },
+    /// Moves `object` one step backward in its sibling Z-order. Offline `.vdz` mode.
+    MoveBackward { object: String },
+    /// Groups 2 or more sibling objects into a plain `Group` container (`group_name` defaults to `GroupObject01`+). Offline `.vdz` mode.
+    Group {
+        objects: Vec<String>,
+        #[serde(default)]
+        group_name: Option<String>,
+    },
+    /// Ungroups a plain `Group` container, lifting its children back into the parent in Z-order (refuses `SmartObject`s). Offline `.vdz` mode.
+    Ungroup { object: String },
     /// Remaps `PanelID` values in `ChangePanel`, `PopupOpen`, `PopupOpenCentered`, and `PopupClose` actions
     /// across all buttons (`Switch`) on the panel (including inside groups). Useful after cloning panels.
     RemapPanelIds {
@@ -798,6 +816,111 @@ pub enum NewObject {
         #[serde(default)]
         bold: bool,
     },
+    /// Multi-state message display (`NativeList` `MessageDisplay`). Default size 120×30.
+    MessageDisplay {
+        /// Bound integer/discrete index variable (`Folder.Var`).
+        variable: String,
+        /// Number of configured states (`1..=255`, default `2`).
+        #[serde(default = "default_two_u16")]
+        num_states: u16,
+        /// Text resource library name (`TextResourceID`).
+        #[serde(default)]
+        text_resource_id: String,
+        /// Color resource library name (`ColorResourceID`).
+        #[serde(default)]
+        color_resource_id: String,
+        /// Native style name (defaults to `"DD00001"`).
+        #[serde(default)]
+        style_name: Option<String>,
+        /// Horizontal alignment (`0` Left, `1` Center [default], `2` Right).
+        #[serde(default = "default_one_u8")]
+        h_align: u8,
+        /// Vertical alignment (`0` Top, `1` Middle [default], `2` Bottom).
+        #[serde(default = "default_one_u8")]
+        v_align: u8,
+        /// Input mode (`0` disabled [default], `1..=6` keypad/rollover mode).
+        #[serde(default)]
+        input_mode: u8,
+        /// Optional hold delay in seconds (`1..=60`).
+        #[serde(default)]
+        hold_delay: Option<u16>,
+        /// Optional visibility condition expression.
+        #[serde(default)]
+        visibility: Option<String>,
+        /// Optional interlock condition expression.
+        #[serde(default)]
+        interlock: Option<String>,
+        /// Optional blink condition expression and speed (`0` Fast, `1` Slow).
+        #[serde(default)]
+        blink: Option<(String, u16)>,
+        /// Beep on touch (`true` by default).
+        #[serde(default = "default_true")]
+        touch_sound: bool,
+        /// Hide widget when variable value is invalid (`false` by default).
+        #[serde(default)]
+        invisible_when_invalid: bool,
+        /// Security group name (empty = none).
+        #[serde(default)]
+        security_group: String,
+    },
+    /// Multi-state image display (`NativeList` `ImageDisplay`). Default size 60×60.
+    ImageDisplay {
+        /// Bound integer/discrete index variable (`Folder.Var`).
+        variable: String,
+        /// Number of configured states (`1..=255`, default `2`).
+        #[serde(default = "default_two_u16")]
+        num_states: u16,
+        /// Image resource library name (`ImageResourceID`).
+        #[serde(default)]
+        image_resource_id: String,
+        /// Optional on-disk image stream IDs.
+        #[serde(default)]
+        disk_image_ids: Vec<u32>,
+        /// Trailing `u32` for on-disk `ImageDisplay` (defaults to `0`).
+        #[serde(default)]
+        disk_image_extra: u32,
+        /// Native style name (defaults to `"DD00001"`).
+        #[serde(default)]
+        style_name: Option<String>,
+        /// Horizontal alignment (`0` Left, `1` Center [default], `2` Right).
+        #[serde(default = "default_one_u8")]
+        h_align: u8,
+        /// Vertical alignment (`0` Top, `1` Middle [default], `2` Bottom).
+        #[serde(default = "default_one_u8")]
+        v_align: u8,
+        /// Input mode (`0` disabled [default], `1..=6` keypad/rollover mode).
+        #[serde(default)]
+        input_mode: u8,
+        /// Optional hold delay in seconds (`1..=60`).
+        #[serde(default)]
+        hold_delay: Option<u16>,
+        /// Optional visibility condition expression.
+        #[serde(default)]
+        visibility: Option<String>,
+        /// Optional interlock condition expression.
+        #[serde(default)]
+        interlock: Option<String>,
+        /// Optional blink condition expression and speed (`0` Fast, `1` Slow).
+        #[serde(default)]
+        blink: Option<(String, u16)>,
+        /// Beep on touch (`true` by default).
+        #[serde(default = "default_true")]
+        touch_sound: bool,
+        /// Hide widget when variable value is invalid (`false` by default).
+        #[serde(default)]
+        invisible_when_invalid: bool,
+        /// Security group name (empty = none).
+        #[serde(default)]
+        security_group: String,
+    },
+}
+
+fn default_two_u16() -> u16 {
+    2
+}
+
+fn default_one_u8() -> u8 {
+    1
 }
 
 /// Channel specification for `TrendGraph` (1..=8 channels).

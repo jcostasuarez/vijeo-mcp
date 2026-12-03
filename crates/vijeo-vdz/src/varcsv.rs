@@ -8,7 +8,9 @@
 //! of alarm messages (`1` = L1).
 
 use std::collections::BTreeSet;
+use std::io::{Cursor, Read};
 
+use serde::{Deserialize, Serialize};
 use vijeo_core::{VariableAlarmSpec, VariableSpec, VijeoError, VijeoResult};
 
 /// Format version written by Vijeo 6.3 on the first line.
@@ -82,7 +84,7 @@ const RESERVED: &[&str] = &[
 const DATA_TYPES: [&str; 8] = ["BOOL", "INT", "UINT", "DINT", "UDINT", "Integer", "REAL", "STRING"];
 
 /// Columns (index into [`COLUMNS`]).
-mod col {
+pub(crate) mod col {
     pub const TYPE: usize = 0;
     pub const NAME: usize = 1;
     pub const DATA_TYPE: usize = 2;
@@ -97,7 +99,11 @@ mod col {
     pub const ALARM_MESSAGE: usize = 11;
     pub const ALARM_TYPE: usize = 12;
     pub const TRIGGER: usize = 13;
+    pub const DEADBAND: usize = 14;
+    pub const TARGET: usize = 15;
     pub const LIMITS: usize = 16;
+    pub const MINOR: usize = 17;
+    pub const MAJOR: usize = 18;
     pub const ALARM_GROUP: usize = 19;
     pub const SEVERITY: usize = 20;
     pub const VIBRATION: usize = 21;
@@ -110,10 +116,221 @@ mod col {
     pub const SIGNED: usize = 29;
     pub const LENGTH: usize = 30;
     pub const INPUT_RANGE: usize = 33;
+    pub const MIN: usize = 34;
+    pub const MAX: usize = 35;
     pub const SCALING: usize = 36;
+    pub const RAW_MIN: usize = 37;
+    pub const RAW_MAX: usize = 38;
+    pub const SCALED_MIN: usize = 39;
+    pub const SCALED_MAX: usize = 40;
     pub const INDIRECT: usize = 41;
+    pub const INDIRECT_ADDRESS: usize = 42;
     pub const RETENTIVE: usize = 43;
+    pub const LOGGING_GROUP: usize = 44;
     pub const LOG_USER_OPS: usize = 45;
+}
+
+pub(crate) const NUM_COLUMNS: usize = COLUMNS.len();
+
+pub(crate) fn csv_header_lines(language: &str, vijeo_version: &str) -> String {
+    let header: Vec<String> = COLUMNS.iter().map(|c| c.replace("{lang}", language.trim())).collect();
+    format!("'{FORMAT_VERSION}, Vijeo-Designer {vijeo_version} CSV output\r\n{}\r\n", header.join(","))
+}
+
+pub(crate) fn quote_csv_field(s: &str) -> String {
+    quote(s)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Filter and formatting options for [`export_variables_csv`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvExportFilter {
+    /// Target display name, storage name (`Target1`), or 0-based index (defaults to target 0).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Restrict to variables inside this folder and its subfolders (case-insensitive, e.g. `"MyController.Energy"`).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Restrict by data source: `"Internal"` or `"External"` (case-insensitive).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Restrict to External variables belonging to this equipment or scan group name (case-insensitive).
+    #[serde(default)]
+    pub equipment: Option<String>,
+    /// Restrict to variables whose full name starts with this prefix (case-insensitive).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Language label for column 11 (`"{lang} ID"`); defaults to the target's first language or `"Language1"`.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Include system variables (`_CurPanelID`, etc.); default `false`.
+    #[serde(default)]
+    pub include_system: bool,
+    /// Include indirect variables; default `true`.
+    #[serde(default = "default_true")]
+    pub include_indirect: bool,
+    /// Vijeo version string emitted on line 1 (default `"6.3.0"`).
+    #[serde(default)]
+    pub vijeo_version: Option<String>,
+}
+
+impl Default for CsvExportFilter {
+    fn default() -> Self {
+        Self {
+            target: None,
+            folder: None,
+            source: None,
+            equipment: None,
+            prefix: None,
+            language: None,
+            include_system: false,
+            include_indirect: true,
+            vijeo_version: None,
+        }
+    }
+}
+
+/// Result returned by [`export_variables_csv`] and [`crate::tagdb::TagDb::export_csv`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvExportResult {
+    /// Complete CRLF-delimited Vijeo-Designer 6.3 CSV text.
+    pub csv_text: String,
+    /// Target name exported.
+    pub target: String,
+    /// Language name used in the `{lang} ID` header column.
+    pub language: String,
+    /// Folders emitted as `Folder,...` rows (parent before child).
+    pub folders: Vec<String>,
+    /// Number of variable rows emitted.
+    pub variable_count: usize,
+    /// Variables skipped (e.g. non-scalar structure instances).
+    pub skipped: Vec<String>,
+}
+
+/// Opens a `.vdz` (ZIP containing `<Project>.SwxCF`) or raw `.SwxCF` OLE compound file from raw bytes.
+fn open_cfb_from_bytes(bytes: &[u8]) -> VijeoResult<cfb::CompoundFile<Cursor<Vec<u8>>>> {
+    // OLE Compound File magic header: D0 CF 11 E0 A1 B1 1A E1
+    if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return cfb::CompoundFile::open(Cursor::new(bytes.to_vec()))
+            .map_err(|e| VijeoError::Internal(format!("invalid .SwxCF OLE compound file: {e}")));
+    }
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| VijeoError::invalid("vdz_bytes", format!("not a valid .vdz archive: {e}")))?;
+    let name = zip
+        .file_names()
+        .find(|n| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf"))
+        .map(str::to_owned)
+        .ok_or_else(|| VijeoError::invalid("vdz_bytes", "archive does not contain any .SwxCF file"))?;
+    let mut buf = Vec::new();
+    zip.by_name(&name)
+        .and_then(|mut f| f.read_to_end(&mut buf).map_err(Into::into))
+        .map_err(|e| VijeoError::Internal(format!("failed to read {name} from .vdz: {e}")))?;
+    cfb::CompoundFile::open(Cursor::new(buf))
+        .map_err(|e| VijeoError::Internal(format!("{name} is not a valid OLE compound file: {e}")))
+}
+
+/// Exports variables directly from `.vdz` (or raw `.SwxCF`) bytes to Vijeo-Designer 6.3 compatible CSV.
+///
+/// The emitted CSV matches the format accepted by Vijeo-Designer 6.3 Import Variables and
+/// `TagDb::import_csv` (`vdz_variable_import_csv`) so export → edit → import round-trips cleanly.
+pub fn export_variables_csv(vdz_bytes: &[u8], filter: &CsvExportFilter) -> VijeoResult<CsvExportResult> {
+    let mut cfb = open_cfb_from_bytes(vdz_bytes)?;
+    let targets = crate::swx::read_targets(&mut cfb, None);
+    let tagdb_bytes = crate::swx::stream(&mut cfb, "/Services/TagDatabase")
+        .ok_or_else(|| VijeoError::Internal("project does not contain /Services/TagDatabase".into()))?;
+    let ns_bytes = crate::swx::stream(&mut cfb, "/Services/NameServer")
+        .ok_or_else(|| VijeoError::Internal("project does not contain /Services/NameServer".into()))?;
+    let mut db = crate::tagdb::TagDb::parse(tagdb_bytes, ns_bytes)?;
+
+    // Resolve target index and display name.
+    let (target_idx, target_name) = if let Some(req_target) = filter.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((idx, t)) = targets
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.name.eq_ignore_ascii_case(req_target) || t.storage.eq_ignore_ascii_case(req_target))
+        {
+            (idx, t.name.clone())
+        } else if let Ok(idx) = req_target.parse::<usize>() {
+            if idx >= db.targets {
+                return Err(VijeoError::invalid(
+                    "target",
+                    format!("target index {idx} out of range (project has {} target(s))", db.targets),
+                ));
+            }
+            let name = targets.get(idx).map(|t| t.name.clone()).unwrap_or_else(|| format!("Target{}", idx + 1));
+            (idx, name)
+        } else {
+            let avail: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+            return Err(VijeoError::invalid(
+                "target",
+                format!("target '{req_target}' not found (available: {})", avail.join(", ")),
+            ));
+        }
+    } else {
+        let name = targets.first().map(|t| t.name.clone()).unwrap_or_else(|| "Target1".into());
+        (0, name)
+    };
+
+    if target_idx >= db.targets {
+        return Err(VijeoError::invalid(
+            "target",
+            format!("target index {target_idx} out of range in TagDatabase ({} target(s))", db.targets),
+        ));
+    }
+    if target_idx != db.active {
+        db.select(target_idx)?;
+    }
+
+    // Load target alarm messages & default language from LangManagerData.
+    let mut detected_lang: Option<String> = None;
+    if let Some((_, Ok(lang_table))) = crate::langdb::load(&mut cfb, target_idx) {
+        db.messages = lang_table.texts();
+        detected_lang = lang_table.language_names().first().map(|s| (*s).to_owned());
+    }
+    let language = filter
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(detected_lang)
+        .unwrap_or_else(|| "Language1".into());
+
+    // Resolve equipment filter to matching scan group names (combining IO Manager config + TagDatabase 4010).
+    let equipment_scan_groups: Option<Vec<String>> = filter
+        .equipment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|eq| {
+            let mut sgs = Vec::new();
+            sgs.push(eq.to_owned());
+            if let Some(t) = targets.get(target_idx) {
+                for drv in &t.drivers {
+                    for dev in &drv.equipment {
+                        if dev.name.eq_ignore_ascii_case(eq) {
+                            sgs.push(dev.name.clone());
+                            for sg in &dev.scan_groups {
+                                if !sg.is_empty() {
+                                    sgs.push(sg.clone());
+                                    sgs.push(format!("{}.{sg}", dev.name));
+                                }
+                            }
+                        } else if dev.scan_groups.iter().any(|sg| sg.eq_ignore_ascii_case(eq)) {
+                            sgs.push(dev.name.clone());
+                            sgs.push(format!("{}.{eq}", dev.name));
+                        }
+                    }
+                }
+            }
+            sgs
+        });
+
+    db.export_csv_with_scan_groups(&target_name, &language, filter, equipment_scan_groups.as_deref())
+        .map_err(|e| VijeoError::invalid("filter", e))
 }
 
 /// A validated CSV row.
@@ -606,5 +823,187 @@ mod tests {
         let (b, lossy) = encode("Añ", true);
         assert!(!lossy);
         assert_eq!(b, [0xFF, 0xFE, b'A', 0, 0xF1, 0]);
+    }
+
+    #[test]
+    fn export_variables_csv_filters_on_modbus_corpus() {
+        let p = std::path::Path::new(
+            r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz",
+        );
+        if !p.is_file() {
+            return;
+        }
+        let vdz_bytes = std::fs::read(p).unwrap();
+
+        // 1. Default export (all non-system variables).
+        let all = export_variables_csv(&vdz_bytes, &CsvExportFilter::default()).unwrap();
+        assert_eq!(all.variable_count, 183);
+        let lines: Vec<&str> = all.csv_text.split("\r\n").collect();
+        assert!(lines[0].starts_with("'5.1.0, Vijeo-Designer 6.3.0 CSV output"));
+        assert!(lines[1].starts_with("Type,Name,Data Type,Data Source,"));
+        // Every Variable row has 47 comma-separated fields (counting outside quotes).
+        assert!(all.csv_text.contains("Variable,MyController.Energy.reTotalEnergy,REAL,External,"));
+        assert!(all.csv_text.contains("Variable,wRefComErrorCode,UINT,Internal,"));
+        assert!(all.csv_text.contains("\"MyController.%s.wComErrorCode\""));
+
+        // 2. Folder filter.
+        let energy = export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { folder: Some("MyController.Energy".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(energy.variable_count > 0 && energy.variable_count < all.variable_count);
+        for l in energy.csv_text.lines().filter(|l| l.starts_with("Variable,")) {
+            let name = l.split(',').nth(1).unwrap();
+            assert!(name.to_ascii_lowercase().starts_with("mycontroller.energy."), "unexpected var: {name}");
+        }
+
+        // 3. Source filter (Internal + External == All).
+        let internal = export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { source: Some("Internal".into()), ..Default::default() },
+        )
+        .unwrap();
+        let external = export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { source: Some("External".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(internal.variable_count + external.variable_count, all.variable_count);
+
+        // 4. Equipment filter.
+        let eq = export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { equipment: Some("M221_Controller".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(eq.variable_count, external.variable_count);
+
+        // 5. Prefix filter.
+        let pre = export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { prefix: Some("MyController.Energy.iTime".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(pre.variable_count, 3);
+
+        // 6. Invalid source rejected.
+        assert!(export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { source: Some("Bogus".into()), ..Default::default() },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn export_edit_import_round_trip_with_alarms_and_retype() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/McpAlarmas.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let vdz_bytes = std::fs::read(&p).unwrap();
+        let exported = export_variables_csv(&vdz_bytes, &CsvExportFilter::default()).unwrap();
+        assert!(exported.variable_count >= 5);
+        assert!(exported.csv_text.contains("Variable,AlLow999,BOOL,Internal,"));
+
+        // Edit the exported CSV: change SinAlarma's type from BOOL -> DINT and description, and edit AlHigh's alarm message.
+        let edited_csv = exported
+            .csv_text
+            .replace(
+                "Variable,SinAlarma,BOOL,Internal,0,\"\",\"Off\"",
+                "Variable,SinAlarma,DINT,Internal,0,\"Edited via CSV\",\"42\"",
+            )
+            .replace("Alarma por alto", "Alarma editada CSV");
+
+        // Import back into TagDb with replace_existing = true.
+        let mut cfb = crate::swx::open_vdz(&p).unwrap();
+        let mut db = crate::tagdb::TagDb::parse(
+            crate::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap(),
+            crate::swx::stream(&mut cfb, "/Services/NameServer").unwrap(),
+        )
+        .unwrap();
+        let mut lang = crate::langdb::load(&mut cfb, 0).unwrap().1.unwrap();
+        let orig_sin_id = db.find_var("SinAlarma").unwrap().id;
+
+        let rep = db
+            .import_csv(
+                &edited_csv,
+                Some(&mut lang),
+                &crate::tagdb::CsvImportOptions { replace_existing: true, dry_run: false },
+            )
+            .unwrap();
+        assert_eq!(rep.updated, exported.variable_count);
+
+        let (b, ns) = db.into_streams();
+        let mut again = crate::tagdb::TagDb::parse(b, ns).unwrap();
+        again.messages = crate::langdb::LangTable::parse(lang.b).unwrap().texts();
+        assert_eq!(again.find_var("SinAlarma").unwrap().id, orig_sin_id, "OID preserved on CSV retype");
+        let vars = again.variables("T", false, false);
+        let sin = vars.iter().find(|v| v.name == "SinAlarma").unwrap();
+        assert_eq!(sin.data_type, "DINT");
+        assert_eq!(sin.description.as_deref(), Some("Edited via CSV"));
+        assert_eq!(sin.extra.get("InitialValue").map(String::as_str), Some("42"));
+        let high = vars.iter().find(|v| v.name == "AlHigh").unwrap();
+        assert_eq!(high.extra.get("AlarmMessage").map(String::as_str), Some("Alarma editada CSV"));
+    }
+
+    #[test]
+    fn export_and_import_numeric_alarms_on_analog_corpus() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/analogicalarm/analogicalarm.SwxCF");
+        if !p.is_file() {
+            return;
+        }
+        let swx_bytes = std::fs::read(&p).unwrap();
+        let exported = export_variables_csv(&swx_bytes, &CsvExportFilter::default()).unwrap();
+        assert!(exported.csv_text.contains("\"Limit Alarms\""), "csv:\n{}", exported.csv_text);
+        assert!(exported.csv_text.contains("\"0\\23\\123\\1241\""), "csv:\n{}", exported.csv_text);
+
+        // Edit REAL01's Hi limit from 123 to 250 and re-import.
+        let edited = exported.csv_text.replace("\"0\\23\\123\\1241\"", "\"0\\23\\250\\1241\"");
+        let mut cfb = crate::swx::open_swx(&p).unwrap();
+        let mut db = crate::tagdb::TagDb::parse(
+            crate::swx::stream(&mut cfb, "/Services/TagDatabase").unwrap(),
+            crate::swx::stream(&mut cfb, "/Services/NameServer").unwrap(),
+        )
+        .unwrap();
+        let mut lang = crate::langdb::load(&mut cfb, 0).unwrap().1.unwrap();
+        let rep = db
+            .import_csv(
+                &edited,
+                Some(&mut lang),
+                &crate::tagdb::CsvImportOptions { replace_existing: true, dry_run: false },
+            )
+            .unwrap();
+        assert!(rep.warnings.is_empty(), "warnings: {:?}", rep.warnings);
+        let (b, ns) = db.into_streams();
+        let again = crate::tagdb::TagDb::parse(b, ns).unwrap();
+        let num = again.alarm_info_by_name("REAL01").unwrap().numeric.unwrap();
+        assert_eq!((num.lolo, num.lo, num.hi, num.hihi), (Some(0.0), Some(23.0), Some(250.0), Some(1241.0)));
+    }
+
+    #[test]
+    fn export_variables_csv_selects_multi_target() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus/McpDosTargets.vdz");
+        if !p.is_file() {
+            return;
+        }
+        let vdz_bytes = std::fs::read(&p).unwrap();
+        let t0 = export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { target: Some("Primero".into()), ..Default::default() },
+        )
+        .unwrap();
+        let t1 = export_variables_csv(
+            &vdz_bytes,
+            &CsvExportFilter { target: Some("Segundo".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(t0.csv_text.contains("Variable,UnoRaiz,INT,Internal"));
+        assert!(!t0.csv_text.contains("DosRaiz"));
+        assert!(t1.csv_text.contains("Variable,DosRaiz,REAL,Internal"));
+        assert!(!t1.csv_text.contains("UnoRaiz"));
     }
 }

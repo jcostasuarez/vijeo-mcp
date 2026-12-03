@@ -1011,6 +1011,7 @@ mod tests {
                     num_files_to_keep: 10,
                 }],
             }),
+            alarms: None,
         };
 
         let json = serde_json::to_string(&original).expect("serialize VdzSubsystemsResult");

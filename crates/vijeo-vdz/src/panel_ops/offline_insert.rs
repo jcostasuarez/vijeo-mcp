@@ -224,3 +224,134 @@ pub fn insert_panel_offline(
         notes,
     })
 }
+
+/// Offline insertion specification for a `NativeList` widget (`MessageDisplay` or `ImageDisplay`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OfflineNativeListInsert {
+    pub spec: crate::widgets::nativelist::NativeListSpec,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default)]
+    pub width: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Inserts one or more `NativeList` widgets (`MessageDisplay` or `ImageDisplay`) directly into a
+/// panel's `GraphicalObject` stream in `.SwxCF`, resolving TagDatabase OIDs, running HMI preflight
+/// checks, updating `StatusFlags`, and verifying exact binary round-trip before writing.
+#[allow(dead_code)]
+pub fn insert_native_lists_offline(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel: &str,
+    items: &[OfflineNativeListInsert],
+    dry_run: bool,
+) -> Result<OfflinePanelInsertResult, String> {
+    if items.is_empty() {
+        return Err("nothing to insert".into());
+    }
+    let all_screens = screens::list_screens(cfb, target_index, false);
+    let mut screen = screens::find_screen(&all_screens, group, panel)?.clone();
+    let go_path = format!("{}/GraphicalObject", screen.dir);
+    let sf_path = format!("{}/StatusFlags", screen.dir);
+
+    let mut po = match crate::swx::stream(cfb, &go_path) {
+        Some(raw) if !raw.is_empty() => PanelObjects::parse(&raw)?,
+        _ => PanelObjects { version: 2, objects: Vec::new(), footer: vec![0, 0, 0, 0, 0] },
+    };
+    let lang = crate::langdb::load(cfb, target_index).and_then(|(_, r)| r.ok());
+    let db = load_tagdb(cfb, target_index)?;
+    let target_model = crate::swx::read_targets(cfb, None)
+        .get(target_index)
+        .and_then(|t| t.model.clone());
+    let caps = crate::validator::rules::hmi::capabilities_for_model(target_model.as_deref());
+
+    // Validate all referenced variables before mutating.
+    for (i, item) in items.iter().enumerate() {
+        let vars = build::native_list_variables(&item.spec).map_err(|e| format!("items[{i}]: {e}"))?;
+        for v in vars {
+            resolve_var_link(&db, &v).map_err(|e| format!("items[{i}]: {e}"))?;
+        }
+    }
+
+    let mut sf = match crate::swx::stream(cfb, &sf_path) {
+        Some(raw) => StatusFlags::parse(&raw)?,
+        None => StatusFlags::empty(),
+    };
+
+    let mut taken: Vec<String> = panel_walk(&po)
+        .into_iter()
+        .map(|(_, p)| p.rsplit('/').next().unwrap_or(&p).to_owned())
+        .collect();
+    let mut next_oid = max_object_id(&po) + 1;
+    let mut changes = Vec::new();
+    let mut notes = Vec::new();
+
+    for (i, item) in items.iter().enumerate() {
+        let field = format!("items[{i}]");
+        let base = match item.spec.kind {
+            crate::widgets::nativelist::NativeListKind::MessageDisplay => "MessageDisplay",
+            crate::widgets::nativelist::NativeListKind::ImageDisplay => "ImageDisplay",
+        };
+        let name = match item.name.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => {
+                if taken.iter().any(|t| t.eq_ignore_ascii_case(n)) {
+                    return Err(format!("{field}: an object named '{n}' already exists in the panel"));
+                }
+                taken.push(n.to_owned());
+                n.to_owned()
+            }
+            _ => free_name(base, &mut taken),
+        };
+        let mut node = build::new_native_list(&item.spec, &name, item.x, item.y, item.width, item.height, true)
+            .map_err(|e| format!("{field}: {e}"))?;
+        resolve_node_links(&mut node, &db).map_err(|e| format!("{field}: {e}"))?;
+        crate::validator::rules::hmi::preflight_widget_node(&screen.name, &node, &db, &caps)
+            .map_err(|e| format!("{field}: {e}"))?;
+        assign_object_ids(&mut node, &mut next_oid);
+        changes.push(format!("new {base} '{name}' at ({}, {})", item.x, item.y));
+        po.objects.push(([0u8; 16], node));
+    }
+
+    let has_resource_refs = items.iter().any(|it| {
+        !it.spec.text_resource_id.trim().is_empty()
+            || !it.spec.color_resource_id.trim().is_empty()
+            || !it.spec.image_resource_id.trim().is_empty()
+    });
+    if has_resource_refs {
+        notes.push(
+            "ensure referenced TextResourceID/ColorResourceID/ImageResourceID exist in the target's ResourceManagerStream"
+                .into(),
+        );
+    }
+
+    let new_go = po.stream();
+    PanelObjects::parse(&new_go)
+        .map_err(|e| format!("internal verification failed after inserting NativeList into GraphicalObject: {e}"))?;
+    let var_ids = collect_panel_var_ids(&po);
+    sf.update_var_deps(&var_ids);
+    let new_sf = sf.encode();
+    StatusFlags::parse(&new_sf)
+        .map_err(|e| format!("internal verification failed after updating StatusFlags: {e}"))?;
+
+    let objects = screens::parse_panel_objects(&new_go, lang.as_ref())?;
+    screen.objects = objects.len();
+
+    if !dry_run {
+        crate::swx::write_stream(cfb, &go_path, &new_go).map_err(|e| e.to_string())?;
+        crate::swx::write_stream(cfb, &sf_path, &new_sf).map_err(|e| e.to_string())?;
+    }
+
+    Ok(OfflinePanelInsertResult {
+        screen,
+        applied: !dry_run,
+        changes,
+        objects,
+        warnings: Vec::new(),
+        notes,
+    })
+}

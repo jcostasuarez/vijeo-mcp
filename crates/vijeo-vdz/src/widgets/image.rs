@@ -270,6 +270,29 @@ pub fn remap_touch_panel_ids(
     Ok(n)
 }
 
+/// Configures or updates the `TouchAnimation` attached to an `Image` (or graphical shape).
+pub fn set_touch_animation(
+    node: &mut crate::objects::Node,
+    spec: &super::anim::TouchAnimationSpec,
+    resolve_panel: &dyn Fn(bool, &str) -> R<u16>,
+) -> R<(Vec<String>, Vec<String>)> {
+    super::anim::set_touch_animation(node, spec, resolve_panel)
+}
+
+/// Removes `TouchAnimation` from an `Image` (or graphical shape).
+pub fn remove_touch_animation(node: &mut crate::objects::Node) -> R<bool> {
+    super::anim::remove_touch_animation(node)
+}
+
+/// Applies string-map `TouchAnimation` properties on an `Image` (or graphical shape).
+pub fn set_touch_properties(
+    node: &mut crate::objects::Node,
+    props: &std::collections::BTreeMap<String, String>,
+    resolve_panel: &dyn Fn(bool, &str) -> R<u16>,
+) -> R<(Vec<String>, Vec<String>)> {
+    super::anim::set_touch_properties(node, props, resolve_panel)
+}
+
 /// Encodes a premultiplied RGBA `tiny_skia::Pixmap` as a standard 24-bit bottom-up Windows BMP
 /// (`BM` + 40-byte `BITMAPINFOHEADER` + BGR rows padded to 4-byte boundaries, composited over white).
 fn pixmap_to_bmp24(pixmap: &Pixmap) -> Vec<u8> {

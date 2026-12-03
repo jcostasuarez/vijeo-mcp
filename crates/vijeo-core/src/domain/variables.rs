@@ -48,6 +48,23 @@ pub struct DataTypeMemberSpec {
     pub string_bytes: Option<u32>,
 }
 
+/// Member rename entry for `VariableEdit::EditDataType`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DataTypeMemberRename {
+    pub old_name: String,
+    pub new_name: String,
+}
+
+/// Member retype entry for `VariableEdit::EditDataType`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DataTypeMemberRetype {
+    pub name: String,
+    pub data_type: String,
+    /// Byte length when retyping to `STRING` (defaults to 20).
+    #[serde(default)]
+    pub string_bytes: Option<u32>,
+}
+
 /// Variable settings in `vdz_variable_edit`. Omitted fields are untouched; an empty string clears the setting.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct VariableSettings {
@@ -153,10 +170,22 @@ pub enum VariableEdit {
         settings: VariableSettings,
     },
     /// Updates settings of a variable or structure element (`Instance.Member`: address, description, initial_value).
+    /// When `data_type` is provided on a simple variable, retypes the variable in-place (preserving OID and references) before applying other settings.
     Set {
         name: String,
+        #[serde(default)]
+        data_type: Option<String>,
         #[serde(flatten)]
         settings: VariableSettings,
+    },
+    /// Retypes an existing simple variable in-place (preserving its OID, name, folder, description, sharing,
+    /// retentive, scan/logging groups, and device address while updating format, range, scaling, and alarms).
+    Retype {
+        name: String,
+        data_type: String,
+        /// Byte length when retyping to `STRING` (defaults to 20).
+        #[serde(default)]
+        string_bytes: Option<u32>,
     },
     /// Deletes a variable (for a structure instance, also its elements). Refuses if referenced by screens, scripts,
     /// or other parts of the project unless `force` is true.
@@ -186,6 +215,26 @@ pub enum VariableEdit {
     DeleteFolder { path: String },
     /// Creates a structured data type (UDT) with its members.
     AddDataType { name: String, members: Vec<DataTypeMemberSpec> },
+    /// Edits an existing user-defined structured data type (UDT) atomically across all targets and structure instances.
+    EditDataType {
+        name: String,
+        #[serde(default)]
+        new_name: Option<String>,
+        #[serde(default)]
+        add_members: Vec<DataTypeMemberSpec>,
+        #[serde(default)]
+        remove_members: Vec<String>,
+        #[serde(default)]
+        rename_members: Vec<DataTypeMemberRename>,
+        #[serde(default)]
+        retype_members: Vec<DataTypeMemberRetype>,
+    },
+    /// Deletes a user-defined structured data type (UDT). Refuses if instances exist unless `force: true`.
+    DeleteDataType {
+        name: String,
+        #[serde(default)]
+        force: bool,
+    },
     /// Creates an instance of an existing structured data type.
     AddStructureVariable {
         name: String,
@@ -582,4 +631,68 @@ pub struct VdzVariablesImportResult {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------- offline CSV variable export (.vdz)
+
+/// Request for `vdz_variable_export_csv`: exports variables directly from a `.vdz`/`.SwxCF` to Vijeo-Designer 6.3 CSV format.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzVariableExportCsvRequest {
+    /// Absolute path to the `.vdz` or `.SwxCF` file.
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name, storage name (`Target1`), or 0-based index (defaults to target 0).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Restrict to variables inside this folder and its subfolders (case-insensitive).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Restrict by data source: `"Internal"` or `"External"` (case-insensitive).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Restrict to External variables belonging to this equipment or scan group name (case-insensitive).
+    #[serde(default)]
+    pub equipment: Option<String>,
+    /// Restrict to variables whose full name starts with this prefix (case-insensitive).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Language label for column 11 (`"{lang} ID"`); defaults to the target's first language or `"Language1"`.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Include system variables (`_CurPanelID`, etc.; defaults to `false`).
+    #[serde(default)]
+    pub include_system: bool,
+    /// Include indirect variables (defaults to `true`).
+    #[serde(default = "super::default_true")]
+    pub include_indirect: bool,
+    /// Vijeo version string emitted on line 1 (defaults to `"6.3.0"`).
+    #[serde(default)]
+    pub vijeo_version: Option<String>,
+    /// Optional absolute `.csv` path on disk to write the exported CSV directly.
+    #[serde(default)]
+    pub save_to: Option<PathBuf>,
+    /// Replace `save_to` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Result of `vdz_variable_export_csv`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzVariableExportCsvResult {
+    /// Complete CRLF-delimited Vijeo-Designer 6.3 CSV text.
+    pub csv_text: String,
+    /// Number of variable rows emitted.
+    pub variable_count: usize,
+    /// Target name exported.
+    pub target: String,
+    /// Language name used in the `{lang} ID` header column.
+    pub language: String,
+    /// Folders emitted as `Folder,...` rows (parent before child).
+    pub folders: Vec<String>,
+    /// Variables skipped (e.g. non-scalar structure instances).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// Absolute path written when `save_to` was specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<PathBuf>,
 }

@@ -1,16 +1,21 @@
 //! In-memory multi-step transactional execution for `vdz_batch`.
 
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+
 use vijeo_core::*;
 
 use crate::{actions, panel_ops, screens, subsystems, swx, validator, vdz};
 
 use super::offline_ops::{
+    apply_alarm_group_edit_on_cfb, apply_driver_edit_on_cfb, apply_equipment_add_on_cfb,
     apply_extended_target_settings, apply_initial_panel_id, apply_language_edit_ops_on_cfb,
+    apply_plc_dialog_table_on_cfb, apply_scangroup_edit_on_cfb, apply_secondary_target_settings,
     apply_security_user_edit_op, apply_variables_on_cfb, build_panel_props_edit_changes, check_vdz_or_swx_input,
     clone_panel_dispatch, collect_welcome_screen_data_ops, insert_panel_items_offline, map_action_edit_op,
-    map_datalog_edit_op, map_recipe_edit_op, resolve_scan_group_location, resolve_src_vdz_target_index,
-    select_single_target, swx_changes_from_extended, sync_equipment_remove_in_tagdb, sync_equipment_renames_in_tagdb,
-    sync_scan_group_rename_in_tagdb, sync_scan_group_to_tagdb, target_index,
+    map_datalog_edit_op, map_recipe_edit_op, resolve_clone_source_target, resolve_plc_dialog_table_op,
+    resolve_src_vdz_target_index, select_single_target, swx_changes_from_extended, sync_equipment_remove_in_tagdb,
+    sync_equipment_renames_in_tagdb, target_index,
 };
 use super::{check_vdz_input, Cfb, Vd63Backend};
 
@@ -31,6 +36,10 @@ fn batch_step_kind(step: &VdzBatchStep) -> &'static str {
         VdzBatchStep::EquipmentRemove { .. } => "equipment_remove",
         VdzBatchStep::EquipmentRename { .. } => "equipment_rename",
         VdzBatchStep::ScanGroupEdit { .. } => "scan_group_edit",
+        VdzBatchStep::DriverEdit(_) => "driver_edit",
+        VdzBatchStep::PlcDialogTable(_) => "plc_dialog_table",
+        VdzBatchStep::AlarmGroupEdit(_) => "alarm_group_edit",
+        VdzBatchStep::TargetLifecycle(_) => "target_lifecycle",
         VdzBatchStep::SecurityUsers { .. } => "security_users",
         VdzBatchStep::Recipes { .. } => "recipes",
         VdzBatchStep::DataLogging { .. } => "data_logging",
@@ -42,6 +51,98 @@ fn batch_step_kind(step: &VdzBatchStep) -> &'static str {
         VdzBatchStep::PanelImport { .. } => "panel_import",
         VdzBatchStep::Languages { .. } => "languages",
     }
+}
+
+/// Replaces the root `.SwxCF` inside an in-memory `.vdz` ZIP archive and applies any pending `DataFileOp`s.
+fn replace_swx_and_data_files_in_bytes(
+    base_vdz: &[u8],
+    swx_bytes: &[u8],
+    ops: &[vdz::DataFileOp],
+) -> VijeoResult<Vec<u8>> {
+    use std::collections::HashSet;
+    let zerr = |e: zip::result::ZipError| VijeoError::Internal(format!("in-memory .vdz ZIP error: {e}"));
+    let norm = |s: &str| s.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+    let mut skip: HashSet<String> = HashSet::new();
+    for op in ops {
+        match op {
+            vdz::DataFileOp::Put { zip_path, .. } | vdz::DataFileOp::Remove { zip_path } => {
+                skip.insert(norm(zip_path));
+            }
+        }
+    }
+
+    let mut za = zip::ZipArchive::new(Cursor::new(base_vdz)).map_err(zerr)?;
+    let is_swx = |n: &str| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf");
+    let mut out = Cursor::new(Vec::with_capacity(base_vdz.len().max(swx_bytes.len())));
+    {
+        let mut zw = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        let mut replaced = false;
+        let mut existing_dirs: HashSet<String> = HashSet::new();
+        for i in 0..za.len() {
+            let f = za.by_index_raw(i).map_err(zerr)?;
+            let ename = f.name().to_owned();
+            if ename.ends_with('/') {
+                existing_dirs.insert(norm(&ename));
+            }
+            if is_swx(&ename) && !replaced {
+                drop(f);
+                zw.start_file(ename, opts).map_err(zerr)?;
+                zw.write_all(swx_bytes)
+                    .map_err(|e| VijeoError::Internal(format!("in-memory .vdz write error: {e}")))?;
+                replaced = true;
+            } else if skip.contains(&norm(&ename)) {
+                drop(f);
+            } else {
+                zw.raw_copy_file(f).map_err(zerr)?;
+            }
+        }
+        if !replaced {
+            return Err(VijeoError::Internal("in-memory .vdz does not contain any .SwxCF file".into()));
+        }
+        for op in ops {
+            if let vdz::DataFileOp::Put { zip_path, bytes } = op {
+                let clean = zip_path.replace('\\', "/");
+                let clean = clean.trim_start_matches('/');
+                let mut prefix = String::new();
+                let parts: Vec<&str> = clean.split('/').collect();
+                for dir in &parts[..parts.len().saturating_sub(1)] {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(dir);
+                    let dir_entry = format!("{prefix}/");
+                    if existing_dirs.insert(norm(&dir_entry)) {
+                        zw.add_directory(&dir_entry, opts).map_err(zerr)?;
+                    }
+                }
+                zw.start_file(clean, opts).map_err(zerr)?;
+                zw.write_all(bytes)
+                    .map_err(|e| VijeoError::Internal(format!("in-memory .vdz write error: {e}")))?;
+            }
+        }
+        zw.finish().map_err(zerr)?;
+    }
+    Ok(out.into_inner())
+}
+
+/// Opens the root `.SwxCF` from an in-memory `.vdz` archive.
+fn open_cfb_from_vdz_bytes(vdz_bytes: &[u8]) -> VijeoResult<Cfb> {
+    let mut za = zip::ZipArchive::new(Cursor::new(vdz_bytes))
+        .map_err(|e| VijeoError::Internal(format!("invalid in-memory .vdz archive: {e}")))?;
+    let name = za
+        .file_names()
+        .find(|n| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf"))
+        .map(str::to_owned)
+        .ok_or_else(|| VijeoError::Internal("in-memory .vdz does not contain any .SwxCF file".into()))?;
+    let mut buf = Vec::new();
+    za.by_name(&name)
+        .and_then(|mut f| f.read_to_end(&mut buf).map_err(Into::into))
+        .map_err(|e| VijeoError::Internal(format!("failed to read {name} from in-memory .vdz: {e}")))?;
+    cfb::CompoundFile::open(Cursor::new(buf))
+        .map_err(|e| VijeoError::Internal(format!("{name} is not a valid OLE compound file: {e}")))
 }
 
 fn build_result_to_validation_report(res: &BuildResult, target_name: &str) -> ValidationReport {
@@ -98,7 +199,7 @@ impl Vd63Backend {
         report_progress(0, total_progress, "Opening .vdz in memory...");
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let names = swx::target_names(&mut cfb).unwrap_or_default();
-        let k = target_index(&names, req.target.as_deref())?;
+        let mut k = target_index(&names, req.target.as_deref())?;
         let mut target_name = names[k].clone();
 
         // Capture prior offline diagnostics (100% parity + ScriptEngine.dll) to compute delta/regression.
@@ -110,10 +211,21 @@ impl Vd63Backend {
 
         let mut step_summaries = Vec::with_capacity(total_steps);
         let mut data_ops: Vec<vdz::DataFileOp> = Vec::new();
+        let mut base_vdz_bytes: Option<Vec<u8>> = None;
         for (idx, step) in req.steps.iter().enumerate() {
             report_progress((idx + 1) as u64, total_progress, &format!("Executing step {}/{total_steps}...", idx + 1));
             let summary = self
-                .execute_batch_step(&mut cfb, k, &mut target_name, idx, step, &mut warnings, &mut data_ops)
+                .execute_batch_step(
+                    &mut cfb,
+                    &mut k,
+                    &mut target_name,
+                    &req.path,
+                    &mut base_vdz_bytes,
+                    idx,
+                    step,
+                    &mut warnings,
+                    &mut data_ops,
+                )
                 .map_err(|e| enrich_step_error(idx, total_steps, batch_step_kind(step), e))?;
             step_summaries.push(summary);
         }
@@ -157,7 +269,13 @@ impl Vd63Backend {
             false
         } else {
             report_progress(total_progress, total_progress, "Writing .vdz atomically...");
-            self.write_modified_vdz_with_data_files(&req.path, &dest, cfb, &data_ops)?;
+            if let Some(base_bytes) = base_vdz_bytes {
+                let final_swx = swx::into_bytes(cfb)?;
+                let final_vdz = replace_swx_and_data_files_in_bytes(&base_bytes, &final_swx, &data_ops)?;
+                self.write_verified_vdz_bytes(&dest, &final_vdz)?;
+            } else {
+                self.write_modified_vdz_with_data_files(&req.path, &dest, cfb, &data_ops)?;
+            }
             true
         };
 
@@ -177,14 +295,17 @@ impl Vd63Backend {
     fn execute_batch_step(
         &self,
         cfb: &mut Cfb,
-        k: usize,
+        k: &mut usize,
         target_name: &mut String,
+        src_vdz: &Path,
+        base_vdz_bytes: &mut Option<Vec<u8>>,
         idx: usize,
         step: &VdzBatchStep,
         warnings: &mut Vec<String>,
         data_ops: &mut Vec<vdz::DataFileOp>,
     ) -> VijeoResult<String> {
         let step_field = format!("steps[{idx}]");
+        let cur_k = *k;
         match step {
             VdzBatchStep::Variables { operations } => {
                 if operations.is_empty() {
@@ -199,6 +320,7 @@ impl Vd63Backend {
                     && changes.eth2.is_none()
                     && changes.props.is_none()
                     && changes.extended.is_none()
+                    && changes.secondary.is_none()
                     && changes.drivers.is_empty()
                     && changes.equipment.is_empty()
                 {
@@ -220,13 +342,15 @@ impl Vd63Backend {
                 data_ops.extend(ops);
                 let mut edit = swx::edit_target_extended(cfb, &t, &swx_changes, dual)?;
                 if !edit.renamed_equipment.is_empty() {
-                    sync_equipment_renames_in_tagdb(cfb, k, &edit.expected.name, &edit.renamed_equipment, warnings)?;
+                    sync_equipment_renames_in_tagdb(cfb, cur_k, &edit.expected.name, &edit.renamed_equipment, warnings)?;
                 }
                 if let Some(ch) = apply_initial_panel_id(cfb, &t, changes)? {
                     edit.changes.push(ch);
                 }
                 let ext_changes = apply_extended_target_settings(cfb, &t, changes)?;
                 edit.changes.extend(ext_changes);
+                let sec_changes = apply_secondary_target_settings(cfb, &t, changes)?;
+                edit.changes.extend(sec_changes);
                 if let Some(new_name) = changes.props.as_ref().and_then(|p| p.new_name.as_deref()) {
                     let trimmed = new_name.trim();
                     if !trimmed.is_empty() {
@@ -237,9 +361,9 @@ impl Vd63Backend {
             }
             VdzBatchStep::PanelCreate { kind, name, folder } => {
                 let created = match kind {
-                    PanelKind::Base => screens::create_panel(cfb, k, name, folder.as_deref())
+                    PanelKind::Base => screens::create_panel(cfb, cur_k, name, folder.as_deref())
                         .map_err(|e| VijeoError::invalid(&step_field, e))?,
-                    PanelKind::Master => screens::create_master_panel(cfb, k, name, folder.as_deref())
+                    PanelKind::Master => screens::create_master_panel(cfb, cur_k, name, folder.as_deref())
                         .map_err(|e| VijeoError::invalid(&step_field, e))?,
                     PanelKind::Popup => {
                         if folder.as_deref().is_some_and(|f| !f.trim().is_empty()) {
@@ -248,7 +372,7 @@ impl Vd63Backend {
                                 "folder is only supported when creating base or master panels (not popup windows)",
                             ));
                         }
-                        screens::create_popup_window(cfb, k, name)
+                        screens::create_popup_window(cfb, cur_k, name)
                             .map_err(|e| VijeoError::invalid(&step_field, e))?
                     }
                 };
@@ -270,7 +394,7 @@ impl Vd63Backend {
             } => {
                 let created = clone_panel_dispatch(
                     cfb,
-                    k,
+                    cur_k,
                     group.as_deref(),
                     source_panel,
                     new_name,
@@ -289,10 +413,10 @@ impl Vd63Backend {
             }
             VdzBatchStep::PanelRename { kind, group, panel, new_name } => {
                 let popup_window = *kind == Some(PanelKind::Popup) && !panel.contains('\\') && !panel.contains('/');
-                let renamed = screens::rename_panel_with_kind(cfb, k, group.as_deref(), popup_window, panel, new_name)
+                let renamed = screens::rename_panel_with_kind(cfb, cur_k, group.as_deref(), popup_window, panel, new_name)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 if renamed.group == screens::POPUP && !renamed.path.contains('\\') && !renamed.old_path.is_empty() {
-                    let script_hits = screens::popup_window_script_references(cfb, k, &renamed.old_path);
+                    let script_hits = screens::popup_window_script_references(cfb, cur_k, &renamed.old_path);
                     if !script_hits.is_empty() {
                         warnings.push(format!(
                             "{step_field}: script(s) still reference old popup window «{}» (LPopupWindow, not rewritten): {}",
@@ -304,18 +428,18 @@ impl Vd63Backend {
                 Ok(format!("panel_rename: {} → {}", renamed.old_path, renamed.path))
             }
             VdzBatchStep::PanelDelete { group, panel, force } => {
-                let deleted = screens::delete_panel(cfb, k, group.as_deref(), panel, *force).map_err(|e| VijeoError::invalid(&step_field, e))?;
+                let deleted = screens::delete_panel(cfb, cur_k, group.as_deref(), panel, *force).map_err(|e| VijeoError::invalid(&step_field, e))?;
                 if !deleted.dangling_references.is_empty() {
                     warnings.push(format!("{step_field}: {} dangling reference(s) left after deleting {}", deleted.dangling_references.len(), deleted.path));
                 }
                 Ok(format!("panel_delete: {} (id={})", deleted.path, deleted.id))
             }
             VdzBatchStep::PanelFolderCreate { path } => {
-                let created = screens::create_folder(cfb, k, path).map_err(|e| VijeoError::invalid(&step_field, e))?;
+                let created = screens::create_folder(cfb, cur_k, path).map_err(|e| VijeoError::invalid(&step_field, e))?;
                 Ok(format!("panel_folder_create: {}", created.path))
             }
             VdzBatchStep::PanelFolderRename { group, path, new_name } => {
-                let renamed = screens::rename_folder(cfb, k, group.as_deref(), path, new_name)
+                let renamed = screens::rename_folder(cfb, cur_k, group.as_deref(), path, new_name)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 Ok(format!("panel_folder_rename: {} → {}", path, renamed.path))
             }
@@ -325,7 +449,7 @@ impl Vd63Backend {
                 }
                 let res = panel_ops::edit_panel_offline_with_frame(
                     cfb,
-                    k,
+                    cur_k,
                     group.as_deref(),
                     panel,
                     operations,
@@ -342,7 +466,7 @@ impl Vd63Backend {
                 }
                 let res = insert_panel_items_offline(
                     cfb,
-                    k,
+                    cur_k,
                     group.as_deref(),
                     panel,
                     items,
@@ -357,7 +481,7 @@ impl Vd63Backend {
                     return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let ops: Vec<actions::ActionEditOp> = operations.iter().map(map_action_edit_op).collect();
-                let outcome = actions::edit_actions_offline(cfb, k, &ops, Some(&self.inst.frame_dir), false)
+                let outcome = actions::edit_actions_offline(cfb, cur_k, &ops, Some(&self.inst.frame_dir), false)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 warnings.extend(outcome.warnings);
                 Ok(format!("actions: {} change(s) (global_count={})", outcome.changes.len(), outcome.global_count))
@@ -366,28 +490,34 @@ impl Vd63Backend {
                 driver,
                 name,
                 clone_from,
+                protocol_id,
+                config_overrides,
                 ip,
                 port,
                 unit_id,
+                scan_group_name,
                 scan_mode,
                 scan_interval,
                 scan_rate_ms,
             } => {
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
-                let resolved_rate = resolve_scan_rate_ms(*scan_mode, scan_interval.as_deref(), *scan_rate_ms)?;
-                let swx_req = swx::OfflineEquipmentAdd {
-                    driver: driver.clone(),
-                    name: name.clone(),
-                    clone_from: clone_from.clone(),
-                    ip_address: ip.clone(),
-                    port: *port,
-                    unit_id: *unit_id,
-                    scan_group_name: None,
-                    scan_rate_ms: resolved_rate,
-                };
-                let added = swx::add_equipment_offline(cfb, &t.storage, &swx_req)?;
-                sync_scan_group_to_tagdb(cfb, &t.name, added.ns_scan_group_id, &added.equipment.name)?;
+                let added = apply_equipment_add_on_cfb(
+                    cfb,
+                    &t,
+                    driver,
+                    name,
+                    clone_from.as_deref(),
+                    protocol_id.as_deref(),
+                    config_overrides,
+                    ip.as_deref(),
+                    *port,
+                    *unit_id,
+                    scan_group_name.as_deref(),
+                    *scan_mode,
+                    scan_interval.as_deref(),
+                    *scan_rate_ms,
+                )?;
                 warnings.extend(added.warnings);
                 let tpl = added
                     .cloned_from
@@ -422,7 +552,7 @@ impl Vd63Backend {
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
                 let renamed = swx::rename_equipment_offline(cfb, &t.storage, driver.as_deref(), name, new_name)?;
                 if renamed.old_name != renamed.new_name {
-                    sync_equipment_renames_in_tagdb(cfb, k, &t.name, std::slice::from_ref(&renamed), warnings)?;
+                    sync_equipment_renames_in_tagdb(cfb, cur_k, &t.name, std::slice::from_ref(&renamed), warnings)?;
                 }
                 Ok(format!(
                     "equipment_rename: {}/{} → {}",
@@ -430,40 +560,219 @@ impl Vd63Backend {
                 ))
             }
             VdzBatchStep::ScanGroupEdit {
+                op,
                 driver,
                 equipment,
                 scan_group,
+                name,
+                clone_from,
                 scan_mode,
                 scan_interval,
                 scan_rate_ms,
                 new_name,
+                force,
             } => {
                 let targets = swx::read_targets(cfb, None);
                 let t = select_single_target(targets, Some(target_name.as_str()))?;
-                let resolved_rate = resolve_scan_rate_ms(*scan_mode, scan_interval.as_deref(), *scan_rate_ms)?;
-                let (_, drv_storage, eq_name, eq_storage, resolved_sg) = resolve_scan_group_location(
+                let (_, eq_name, sg_info, changes) = apply_scangroup_edit_on_cfb(
                     cfb,
                     &t,
+                    *op,
                     driver.as_deref(),
                     equipment.as_deref(),
                     scan_group.as_deref(),
+                    name.as_deref(),
+                    clone_from.as_deref(),
+                    new_name.as_deref(),
+                    *scan_mode,
+                    scan_interval.as_deref(),
+                    *scan_rate_ms,
+                    *force,
+                    warnings,
                 )?;
-                let swx_changes = swx::ScanGroupChanges { new_name: new_name.clone(), scan_rate_ms: resolved_rate };
-                let changes = swx::edit_scan_group(cfb, &t.storage, &drv_storage, &eq_storage, &resolved_sg, &swx_changes)?;
-                if let Some(nn) = new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if !resolved_sg.eq_ignore_ascii_case(nn) || resolved_sg != nn {
-                        sync_scan_group_rename_in_tagdb(cfb, &t.name, &resolved_sg, nn)?;
+                let op_label = match op {
+                    ScanGroupOp::Edit => "edit",
+                    ScanGroupOp::Add => "add",
+                    ScanGroupOp::Delete => "delete",
+                };
+                Ok(format!(
+                    "scan_group_edit ({op_label} {eq_name}/{}): {} change(s)",
+                    sg_info.name,
+                    changes.len()
+                ))
+            }
+            VdzBatchStep::DriverEdit(spec) => {
+                let targets = swx::read_targets(cfb, None);
+                let t = select_single_target(targets, Some(target_name.as_str()))?;
+                let outcome = apply_driver_edit_on_cfb(
+                    cfb,
+                    &t,
+                    spec.op,
+                    spec.driver.as_deref(),
+                    spec.family.as_deref(),
+                    spec.force,
+                    spec.from_vdz.as_deref(),
+                    spec.source_target.as_deref(),
+                    spec.source_driver.as_deref(),
+                    spec.new_name.as_deref(),
+                    spec.include_equipments,
+                    spec.equipment_name_prefix.as_deref(),
+                    &spec.driver_config_overrides,
+                )?;
+                let op_label = match spec.op {
+                    DriverEditOp::Add => "add",
+                    DriverEditOp::Delete => "delete",
+                    DriverEditOp::Import => "import",
+                };
+                Ok(format!(
+                    "driver_edit ({op_label}): {} ({}, {} equipment(s))",
+                    outcome.driver,
+                    outcome.storage,
+                    outcome.equipments.len()
+                ))
+            }
+            VdzBatchStep::PlcDialogTable(spec) => {
+                let targets = swx::read_targets(cfb, None);
+                let t = select_single_target(targets, Some(target_name.as_str()))?;
+                let has_edits = spec.enabled.is_some()
+                    || spec.start_address.is_some()
+                    || spec.read_address.is_some()
+                    || spec.cycle_time_ms.is_some()
+                    || spec.alarm_group_name.is_some()
+                    || spec.alarm_group_id.is_some()
+                    || spec.plc_time_format.is_some()
+                    || spec.hmi_time_format.is_some()
+                    || spec.functions.is_some()
+                    || !spec.add_functions.is_empty()
+                    || !spec.remove_functions.is_empty()
+                    || spec.alarm_table_size.is_some()
+                    || spec.free_format_print_table_size.is_some();
+                let op = resolve_plc_dialog_table_op(spec.op, spec.equipment.as_deref(), has_edits);
+                let (tables, table, changes) = apply_plc_dialog_table_on_cfb(
+                    cfb,
+                    &t,
+                    op,
+                    spec.driver.as_deref(),
+                    spec.equipment.as_deref(),
+                    spec.enabled,
+                    spec.start_address.as_deref(),
+                    spec.read_address.as_deref(),
+                    spec.cycle_time_ms,
+                    spec.alarm_group_name.as_deref(),
+                    spec.alarm_group_id,
+                    spec.plc_time_format.as_deref(),
+                    spec.hmi_time_format.as_deref(),
+                    spec.functions.as_deref(),
+                    &spec.add_functions,
+                    &spec.remove_functions,
+                    spec.alarm_table_size,
+                    spec.free_format_print_table_size,
+                )?;
+                match op {
+                    PlcDialogTableOp::List => Ok(format!("plc_dialog_table (list): {} equipment(s)", tables.len())),
+                    PlcDialogTableOp::Read => {
+                        let eq = table.as_ref().map(|x| x.equipment.as_str()).unwrap_or("?");
+                        let en = table.as_ref().is_some_and(|x| x.enabled);
+                        Ok(format!("plc_dialog_table (read {eq}): enabled={en}"))
+                    }
+                    PlcDialogTableOp::Edit => {
+                        let eq = table.as_ref().map(|x| x.equipment.as_str()).unwrap_or("?");
+                        Ok(format!("plc_dialog_table (edit {eq}): {} change(s)", changes.len()))
                     }
                 }
-                Ok(format!("scan_group_edit ({eq_name}/{resolved_sg}): {} change(s)", changes.len()))
             }
+            VdzBatchStep::AlarmGroupEdit(spec) => {
+                let (name, _info, _unbound, changes) =
+                    apply_alarm_group_edit_on_cfb(cfb, cur_k, spec, &step_field)?;
+                Ok(format!("alarm_group_edit ({name}): {}", changes.join("; ")))
+            }
+            VdzBatchStep::TargetLifecycle(spec) => match spec.op {
+                TargetLifecycleOp::List => {
+                    let details = swx::list_targets_detailed_from_cfb(cfb)?;
+                    let list: Vec<&str> = details.iter().map(|d| d.name.as_str()).collect();
+                    Ok(format!("target_lifecycle (list): {} target(s) [{}]", list.len(), list.join(", ")))
+                }
+                TargetLifecycleOp::Clone => {
+                    let new_name = spec
+                        .new_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| VijeoError::invalid(format!("{step_field}.new_name"), "`new_name` is required for target clone"))?;
+                    let model_spec = self.resolve_clone_model_spec(spec)?;
+                    let empty_cfb = cfb::CompoundFile::create(Cursor::new(Vec::new()))
+                        .map_err(|e| VijeoError::Internal(format!("failed to create scratch CFB: {e}")))?;
+                    let prev_cfb = std::mem::replace(cfb, empty_cfb);
+                    let swx_bytes = swx::into_bytes(prev_cfb)?;
+                    let base_slice = match base_vdz_bytes.as_ref() {
+                        Some(b) => b.as_slice(),
+                        None => {
+                            let raw = std::fs::read(src_vdz).map_err(|e| VijeoError::io(src_vdz, e))?;
+                            *base_vdz_bytes = Some(raw);
+                            base_vdz_bytes.as_deref().unwrap()
+                        }
+                    };
+                    let current_vdz = replace_swx_and_data_files_in_bytes(base_slice, &swx_bytes, data_ops)?;
+                    let src_target = resolve_clone_source_target(&current_vdz, spec.target.as_deref().or(Some(target_name.as_str())))?;
+                    let (new_vdz, outcome) = swx::clone_target(&current_vdz, &src_target, new_name, model_spec.as_ref())?;
+                    data_ops.clear();
+                    *cfb = open_cfb_from_vdz_bytes(&new_vdz)?;
+                    *base_vdz_bytes = Some(new_vdz);
+                    let names = swx::target_names(cfb).unwrap_or_default();
+                    if let Some(pos) = names.iter().position(|n| n.eq_ignore_ascii_case(target_name)) {
+                        *k = pos;
+                    }
+                    Ok(format!(
+                        "target_lifecycle (clone): {} → {} ({}, id={})",
+                        outcome.source_name, outcome.new_name, outcome.new_storage, outcome.new_target_id
+                    ))
+                }
+                TargetLifecycleOp::Delete => {
+                    let del_target = spec
+                        .target
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| VijeoError::invalid(format!("{step_field}.target"), "`target` is required for target delete"))?;
+                    let empty_cfb = cfb::CompoundFile::create(Cursor::new(Vec::new()))
+                        .map_err(|e| VijeoError::Internal(format!("failed to create scratch CFB: {e}")))?;
+                    let prev_cfb = std::mem::replace(cfb, empty_cfb);
+                    let swx_bytes = swx::into_bytes(prev_cfb)?;
+                    let base_slice = match base_vdz_bytes.as_ref() {
+                        Some(b) => b.as_slice(),
+                        None => {
+                            let raw = std::fs::read(src_vdz).map_err(|e| VijeoError::io(src_vdz, e))?;
+                            *base_vdz_bytes = Some(raw);
+                            base_vdz_bytes.as_deref().unwrap()
+                        }
+                    };
+                    let current_vdz = replace_swx_and_data_files_in_bytes(base_slice, &swx_bytes, data_ops)?;
+                    let (new_vdz, outcome) = swx::delete_target(&current_vdz, del_target)?;
+                    data_ops.clear();
+                    *cfb = open_cfb_from_vdz_bytes(&new_vdz)?;
+                    *base_vdz_bytes = Some(new_vdz);
+                    let names = swx::target_names(cfb).unwrap_or_default();
+                    if let Some(pos) = names.iter().position(|n| n.eq_ignore_ascii_case(target_name)) {
+                        *k = pos;
+                    } else if let Some(first) = names.first() {
+                        *k = 0;
+                        *target_name = first.clone();
+                    }
+                    Ok(format!(
+                        "target_lifecycle (delete): {} ({}, {} remaining)",
+                        outcome.deleted_name,
+                        outcome.deleted_storage,
+                        outcome.remaining_targets.len()
+                    ))
+                }
+            },
             VdzBatchStep::SecurityUsers { operations } => {
                 if operations.is_empty() {
                     return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let mut count = 0usize;
                 for (oi, op) in operations.iter().enumerate() {
-                    apply_security_user_edit_op(cfb, k, op, &format!("{step_field}.operations[{oi}]"))?;
+                    apply_security_user_edit_op(cfb, cur_k, op, &format!("{step_field}.operations[{oi}]"))?;
                     count += 1;
                 }
                 Ok(format!("security_users: {count} operation(s)"))
@@ -473,7 +782,7 @@ impl Vd63Backend {
                     return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let ops: Vec<subsystems::RecipeEditOp> = operations.iter().map(map_recipe_edit_op).collect();
-                let outcome = subsystems::edit_recipes_offline(cfb, k, &ops, false)?;
+                let outcome = subsystems::edit_recipes_offline(cfb, cur_k, &ops, false)?;
                 warnings.extend(outcome.warnings);
                 Ok(format!("recipes: {} change(s)", outcome.changes.len()))
             }
@@ -482,7 +791,7 @@ impl Vd63Backend {
                     return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let ops: Vec<subsystems::DataLogEditOp> = operations.iter().map(map_datalog_edit_op).collect();
-                let outcome = subsystems::edit_data_logging_offline(cfb, k, &ops, false)?;
+                let outcome = subsystems::edit_data_logging_offline(cfb, cur_k, &ops, false)?;
                 warnings.extend(outcome.warnings);
                 Ok(format!("data_logging: {} change(s)", outcome.changes.len()))
             }
@@ -517,7 +826,7 @@ impl Vd63Backend {
                     lock_out_base_panel: *lock_out_base_panel,
                     description: description.clone(),
                 };
-                let edited = screens::edit_popup_window(cfb, k, window, &spec, false)
+                let edited = screens::edit_popup_window(cfb, cur_k, window, &spec, false)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 Ok(format!(
                     "popup_window_edit ({}): {} change(s) ({}x{})",
@@ -530,7 +839,7 @@ impl Vd63Backend {
             VdzBatchStep::TargetMigrate { model, display, family, resolution } => {
                 let outcome = self.apply_target_migrate_on_cfb(
                     cfb,
-                    k,
+                    cur_k,
                     model,
                     display.as_deref(),
                     family.as_deref(),
@@ -562,7 +871,7 @@ impl Vd63Backend {
                     publish_to.as_deref(),
                     *panel_id,
                 )?;
-                let edited = screens::edit_panel_props(cfb, k, group.as_deref(), panel, &changes_spec, false)
+                let edited = screens::edit_panel_props(cfb, cur_k, group.as_deref(), panel, &changes_spec, false)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 Ok(format!(
                     "panel_props_edit ({}): {} change(s)",
@@ -572,12 +881,12 @@ impl Vd63Backend {
             }
             VdzBatchStep::PanelMove { group, panel, dest_folder } => {
                 let dest = dest_folder.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let moved = screens::move_panel(cfb, k, group.as_deref(), panel, dest)
+                let moved = screens::move_panel(cfb, cur_k, group.as_deref(), panel, dest)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 Ok(format!("panel_move: {} → {} (id={})", moved.old_path, moved.path, moved.id))
             }
             VdzBatchStep::PanelFolderDelete { group, path, recursive, force } => {
-                let deleted = screens::delete_panel_folder(cfb, k, group.as_deref(), path, *recursive, *force)
+                let deleted = screens::delete_panel_folder(cfb, cur_k, group.as_deref(), path, *recursive, *force)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 if !deleted.dangling_references.is_empty() {
                     warnings.push(format!(
@@ -615,7 +924,7 @@ impl Vd63Backend {
                     replacements: &replacements,
                     dry_run: false,
                 };
-                let res = panel_ops::import_panel_from_vdz(cfb, k, &opts)
+                let res = panel_ops::import_panel_from_vdz(cfb, cur_k, &opts)
                     .map_err(|e| VijeoError::invalid(&step_field, e))?;
                 warnings.extend(res.insert.warnings);
                 let disp = if res.created.group == screens::BASE {
@@ -634,7 +943,7 @@ impl Vd63Backend {
                     return Err(VijeoError::invalid(&step_field, "operations is empty"));
                 }
                 let (changes, info) =
-                    apply_language_edit_ops_on_cfb(cfb, k, operations, &format!("{step_field}.operations"), false)?;
+                    apply_language_edit_ops_on_cfb(cfb, cur_k, operations, &format!("{step_field}.operations"), false)?;
                 Ok(format!(
                     "languages: {} operation(s) ({} language(s))",
                     changes.len(),
@@ -1601,6 +1910,338 @@ mod tests {
             .find(|r| r.string_id == first_str_id)
             .unwrap();
         assert_eq!(row.texts.get("Spanish").map(String::as_str), Some("Texto Traducido P0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdz_batch_p1_end_to_end_all_five_capabilities() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/vd-6.3/corpus/McpCarpetas.vdz");
+        if !corpus.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("vijeo-batch-p1-e2e");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work_p1.vdz");
+        let csv_out = dir.join("vars_p1.csv");
+        std::fs::copy(&corpus, &work).unwrap();
+
+        let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
+        let cfg = backend.config().unwrap();
+
+        let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
+            // P1 #4: UDT add/edit/delete + in-place variable retype
+            {
+                "step": "variables",
+                "operations": [
+                    {
+                        "op": "add_data_type",
+                        "name": "P1Pump",
+                        "members": [
+                            { "name": "Run", "data_type": "BOOL" },
+                            { "name": "Speed", "data_type": "INT" }
+                        ]
+                    },
+                    {
+                        "op": "edit_data_type",
+                        "name": "P1Pump",
+                        "new_name": "P1Motor",
+                        "add_members": [{ "name": "Temp", "data_type": "REAL" }],
+                        "rename_members": [{ "old_name": "Run", "new_name": "Running" }],
+                        "retype_members": [{ "name": "Speed", "data_type": "DINT" }]
+                    },
+                    {
+                        "op": "add_data_type",
+                        "name": "P1TempUdt",
+                        "members": [{ "name": "Flag", "data_type": "BOOL" }]
+                    },
+                    {
+                        "op": "delete_data_type",
+                        "name": "P1TempUdt"
+                    },
+                    {
+                        "op": "add",
+                        "name": "P1Val",
+                        "data_type": "INT",
+                        "source": "Internal"
+                    },
+                    {
+                        "op": "retype",
+                        "name": "P1Val",
+                        "data_type": "REAL"
+                    },
+                    {
+                        "op": "add",
+                        "name": "P1State",
+                        "data_type": "INT",
+                        "source": "Internal"
+                    }
+                ]
+            },
+            // P1 #1: Graphics & Layout (NativeList MessageDisplay + set_properties + group/z-order/ungroup)
+            { "step": "panel_create", "kind": "base", "name": "P1Graphics" },
+            {
+                "step": "panel_insert",
+                "group": "base",
+                "panel": "P1Graphics",
+                "items": [
+                    {
+                        "create": { "type": "rectangle", "fill": "224466", "line": "FFFFFF" },
+                        "name": "BoxA",
+                        "x": 20,
+                        "y": 20,
+                        "width": 120,
+                        "height": 60
+                    },
+                    {
+                        "create": { "type": "text", "text": "P1 Label" },
+                        "name": "LblA",
+                        "x": 30,
+                        "y": 35,
+                        "width": 100,
+                        "height": 25
+                    },
+                    {
+                        "create": {
+                            "type": "message_display",
+                            "variable": "P1State",
+                            "num_states": 3
+                        },
+                        "name": "MsgP1",
+                        "x": 20,
+                        "y": 100,
+                        "width": 180,
+                        "height": 36
+                    }
+                ]
+            },
+            {
+                "step": "panel_edit",
+                "group": "base",
+                "panel": "P1Graphics",
+                "operations": [
+                    {
+                        "op": "set_properties",
+                        "object": "LblA",
+                        "properties": { "text_align": "center", "v_align": "middle" }
+                    },
+                    {
+                        "op": "set_properties",
+                        "object": "BoxA",
+                        "properties": { "line_width": "3", "line_style": "dash" }
+                    },
+                    { "op": "group", "objects": ["BoxA", "LblA"], "group_name": "GrpP1" },
+                    { "op": "bring_to_front", "object": "MsgP1" },
+                    { "op": "ungroup", "object": "GrpP1" }
+                ]
+            },
+            // P1 #2: AlarmGroups CRUD
+            {
+                "step": "alarm_group_edit",
+                "op": "add",
+                "name": "P1Alarms",
+                "description": "P1 Critical Alarms",
+                "history_records": 500,
+                "alarm_behavior": "OptionalACK"
+            },
+            {
+                "step": "alarm_group_edit",
+                "op": "edit",
+                "name": "P1Alarms",
+                "new_name": "P1AlarmsRenamed",
+                "log_records": 250,
+                "save_to_file": true
+            },
+            {
+                "step": "alarm_group_edit",
+                "op": "add",
+                "name": "P1TempAlarm"
+            },
+            {
+                "step": "alarm_group_edit",
+                "op": "delete",
+                "name": "P1TempAlarm"
+            },
+            // P1 #3: Multi-Driver I/O, ScanGroup Add/Edit/Delete, Driver Add/Delete & PLC Dialog Table
+            {
+                "step": "driver_edit",
+                "op": "add",
+                "family": "modbus_rtu",
+                "new_name": "P1RtuDriver"
+            },
+            {
+                "step": "driver_edit",
+                "op": "add",
+                "family": "modbus_rtu",
+                "new_name": "P1TempDriver"
+            },
+            {
+                "step": "driver_edit",
+                "op": "delete",
+                "driver": "P1TempDriver",
+                "force": true
+            },
+            {
+                "step": "equipment_add",
+                "driver": "P1RtuDriver",
+                "name": "P1RtuPlc",
+                "config_overrides": { "slave_address": "5" }
+            },
+            {
+                "step": "scan_group_edit",
+                "op": "add",
+                "driver": "P1RtuDriver",
+                "equipment": "P1RtuPlc",
+                "name": "P1FastSg",
+                "scan_mode": "fast"
+            },
+            {
+                "step": "scan_group_edit",
+                "op": "edit",
+                "driver": "P1RtuDriver",
+                "equipment": "P1RtuPlc",
+                "scan_group": "P1FastSg",
+                "new_name": "P1SlowSg",
+                "scan_mode": "slow"
+            },
+            {
+                "step": "scan_group_edit",
+                "op": "delete",
+                "driver": "P1RtuDriver",
+                "equipment": "P1RtuPlc",
+                "scan_group": "P1SlowSg"
+            },
+            {
+                "step": "plc_dialog_table",
+                "op": "edit",
+                "driver": "P1RtuDriver",
+                "equipment": "P1RtuPlc",
+                "enabled": true,
+                "start_address": "%MW100",
+                "cycle_time_ms": 2000,
+                "add_functions": ["DisPageNum"]
+            },
+            // P1 #5: Secondary target properties & Target Lifecycle (list/clone/delete)
+            {
+                "step": "config",
+                "changes": {
+                    "secondary": {
+                        "eth1_dhcp_enabled": true,
+                        "eth1_dhcp_host_name": "HMI-P1-DHCP",
+                        "sram_data_flush_rate_ms": 500,
+                        "discard_queued_writes": true,
+                        "hide_mouse_cursor": true
+                    }
+                }
+            },
+            { "step": "target_lifecycle", "op": "list" },
+            { "step": "target_lifecycle", "op": "clone", "new_name": "TargetP1Clone" },
+            { "step": "target_lifecycle", "op": "clone", "new_name": "TargetP1Drop" },
+            { "step": "target_lifecycle", "op": "delete", "target": "TargetP1Drop" }
+        ]))
+        .unwrap();
+
+        let res = cfg
+            .vdz_batch(&VdzBatchRequest {
+                path: work.clone(),
+                target: None,
+                steps,
+                save_as: None,
+                overwrite: true,
+                validate_after: false,
+                fail_on_validation_errors: false,
+                dry_run: false,
+            })
+            .unwrap();
+        assert!(res.written, "{res:?}");
+        assert_eq!(res.steps_executed, 21);
+
+        // Verify P1 #4: retyped variable + CSV export.
+        let orig_target = res.target.clone();
+        let vars = cfg.file_variables(&work, Some(&orig_target), false, false).unwrap();
+        let p1_val = vars.iter().find(|v| v.name == "P1Val").expect("P1Val");
+        assert_eq!(p1_val.data_type, "REAL");
+        let csv_res = cfg
+            .vdz_variable_export_csv(&VdzVariableExportCsvRequest {
+                path: work.clone(),
+                target: Some(orig_target.clone()),
+                folder: None,
+                source: None,
+                equipment: None,
+                prefix: None,
+                language: None,
+                include_system: false,
+                include_indirect: true,
+                vijeo_version: None,
+                save_to: Some(csv_out.clone()),
+                overwrite: true,
+            })
+            .unwrap();
+        assert!(csv_res.variable_count >= 2);
+        assert!(csv_res.csv_text.contains("P1Val"), "{}", csv_res.csv_text);
+        assert!(csv_out.is_file());
+
+        // Verify P1 #1: NativeList MessageDisplay + ungrouped BoxA & LblA.
+        let objs = cfg.file_panel_objects(&work, Some(&orig_target), Some("base"), "P1Graphics").unwrap();
+        assert!(objs.objects.iter().any(|o| o.name == "MsgP1"), "{:?}", objs.objects);
+        assert!(objs.objects.iter().any(|o| o.name == "BoxA"), "{:?}", objs.objects);
+        assert!(objs.objects.iter().any(|o| o.name == "LblA"), "{:?}", objs.objects);
+
+        // Verify P1 #2: AlarmGroups via vdz_subsystems(section=alarms).
+        let subs = cfg.file_subsystems(&work, Some(&orig_target), SubsystemSection::Alarms).unwrap();
+        let alarms = subs.alarms.expect("alarms section");
+        let ag = alarms.iter().find(|a| a.name == "P1AlarmsRenamed").expect("P1AlarmsRenamed");
+        assert_eq!(ag.description, "P1 Critical Alarms");
+        assert_eq!(ag.history_records, Some(500));
+        assert_eq!(ag.log_records, Some(250));
+        assert_eq!(ag.alarm_behavior, "OptionalACK");
+        assert!(ag.save_to_file);
+        assert!(!alarms.iter().any(|a| a.name == "P1TempAlarm"));
+
+        // Verify P1 #3: Driver + multi-driver equipment + PLC Dialog Table read-back.
+        let dlg = cfg
+            .vdz_plc_dialog_table(&VdzPlcDialogTableRequest {
+                path: work.clone(),
+                target: Some(orig_target.clone()),
+                op: Some(PlcDialogTableOp::Read),
+                driver: Some("P1RtuDriver".into()),
+                equipment: Some("P1RtuPlc".into()),
+                enabled: None,
+                start_address: None,
+                read_address: None,
+                cycle_time_ms: None,
+                alarm_group_name: None,
+                alarm_group_id: None,
+                plc_time_format: None,
+                hmi_time_format: None,
+                functions: None,
+                add_functions: Vec::new(),
+                remove_functions: Vec::new(),
+                alarm_table_size: None,
+                free_format_print_table_size: None,
+                save_as: None,
+                overwrite: false,
+                dry_run: false,
+            })
+            .unwrap();
+        let tbl = dlg.table.expect("dialog table");
+        assert!(tbl.enabled);
+        assert_eq!(tbl.start_address, "%MW100");
+        assert_eq!(tbl.cycle_time_ms, 2000);
+
+        // Verify P1 #5: Secondary target properties + target lifecycle clone/delete.
+        let pcfg = cfg.file_config(&work, None).unwrap();
+        assert_eq!(pcfg.targets.len(), 2, "{:?}", pcfg.targets.iter().map(|t| &t.name).collect::<Vec<_>>());
+        assert!(pcfg.targets.iter().any(|t| t.name == "TargetP1Clone"));
+        assert!(!pcfg.targets.iter().any(|t| t.name == "TargetP1Drop"));
+        let orig_cfg = pcfg.targets.iter().find(|t| t.name == orig_target).unwrap();
+        let sec = orig_cfg.secondary.as_ref().expect("secondary config");
+        assert!(sec.eth1_dhcp_enabled);
+        assert_eq!(sec.eth1_dhcp_host_name.as_deref(), Some("HMI-P1-DHCP"));
+        assert_eq!(sec.sram_data_flush_rate_ms, 500);
+        assert!(sec.discard_queued_writes);
+        assert!(sec.hide_mouse_cursor);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

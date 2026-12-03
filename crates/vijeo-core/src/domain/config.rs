@@ -264,9 +264,56 @@ pub struct TargetConfig {
     /// Extended target settings (`PrimaryTarget/Document`: runtime/startup, download/network, WebServer/WebGate, remote management, DataSharing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extended: Option<TargetExtendedConfig>,
+    /// Secondary target settings (`PrimaryTarget/Document`: DHCP/DNS, DataLocations, SRAM flush rate, low-space notification, Windows control, Design'Air port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<TargetSecondaryConfig>,
     /// Remaining unlabeled text values from the target properties, in the order stored.
     pub other_values: Vec<String>,
     pub drivers: Vec<IoDriverConfig>,
+}
+
+/// Secondary target properties decoded from `PrimaryTarget/Document` (`version >= 0x45`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetSecondaryConfig {
+    /// `PrimaryTarget/Document` binary stream version (e.g. `0x53` = 83 in Vijeo-Designer 6.3).
+    pub version: u32,
+    // DHCP / DNS
+    pub eth1_dhcp_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eth1_dhcp_host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eth1_dns_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eth2_dhcp_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eth2_dhcp_host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eth2_dns_server: Option<String>,
+    // DataLocations
+    /// `"MainDrive"`, `"SecondaryDrive"`, or `"OptionalDrive"`.
+    pub user_application_location: String,
+    /// `"MainDrive"`, `"SecondaryDrive"`, or `"OptionalDrive"`.
+    pub web_server_files_location: String,
+    /// `"SecondaryDrive"`, `"OptionalDrive"`, or `"None"`.
+    pub runtime_data_location: String,
+    /// Secondary drive path (e.g. `"D:\\"`).
+    pub secondary_drive: String,
+    /// Optional drive path (e.g. `""` or `"E:\\"`).
+    pub optional_drive: String,
+    // SRAM / Runtime / WindowsControl / Remote
+    pub sram_data_flush_rate_ms: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_space_notification_size: Option<u16>,
+    pub discard_queued_writes: bool,
+    pub disable_key_control: bool,
+    pub hide_mouse_cursor: bool,
+    pub runtime_always_on_top: bool,
+    /// Vijeo Design'Air port (`version > 0x50`, default `6002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vjda_port: Option<u16>,
+    /// Remote management `SavePassword` flag (`version > 0x46`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_save_password: Option<bool>,
 }
 
 /// Extended target properties decoded from `PrimaryTarget/Document` (`version >= 0x45`).
@@ -704,7 +751,63 @@ pub struct TargetExtendedConfigChanges {
     pub target_discovery_enabled: Option<bool>,
 }
 
-/// Extended changes for `target_config_set`: ETH1, ETH2, target properties/rename, extended runtime/WebGate/remote settings, `DriverConfig`, and equipment.
+/// Requested edits to secondary target properties in `PrimaryTarget/Document`.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct TargetSecondaryConfigChanges {
+    // DHCP / DNS
+    #[serde(default)]
+    pub eth1_dhcp_enabled: Option<bool>,
+    #[serde(default)]
+    pub eth1_dhcp_host_name: Option<String>,
+    /// Non-empty IPv4 enables ETH1 DNS and sets the server; empty `""` disables ETH1 DNS.
+    #[serde(default)]
+    pub eth1_dns_server: Option<String>,
+    /// Requires Document `version > 0x4A`.
+    #[serde(default)]
+    pub eth2_dhcp_enabled: Option<bool>,
+    /// Requires Document `version > 0x4A`.
+    #[serde(default)]
+    pub eth2_dhcp_host_name: Option<String>,
+    /// Requires Document `version > 0x4A`. Non-empty IPv4 enables ETH2 DNS; empty `""` disables it.
+    #[serde(default)]
+    pub eth2_dns_server: Option<String>,
+    // DataLocations
+    /// `"MainDrive"` (`0`), `"SecondaryDrive"` (`1`), or `"OptionalDrive"` (`2`).
+    #[serde(default)]
+    pub user_application_location: Option<String>,
+    /// `"MainDrive"` (`0`), `"SecondaryDrive"` (`1`), or `"OptionalDrive"` (`2`).
+    #[serde(default)]
+    pub web_server_files_location: Option<String>,
+    /// `"SecondaryDrive"` (`1`), `"OptionalDrive"` (`2`), or `"None"` (`3`).
+    #[serde(default)]
+    pub runtime_data_location: Option<String>,
+    #[serde(default)]
+    pub secondary_drive: Option<String>,
+    #[serde(default)]
+    pub optional_drive: Option<String>,
+    // SRAM / Runtime / WindowsControl / Remote
+    #[serde(default)]
+    pub sram_data_flush_rate_ms: Option<u16>,
+    /// `0` disables low-space notification; `1..=1024` enables it with that size (MB).
+    #[serde(default)]
+    pub low_space_notification_size: Option<u16>,
+    #[serde(default)]
+    pub discard_queued_writes: Option<bool>,
+    #[serde(default)]
+    pub disable_key_control: Option<bool>,
+    #[serde(default)]
+    pub hide_mouse_cursor: Option<bool>,
+    #[serde(default)]
+    pub runtime_always_on_top: Option<bool>,
+    /// Requires Document `version > 0x50` (`1..=65535`).
+    #[serde(default, alias = "design_air_port")]
+    pub vjda_port: Option<u16>,
+    /// Requires Document `version > 0x46`.
+    #[serde(default)]
+    pub remote_save_password: Option<bool>,
+}
+
+/// Extended changes for `target_config_set`: ETH1, ETH2, target properties/rename, extended runtime/WebGate/remote settings, secondary settings, `DriverConfig`, and equipment.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ExtendedTargetConfigChanges {
     #[serde(default)]
@@ -716,36 +819,45 @@ pub struct ExtendedTargetConfigChanges {
     /// Extended target settings (`PrimaryTarget/Document`: buzzer, startup delay, download method, WebServer, WebGate, DataSharing, Remote Display, etc.).
     #[serde(default)]
     pub extended: Option<TargetExtendedConfigChanges>,
+    /// Secondary target settings (`PrimaryTarget/Document`: DHCP/DNS, DataLocations, SRAM flush rate, low-space notification, Windows control, Design'Air port).
+    #[serde(default)]
+    pub secondary: Option<TargetSecondaryConfigChanges>,
     #[serde(default)]
     pub drivers: Vec<DriverConfigChange>,
     #[serde(default)]
     pub equipment: Vec<ExtendedEquipmentConfigChanges>,
 }
 
-// ---------------------------------------------------------------- offline I/O (equipment and scan groups)
+// ---------------------------------------------------------------- offline I/O (equipment, scan groups, drivers, PLC dialog table)
 
-/// Request for `vdz_equipment_add`: adds/clones a Modbus TCP equipment item offline under an existing driver in a `.vdz`.
+/// Request for `vdz_equipment_add`: adds/clones an equipment item offline under an existing driver (Modbus TCP, Modbus RTU, SoMachine OMS, or any driver with an existing template equipment) in a `.vdz`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzEquipmentAddRequest {
     /// Absolute path of the `.vdz` (offline; must not be open via `project_open`).
+    #[serde(alias = "vdz_path", alias = "file")]
     pub path: PathBuf,
     /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
-    /// Existing driver name in the target (case-insensitive; `Schneider_Modbus_PDL_TCP` only).
+    /// Existing driver name in the target (case-insensitive).
     pub driver: String,
     /// Name of the new equipment (valid and unique in `ProtocolList` and `NameServer`).
     pub name: String,
     /// Existing equipment under the same driver to clone `ProtocolConfig` and `DeviceProperties` from.
-    /// Optional when the driver has 0–1 existing equipment or all existing equipment share the exact same Modbus
-    /// protocol profile; required when existing equipment under the driver have differing Modbus configurations
-    /// (so new equipment never silently inherits the first equipment's settings).
+    /// Optional when the driver has 0–1 existing equipment or all existing equipment share the exact same
+    /// protocol profile; required when existing equipment under the driver have differing configurations.
     #[serde(default)]
     pub clone_from: Option<String>,
-    /// IPv4 address of the new equipment (Modbus TCP).
+    /// Optional explicit protocol ID override (e.g. `Schneider_Modbus_PCL_TCP`, `Schneider_ModBus_PCL_ModBus_SIO`, `Schneider_PCL_OMS_Gateway3`).
+    #[serde(default)]
+    pub protocol_id: Option<String>,
+    /// Protocol-specific configuration overrides (e.g. `ip`/`ip_address`, `port`, `unit_id`, `station`/`slave_address`, `frame`, `iec`, `word_order`, `byte_order`, `plc_name`, `rack`, `slot`, `IECAddressMode`, `RawAddress`, or generic `Key=Value` keys).
+    #[serde(default)]
+    pub config_overrides: std::collections::BTreeMap<String, String>,
+    /// IPv4 address of the new equipment (Modbus TCP / network drivers).
     #[serde(default)]
     pub ip_address: Option<String>,
-    /// TCP port of the new equipment (Modbus TCP).
+    /// TCP port of the new equipment (Modbus TCP / network drivers).
     #[serde(default)]
     pub port: Option<u16>,
     /// Unit ID of the new equipment (Modbus TCP, 0–255).
@@ -831,25 +943,48 @@ pub struct VdzEquipmentRemoveResult {
     pub notes: Vec<String>,
 }
 
-/// Request for `vdz_scangroup_edit`: edits scan rate (4 Vijeo modes: `fast`, `medium`, `slow`, `user_defined` `MM:SS`)
-/// and/or renames a scan group in a `.vdz`. Can target by `equipment` directly when the equipment has a single (default) scan group.
+/// Operation for `vdz_scangroup_edit` and `VdzBatchStep::ScanGroupEdit`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanGroupOp {
+    /// Edit scan rate and/or rename an existing scan group (default).
+    #[default]
+    Edit,
+    /// Add a new scan group to an equipment item (optionally cloning from `clone_from`).
+    Add,
+    /// Delete an existing scan group from an equipment item (refuses if last scan group or referenced by variables).
+    Delete,
+}
+
+/// Request for `vdz_scangroup_edit`: edits scan rate (4 Vijeo modes: `fast`, `medium`, `slow`, `user_defined` `MM:SS`),
+/// renames, adds (`op: "add"`), or deletes (`op: "delete"`) a scan group in a `.vdz`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct VdzScanGroupEditRequest {
     /// Absolute path of the `.vdz` (offline; must not be open via `project_open`).
+    #[serde(alias = "vdz_path", alias = "file")]
     pub path: PathBuf,
     /// Target (optional if the project has only one).
     #[serde(default)]
     pub target: Option<String>,
+    /// Operation: `"edit"` (default), `"add"`, or `"delete"`.
+    #[serde(default)]
+    pub op: ScanGroupOp,
     /// Driver name (optional if the scan group or equipment is unique in the target).
     #[serde(default)]
     pub driver: Option<String>,
-    /// Equipment name (case-insensitive). If `scan_group` is omitted, targets this equipment's single/default scan group.
+    /// Equipment name (case-insensitive). Required for `op: "add"`; if `scan_group` is omitted for `op: "edit"`, targets this equipment's single/default scan group.
     #[serde(default)]
     pub equipment: Option<String>,
     /// Current scan group name (case-insensitive; optional if `equipment` is specified and has a single scan group).
     #[serde(default)]
     pub scan_group: Option<String>,
-    /// New scan group name (updates `DeviceList`, `/Services/NameServer`, and `/Services/TagDatabase` block 4010 when matched).
+    /// Scan group name for `op: "add"` (or target scan group name for `op: "delete"`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Existing scan group on the same equipment to clone `DeviceProperties` from (`op: "add"`).
+    #[serde(default)]
+    pub clone_from: Option<String>,
+    /// New scan group name (for `op: "edit"`, updates `DeviceList`, `/Services/NameServer`, and `/Services/TagDatabase` block 4010; for `op: "add"`, fallback if `name` is omitted).
     #[serde(default)]
     pub new_name: Option<String>,
     /// Scan rate mode: `"fast"` (50 ms), `"medium"` (250 ms), `"slow"` (1000 ms), or `"user_defined"` (`00:02`..=`60:00`, default `00:05`).
@@ -861,6 +996,9 @@ pub struct VdzScanGroupEditRequest {
     /// New scan rate in milliseconds (`50`, `250`, `1000`, or whole seconds `2000..=3600000`; updates `DeviceProperties`).
     #[serde(default)]
     pub scan_rate_ms: Option<u32>,
+    /// Optional force flag for `op: "delete"` (Vijeo still prevents deleting the last scan group on an equipment or one referenced by variables).
+    #[serde(default)]
+    pub force: bool,
     /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
     #[serde(default)]
     pub save_as: Option<PathBuf>,
@@ -885,6 +1023,211 @@ pub struct VdzScanGroupEditResult {
     pub scan_group: ScanGroupInfo,
     pub changes: Vec<ConfigChange>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Operation for `vdz_driver_edit` and `VdzBatchStep::DriverEdit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverEditOp {
+    /// Add a built-in driver family (`modbus_tcp`, `modbus_rtu`, `somachine`).
+    Add,
+    /// Delete a driver (and optionally its equipments with `force: true`; always refuses if referenced by variables).
+    Delete,
+    /// Import a driver (and optionally its equipments/scan groups) from another `.vdz`/`.SwxCF`.
+    Import,
+}
+
+/// Request for `vdz_driver_edit`: adds, deletes, or imports an I/O Manager driver offline in a `.vdz`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzDriverEditRequest {
+    /// Absolute path of the destination `.vdz` (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Operation: `"add"`, `"delete"`, or `"import"`.
+    pub op: DriverEditOp,
+    /// Driver name to delete (required for `delete`), or custom driver name for `add`.
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// Built-in driver family for `op: "add"` (`modbus_tcp`, `modbus_rtu`, `somachine`, or driver ID).
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Required with `op: "delete"` when the driver still has equipments (always refuses if any variable references its scan groups).
+    #[serde(default)]
+    pub force: bool,
+    /// Source `.vdz` or `.SwxCF` path for `op: "import"`.
+    #[serde(default)]
+    pub from_vdz: Option<PathBuf>,
+    /// Source target name or storage in `from_vdz` (optional if source has one target).
+    #[serde(default)]
+    pub source_target: Option<String>,
+    /// Source driver name in `from_vdz` (optional if source target has one driver).
+    #[serde(default)]
+    pub source_driver: Option<String>,
+    /// New driver name for `op: "import"` (or `op: "add"`).
+    #[serde(default)]
+    pub new_name: Option<String>,
+    /// Whether to also import equipments and scan groups during `op: "import"` (defaults to `true`).
+    #[serde(default = "super::default_true")]
+    pub include_equipments: bool,
+    /// Optional prefix prepended to imported equipment names to avoid collisions.
+    #[serde(default)]
+    pub equipment_name_prefix: Option<String>,
+    /// Optional `DriverConfig` overrides (`Key=Value`; `null` removes key) for `add`/`import`.
+    #[serde(default)]
+    pub driver_config_overrides: std::collections::BTreeMap<String, Option<String>>,
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Validate and preview changes only, without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_driver_edit`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzDriverEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub op: DriverEditOp,
+    pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_id: Option<String>,
+    pub storage: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equipments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Operation for `vdz_plc_dialog_table` and `VdzBatchStep::PlcDialogTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlcDialogTableOp {
+    /// List PLC Dialog Table configuration for every equipment in the target.
+    List,
+    /// Read PLC Dialog Table configuration for one equipment.
+    Read,
+    /// Edit PLC Dialog Table settings for one equipment.
+    Edit,
+}
+
+/// Decoded PLC Dialog Table configuration for a single equipment (`DeviceList`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlcDialogTableInfo {
+    pub driver: String,
+    pub driver_storage: String,
+    pub equipment: String,
+    pub equipment_storage: String,
+    pub enabled: bool,
+    pub start_address: String,
+    pub read_address: String,
+    pub cycle_time_ms: u32,
+    pub alarm_group_id: u32,
+    pub alarm_group_name: String,
+    /// `"Hex"` or `"BCD"`.
+    pub plc_time_format: String,
+    /// `"Hex"` or `"BCD"`.
+    pub hmi_time_format: String,
+    pub function_ids: Vec<u32>,
+    pub functions: Vec<String>,
+    pub alarm_table_size: i16,
+    pub free_format_print_table_size: i16,
+}
+
+/// Request for `vdz_plc_dialog_table`: lists, reads, or edits an equipment's PLC Dialog Table offline in a `.vdz`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzPlcDialogTableRequest {
+    /// Absolute path of the `.vdz` (or `.SwxCF` for read/list).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Operation: `"list"`, `"read"`, or `"edit"`. Defaults to `"list"` when `equipment` is omitted, `"read"` when `equipment` is set without edit fields, or `"edit"` when edit fields are provided.
+    #[serde(default)]
+    pub op: Option<PlcDialogTableOp>,
+    /// Driver name (optional if `equipment` is unique in the target).
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// Equipment name (required for `"read"` and `"edit"`).
+    #[serde(default)]
+    pub equipment: Option<String>,
+    /// Enable or disable the PLC Dialog Table.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Base/write address (e.g. `"%MW100"`, `"400001"`).
+    #[serde(default)]
+    pub start_address: Option<String>,
+    /// Explicit read address override (auto-computed for numeric-suffix addresses when omitted).
+    #[serde(default)]
+    pub read_address: Option<String>,
+    /// Polling cycle time in milliseconds.
+    #[serde(default)]
+    pub cycle_time_ms: Option<u32>,
+    /// Alarm group name for alarm dialog table functions.
+    #[serde(default)]
+    pub alarm_group_name: Option<String>,
+    /// Explicit alarm group ID override.
+    #[serde(default)]
+    pub alarm_group_id: Option<u32>,
+    /// PLC time format: `"hex"` or `"bcd"`.
+    #[serde(default)]
+    pub plc_time_format: Option<String>,
+    /// HMI time format: `"hex"` or `"bcd"`.
+    #[serde(default)]
+    pub hmi_time_format: Option<String>,
+    /// Replaces the entire enabled dialog table function list (IDs `1..=35`, canonical names, or aliases like `PanelChange`, `SetTerminalClock`, `DisplayedPanelNumber`, `CommunicationControl`).
+    #[serde(default)]
+    pub functions: Option<Vec<String>>,
+    /// Functions to add to the enabled list.
+    #[serde(default)]
+    pub add_functions: Vec<String>,
+    /// Functions to remove from the enabled list.
+    #[serde(default)]
+    pub remove_functions: Vec<String>,
+    /// Alarm table size.
+    #[serde(default)]
+    pub alarm_table_size: Option<i16>,
+    /// Free-format print table size.
+    #[serde(default)]
+    pub free_format_print_table_size: Option<i16>,
+    /// Save to another `.vdz` (absolute path, `op: "edit"`). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Validate and preview changes only, without writing (`op: "edit"`).
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_plc_dialog_table`.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct VdzPlcDialogTableResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub op: PlcDialogTableOp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<PlcDialogTableInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<PlcDialogTableInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<ConfigChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 

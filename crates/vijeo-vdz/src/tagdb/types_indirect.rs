@@ -1,12 +1,19 @@
 //! Structured data types (`4003`), structure instances (`4005`), and indirect variables (`0x5F`/`0x60`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::edit::{Settings, CREATABLE_TYPES};
-use super::props::{encode_props, get, initial, set, set_text, Prop};
-use super::{class_header, prop, put_u32, splice, u32_at, utf16_bytes, DataType, TagDb, Var, CLS_TYPE, CLS_VAR, MARK};
+use super::edit::{retype_scalar_props, Settings, CREATABLE_TYPES};
+use super::props::{encode_props, get, initial, parse_props, set, set_text, Prop};
+use super::{
+    class_header, find_all, find_from, prop, put_u32, splice, u32_at, utf16, utf16_bytes, DataType,
+    TagDb, Var, CLS_TEMPLATE, CLS_TYPE, CLS_VAR, MARK,
+};
+
+/// Block `4008` (`0x0FA8`): `TagDatabase` ↔ `NameServer` mapping table for named UDTs,
+/// target root containers, and per-structure member name containers.
+const CLS_NS_MAP: u32 = 4008;
 
 /// Member specification when creating a structured data type (`4003`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,14 +25,448 @@ pub struct MemberSpec {
     pub string_bytes: Option<u32>,
 }
 
+/// Rename specification for an existing member inside [`DataTypeChanges`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRename {
+    pub old_name: String,
+    pub new_name: String,
+}
+
+/// Retype specification for an existing member inside [`DataTypeChanges`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRetype {
+    pub name: String,
+    pub data_type: String,
+    /// Byte length when `data_type` is `STRING` (default 20).
+    #[serde(default)]
+    pub string_bytes: Option<u32>,
+}
+
+/// Changes to apply to an existing named structured data type (UDT, `4003` kind 5).
+///
+/// Operations are validated and applied in the following order:
+/// 1. `remove_members`
+/// 2. `rename_members`
+/// 3. `retype_members` (matches post-rename member names)
+/// 4. `add_members`
+/// 5. `new_name` (rename the UDT itself)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataTypeChanges {
+    /// Optional new name for the UDT itself.
+    #[serde(default)]
+    pub new_name: Option<String>,
+    /// New members to append to the UDT.
+    #[serde(default)]
+    pub add_members: Vec<MemberSpec>,
+    /// Existing member names (case-insensitive) to remove from the UDT.
+    #[serde(default)]
+    pub remove_members: Vec<String>,
+    /// Existing members to rename.
+    #[serde(default)]
+    pub rename_members: Vec<MemberRename>,
+    /// Existing members to retype (or resize `string_bytes` for `STRING`).
+    #[serde(default)]
+    pub retype_members: Vec<MemberRetype>,
+}
+
+/// Summary returned by [`TagDb::edit_data_type`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataTypeEditReport {
+    pub key: u32,
+    pub old_name: String,
+    pub new_name: String,
+    pub members_added: Vec<String>,
+    pub members_removed: Vec<String>,
+    pub members_renamed: Vec<(String, String)>,
+    pub members_retyped: Vec<(String, String, String)>,
+    /// Existing structure variable instances across all targets whose child elements were synchronized.
+    pub instances_updated: Vec<String>,
+}
+
+/// References to a structured data type across all targets and other UDTs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataTypeReferences {
+    pub key: u32,
+    pub name: String,
+    /// Variables using this UDT across all targets: `(target_index, variable_name)`.
+    pub variables: Vec<(usize, String)>,
+    /// Other UDTs containing a member of this UDT type: `(udt_name, member_name)`.
+    pub udts: Vec<(String, String)>,
+}
+
+/// Summary returned by [`TagDb::delete_data_type`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataTypeDeleteReport {
+    pub key: u32,
+    pub name: String,
+    /// Variables deleted when `force == true` (`(target_index, variable_name)`).
+    pub deleted_variables: Vec<(usize, String)>,
+}
+
+/// Parsed `4003` named/anonymous `StructureType` record with exact byte bounds in `TagDb::b`.
+#[derive(Debug, Clone)]
+struct UdtRecord {
+    start: usize,
+    end: usize,
+    is_anonymous: bool,
+    name: String,
+    key: u32,
+    next_member_index: u32,
+    members: Vec<UdtMember>,
+}
+
+#[derive(Debug, Clone)]
+struct UdtMember {
+    idx: u32,
+    name: String,
+    code: u32,
+    props: Vec<Prop>,
+}
+
+/// Per-structure member name mapping in block `4008`.
+#[derive(Debug, Clone)]
+struct MemberNsTable {
+    type_key: u32,
+    ns_group: u32,
+    entries: Vec<(u32, u32)>,
+}
+
+/// Parsed block `4008` (`TagDatabase` ↔ `NameServer` mapping table).
+#[derive(Debug, Clone)]
+struct Block4008 {
+    start: usize,
+    end: usize,
+    udt_ns_group: u32,
+    named_udts: Vec<(u32, u32)>,
+    targets: Vec<(u32, u32)>,
+    member_tables: Vec<MemberNsTable>,
+}
+
+impl Block4008 {
+    fn parse(b: &[u8]) -> Option<Self> {
+        let starts = find_all(b, &class_header(CLS_NS_MAP));
+        for &start in starts.iter().rev() {
+            let mut q = start + 8;
+            let udt_ns_group = u32_at(b, q)?;
+            let n_udts = u32_at(b, q + 4)? as usize;
+            if n_udts > 4096 {
+                continue;
+            }
+            q += 8;
+            let mut named_udts = Vec::with_capacity(n_udts);
+            let mut ok = true;
+            for _ in 0..n_udts {
+                let (Some(k), Some(nid)) = (u32_at(b, q), u32_at(b, q + 4)) else {
+                    ok = false;
+                    break;
+                };
+                named_udts.push((k, nid));
+                q += 8;
+            }
+            if !ok {
+                continue;
+            }
+            let Some(n_targets) = u32_at(b, q).map(|v| v as usize) else { continue };
+            if n_targets > 256 {
+                continue;
+            }
+            q += 4;
+            let mut targets = Vec::with_capacity(n_targets);
+            for _ in 0..n_targets {
+                let (Some(tid), Some(grp)) = (u32_at(b, q), u32_at(b, q + 4)) else {
+                    ok = false;
+                    break;
+                };
+                targets.push((tid, grp));
+                q += 8;
+            }
+            if !ok {
+                continue;
+            }
+            let Some(n_mt) = u32_at(b, q).map(|v| v as usize) else { continue };
+            if n_mt > 4096 {
+                continue;
+            }
+            q += 4;
+            let mut member_tables = Vec::with_capacity(n_mt);
+            for _ in 0..n_mt {
+                let (Some(tkey), Some(mgrp), Some(nm)) = (u32_at(b, q), u32_at(b, q + 4), u32_at(b, q + 8)) else {
+                    ok = false;
+                    break;
+                };
+                if nm > 2048 {
+                    ok = false;
+                    break;
+                }
+                q += 12;
+                let mut entries = Vec::with_capacity(nm as usize);
+                for _ in 0..nm {
+                    let (Some(midx), Some(nid)) = (u32_at(b, q), u32_at(b, q + 4)) else {
+                        ok = false;
+                        break;
+                    };
+                    entries.push((midx, nid));
+                    q += 8;
+                }
+                if !ok {
+                    break;
+                }
+                member_tables.push(MemberNsTable { type_key: tkey, ns_group: mgrp, entries });
+            }
+            if ok && b.get(q..q + 4) == Some(&MARK[..]) {
+                return Some(Block4008 {
+                    start,
+                    end: q + 4,
+                    udt_ns_group,
+                    named_udts,
+                    targets,
+                    member_tables,
+                });
+            }
+        }
+        None
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(class_header(CLS_NS_MAP));
+        out.extend(self.udt_ns_group.to_le_bytes());
+        out.extend((self.named_udts.len() as u32).to_le_bytes());
+        for &(k, nid) in &self.named_udts {
+            out.extend(k.to_le_bytes());
+            out.extend(nid.to_le_bytes());
+        }
+        out.extend((self.targets.len() as u32).to_le_bytes());
+        for &(tid, grp) in &self.targets {
+            out.extend(tid.to_le_bytes());
+            out.extend(grp.to_le_bytes());
+        }
+        out.extend((self.member_tables.len() as u32).to_le_bytes());
+        for mt in &self.member_tables {
+            out.extend(mt.type_key.to_le_bytes());
+            out.extend(mt.ns_group.to_le_bytes());
+            out.extend((mt.entries.len() as u32).to_le_bytes());
+            for &(midx, nid) in &mt.entries {
+                out.extend(midx.to_le_bytes());
+                out.extend(nid.to_le_bytes());
+            }
+        }
+        out.extend(MARK);
+        out
+    }
+}
+
+fn parse_member_type_code(data_type: &str, mname: &str, string_bytes: Option<u32>) -> Result<(u32, Vec<Prop>), String> {
+    // In 4003 records, BOOL is 1 (in 4005 variables, BOOL omits prop::TYPE).
+    let code = match data_type.trim().to_ascii_uppercase().as_str() {
+        "BOOL" => 1u32,
+        "REAL" => 2,
+        "STRING" => 3,
+        "INTEGER" => 7,
+        "INT" => 8,
+        "UINT" => 9,
+        "DINT" => 10,
+        "UDINT" => 11,
+        other => {
+            return Err(format!(
+                "unsupported UDT member type '{other}' (BOOL/INT/UINT/DINT/UDINT/Integer/REAL/STRING)"
+            ))
+        }
+    };
+    let mut mprops = Vec::new();
+    if code == 3 {
+        let bytes = string_bytes.unwrap_or(20);
+        if !(1..=1024).contains(&bytes) {
+            return Err(format!("string_bytes for '{mname}' out of range (1..=1024)"));
+        }
+        mprops.push(Prop::u32_value(prop::BYTES, 3, bytes));
+    } else if string_bytes.is_some() {
+        return Err(format!("string_bytes on '{mname}' is only valid for STRING"));
+    }
+    Ok((code, mprops))
+}
+
+fn validate_udt_identifier(label: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() >= 64 || name.contains('.') {
+        return Err(format!("invalid {label}: '{name}'"));
+    }
+    vijeo_core::validate::vijeo_var_name(name).map_err(|e| format!("invalid {label} '{name}': {e}"))
+}
+
+fn parse_all_udt_records(b: &[u8]) -> Vec<UdtRecord> {
+    let bound = find_from(b, &class_header(CLS_TEMPLATE), 0).unwrap_or(b.len());
+    let starts = find_all(&b[..bound], &class_header(CLS_TYPE));
+    let mut out = Vec::new();
+    for &start in &starts {
+        let p = start + 8;
+        let (Some(kind), Some(n)) = (u32_at(b, p), u32_at(b, p + 4)) else { continue };
+        if kind != 5 || !(1..64).contains(&n) {
+            continue;
+        }
+        let Some(name) = b.get(p + 8..p + 8 + 2 * n as usize).and_then(utf16) else { continue };
+        let mut q = p + 8 + 2 * n as usize;
+        let is_anonymous = if b.get(q) == Some(&1) && b.get(q + 1..q + 9) == Some(&[0u8; 8][..]) {
+            q += 9;
+            true
+        } else {
+            let mut zeros = 0usize;
+            while b.get(q) == Some(&0) {
+                q += 1;
+                zeros += 1;
+            }
+            if zeros < 9 {
+                continue;
+            }
+            false
+        };
+        let (Some(key), Some(next_member_index), Some(count)) = (u32_at(b, q), u32_at(b, q + 4), u32_at(b, q + 8)) else {
+            continue;
+        };
+        if count >= 1024 {
+            continue;
+        }
+        let mut members = Vec::with_capacity(count as usize);
+        let mut m = q + 12;
+        let mut ok = true;
+        for _ in 0..count {
+            let (Some(idx), Some(len)) = (u32_at(b, m), u32_at(b, m + 4)) else {
+                ok = false;
+                break;
+            };
+            let Some(mname) = b.get(m + 8..m + 8 + 2 * len as usize).and_then(utf16) else {
+                ok = false;
+                break;
+            };
+            let after_name = m + 8 + 2 * len as usize;
+            let Some(code) = u32_at(b, after_name) else {
+                ok = false;
+                break;
+            };
+            let Some((mprops, mend)) = parse_props(b, after_name + 8) else {
+                ok = false;
+                break;
+            };
+            members.push(UdtMember { idx, name: mname, code, props: mprops });
+            m = mend;
+        }
+        let mark_at = m + 4 + 4 * count as usize;
+        if ok && u32_at(b, m) == Some(count) && b.get(mark_at..mark_at + 4) == Some(&MARK[..]) {
+            out.push(UdtRecord {
+                start,
+                end: mark_at + 4,
+                is_anonymous,
+                name,
+                key,
+                next_member_index,
+                members,
+            });
+        }
+    }
+    out
+}
+
+fn encode_udt_record(name: &str, key: u32, next_member_index: u32, members: &[UdtMember]) -> Vec<u8> {
+    let mut encoded_members = Vec::new();
+    for m in members {
+        encoded_members.extend(m.idx.to_le_bytes());
+        encoded_members.extend((m.name.encode_utf16().count() as u32).to_le_bytes());
+        encoded_members.extend(utf16_bytes(&m.name));
+        encoded_members.extend(m.code.to_le_bytes());
+        encoded_members.extend(0u32.to_le_bytes());
+        encoded_members.extend(encode_props(&m.props));
+    }
+    let count = members.len() as u32;
+    let mut rec = Vec::new();
+    rec.extend(class_header(CLS_TYPE));
+    rec.extend(5u32.to_le_bytes()); // kind = 5 (StructureType)
+    rec.extend((name.encode_utf16().count() as u32).to_le_bytes());
+    rec.extend(utf16_bytes(name));
+    rec.extend([0u8; 9]); // flag 0 (named UDT) + 8 zero bytes
+    rec.extend(key.to_le_bytes());
+    rec.extend(next_member_index.to_le_bytes());
+    rec.extend(count.to_le_bytes());
+    rec.extend(encoded_members);
+    rec.extend(count.to_le_bytes());
+    for m in members {
+        rec.extend(m.idx.to_le_bytes());
+    }
+    rec.extend(MARK);
+    rec
+}
+
+/// Adapts an existing structure element's properties when its UDT member type changes from `old_ty` to `new_ty`.
+fn adapt_member_instance_props(
+    existing: &[Prop],
+    old_ty: &str,
+    new_ty: &str,
+    default_member_props: &[Prop],
+    external: bool,
+) -> Result<Vec<Prop>, String> {
+    let mut props = existing.to_vec();
+    let new_code = CREATABLE_TYPES
+        .iter()
+        .find(|(t, _)| t.eq_ignore_ascii_case(new_ty))
+        .map(|(_, c)| *c)
+        .unwrap_or(0);
+    let string_bytes = if new_ty == "STRING" {
+        get(default_member_props, prop::BYTES).and_then(Prop::int)
+    } else {
+        None
+    };
+    retype_scalar_props(&mut props, old_ty, new_ty, new_code, string_bytes, external, false)?;
+    Ok(props)
+}
+
 impl TagDb {
-    /// Creates a structured data type (`4003`, class 5, verified against `TEWdgtVal`/`TEWdgtConf` in 6.3).
+    /// Replaces block `4008` in `self.b` and updates in-memory offsets.
+    fn write_block_4008(&mut self, blk: &Block4008) {
+        let enc = blk.encode();
+        let delta = enc.len() as isize - (blk.end - blk.start) as isize;
+        splice(&mut self.b, blk.start, blk.end, &enc);
+        self.shift_b(blk.end, delta);
+    }
+
+    /// Registers a named UDT (`key`, `name`, `members`) in `NameServer` and block `4008` if block `4008` exists.
+    fn register_udt_in_ns(&mut self, key: u32, name: &str, members: &[(u32, String)]) -> Result<(), String> {
+        let Some(mut blk) = Block4008::parse(&self.b) else {
+            return Ok(());
+        };
+        let Some(udt_node) = self.names.node_of_group(blk.udt_ns_group) else {
+            return Ok(());
+        };
+        let udt_name_id = self.new_name_id();
+        self.ns_add_entry(udt_node, udt_name_id, name)?;
+        blk.named_udts.retain(|&(k, _)| k != key);
+        blk.named_udts.push((key, udt_name_id));
+
+        let member_ns_group = self.new_name_id();
+        self.ns_add_container(member_ns_group)?;
+        let m_node = self
+            .names
+            .node_of_group(member_ns_group)
+            .ok_or("newly created UDT member container missing from NameServer")?;
+        let mut m_entries = Vec::with_capacity(members.len());
+        for (midx, mname) in members {
+            let nid = self.new_name_id();
+            self.ns_add_entry(m_node, nid, mname)?;
+            m_entries.push((*midx, nid));
+        }
+        blk.member_tables.retain(|mt| mt.type_key != key);
+        blk.member_tables.push(MemberNsTable {
+            type_key: key,
+            ns_group: member_ns_group,
+            entries: m_entries,
+        });
+        self.write_block_4008(&blk);
+        Ok(())
+    }
+
+    /// Creates a structured data type (`4003`, class 5, verified against `TEWdgtVal`/`TEWdgtConf` in 6.3),
+    /// also registering its name and member container in `NameServer` and block `4008`.
     /// Returns the assigned type key (`key`).
     pub fn add_data_type(&mut self, name: &str, members: &[MemberSpec]) -> Result<u32, String> {
         let name = name.trim();
-        if name.is_empty() || name.len() >= 64 || name.contains('.') {
-            return Err(format!("invalid data type name: '{name}'"));
-        }
+        validate_udt_identifier("data type name", name)?;
         if members.is_empty() || members.len() >= 1024 {
             return Err("a structured data type requires between 1 and 1023 members".into());
         }
@@ -35,69 +476,27 @@ impl TagDb {
         if self.types_count_at == 0 || self.types_end == 0 || self.next_type_key_at == 0 {
             return Err("type table (4002/4003) not found in TagDatabase".into());
         }
-        let mut seen = std::collections::BTreeSet::new();
-        let mut encoded_members = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut udt_members = Vec::with_capacity(members.len());
         let mut parsed_members = Vec::with_capacity(members.len());
         let mut parsed_member_props = BTreeMap::new();
         for (idx0, m) in members.iter().enumerate() {
             let mname = m.name.trim();
-            if mname.is_empty() || mname.contains('.') {
-                return Err(format!("invalid member name: '{mname}'"));
-            }
+            validate_udt_identifier("member name", mname)?;
             if !seen.insert(mname.to_ascii_lowercase()) {
                 return Err(format!("duplicate member '{mname}' in type '{name}'"));
             }
-            // In 4003 records, BOOL is 1 (in 4005 variables, BOOL omits prop::TYPE).
-            let code = match m.data_type.trim().to_ascii_uppercase().as_str() {
-                "BOOL" => 1u32,
-                "REAL" => 2,
-                "STRING" => 3,
-                "INTEGER" => 7,
-                "INT" => 8,
-                "UINT" => 9,
-                "DINT" => 10,
-                "UDINT" => 11,
-                other => return Err(format!("unsupported UDT member type '{other}' (BOOL/INT/UINT/DINT/UDINT/Integer/REAL/STRING)")),
-            };
+            let (code, mprops) = parse_member_type_code(&m.data_type, mname, m.string_bytes)?;
             let idx = (idx0 as u32) + 1;
-            let mut mprops = Vec::new();
-            if code == 3 {
-                let bytes = m.string_bytes.unwrap_or(20);
-                if !(1..=1024).contains(&bytes) {
-                    return Err(format!("string_bytes for '{mname}' out of range (1..=1024)"));
-                }
-                mprops.push(Prop::u32_value(prop::BYTES, 3, bytes));
-            } else if m.string_bytes.is_some() {
-                return Err(format!("string_bytes on '{mname}' is only valid for STRING"));
-            }
-            encoded_members.extend(idx.to_le_bytes());
-            encoded_members.extend((mname.encode_utf16().count() as u32).to_le_bytes());
-            encoded_members.extend(utf16_bytes(mname));
-            encoded_members.extend(code.to_le_bytes());
-            encoded_members.extend(0u32.to_le_bytes());
-            encoded_members.extend(encode_props(&mprops));
             parsed_members.push((idx, mname.to_owned(), code));
             if !mprops.is_empty() {
-                parsed_member_props.insert(idx, mprops);
+                parsed_member_props.insert(idx, mprops.clone());
             }
+            udt_members.push(UdtMember { idx, name: mname.to_owned(), code, props: mprops });
         }
         let key = u32_at(&self.b, self.next_type_key_at).ok_or("next type key is unreadable")?;
-        let count = members.len() as u32;
-        let mut rec = Vec::new();
-        rec.extend(class_header(CLS_TYPE));
-        rec.extend(5u32.to_le_bytes()); // kind = 5 (StructureType)
-        rec.extend((name.encode_utf16().count() as u32).to_le_bytes());
-        rec.extend(utf16_bytes(name));
-        rec.extend([0u8; 9]); // flag 0 (named UDT) + 8 zero bytes
-        rec.extend(key.to_le_bytes());
-        rec.extend((count + 1).to_le_bytes()); // next_member_index
-        rec.extend(count.to_le_bytes());
-        rec.extend(encoded_members);
-        rec.extend(count.to_le_bytes());
-        for i in 1..=count {
-            rec.extend(i.to_le_bytes());
-        }
-        rec.extend(MARK);
+        let count = udt_members.len() as u32;
+        let rec = encode_udt_record(name, key, count + 1, &udt_members);
 
         let at = self.types_end;
         let rec_len = rec.len();
@@ -106,9 +505,483 @@ impl TagDb {
         put_u32(&mut self.b, self.types_count_at, tc);
         put_u32(&mut self.b, self.next_type_key_at + rec_len, key + 1);
         self.shift_b(at, rec_len as isize);
-        self.types.push(DataType { key, name: name.to_owned(), members: parsed_members, member_props: parsed_member_props, window: Vec::new() });
+        self.types.push(DataType {
+            key,
+            name: name.to_owned(),
+            members: parsed_members,
+            member_props: parsed_member_props,
+            window: Vec::new(),
+        });
+        let ns_members: Vec<(u32, String)> = udt_members.iter().map(|m| (m.idx, m.name.clone())).collect();
+        self.register_udt_in_ns(key, name, &ns_members)?;
         self.reindex()?;
         Ok(key)
+    }
+
+    /// Finds all references to a named structured data type across every target and other UDTs.
+    pub fn data_type_references(&mut self, name: &str) -> Result<DataTypeReferences, String> {
+        let name = name.trim();
+        let rec = parse_all_udt_records(&self.b)
+            .into_iter()
+            .find(|r| !r.is_anonymous && r.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("named structured data type '{name}' not found"))?;
+        let udts: Vec<(String, String)> = self
+            .types
+            .iter()
+            .filter(|t| t.key != rec.key)
+            .flat_map(|t| {
+                t.members
+                    .iter()
+                    .filter(|m| m.2 == rec.key)
+                    .map(|m| (t.name.clone(), m.1.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let orig_active = self.active;
+        let mut variables = Vec::new();
+        for k in 0..self.targets {
+            if k != self.active {
+                self.select(k).map_err(|e| e.to_string())?;
+            }
+            for v in &self.vars {
+                if get(&v.props, prop::TYPE).and_then(Prop::int) == Some(rec.key) {
+                    variables.push((k, v.name.clone()));
+                }
+            }
+        }
+        if self.active != orig_active {
+            self.select(orig_active).map_err(|e| e.to_string())?;
+        }
+        Ok(DataTypeReferences { key: rec.key, name: rec.name, variables, udts })
+    }
+
+    /// Edits an existing named structured data type (`4003`, kind 5): renames the UDT and/or adds, removes,
+    /// renames, or retypes members, keeping `4003`, block `4008`, `NameServer`, and all existing structure
+    /// variable instances across every target synchronized atomically.
+    pub fn edit_data_type(&mut self, name: &str, changes: &DataTypeChanges) -> Result<DataTypeEditReport, String> {
+        let name = name.trim();
+        let rec = parse_all_udt_records(&self.b)
+            .into_iter()
+            .find(|r| !r.is_anonymous && r.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                if parse_all_udt_records(&self.b).iter().any(|r| r.is_anonymous && r.name.eq_ignore_ascii_case(name)) {
+                    format!("'{name}' is a system anonymous structure and cannot be edited")
+                } else {
+                    format!("named structured data type '{name}' not found")
+                }
+            })?;
+
+        let old_name = rec.name.clone();
+        let final_name = match changes.new_name.as_deref().map(str::trim) {
+            Some(nn) if !nn.is_empty() => {
+                validate_udt_identifier("data type name", nn)?;
+                if !nn.eq_ignore_ascii_case(&old_name)
+                    && self.types.iter().any(|t| t.key != rec.key && t.name.eq_ignore_ascii_case(nn))
+                {
+                    return Err(format!("data type '{nn}' already exists"));
+                }
+                nn.to_owned()
+            }
+            Some(_) => return Err("new_name cannot be empty".into()),
+            None => old_name.clone(),
+        };
+
+        let mut members = rec.members.clone();
+        let mut next_idx = rec
+            .next_member_index
+            .max(members.iter().map(|m| m.idx).max().unwrap_or(0) + 1);
+
+        let mut removed_indices: Vec<u32> = Vec::new();
+        let mut removed_names: Vec<String> = Vec::new();
+        let mut renamed_pairs: Vec<(u32, String, String)> = Vec::new();
+        let mut retyped_map: BTreeMap<u32, (u32, u32, String)> = BTreeMap::new(); // midx -> (old_code, new_code, mname)
+        let mut added_entries: Vec<(u32, String, u32)> = Vec::new();
+
+        // 1. Remove members
+        for rm in &changes.remove_members {
+            let rm = rm.trim();
+            let pos = members
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(rm))
+                .ok_or_else(|| format!("type '{old_name}' has no member '{rm}'"))?;
+            let m = members.remove(pos);
+            removed_indices.push(m.idx);
+            removed_names.push(m.name);
+        }
+
+        // 2. Rename members
+        for rn in &changes.rename_members {
+            let old_m = rn.old_name.trim();
+            let new_m = rn.new_name.trim();
+            validate_udt_identifier("member name", new_m)?;
+            let pos = members
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(old_m))
+                .ok_or_else(|| format!("type '{old_name}' has no member '{old_m}'"))?;
+            let idx = members[pos].idx;
+            if members
+                .iter()
+                .enumerate()
+                .any(|(i, m)| i != pos && m.name.eq_ignore_ascii_case(new_m))
+            {
+                return Err(format!("member '{new_m}' already exists in type '{final_name}'"));
+            }
+            let prev = members[pos].name.clone();
+            if prev != new_m {
+                members[pos].name = new_m.to_owned();
+                renamed_pairs.push((idx, prev, new_m.to_owned()));
+            }
+        }
+
+        // 3. Retype members
+        for rt in &changes.retype_members {
+            let mname = rt.name.trim();
+            let pos = members
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(mname))
+                .ok_or_else(|| format!("type '{old_name}' has no member '{mname}'"))?;
+            let (new_code, new_props) = parse_member_type_code(&rt.data_type, &members[pos].name, rt.string_bytes)?;
+            let old_code = members[pos].code;
+            let idx = members[pos].idx;
+            let canonical_name = members[pos].name.clone();
+            members[pos].code = new_code;
+            members[pos].props = new_props;
+            retyped_map.insert(idx, (old_code, new_code, canonical_name));
+        }
+
+        // 4. Add members
+        for add in &changes.add_members {
+            let mname = add.name.trim();
+            validate_udt_identifier("member name", mname)?;
+            if members.iter().any(|m| m.name.eq_ignore_ascii_case(mname)) {
+                return Err(format!("duplicate member '{mname}' in type '{final_name}'"));
+            }
+            let (code, mprops) = parse_member_type_code(&add.data_type, mname, add.string_bytes)?;
+            let idx = next_idx;
+            next_idx += 1;
+            added_entries.push((idx, mname.to_owned(), code));
+            members.push(UdtMember { idx, name: mname.to_owned(), code, props: mprops });
+        }
+
+        if members.is_empty() || members.len() >= 1024 {
+            return Err("a structured data type must keep between 1 and 1023 members".into());
+        }
+
+        // Check if any member is now UDINT while an Internal instance of this UDT exists (Error 1110 in Vijeo 6.3).
+        let has_udint = members.iter().any(|m| m.code == 11);
+        let snap_b = self.b.clone();
+        let snap_ns = self.ns.clone();
+        let snap_active = self.active;
+
+        let apply_result = (|| -> Result<Vec<String>, String> {
+            if has_udint {
+                let mut internal_instances = Vec::new();
+                for k in 0..self.targets {
+                    if k != self.active {
+                        self.select(k).map_err(|e| e.to_string())?;
+                    }
+                    for v in &self.vars {
+                        if get(&v.props, prop::TYPE).and_then(Prop::int) == Some(rec.key)
+                            && get(&v.props, prop::SCAN_GROUP).is_none()
+                        {
+                            internal_instances.push(v.name.clone());
+                        }
+                    }
+                }
+                if self.active != snap_active {
+                    self.select(snap_active).map_err(|e| e.to_string())?;
+                }
+                if !internal_instances.is_empty() {
+                    return Err(format!(
+                        "UDINT member is not allowed while Internal instances of '{old_name}' exist (Vijeo 6.3 Error 1110): {}",
+                        internal_instances.join(", ")
+                    ));
+                }
+            }
+
+            // 1. Replace the 4003 record in place.
+            let new_rec = encode_udt_record(&final_name, rec.key, next_idx, &members);
+            let delta = new_rec.len() as isize - (rec.end - rec.start) as isize;
+            splice(&mut self.b, rec.start, rec.end, &new_rec);
+            self.shift_b(rec.end, delta);
+
+            // 2. Synchronize NameServer + block 4008.
+            if let Some(mut blk) = Block4008::parse(&self.b) {
+                let has_udt_entry = blk.named_udts.iter().any(|&(k, _)| k == rec.key);
+                let has_mt_entry = blk.member_tables.iter().any(|mt| mt.type_key == rec.key);
+                if has_udt_entry && has_mt_entry {
+                    if final_name != old_name {
+                        if let Some(&(_, udt_nid)) = blk.named_udts.iter().find(|&&(k, _)| k == rec.key) {
+                            self.ns_set_entry(udt_nid, &final_name)?;
+                        }
+                    }
+                    if let Some(mt) = blk.member_tables.iter_mut().find(|mt| mt.type_key == rec.key) {
+                        let mgrp = mt.ns_group;
+                        let entries = &mut mt.entries;
+                        // Remove deleted member NS entries.
+                        for &rm_idx in &removed_indices {
+                            if let Some(p) = entries.iter().position(|&(i, _)| i == rm_idx) {
+                                let (_, nid) = entries.remove(p);
+                                if self.names.node_with_entry(nid).is_some() {
+                                    self.ns_remove_entry(nid)?;
+                                }
+                            }
+                        }
+                        // Rename member NS entries.
+                        for (idx, _, new_m) in &renamed_pairs {
+                            if let Some(&(_, nid)) = entries.iter().find(|&&(i, _)| i == *idx) {
+                                if self.names.node_with_entry(nid).is_some() {
+                                    self.ns_set_entry(nid, new_m)?;
+                                }
+                            }
+                        }
+                        // Add new member NS entries.
+                        if let Some(m_node) = self.names.node_of_group(mgrp) {
+                            for (idx, mname, _) in &added_entries {
+                                let nid = self.new_name_id();
+                                self.ns_add_entry(m_node, nid, mname)?;
+                                entries.push((*idx, nid));
+                            }
+                        }
+                    }
+                    self.write_block_4008(&blk);
+                } else {
+                    // Older UDT missing 4008/NS registration: register it cleanly now.
+                    let ns_members: Vec<(u32, String)> = members.iter().map(|m| (m.idx, m.name.clone())).collect();
+                    self.register_udt_in_ns(rec.key, &final_name, &ns_members)?;
+                }
+            }
+
+            // Reindex so self.types reflects updated 4003 before updating instances.
+            self.index().map_err(|e| e.to_string())?;
+
+            // 3. Synchronize existing 4005 structure instances across ALL targets if members changed.
+            let mut instances_updated = Vec::new();
+            let struct_changed = !removed_indices.is_empty() || !added_entries.is_empty() || !retyped_map.is_empty();
+            if struct_changed {
+                for k in 0..self.targets {
+                    self.select(k).map_err(|e| e.to_string())?;
+                    let mut target_instances: Vec<Var> = self
+                        .vars
+                        .iter()
+                        .filter(|v| get(&v.props, prop::TYPE).and_then(Prop::int) == Some(rec.key))
+                        .cloned()
+                        .collect();
+                    // Process back-to-front by byte offset so earlier offsets stay valid.
+                    target_instances.sort_by_key(|v| std::cmp::Reverse(v.at));
+                    let had_any = !target_instances.is_empty();
+                    for inst in target_instances {
+                        let external = get(&inst.props, prop::SCAN_GROUP).is_some();
+                        let existing_elems: BTreeMap<u32, Vec<Prop>> = self
+                            .elements(&inst)
+                            .into_iter()
+                            .map(|e| (e.index, e.props))
+                            .collect();
+                        let mut children_bytes = Vec::new();
+                        for m in &members {
+                            let new_ty = self.data_type_name(Some(m.code));
+                            let mprops = if let Some(prev_props) = existing_elems.get(&m.idx) {
+                                if let Some(&(old_code, _, _)) = retyped_map.get(&m.idx) {
+                                    let old_ty = self.data_type_name(Some(old_code));
+                                    adapt_member_instance_props(prev_props, &old_ty, &new_ty, &m.props, external)?
+                                } else {
+                                    prev_props.clone()
+                                }
+                            } else {
+                                let mut mp = m.props.clone();
+                                if !external && !matches!(new_ty.as_str(), "BOOL" | "STRING") && get(&mp, prop::INITIAL).is_none() {
+                                    mp.push(initial(&new_ty, "0")?);
+                                }
+                                mp
+                            };
+                            children_bytes.extend(m.idx.to_le_bytes());
+                            children_bytes.extend(class_header(CLS_VAR));
+                            children_bytes.extend(encode_props(&mprops));
+                            children_bytes.extend([0u8; 8]); // ndyn = 0, n_children = 0
+                            children_bytes.extend(MARK);
+                        }
+                        let mut new_tail = Vec::with_capacity(8 + children_bytes.len() + 4);
+                        new_tail.extend(0u32.to_le_bytes()); // ndyn = 0
+                        new_tail.extend((members.len() as u32).to_le_bytes());
+                        new_tail.extend(children_bytes);
+                        new_tail.extend(MARK);
+                        let delta = new_tail.len() as isize - (inst.end - inst.props_end) as isize;
+                        splice(&mut self.b, inst.props_end, inst.end, &new_tail);
+                        self.shift_b(inst.end, delta);
+                        instances_updated.push(inst.name);
+                    }
+                    if had_any {
+                        self.index().map_err(|e| e.to_string())?;
+                    }
+                }
+                instances_updated.reverse();
+            }
+
+            if self.active != snap_active {
+                self.select(snap_active).map_err(|e| e.to_string())?;
+            }
+            self.reindex()?;
+            Ok(instances_updated)
+        })();
+
+        match apply_result {
+            Ok(instances_updated) => {
+                let members_retyped = retyped_map
+                    .into_values()
+                    .map(|(oc, nc, mn)| (mn, self.data_type_name(Some(oc)), self.data_type_name(Some(nc))))
+                    .collect();
+                Ok(DataTypeEditReport {
+                    key: rec.key,
+                    old_name,
+                    new_name: final_name,
+                    members_added: added_entries.into_iter().map(|(_, n, _)| n).collect(),
+                    members_removed: removed_names,
+                    members_renamed: renamed_pairs.into_iter().map(|(_, o, n)| (o, n)).collect(),
+                    members_retyped,
+                    instances_updated,
+                })
+            }
+            Err(e) => {
+                self.b = snap_b;
+                self.ns = snap_ns;
+                self.active = snap_active;
+                let _ = self.index();
+                Err(e)
+            }
+        }
+    }
+
+    /// Deletes a named structured data type (`4003`, kind 5) from `TagDatabase`, block `4008`, and `NameServer`.
+    ///
+    /// Inspects ALL targets and all other UDTs before deleting:
+    /// - If another UDT references this type as a member, always returns an error listing the referencing UDTs.
+    /// - If variables of this type exist and `force == false`, returns an error listing every referencing variable.
+    /// - If variables of this type exist and `force == true`, deletes those variables across all targets first,
+    ///   then deletes the UDT cleanly.
+    pub fn delete_data_type(&mut self, name: &str, force: bool) -> Result<DataTypeDeleteReport, String> {
+        let name = name.trim();
+        let rec = parse_all_udt_records(&self.b)
+            .into_iter()
+            .find(|r| !r.is_anonymous && r.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                if parse_all_udt_records(&self.b).iter().any(|r| r.is_anonymous && r.name.eq_ignore_ascii_case(name)) {
+                    format!("'{name}' is a system anonymous structure and cannot be deleted")
+                } else {
+                    format!("named structured data type '{name}' not found")
+                }
+            })?;
+        if self.types_count_at == 0 {
+            return Err("type table (4002/4003) not found in TagDatabase".into());
+        }
+
+        let refs = self.data_type_references(&rec.name)?;
+        if !refs.udts.is_empty() {
+            let list: Vec<String> = refs.udts.iter().map(|(u, m)| format!("{u}.{m}")).collect();
+            return Err(format!(
+                "cannot delete data type '{}': still referenced by UDT member(s): {}",
+                rec.name,
+                list.join(", ")
+            ));
+        }
+        if !refs.variables.is_empty() && !force {
+            let list: Vec<String> = refs
+                .variables
+                .iter()
+                .map(|(ti, vn)| if self.targets > 1 { format!("target[{ti}]:{vn}") } else { vn.clone() })
+                .collect();
+            return Err(format!(
+                "cannot delete data type '{}': still used by {} variable(s): {} (pass force=true to delete them too)",
+                rec.name,
+                list.len(),
+                list.join(", ")
+            ));
+        }
+
+        let snap_b = self.b.clone();
+        let snap_ns = self.ns.clone();
+        let snap_active = self.active;
+
+        let res = (|| -> Result<Vec<(usize, String)>, String> {
+            let mut deleted_variables = Vec::new();
+            if force && !refs.variables.is_empty() {
+                for k in 0..self.targets {
+                    let target_vars: Vec<String> = refs
+                        .variables
+                        .iter()
+                        .filter(|(ti, _)| *ti == k)
+                        .map(|(_, vn)| vn.clone())
+                        .collect();
+                    if target_vars.is_empty() {
+                        continue;
+                    }
+                    self.select(k).map_err(|e| e.to_string())?;
+                    for vn in target_vars {
+                        self.delete_variable(&vn)?;
+                        deleted_variables.push((k, vn));
+                    }
+                }
+                if self.active != snap_active {
+                    self.select(snap_active).map_err(|e| e.to_string())?;
+                }
+            }
+
+            // Re-locate the 4003 record (offsets may have shifted if variables were deleted? No, 4003 precedes 4004,
+            // but re-locating guarantees exact bounds).
+            let cur_rec = parse_all_udt_records(&self.b)
+                .into_iter()
+                .find(|r| !r.is_anonymous && r.key == rec.key)
+                .ok_or("UDT record disappeared before deletion")?;
+
+            // Remove 4003 record and decrement 4002 count (keep next_type_key monotonically increasing).
+            let delta = -((cur_rec.end - cur_rec.start) as isize);
+            splice(&mut self.b, cur_rec.start, cur_rec.end, &[]);
+            let tc = u32_at(&self.b, self.types_count_at)
+                .ok_or("type table count unreadable")?
+                .saturating_sub(1);
+            put_u32(&mut self.b, self.types_count_at, tc);
+            self.shift_b(cur_rec.end, delta);
+
+            // Clean up NameServer + block 4008 entries for this UDT.
+            if let Some(mut blk) = Block4008::parse(&self.b) {
+                let mut changed_4008 = false;
+                if let Some(pos) = blk.named_udts.iter().position(|&(k, _)| k == rec.key) {
+                    let (_, udt_nid) = blk.named_udts.remove(pos);
+                    if self.names.node_with_entry(udt_nid).is_some() {
+                        self.ns_remove_entry(udt_nid)?;
+                    }
+                    changed_4008 = true;
+                }
+                if let Some(pos) = blk.member_tables.iter().position(|mt| mt.type_key == rec.key) {
+                    let mt = blk.member_tables.remove(pos);
+                    for (_, nid) in mt.entries {
+                        if self.names.node_with_entry(nid).is_some() {
+                            self.ns_remove_entry(nid)?;
+                        }
+                    }
+                    if self.names.node_of_group(mt.ns_group).is_some() {
+                        self.ns_remove_container(mt.ns_group)?;
+                    }
+                    changed_4008 = true;
+                }
+                if changed_4008 {
+                    self.write_block_4008(&blk);
+                }
+            }
+
+            self.reindex()?;
+            Ok(deleted_variables)
+        })();
+
+        match res {
+            Ok(deleted_variables) => Ok(DataTypeDeleteReport { key: rec.key, name: rec.name, deleted_variables }),
+            Err(e) => {
+                self.b = snap_b;
+                self.ns = snap_ns;
+                self.active = snap_active;
+                let _ = self.index();
+                Err(e)
+            }
+        }
     }
 
     /// Creates an instance of an existing structured data type (`4005` with one child `4005` per member).
@@ -512,4 +1385,236 @@ pub(super) fn build_indirect_dyn(param_raw: &str, param_full: &str) -> Vec<u8> {
     empty_expr.write(&mut w);
     w.u32(0); // end of ndyn block before n_children(0) + MARK (verified in wRefComErrorCode and dwOperErrorCode)
     w.o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const MODBUS: &str = r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Modbus SL_M221_Book.vdz";
+    const HARDWIRED: &str = r"C:\Program Files (x86)\Schneider Electric\EcoStruxure Machine Expert - Basic\Examples\Compact_Hardwired_M221.vdz";
+
+    fn load_db(p: &Path) -> Option<TagDb> {
+        if !p.is_file() {
+            return None;
+        }
+        let mut c = crate::swx::open_vdz(p).ok()?;
+        TagDb::parse(
+            crate::swx::stream(&mut c, "/Services/TagDatabase")?,
+            crate::swx::stream(&mut c, "/Services/NameServer")?,
+        )
+        .ok()
+    }
+
+    fn corpus_vdz(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/vd-6.3/corpus")
+            .join(name)
+    }
+
+    #[test]
+    fn udt_edit_and_delete_round_trip_with_instances() {
+        let Some(mut db) = load_db(Path::new(MODBUS)) else { return };
+        let key = db
+            .add_data_type(
+                "PumpType",
+                &[
+                    MemberSpec { name: "Run".into(), data_type: "BOOL".into(), string_bytes: None },
+                    MemberSpec { name: "Speed".into(), data_type: "REAL".into(), string_bytes: None },
+                    MemberSpec { name: "Label".into(), data_type: "STRING".into(), string_bytes: Some(24) },
+                ],
+            )
+            .unwrap();
+
+        // Verify NameServer + block 4008 registration on add_data_type.
+        let blk = Block4008::parse(&db.b).expect("block 4008 present");
+        let udt_nid = blk.named_udts.iter().find(|&&(k, _)| k == key).expect("UDT in 4008").1;
+        assert_eq!(db.names.name(udt_nid), Some("PumpType"));
+
+        // Create an External structure instance with member settings.
+        let mut mset = BTreeMap::new();
+        mset.insert("Run".into(), Settings { address: Some("%MW400:X0".into()), description: Some("Run bit".into()), ..Default::default() });
+        mset.insert("Speed".into(), Settings { address: Some("%MF402".into()), ..Default::default() });
+        db.add_structure_variable(
+            "Area.Pump1",
+            "PumpType",
+            &Settings { source: Some("External".into()), description: Some("Main pump".into()), ..Default::default() },
+            &mset,
+        )
+        .unwrap();
+        let inst_id_before = db.find_var("Area.Pump1").unwrap().id;
+
+        // Edit UDT: rename UDT, remove Label, rename Run -> Active, retype Speed REAL -> DINT, add Current (REAL) & Code (STRING 16).
+        let rep = db
+            .edit_data_type(
+                "PumpType",
+                &DataTypeChanges {
+                    new_name: Some("MotorType".into()),
+                    remove_members: vec!["Label".into()],
+                    rename_members: vec![MemberRename { old_name: "Run".into(), new_name: "Active".into() }],
+                    retype_members: vec![MemberRetype { name: "Speed".into(), data_type: "DINT".into(), string_bytes: None }],
+                    add_members: vec![
+                        MemberSpec { name: "Current".into(), data_type: "REAL".into(), string_bytes: None },
+                        MemberSpec { name: "Code".into(), data_type: "STRING".into(), string_bytes: Some(16) },
+                    ],
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.key, key);
+        assert_eq!(rep.old_name, "PumpType");
+        assert_eq!(rep.new_name, "MotorType");
+        assert_eq!(rep.members_removed, vec!["Label"]);
+        assert_eq!(rep.members_renamed, vec![("Run".to_owned(), "Active".to_owned())]);
+        assert_eq!(rep.members_retyped, vec![("Speed".to_owned(), "REAL".to_owned(), "DINT".to_owned())]);
+        assert_eq!(rep.members_added, vec!["Current", "Code"]);
+        assert_eq!(rep.instances_updated, vec!["Area.Pump1"]);
+
+        // Re-parse from binary streams to validate every invariant.
+        let (b, ns) = db.into_streams();
+        let mut again = TagDb::parse(b, ns).unwrap();
+        let ty = again.types.iter().find(|t| t.key == key).unwrap();
+        assert_eq!(ty.name, "MotorType");
+        let mnames: Vec<&str> = ty.members.iter().map(|m| m.1.as_str()).collect();
+        assert_eq!(mnames, vec!["Active", "Speed", "Current", "Code"]);
+        // Verify NameServer + block 4008 stayed in sync.
+        let blk2 = Block4008::parse(&again.b).unwrap();
+        let udt_nid2 = blk2.named_udts.iter().find(|&&(k, _)| k == key).unwrap().1;
+        assert_eq!(again.names.name(udt_nid2), Some("MotorType"));
+        let mt = blk2.member_tables.iter().find(|mt| mt.type_key == key).unwrap();
+        let ns_mnames: Vec<&str> = mt.entries.iter().filter_map(|&(_, nid)| again.names.name(nid)).collect();
+        assert_eq!(ns_mnames, vec!["Active", "Speed", "Current", "Code"]);
+
+        // Verify existing instance was synchronized and kept its OID + member address/description.
+        assert_eq!(again.find_var("Area.Pump1").unwrap().id, inst_id_before);
+        let all = again.variables("H", true, false);
+        let find = |n: &str| all.iter().find(|v| v.name == n).unwrap_or_else(|| panic!("missing {n}"));
+        assert_eq!(find("Area.Pump1").data_type, "MotorType");
+        assert_eq!(find("Area.Pump1.Active").address.as_deref(), Some("%MW400:X0"));
+        assert_eq!(find("Area.Pump1.Active").description.as_deref(), Some("Run bit"));
+        assert_eq!(find("Area.Pump1.Speed").data_type, "DINT");
+        assert_eq!(find("Area.Pump1.Current").data_type, "REAL");
+        assert_eq!(find("Area.Pump1.Code").extra.get("NoOfBytes").map(String::as_str), Some("16"));
+        assert!(!all.iter().any(|v| v.name == "Area.Pump1.Label"));
+
+        // Delete without force must fail and list Area.Pump1.
+        let err = again.delete_data_type("MotorType", false).unwrap_err();
+        assert!(err.contains("Area.Pump1"), "unexpected error: {err}");
+
+        // Delete with force removes Area.Pump1 + UDT + 4008 + NameServer entries.
+        let del = again.delete_data_type("MotorType", true).unwrap();
+        assert_eq!(del.name, "MotorType");
+        assert_eq!(del.deleted_variables, vec![(0, "Area.Pump1".to_owned())]);
+
+        let (b, ns) = again.into_streams();
+        let final_db = TagDb::parse(b, ns).unwrap();
+        assert!(final_db.types.iter().all(|t| t.key != key));
+        assert!(final_db.find_var("Area.Pump1").is_none());
+        let blk3 = Block4008::parse(&final_db.b).unwrap();
+        assert!(blk3.named_udts.iter().all(|&(k, _)| k != key));
+        assert!(blk3.member_tables.iter().all(|mt| mt.type_key != key));
+    }
+
+    #[test]
+    fn udt_edit_and_delete_multi_target_and_guards() {
+        let Some(mut db) = load_db(&corpus_vdz("McpDosTargets.vdz")) else { return };
+        let key = db
+            .add_data_type(
+                "SharedCfg",
+                &[
+                    MemberSpec { name: "Enabled".into(), data_type: "BOOL".into(), string_bytes: None },
+                    MemberSpec { name: "Setpoint".into(), data_type: "INT".into(), string_bytes: None },
+                ],
+            )
+            .unwrap();
+
+        // Instantiate in Target 0 and Target 1 (both Internal).
+        db.select(0).unwrap();
+        db.add_structure_variable("Inst0", "SharedCfg", &Settings::default(), &BTreeMap::new()).unwrap();
+        db.select(1).unwrap();
+        db.add_structure_variable("Inst1", "SharedCfg", &Settings::default(), &BTreeMap::new()).unwrap();
+        db.select(0).unwrap();
+
+        // Guard: cannot edit or delete system anonymous "Structure".
+        assert!(db.edit_data_type("Structure", &DataTypeChanges { new_name: Some("Bad".into()), ..Default::default() }).is_err());
+        assert!(db.delete_data_type("Structure", true).is_err());
+
+        // Guard: cannot remove all members.
+        let snap = (db.b.clone(), db.ns.clone());
+        assert!(db
+            .edit_data_type(
+                "SharedCfg",
+                &DataTypeChanges { remove_members: vec!["Enabled".into(), "Setpoint".into()], ..Default::default() }
+            )
+            .is_err());
+        assert_eq!((&db.b, &db.ns), (&snap.0, &snap.1), "failed edit must roll back");
+
+        // Guard: cannot add UDINT member while Internal instances exist (Error 1110).
+        assert!(db
+            .edit_data_type(
+                "SharedCfg",
+                &DataTypeChanges {
+                    add_members: vec![MemberSpec { name: "BadUdint".into(), data_type: "UDINT".into(), string_bytes: None }],
+                    ..Default::default()
+                }
+            )
+            .is_err());
+
+        // Add member while active == 0 -> must update Inst0 (target 0) AND Inst1 (target 1).
+        let rep = db
+            .edit_data_type(
+                "SharedCfg",
+                &DataTypeChanges {
+                    add_members: vec![MemberSpec { name: "Gain".into(), data_type: "REAL".into(), string_bytes: None }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.instances_updated.len(), 2);
+
+        let (b, ns) = db.into_streams();
+        let mut again = TagDb::parse(b, ns).unwrap();
+        again.select(0).unwrap();
+        assert!(again.variables("T0", true, false).iter().any(|v| v.name == "Inst0.Gain" && v.data_type == "REAL"));
+        again.select(1).unwrap();
+        assert!(again.variables("T1", true, false).iter().any(|v| v.name == "Inst1.Gain" && v.data_type == "REAL"));
+
+        // Delete without force lists both targets; with force deletes both.
+        let err = again.delete_data_type("SharedCfg", false).unwrap_err();
+        assert!(err.contains("Inst0") && err.contains("Inst1"), "error should list both targets: {err}");
+        let del = again.delete_data_type("SharedCfg", true).unwrap();
+        assert_eq!(del.deleted_variables.len(), 2);
+        let (b, ns) = again.into_streams();
+        let final_db = TagDb::parse(b, ns).unwrap();
+        assert!(final_db.types.iter().all(|t| t.key != key));
+    }
+
+    #[test]
+    fn edits_and_deletes_real_vijeo_udts_in_hardwired_corpus() {
+        let Some(mut db) = load_db(Path::new(HARDWIRED)) else { return };
+        // Edit real Vijeo 6.3 UDT `TEWdgtVal` and delete real unused UDT `TEWdgtConf`.
+        let rep = db
+            .edit_data_type(
+                "TEWdgtVal",
+                &DataTypeChanges {
+                    new_name: Some("TEWdgtValV2".into()),
+                    rename_members: vec![MemberRename { old_name: "rEnrgyVal".into(), new_name: "rEnergy".into() }],
+                    remove_members: vec!["sTimeRst".into()],
+                    add_members: vec![MemberSpec { name: "iStatus".into(), data_type: "INT".into(), string_bytes: None }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.new_name, "TEWdgtValV2");
+        db.delete_data_type("TEWdgtConf", false).unwrap();
+
+        let (b, ns) = db.into_streams();
+        let again = TagDb::parse(b, ns).unwrap();
+        assert!(again.types.iter().all(|t| t.name != "TEWdgtConf"));
+        let te = again.types.iter().find(|t| t.name == "TEWdgtValV2").unwrap();
+        let mnames: Vec<&str> = te.members.iter().map(|m| m.1.as_str()).collect();
+        assert_eq!(mnames, vec!["rEnergy", "sDateRst", "iStatus"]);
+        let blk = Block4008::parse(&again.b).unwrap();
+        assert!(blk.named_udts.iter().any(|&(k, nid)| k == te.key && again.names.name(nid) == Some("TEWdgtValV2")));
+    }
 }

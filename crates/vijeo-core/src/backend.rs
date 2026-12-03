@@ -463,6 +463,26 @@ pub trait ConfigOps: Send + Sync {
     fn vdz_language_edit(&self, _req: &VdzLanguageEditRequest) -> VijeoResult<VdzLanguageEditResult> {
         Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_language_edit not supported".into() })
     }
+    /// Creates, edits, or deletes an alarm group offline in a `.vdz`.
+    fn vdz_alarm_group_edit(&self, _req: &VdzAlarmGroupEditRequest) -> VijeoResult<VdzAlarmGroupEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_alarm_group_edit not supported".into() })
+    }
+    /// Adds, deletes, or imports an I/O Manager driver offline in a `.vdz`.
+    fn vdz_driver_edit(&self, _req: &VdzDriverEditRequest) -> VijeoResult<VdzDriverEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_driver_edit not supported".into() })
+    }
+    /// Lists, reads, or edits an equipment's PLC Dialog Table offline in a `.vdz`.
+    fn vdz_plc_dialog_table(&self, _req: &VdzPlcDialogTableRequest) -> VijeoResult<VdzPlcDialogTableResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_plc_dialog_table not supported".into() })
+    }
+    /// Exports variables from a `.vdz`/`.SwxCF` to Vijeo-Designer 6.3 CSV format (and optionally writes to disk).
+    fn vdz_variable_export_csv(&self, _req: &VdzVariableExportCsvRequest) -> VijeoResult<VdzVariableExportCsvResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_variable_export_csv not supported".into() })
+    }
+    /// Lists, clones, or deletes targets offline in a `.vdz`.
+    fn vdz_target_lifecycle(&self, _req: &VdzTargetLifecycleRequest) -> VijeoResult<VdzTargetLifecycleResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_target_lifecycle not supported".into() })
+    }
 }
 
 /// Reads from an open project via its exported XML (Export Project).

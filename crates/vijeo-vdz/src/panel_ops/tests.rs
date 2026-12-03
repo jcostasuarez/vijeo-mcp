@@ -803,3 +803,447 @@ fn offline_insert_alarm_summary_resolves_group_and_lang_table() {
     let after_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
     assert_eq!(after_val.errors, before_val.errors, "new errors in validate_cfb: {:?}", after_val.diagnostics);
 }
+
+#[test]
+fn offline_z_order_and_group_ungroup_preserve_coords_ids_and_validate() {
+    let p = std::path::Path::new(MODBUS_VDZ);
+    if !p.is_file() {
+        return;
+    }
+    let mut cfb = crate::swx::open_vdz(p).unwrap();
+    let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+    let all = crate::screens::list_screens(&mut cfb, 0, false);
+    let base = all.iter().find(|s| s.group == crate::screens::BASE).unwrap().clone();
+
+    // Insert 4 known sibling shapes on top of the panel so we can test Z-order & grouping deterministically.
+    let items: Vec<PanelInsertItem> = serde_json::from_value(serde_json::json!([
+        {"create": {"type": "rectangle"}, "x": 10, "y": 10, "width": 40, "height": 30, "name": "ZObjA"},
+        {"create": {"type": "rectangle"}, "x": 60, "y": 20, "width": 50, "height": 40, "name": "ZObjB"},
+        {"create": {"type": "ellipse"},   "x": 120, "y": 5, "width": 30, "height": 30, "name": "ZObjC"},
+        {"create": {"type": "text", "text": "Lbl"}, "x": 20, "y": 80, "width": 70, "height": 20, "name": "ZObjD"}
+    ]))
+    .unwrap();
+    insert_panel_offline(&mut cfb, 0, Some("base"), &base.name, &items, None, false).unwrap();
+
+    let go_path = format!("{}/GraphicalObject", base.dir);
+    let root_names = |cfb: &mut Cfb| -> Vec<String> {
+        let po = PanelObjects::parse(&crate::swx::stream(cfb, &go_path).unwrap()).unwrap();
+        po.objects.iter().map(|(_, n)| n.name()).collect()
+    };
+
+    // Record original ObjectIDs and rects for ZObjA/B/C/D.
+    let orig_po = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+    let orig_info = |name: &str| -> (u32, [i32; 4]) {
+        let (_, n) = orig_po.objects.iter().find(|(_, n)| n.name() == name).unwrap();
+        (node_object_id(n), n.rect())
+    };
+    let (id_a, rect_a) = orig_info("ZObjA");
+    let (id_b, rect_b) = orig_info("ZObjB");
+    let (id_c, rect_c) = orig_info("ZObjC");
+
+    // 1. Z-order dry_run does not mutate the stream.
+    let before_names = root_names(&mut cfb);
+    let dry = send_to_back(&mut cfb, 0, Some("base"), &base.name, "ZObjD", true).unwrap();
+    assert!(!dry.applied);
+    assert_eq!(root_names(&mut cfb), before_names);
+
+    // 2. send_to_back / bring_to_front / move_forward / move_backward at panel root.
+    send_to_back(&mut cfb, 0, Some("base"), &base.name, "ZObjD", false).unwrap();
+    let names = root_names(&mut cfb);
+    assert_eq!(names.first().map(String::as_str), Some("ZObjD"));
+    // Boundary no-op at back.
+    let noop = send_to_back(&mut cfb, 0, Some("base"), &base.name, "ZObjD", false).unwrap();
+    assert!(noop.changes[0].contains("unchanged"), "{:?}", noop.changes);
+
+    move_forward(&mut cfb, 0, Some("base"), &base.name, "ZObjD", false).unwrap();
+    assert_eq!(root_names(&mut cfb)[1], "ZObjD");
+
+    move_backward(&mut cfb, 0, Some("base"), &base.name, "ZObjD", false).unwrap();
+    assert_eq!(root_names(&mut cfb)[0], "ZObjD");
+
+    bring_to_front(&mut cfb, 0, Some("base"), &base.name, "ZObjD", false).unwrap();
+    assert_eq!(root_names(&mut cfb).last().map(String::as_str), Some("ZObjD"));
+
+    // 3. Group ZObjA, ZObjB, ZObjC with explicit name.
+    let gres = group(
+        &mut cfb,
+        0,
+        Some("base"),
+        &base.name,
+        &["ZObjA".into(), "ZObjB".into(), "ZObjC".into()],
+        Some("TestGroup01"),
+        false,
+    )
+    .unwrap();
+    assert!(gres.applied);
+
+    let grouped_po = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+    let (_, gnode) = grouped_po.objects.iter().find(|(_, n)| n.name() == "TestGroup01").unwrap();
+    assert!(gnode.is_group());
+    assert_eq!(gnode.kind(), "Group");
+    // Union bounding box of A([10,10,49,39]), B([60,20,109,59]), C([120,5,149,34]) => [10,5,149,59].
+    let expected_union = [
+        rect_a[0].min(rect_b[0]).min(rect_c[0]),
+        rect_a[1].min(rect_b[1]).min(rect_c[1]),
+        rect_a[2].max(rect_b[2]).max(rect_c[2]),
+        rect_a[3].max(rect_b[3]).max(rect_c[3]),
+    ];
+    assert_eq!(gnode.rect(), expected_union);
+    // On-disk plain v9 group tail must be 20 zero bytes, and fresh ObjectID > max old ObjectID.
+    if let crate::objects::Node::Group { children, tail, .. } = gnode {
+        assert_eq!(tail.as_slice(), &[0u8; 20]);
+        let child_names: Vec<String> = children.iter().map(|(_, c)| c.name()).collect();
+        assert_eq!(child_names, vec!["ZObjA", "ZObjB", "ZObjC"]);
+        assert_eq!((node_object_id(&children[0].1), children[0].1.rect()), (id_a, rect_a));
+        assert_eq!((node_object_id(&children[1].1), children[1].1.rect()), (id_b, rect_b));
+        assert_eq!((node_object_id(&children[2].1), children[2].1.rect()), (id_c, rect_c));
+    } else {
+        panic!("expected Node::Group");
+    }
+
+    // 4. Z-order inside the group!
+    bring_to_front(&mut cfb, 0, Some("base"), &base.name, "TestGroup01/ZObjA", false).unwrap();
+    let after_inner_z = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+    let (_, g2) = after_inner_z.objects.iter().find(|(_, n)| n.name() == "TestGroup01").unwrap();
+    let inner_names: Vec<String> = g2.children().iter().map(|(_, c)| c.name()).collect();
+    assert_eq!(inner_names, vec!["ZObjB", "ZObjC", "ZObjA"]);
+
+    // 5. Nested group with auto-generated name inside TestGroup01.
+    let nested = group(
+        &mut cfb,
+        0,
+        Some("base"),
+        &base.name,
+        &["TestGroup01/ZObjB".into(), "TestGroup01/ZObjC".into()],
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(nested.changes[0].contains("GroupObject"), "{:?}", nested.changes);
+
+    // 6. Error cases: <2 objects, duplicate object, non-siblings, duplicate name, non-group ungroup.
+    assert!(group(&mut cfb, 0, Some("base"), &base.name, &["ZObjD".into()], None, false).is_err());
+    assert!(group(&mut cfb, 0, Some("base"), &base.name, &["ZObjD".into(), "ZObjD".into()], None, false).is_err());
+    assert!(group(&mut cfb, 0, Some("base"), &base.name, &["ZObjD".into(), "TestGroup01/ZObjA".into()], None, false).is_err());
+    assert!(group(&mut cfb, 0, Some("base"), &base.name, &["ZObjD".into(), "TestGroup01".into()], Some("ZObjD"), false).is_err());
+    assert!(ungroup(&mut cfb, 0, Some("base"), &base.name, "ZObjD", false).is_err());
+
+    // 7. Ungroup TestGroup01 and verify children return to root in Z-order.
+    let ures = ungroup(&mut cfb, 0, Some("base"), &base.name, "TestGroup01", false).unwrap();
+    assert!(ures.applied);
+    let after_ungroup = root_names(&mut cfb);
+    assert!(!after_ungroup.contains(&"TestGroup01".to_owned()));
+    assert!(after_ungroup.contains(&"ZObjA".to_owned()));
+
+    // 8. Global validation must report 0 new errors.
+    let after_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+    assert_eq!(after_val.errors, before_val.errors, "new errors in validate_cfb: {:?}", after_val.diagnostics);
+}
+
+#[test]
+fn offline_extended_set_properties_alignment_lines_and_touch_animation() {
+    let p = std::path::Path::new(MODBUS_VDZ);
+    if !p.is_file() {
+        return;
+    }
+    let mut cfb = crate::swx::open_vdz(p).unwrap();
+    let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+    let db = load_tagdb(&mut cfb, 0).unwrap();
+    let all = crate::screens::list_screens(&mut cfb, 0, false);
+    let base = all.iter().find(|s| s.group == crate::screens::BASE).unwrap().clone();
+    let other_base = all.iter().find(|s| s.group == crate::screens::BASE && s.id != base.id).cloned();
+
+    // Pick a writable BOOL (prop::TYPE omitted) and integer variable from TagDb.
+    let var_type_name = |v: &crate::tagdb::Var| -> &str {
+        match v.props.iter().find(|p| p.id == crate::tagdb::prop::TYPE).and_then(crate::tagdb::Prop::int) {
+            None => "BOOL",
+            Some(c) => crate::tagdb::simple_type(c).unwrap_or(""),
+        }
+    };
+    let bool_var = db
+        .vars
+        .iter()
+        .find(|v| !v.name.starts_with('_') && var_type_name(v) == "BOOL")
+        .unwrap()
+        .clone();
+    let int_var = db
+        .vars
+        .iter()
+        .find(|v| !v.name.starts_with('_') && matches!(var_type_name(v), "INT" | "DINT" | "UINT" | "UDINT"))
+        .unwrap()
+        .clone();
+
+    let items: Vec<PanelInsertItem> = serde_json::from_value(serde_json::json!([
+        {"create": {"type": "text", "text": "Title"}, "x": 10, "y": 10, "width": 100, "height": 24, "name": "ExtTxt"},
+        {"create": {"type": "rectangle"}, "x": 10, "y": 40, "width": 80, "height": 40, "name": "ExtRect"},
+        {"create": {"type": "line", "end_x": 120, "end_y": 90}, "x": 10, "y": 90, "name": "ExtLine"},
+        {"create": {"type": "ellipse"}, "x": 140, "y": 40, "width": 40, "height": 40, "name": "ExtCirc"},
+        {"create": {"type": "numeric_display", "variable": int_var.name}, "x": 10, "y": 110, "width": 80, "height": 28, "name": "ExtDisp"},
+        {"create": {"type": "switch", "label": "Btn", "on_touch": [{"op": "toggle", "variable": bool_var.name}]}, "x": 10, "y": 150, "width": 80, "height": 32, "name": "ExtSw"},
+        {"create": {"type": "lamp", "variable": bool_var.name, "label": "Lmp"}, "x": 100, "y": 150, "width": 80, "height": 32, "name": "ExtLamp"},
+        {"create": {"type": "bar_graph", "variable": int_var.name}, "x": 200, "y": 10, "width": 60, "height": 100, "name": "ExtBar"},
+        {"create": {"type": "meter", "variable": int_var.name}, "x": 270, "y": 10, "width": 90, "height": 90, "name": "ExtMeter"}
+    ]))
+    .unwrap();
+    insert_panel_offline(&mut cfb, 0, Some("base"), &base.name, &items, None, false).unwrap();
+
+    // Also inject an Image node into the panel to test TouchAnimation on Image.
+    let go_path = format!("{}/GraphicalObject", base.dir);
+    {
+        use crate::objects::{guid_bytes, Node, EMPTY_EXTENSION};
+        use crate::widgets::image::{Image, ImagePayload, GUID_IMAGE};
+        use crate::widgets::shapes::Color;
+        let mut po = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+        let img = Image {
+            version: 15,
+            original_path: "icon.bmp".into(),
+            trans_flags: 0,
+            mode_flags: 0x18,
+            format_flags: 0x84,
+            extra_flags: 0x0C,
+            reserved: 0,
+            color_depth: 8,
+            transparent_color: Color(0),
+            save_flags: 0,
+            payload: ImagePayload::None,
+            tail_flags: 0,
+            tail_byte: 0,
+            emf_transparent_color: Color(0),
+        };
+        let node = Node::new_leaf(
+            guid_bytes(GUID_IMAGE).unwrap(),
+            "ExtImg",
+            [200, 130, 48, 48],
+            &EMPTY_EXTENSION,
+            &img.write(),
+        )
+        .unwrap();
+        po.objects.push(([0xDD; 16], node));
+        crate::swx::write_stream(&mut cfb, &go_path, &po.stream()).unwrap();
+    }
+
+    let touch_bit = format!("bit_toggle:{}", bool_var.name);
+    let touch_panel = other_base
+        .as_ref()
+        .map(|s| format!("change_panel:{}", s.name))
+        .unwrap_or_else(|| format!("word_set:{}=1", int_var.name));
+    let ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+        {"op": "set_properties", "object": "ExtTxt",  "properties": {"text_align": "bottom_right", "line_width": "2", "line_style": "dash"}},
+        {"op": "set_properties", "object": "ExtRect", "properties": {"line_width": "3", "line_style": "dash_dot", "touch_action": touch_bit}},
+        {"op": "set_properties", "object": "ExtLine", "properties": {"line_width": "4", "line_style": "dot", "arrows": "both"}},
+        {"op": "set_properties", "object": "ExtCirc", "properties": {"line_width": "5", "line_style": "invisible"}},
+        {"op": "set_properties", "object": "ExtDisp", "properties": {"text_align": "left"}},
+        {"op": "set_properties", "object": "ExtSw",   "properties": {"h_align": "right", "v_align": "top"}},
+        {"op": "set_properties", "object": "ExtLamp", "properties": {"text_align": "bottom_left"}},
+        {"op": "set_properties", "object": "ExtBar",  "properties": {"h_align": "left"}},
+        {"op": "set_properties", "object": "ExtMeter","properties": {"v_align": "bottom"}},
+        {"op": "set_properties", "object": "ExtImg",  "properties": {"touch_action": touch_panel, "touch_buzzer": "false"}}
+    ]))
+    .unwrap();
+    let res = edit_panel_offline(&mut cfb, 0, Some("base"), &base.name, &ops, false).unwrap();
+    assert!(res.applied);
+    assert_eq!(res.changes.len(), 10);
+
+    // Verify binary state on disk.
+    let po = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+    let find_node = |name: &str| po.objects.iter().find(|(_, n)| n.name() == name).unwrap().1.clone();
+    let txt = crate::widgets::shapes::Text::parse(find_node("ExtTxt").class_data()).unwrap();
+    assert_eq!((txt.h_align, txt.v_align, txt.line_width, txt.line_style), (2, 2, 2, 1));
+    let rect_node = find_node("ExtRect");
+    let rect = crate::widgets::shapes::Rectangle::parse(rect_node.class_data()).unwrap();
+    assert_eq!((rect.line_width, rect.line_style), (3.0, 3));
+    let rect_ta = crate::widgets::action::touch::TouchAnimation::from_node(&rect_node).unwrap().unwrap();
+    assert!(rect_ta.enable_touch);
+    assert_eq!(rect_ta.rows.len(), 1);
+    let img_node = find_node("ExtImg");
+    let img_ta = crate::widgets::image::touch_animation(&img_node).unwrap().unwrap();
+    assert!(img_ta.enable_touch);
+    assert!(!img_ta.touch_buzzer);
+    assert_eq!(img_ta.rows.len(), 1);
+
+    // Verify word_wrap is explicitly rejected.
+    let bad_ww: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+        {"op": "set_properties", "object": "ExtTxt", "properties": {"word_wrap": "true"}}
+    ]))
+    .unwrap();
+    assert!(edit_panel_offline(&mut cfb, 0, Some("base"), &base.name, &bad_ww, false).unwrap_err().contains("word_wrap"));
+
+    // Verify StatusFlags contains bool_var OID and usage::scan reports 0 broken links.
+    let sf = StatusFlags::parse(&crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", base.dir)).unwrap()).unwrap();
+    assert!(sf.deps.contains(&format!("(1){}", bool_var.id)), "StatusFlags missing bool_var: {:?}", sf.deps);
+
+    let streams = crate::swx::all_streams(&mut cfb);
+    let target_streams: Vec<_> = streams
+        .into_iter()
+        .filter(|(k, _)| k.replace('\\', "/").starts_with("/Targets/Target 1/"))
+        .collect();
+    let u = crate::usage::scan(&db, &target_streams);
+    assert!(u.broken.is_empty(), "broken links: {:?}", u.broken);
+
+    let after_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+    assert_eq!(after_val.errors, before_val.errors, "new errors in validate_cfb: {:?}", after_val.diagnostics);
+}
+
+#[test]
+fn offline_insert_native_list_message_and_image_display_resolves_oids_and_validates() {
+    let p = std::path::Path::new(MODBUS_VDZ);
+    if !p.is_file() {
+        return;
+    }
+    let mut cfb = crate::swx::open_vdz(p).unwrap();
+    let before_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+    let db = load_tagdb(&mut cfb, 0).unwrap();
+    let all = crate::screens::list_screens(&mut cfb, 0, false);
+    let base = all.iter().find(|s| s.group == crate::screens::BASE).unwrap().clone();
+
+    let var_type_name = |v: &crate::tagdb::Var| -> &str {
+        match v.props.iter().find(|p| p.id == crate::tagdb::prop::TYPE).and_then(crate::tagdb::Prop::int) {
+            None => "BOOL",
+            Some(c) => crate::tagdb::simple_type(c).unwrap_or(""),
+        }
+    };
+    let int_var = db
+        .vars
+        .iter()
+        .find(|v| !v.name.starts_with('_') && matches!(var_type_name(v), "INT" | "DINT" | "UINT" | "UDINT"))
+        .unwrap()
+        .clone();
+    let bool_var = db
+        .vars
+        .iter()
+        .find(|v| !v.name.starts_with('_') && var_type_name(v) == "BOOL")
+        .unwrap()
+        .clone();
+    let bad_type_var = db
+        .vars
+        .iter()
+        .find(|v| !v.name.starts_with('_') && matches!(var_type_name(v), "REAL" | "STRING"))
+        .cloned();
+
+    let mut msg_spec = crate::widgets::nativelist::NativeListSpec::message_display(&int_var.name, 4, "TextRes01", "ColorRes01");
+    msg_spec.visibility = Some(bool_var.name.clone());
+    msg_spec.h_align = 0;
+    msg_spec.v_align = 2;
+
+    let img_spec = crate::widgets::nativelist::NativeListSpec::image_display(&int_var.name, 2, "ImgRes01");
+
+    let items = vec![
+        OfflineNativeListInsert {
+            spec: msg_spec,
+            x: 20,
+            y: 20,
+            width: Some(160),
+            height: Some(36),
+            name: Some("MsgDispTest".into()),
+        },
+        OfflineNativeListInsert {
+            spec: img_spec,
+            x: 200,
+            y: 20,
+            width: Some(64),
+            height: Some(64),
+            name: None,
+        },
+    ];
+
+    // 1. Dry-run succeeds without modifying GraphicalObject.
+    let go_path = format!("{}/GraphicalObject", base.dir);
+    let before_go = crate::swx::stream(&mut cfb, &go_path).unwrap();
+    let dry = insert_native_lists_offline(&mut cfb, 0, Some("base"), &base.name, &items, true).unwrap();
+    assert!(!dry.applied);
+    assert_eq!(crate::swx::stream(&mut cfb, &go_path).unwrap(), before_go);
+
+    // 2. Real insertion writes both widgets, resolves OIDs, updates StatusFlags.
+    let res = insert_native_lists_offline(&mut cfb, 0, Some("base"), &base.name, &items, false).unwrap();
+    assert!(res.applied);
+    assert_eq!(res.changes.len(), 2);
+
+    let po = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+    let (_, msg_node) = po.objects.iter().find(|(_, n)| n.name() == "MsgDispTest").unwrap();
+    assert_eq!(msg_node.kind(), "NativeList");
+    let nl = crate::widgets::nativelist::NativeList::parse(msg_node.class_data()).unwrap();
+    assert_eq!(nl.write(), msg_node.class_data());
+    assert_eq!(nl.save_flags, 0);
+    assert_eq!(nl.list_kind, 0);
+    assert_eq!(nl.num_states, 4);
+    assert_eq!((nl.h_align, nl.v_align), (0, 2));
+    assert!(nl.variable.raw.contains(&format!(":1.{},", int_var.id)), "raw={}", nl.variable.raw);
+    assert!(nl.visibility.as_ref().unwrap().raw.contains(&format!(":1.{},", bool_var.id)));
+
+    // 3. Edit alignment of the inserted NativeList via offline SetProperties.
+    let align_ops: Vec<PanelEditOp> = serde_json::from_value(serde_json::json!([
+        {"op": "set_properties", "object": "MsgDispTest", "properties": {"text_align": "top_right"}}
+    ]))
+    .unwrap();
+    edit_panel_offline(&mut cfb, 0, Some("base"), &base.name, &align_ops, false).unwrap();
+    let po2 = PanelObjects::parse(&crate::swx::stream(&mut cfb, &go_path).unwrap()).unwrap();
+    let (_, msg_node2) = po2.objects.iter().find(|(_, n)| n.name() == "MsgDispTest").unwrap();
+    let nl2 = crate::widgets::nativelist::NativeList::parse(msg_node2.class_data()).unwrap();
+    assert_eq!((nl2.h_align, nl2.v_align), (2, 0));
+
+    // 4. StatusFlags and usage scan.
+    let sf = StatusFlags::parse(&crate::swx::stream(&mut cfb, &format!("{}/StatusFlags", base.dir)).unwrap()).unwrap();
+    assert!(sf.deps.contains(&format!("(1){}", int_var.id)));
+    assert!(sf.deps.contains(&format!("(1){}", bool_var.id)));
+    let streams = crate::swx::all_streams(&mut cfb);
+    let target_streams: Vec<_> = streams
+        .into_iter()
+        .filter(|(k, _)| k.replace('\\', "/").starts_with("/Targets/Target 1/"))
+        .collect();
+    let u = crate::usage::scan(&db, &target_streams);
+    assert!(u.broken.is_empty(), "broken links: {:?}", u.broken);
+
+    // 5. Reject unknown variable and REAL/STRING variable (Error 4340) cleanly.
+    let bad_items = vec![OfflineNativeListInsert {
+        spec: crate::widgets::nativelist::NativeListSpec::message_display("NoSuchVar999", 2, "", ""),
+        x: 0,
+        y: 0,
+        width: None,
+        height: None,
+        name: None,
+    }];
+    assert!(insert_native_lists_offline(&mut cfb, 0, Some("base"), &base.name, &bad_items, false).is_err());
+    if let Some(rv) = bad_type_var {
+        let bad_type = vec![OfflineNativeListInsert {
+            spec: crate::widgets::nativelist::NativeListSpec::message_display(&rv.name, 2, "", ""),
+            x: 0,
+            y: 0,
+            width: None,
+            height: None,
+            name: None,
+        }];
+        let err = insert_native_lists_offline(&mut cfb, 0, Some("base"), &base.name, &bad_type, false).unwrap_err();
+        assert!(err.contains("4340"), "expected Error 4340 for {}, got {err}", rv.name);
+    }
+
+    // 6. Global validation reports 0 new errors.
+    let after_val = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+    assert_eq!(after_val.errors, before_val.errors, "new errors in validate_cfb: {:?}", after_val.diagnostics);
+}
+
+#[test]
+fn pure_panel_objects_z_order_group_and_smart_object_ungroup_guard() {
+    let sc = smart_clip();
+    let mut po = PanelObjects {
+        version: 2,
+        objects: sc.objects.into_iter().map(|n| ([0u8; 16], n)).collect(),
+        footer: vec![0, 0, 0, 0, 0],
+    };
+    // Grupo01 is a SmartObject: must refuse ungroup and child reordering.
+    let err = ungroup_panel_object(&mut po, "Grupo01").unwrap_err();
+    assert!(err.contains("SmartObject"), "{err}");
+    let err2 = reorder_panel_object(&mut po, "Grupo01/Rect03", ZOrderOp::BringToFront).unwrap_err();
+    assert!(err2.contains("SmartObject"), "{err2}");
+
+    // Group the SmartObject and Suelto into a plain Group, reorder, then ungroup back.
+    let gname = group_panel_objects(&mut po, &["Grupo01".into(), "Suelto".into()], None).unwrap();
+    assert_eq!(gname, "GroupObject01");
+    assert_eq!(po.objects.len(), 1);
+    reorder_panel_object(&mut po, "GroupObject01/Grupo01", ZOrderOp::BringToFront).unwrap();
+    let children = ungroup_panel_object(&mut po, "GroupObject01").unwrap();
+    assert_eq!(children, vec!["Suelto", "Grupo01"]);
+    assert_eq!(po.objects.len(), 2);
+    // Strict binary stream roundtrip.
+    let roundtrip = PanelObjects::parse(&po.stream()).unwrap();
+    assert_eq!(roundtrip.objects.len(), 2);
+}

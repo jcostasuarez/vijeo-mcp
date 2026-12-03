@@ -430,6 +430,16 @@ pub fn apply(clip: &mut Clip, ops: &[PanelEditOp], panels: PanelLookup) -> Vijeo
             PanelEditOp::SetMasterPanel { .. } => {
                 return Err(err("set_master_panel is only supported in offline (.vdz) mode".into()));
             }
+            PanelEditOp::BringToFront { .. }
+            | PanelEditOp::SendToBack { .. }
+            | PanelEditOp::MoveForward { .. }
+            | PanelEditOp::MoveBackward { .. }
+            | PanelEditOp::Group { .. }
+            | PanelEditOp::Ungroup { .. } => {
+                return Err(err(
+                    "Z-order (bring_to_front/send_to_back/move_forward/move_backward) and group/ungroup are only supported in offline (.vdz) mode".into(),
+                ));
+            }
         };
         changes.push(done);
     }
@@ -508,6 +518,8 @@ fn base_name(o: &NewObject) -> &'static str {
         NewObject::Polygon { .. } => "Polygon",
         NewObject::TrendGraph { .. } => "TrendGraph",
         NewObject::AlarmSummary { .. } => "AlarmSummary",
+        NewObject::MessageDisplay { .. } => "MessageDisplay",
+        NewObject::ImageDisplay { .. } => "ImageDisplay",
     }
 }
 

@@ -13,16 +13,21 @@
 mod drivers;
 mod network;
 mod target_doc;
+mod target_lifecycle;
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use vijeo_core::{IoDriverConfig, IoEquipmentConfig, ScanGroupInfo, TargetConfig, TargetExtendedConfig, VijeoError, VijeoResult};
+use vijeo_core::{
+    IoDriverConfig, IoEquipmentConfig, ScanGroupInfo, TargetConfig, TargetExtendedConfig, TargetSecondaryConfig,
+    VijeoError, VijeoResult,
+};
 
 pub use drivers::*;
 pub use network::*;
 pub use target_doc::*;
+pub use target_lifecycle::*;
 
 pub(super) type Cfb = cfb::CompoundFile<Cursor<Vec<u8>>>;
 
@@ -286,6 +291,7 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
         let doc_bytes = stream(c, &format!("{base}/PrimaryTarget/Document")).unwrap_or_default();
         let props = target_props(&doc_bytes);
         let extended = read_target_extended_settings(&doc_bytes).map(target_extended_to_config);
+        let secondary = read_target_secondary_settings(&doc_bytes).map(target_secondary_to_config);
         let drivers_cfg = drivers(c, storage, &base);
         out.push(TargetConfig {
             name,
@@ -299,11 +305,38 @@ pub fn read_targets(c: &mut Cfb, names: Option<&[String]>) -> Vec<TargetConfig> 
             splash_file: props.splash_file,
             startup: props.startup,
             extended,
+            secondary,
             other_values: props.other_values,
             drivers: drivers_cfg,
         });
     }
     out
+}
+
+/// Converts low-level [`TargetSecondarySettings`] to the strongly-typed [`TargetSecondaryConfig`] domain struct.
+pub fn target_secondary_to_config(s: TargetSecondarySettings) -> TargetSecondaryConfig {
+    TargetSecondaryConfig {
+        version: s.version,
+        eth1_dhcp_enabled: s.eth1_dhcp_enabled,
+        eth1_dhcp_host_name: s.eth1_dhcp_host_name,
+        eth1_dns_server: s.eth1_dns_server,
+        eth2_dhcp_enabled: s.eth2_dhcp_enabled,
+        eth2_dhcp_host_name: s.eth2_dhcp_host_name,
+        eth2_dns_server: s.eth2_dns_server,
+        user_application_location: TargetSecondarySettings::data_location_name(s.user_application_location).to_owned(),
+        web_server_files_location: TargetSecondarySettings::data_location_name(s.web_server_files_location).to_owned(),
+        runtime_data_location: TargetSecondarySettings::data_location_name(s.runtime_data_location).to_owned(),
+        secondary_drive: s.secondary_drive,
+        optional_drive: s.optional_drive,
+        sram_data_flush_rate_ms: s.sram_data_flush_rate_ms,
+        low_space_notification_size: s.low_space_notification_size,
+        discard_queued_writes: s.discard_queued_writes,
+        disable_key_control: s.disable_key_control,
+        hide_mouse_cursor: s.hide_mouse_cursor,
+        runtime_always_on_top: s.runtime_always_on_top,
+        vjda_port: s.vjda_port,
+        remote_save_password: s.remote_save_password,
+    }
 }
 
 /// Converts low-level [`TargetExtendedSettings`] to the strongly-typed [`TargetExtendedConfig`] domain struct.

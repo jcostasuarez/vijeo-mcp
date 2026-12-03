@@ -690,7 +690,7 @@ fn smoke_wave6_offline_tools() {
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 78, "expected 78 MCP tools, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 83, "expected 83 MCP tools, got {}: {names:?}", names.len());
     for t in [
         "vdz_panel_folder_rename",
         "vdz_popup_window_edit",
@@ -700,9 +700,14 @@ fn smoke_wave6_offline_tools() {
         "vdz_doc_export",
         "vdz_action_edit",
         "vdz_subsystems",
+        "vdz_alarm_group_edit",
         "vdz_security_user_edit",
         "vdz_recipes_edit",
         "vdz_datalogging_edit",
+        "vdz_driver_edit",
+        "vdz_plc_dialog_table",
+        "vdz_variable_export_csv",
+        "vdz_target_lifecycle",
         "vdz_batch",
     ] {
         assert!(names.contains(&t), "missing {t}");
@@ -972,7 +977,7 @@ fn smoke_offline_only_mode() {
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 61, "expected 61 tools with --offline-only, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 66, "expected 66 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",
@@ -1006,6 +1011,11 @@ fn smoke_offline_only_mode() {
         "variable_rename_preview",
         "vdz_recipes_edit",
         "vdz_datalogging_edit",
+        "vdz_alarm_group_edit",
+        "vdz_driver_edit",
+        "vdz_plc_dialog_table",
+        "vdz_variable_export_csv",
+        "vdz_target_lifecycle",
         "panel_create",
         "panel_edit",
         "panel_insert",
@@ -1815,6 +1825,83 @@ fn smoke_equipment_rename_and_numeric_display_format() {
     // Offline validation diff confirms zero new errors or regressions relative to the baseline .vdz
     let (err, diff) = c.call("project_validate_diff", json!({"before_path": corpus, "after_path": work}));
     assert!(!err && diff["regression"] == false && diff["added"].as_array().unwrap().is_empty(), "{diff}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smoke_p1_offline_tools() {
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(r"..\..\docs\reference\vd-6.3\corpus\McpCarpetas.vdz");
+    if !corpus.is_file() {
+        eprintln!("McpCarpetas.vdz missing: skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-p1");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let work = dir.join("work.vdz");
+    std::fs::copy(&corpus, &work).unwrap();
+
+    let mut c = Client::start_with_args(&["--offline-only"]);
+
+    // 1. vdz_alarm_group_edit (add + edit) & vdz_subsystems(section="alarms")
+    let (err, ag) = c.call(
+        "vdz_alarm_group_edit",
+        json!({"path": work, "op": "add", "name": "SmokeAlarms", "history_records": 200}),
+    );
+    assert!(!err && ag["written"] == true && ag["alarm_group"]["history_records"] == 200, "{ag}");
+    let (err, subs) = c.call("vdz_subsystems", json!({"path": work, "section": "alarms"}));
+    assert!(
+        !err && subs["alarms"].as_array().unwrap().iter().any(|a| a["name"] == "SmokeAlarms"),
+        "{subs}"
+    );
+
+    // 2. vdz_driver_edit (add) + vdz_equipment_add (multi-driver) + vdz_plc_dialog_table (list/edit/read)
+    let (err, drv) = c.call(
+        "vdz_driver_edit",
+        json!({"path": work, "op": "add", "family": "modbus_rtu", "new_name": "SmokeRtu"}),
+    );
+    assert!(!err && drv["written"] == true && drv["driver"] == "SmokeRtu", "{drv}");
+
+    let (err, eq) = c.call(
+        "vdz_equipment_add",
+        json!({"path": work, "driver": "SmokeRtu", "name": "SmokePlc", "config_overrides": {"slave_address": "7"}}),
+    );
+    assert!(!err && eq["written"] == true, "{eq}");
+
+    let (err, dlg_list) = c.call("vdz_plc_dialog_table", json!({"path": work}));
+    assert!(!err && dlg_list["written"] == false && !dlg_list["tables"].as_array().unwrap().is_empty(), "{dlg_list}");
+
+    let (err, dlg_edit) = c.call(
+        "vdz_plc_dialog_table",
+        json!({"path": work, "driver": "SmokeRtu", "equipment": "SmokePlc", "enabled": true, "start_address": "%MW50"}),
+    );
+    assert!(!err && dlg_edit["written"] == true && dlg_edit["table"]["enabled"] == true, "{dlg_edit}");
+
+    // 3. vdz_variable_export_csv
+    let (err, csv) = c.call("vdz_variable_export_csv", json!({"path": work}));
+    assert!(
+        !err
+            && csv["variable_count"].as_u64().unwrap() > 0
+            && csv["csv_text"].as_str().unwrap().contains("Vijeo-Designer 6.3.0 CSV output")
+            && csv["csv_text"].as_str().unwrap().contains("Type,Name,Data Type"),
+        "{csv}"
+    );
+
+    // 4. vdz_target_lifecycle (list + clone + delete)
+    let (err, tl) = c.call("vdz_target_lifecycle", json!({"path": work, "op": "list"}));
+    assert!(!err && tl["targets"].as_array().unwrap().len() == 1, "{tl}");
+    let (err, tc) = c.call(
+        "vdz_target_lifecycle",
+        json!({"path": work, "op": "clone", "new_name": "SmokeClone"}),
+    );
+    assert!(!err && tc["written"] == true && tc["cloned"]["new_name"] == "SmokeClone", "{tc}");
+    let (err, td) = c.call(
+        "vdz_target_lifecycle",
+        json!({"path": work, "op": "delete", "target": "SmokeClone"}),
+    );
+    assert!(!err && td["written"] == true && td["deleted"]["deleted_name"] == "SmokeClone", "{td}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

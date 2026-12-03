@@ -48,6 +48,10 @@ use vijeo_core::{VijeoError, VijeoResult};
 use crate::swx;
 use crate::widgets::bin::{Reader, Writer};
 
+pub use crate::tagdb::{
+    read_alarm_groups, AlarmBehavior, AlarmDataSharing, AlarmGroupChanges, AlarmGroupDeleted, AlarmGroupInfo,
+    AlarmUpdateDynamicText,
+};
 pub use data_logging::{edit_data_logging_offline, read_data_logging, DataLogEditOp, DataLogEditOutcome};
 pub use recipes::{add_recipe_group, edit_recipes_offline, read_recipes, NewRecipeIngredient, RecipeEditOp, RecipeEditOutcome};
 pub use security::{

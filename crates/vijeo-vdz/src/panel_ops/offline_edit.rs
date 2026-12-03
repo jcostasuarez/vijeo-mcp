@@ -1,11 +1,11 @@
 //! Offline editing of panels (base, popup, and master) directly on `.SwxCF`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use vijeo_core::PanelEditOp;
 
-use crate::objects::{Node, PanelObjects};
+use crate::objects::{guid_bytes, Node, PanelObjects, EMPTY_EXTENSION};
 use crate::screens;
 use crate::widgets::build::{self, RefKind};
 use crate::widgets::smartobj;
@@ -16,10 +16,25 @@ use super::disk::{
 };
 use super::links::{format_remap_summary, remap_node_panel_ids_breakdown, resolve_node_links, resolve_var_link};
 use super::status::{
-    collect_panel_var_ids, comp_dir_of, compile_offline_scripts, load_tagdb, panel_node, panel_node_mut,
+    collect_panel_var_ids, comp_dir_of, compile_offline_scripts, load_tagdb, max_object_id, panel_node, panel_node_mut,
     panel_refit_ancestors, panel_remove, panel_resolve, panel_walk, resolve_offline_ref, StatusFlags,
 };
 use super::{Cfb, OfflinePanelEditResult};
+
+/// COM CLSID of a Vijeo-Designer 6.3 plain `Group` container (`GroupObject`).
+pub const GUID_GROUP: &str = "{3E217838-CB27-4AE0-9CBC-F7C1D1336474}";
+
+/// Z-order repositioning operation within a parent container or panel root.
+///
+/// In Vijeo-Designer 6.3 panels, sibling index `0` is back-most (drawn first)
+/// and `len - 1` is front-most (drawn last).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrderOp {
+    BringToFront,
+    SendToBack,
+    MoveForward,
+    MoveBackward,
+}
 
 fn node_has_smart_object(n: &Node) -> bool {
     if n.kind() == "SmartObject" || smartobj::item_id(n).is_some() {
@@ -331,17 +346,81 @@ pub fn edit_panel_offline_with_frame(
                             format!("'{object}': colors updated")
                         }
                         PanelEditOp::SetProperties { object, properties } => {
+                            if properties.is_empty() {
+                                return Err(format!("{prefix}: no properties specified"));
+                            }
                             let p = panel_resolve(po, object).map_err(|e| format!("{prefix}: {e}"))?;
                             let node = panel_node_mut(po, &p);
-                            let (done, lc) =
-                                set_properties_offline(node, properties, &mut lang, &db, &so_items, &alarm_groups)
-                                    .map_err(|e| format!("{prefix}: {e}"))?;
-                            if lc {
-                                lang_dirty = true;
+                            let is_so = node.kind() == "SmartObject" || smartobj::item_id(node).is_some();
+                            let (legacy, extended): (BTreeMap<String, String>, BTreeMap<String, String>) = if is_so {
+                                (properties.clone(), BTreeMap::new())
+                            } else {
+                                let mut leg = BTreeMap::new();
+                                let mut ext = BTreeMap::new();
+                                for (k, v) in properties {
+                                    if build::is_extended_property_key(k) {
+                                        ext.insert(k.clone(), v.clone());
+                                    } else {
+                                        leg.insert(k.clone(), v.clone());
+                                    }
+                                }
+                                (leg, ext)
+                            };
+                            let mut done = Vec::new();
+                            if !legacy.is_empty() {
+                                let (d, lc) =
+                                    set_properties_offline(node, &legacy, &mut lang, &db, &so_items, &alarm_groups)
+                                        .map_err(|e| format!("{prefix}: {e}"))?;
+                                if lc {
+                                    lang_dirty = true;
+                                }
+                                done.extend(d);
+                            }
+                            if !extended.is_empty() {
+                                let resolve_touch_panel = |is_popup: bool, query: &str| -> Result<u16, String> {
+                                    let q = query.trim();
+                                    let raw_num = q.strip_prefix('P').or_else(|| q.strip_prefix('p')).unwrap_or(q);
+                                    if let Ok(id) = raw_num.parse::<u16>() {
+                                        return Ok(id);
+                                    }
+                                    let grp = if is_popup { screens::POPUP } else { screens::BASE };
+                                    let found = screens::find_screen(&all_screens, Some(grp), q)?;
+                                    u16::try_from(found.id)
+                                        .map_err(|_| format!("panel id {} exceeds u16 range", found.id))
+                                };
+                                let (ext_done, ext_vars) =
+                                    build::apply_extended_properties(node, &extended, &resolve_touch_panel)
+                                        .map_err(|e| format!("{prefix}: {e}"))?;
+                                for v in &ext_vars {
+                                    resolve_var_link(&db, v).map_err(|e| format!("{prefix}: {e}"))?;
+                                }
+                                resolve_node_links(node, &db).map_err(|e| format!("{prefix}: {e}"))?;
+                                done.extend(ext_done);
                             }
                             crate::validator::rules::hmi::preflight_widget_node(&screen.name, node, &db, &caps)
                                 .map_err(|e| format!("{prefix}: {e}"))?;
                             format!("'{object}': {}", done.join(", "))
+                        }
+                        PanelEditOp::BringToFront { object } => {
+                            reorder_panel_object(po, object, ZOrderOp::BringToFront).map_err(|e| format!("{prefix}: {e}"))?
+                        }
+                        PanelEditOp::SendToBack { object } => {
+                            reorder_panel_object(po, object, ZOrderOp::SendToBack).map_err(|e| format!("{prefix}: {e}"))?
+                        }
+                        PanelEditOp::MoveForward { object } => {
+                            reorder_panel_object(po, object, ZOrderOp::MoveForward).map_err(|e| format!("{prefix}: {e}"))?
+                        }
+                        PanelEditOp::MoveBackward { object } => {
+                            reorder_panel_object(po, object, ZOrderOp::MoveBackward).map_err(|e| format!("{prefix}: {e}"))?
+                        }
+                        PanelEditOp::Group { objects, group_name } => {
+                            let created = group_panel_objects(po, objects, group_name.as_deref())
+                                .map_err(|e| format!("{prefix}: {e}"))?;
+                            format!("grouped {} object(s) into '{created}'", objects.len())
+                        }
+                        PanelEditOp::Ungroup { object } => {
+                            let children = ungroup_panel_object(po, object).map_err(|e| format!("{prefix}: {e}"))?;
+                            format!("ungrouped '{object}' into {} object(s): {}", children.len(), children.join(", "))
                         }
                         PanelEditOp::RemapPanelIds { mapping } => {
                             if mapping.is_empty() {
@@ -428,6 +507,332 @@ pub fn edit_panel_offline_with_frame(
         objects,
         warnings: Vec::new(),
         notes: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Z-order and Group / Ungroup operations
+// ---------------------------------------------------------------------------------------------------------------
+
+fn siblings_mut<'a>(po: &'a mut PanelObjects, parent_path: &[usize]) -> &'a mut Vec<([u8; 16], Node)> {
+    if parent_path.is_empty() {
+        &mut po.objects
+    } else {
+        match panel_node_mut(po, parent_path) {
+            Node::Group { children, .. } => children,
+            Node::Leaf(_) => unreachable!("parent path traverses a non-group object"),
+        }
+    }
+}
+
+fn free_group_name(taken_lower: &BTreeSet<String>) -> String {
+    let mut n = 1usize;
+    loop {
+        let cand = if n < 100 { format!("GroupObject{n:02}") } else { format!("GroupObject{n}") };
+        if !taken_lower.contains(&cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Reorders a single object within its parent container (or panel root) according to `op`.
+///
+/// In Vijeo-Designer 6.3, sibling index `0` is back-most and `len - 1` is front-most.
+/// Returns a human-readable summary of the change.
+pub fn reorder_panel_object(po: &mut PanelObjects, object: &str, op: ZOrderOp) -> Result<String, String> {
+    let p = panel_resolve(po, object)?;
+    let parent_path = &p[..p.len() - 1];
+    if !parent_path.is_empty() {
+        let parent = panel_node(po, parent_path);
+        if parent.kind() == "SmartObject" || smartobj::item_id(parent).is_some() {
+            return Err(format!("cannot reorder children inside SmartObject '{}'", parent.name()));
+        }
+    }
+    let idx = *p.last().unwrap();
+    let siblings = siblings_mut(po, parent_path);
+    let len = siblings.len();
+    let name = siblings[idx].1.name();
+    let (target_idx, verb) = match op {
+        ZOrderOp::BringToFront => (len - 1, "brought to front"),
+        ZOrderOp::SendToBack => (0, "sent to back"),
+        ZOrderOp::MoveForward => ((idx + 1).min(len - 1), "moved forward"),
+        ZOrderOp::MoveBackward => (idx.saturating_sub(1), "moved backward"),
+    };
+    if target_idx == idx {
+        return Ok(format!("'{name}' unchanged (already at z-index {idx}/{len})"));
+    }
+    let entry = siblings.remove(idx);
+    siblings.insert(target_idx, entry);
+    Ok(format!("'{name}' {verb} (z-index {idx} → {target_idx})"))
+}
+
+/// Wraps two or more sibling objects into a new Vijeo-Designer 6.3 plain `Group` node (`GUID_GROUP`).
+///
+/// Children preserve their original `ObjectID`s, absolute panel coordinates, and relative Z-order.
+/// The new group receives a fresh unique `ObjectID`, an accurate union bounding box, and the
+/// on-disk plain v9 group tail (20 zero bytes). Returns the created group's name.
+pub fn group_panel_objects(
+    po: &mut PanelObjects,
+    objects: &[String],
+    group_name: Option<&str>,
+) -> Result<String, String> {
+    if objects.len() < 2 {
+        return Err("group requires at least 2 objects".into());
+    }
+    let mut resolved = Vec::with_capacity(objects.len());
+    let mut seen_paths = BTreeSet::new();
+    for obj in objects {
+        let p = panel_resolve(po, obj)?;
+        if !seen_paths.insert(p.clone()) {
+            return Err(format!("duplicate object '{obj}' in group selection"));
+        }
+        resolved.push(p);
+    }
+
+    let parent_path = resolved[0][..resolved[0].len() - 1].to_vec();
+    if resolved.iter().any(|p| p[..p.len() - 1] != parent_path[..]) {
+        return Err("all grouped objects must be siblings in the same container".into());
+    }
+    if !parent_path.is_empty() {
+        let parent = panel_node(po, &parent_path);
+        if parent.kind() == "SmartObject" || smartobj::item_id(parent).is_some() {
+            return Err(format!("cannot group objects inside SmartObject '{}'", parent.name()));
+        }
+    }
+
+    let taken_lower: BTreeSet<String> = panel_walk(po)
+        .into_iter()
+        .filter_map(|(_, path)| path.rsplit('/').next().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    let name = match group_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("group_name cannot be empty".into());
+            }
+            if taken_lower.contains(&trimmed.to_ascii_lowercase()) {
+                return Err(format!("another object named '{trimmed}' already exists in the panel"));
+            }
+            trimmed.to_owned()
+        }
+        None => free_group_name(&taken_lower),
+    };
+
+    let mut indices: Vec<usize> = resolved.iter().map(|p| *p.last().unwrap()).collect();
+    indices.sort_unstable();
+    let insert_at = indices.last().copied().unwrap() - (indices.len() - 1);
+    let new_id = max_object_id(po).saturating_add(1);
+
+    let siblings = siblings_mut(po, &parent_path);
+    let mut selected = Vec::with_capacity(indices.len());
+    for &idx in indices.iter().rev() {
+        selected.push(siblings.remove(idx));
+    }
+    selected.reverse();
+
+    let mut u = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    for (_, child) in &selected {
+        let r = child.rect();
+        u = [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])];
+    }
+    let w = (u[2] - u[0] + 1).max(1);
+    let h = (u[3] - u[1] + 1).max(1);
+    let mut head_node = Node::new_leaf(
+        guid_bytes(GUID_GROUP)?,
+        &name,
+        [u[0], u[1], w, h],
+        &EMPTY_EXTENSION,
+        &9u32.to_le_bytes(),
+    )?;
+    head_node.set_rect(u)?;
+    let mut head = match head_node {
+        Node::Leaf(v) => v,
+        Node::Group { .. } => unreachable!(),
+    };
+    head[17..21].copy_from_slice(&new_id.to_le_bytes());
+
+    let group_node = Node::Group { head, children: selected, tail: vec![0u8; 20] };
+    siblings.insert(insert_at, ([0u8; 16], group_node));
+
+    if !parent_path.is_empty() {
+        let mut anc = parent_path;
+        anc.push(insert_at);
+        panel_refit_ancestors(po, &anc)?;
+    }
+    Ok(name)
+}
+
+/// Unwraps a plain `Group` node back into its parent container, preserving all children in Z-order.
+///
+/// Refuses to ungroup `SmartObject`s or non-group objects. Returns the unwrapped child names in Z-order.
+pub fn ungroup_panel_object(po: &mut PanelObjects, group_object: &str) -> Result<Vec<String>, String> {
+    let p = panel_resolve(po, group_object)?;
+    let parent_path = p[..p.len() - 1].to_vec();
+    if !parent_path.is_empty() {
+        let parent = panel_node(po, &parent_path);
+        if parent.kind() == "SmartObject" || smartobj::item_id(parent).is_some() {
+            return Err(format!("cannot ungroup objects inside SmartObject '{}'", parent.name()));
+        }
+    }
+    {
+        let node = panel_node(po, &p);
+        if node.kind() == "SmartObject" || smartobj::item_id(node).is_some() {
+            return Err(format!("'{}' is a SmartObject and cannot be ungrouped", node.name()));
+        }
+        if !node.is_group() {
+            return Err(format!("'{}' is not a group (kind: {})", node.name(), node.kind()));
+        }
+    }
+
+    let idx = *p.last().unwrap();
+    let siblings = siblings_mut(po, &parent_path);
+    let (_, removed) = siblings.remove(idx);
+    let Node::Group { children, .. } = removed else { unreachable!() };
+    let child_names: Vec<String> = children.iter().map(|(_, c)| c.name()).collect();
+    siblings.splice(idx..idx, children);
+
+    if !parent_path.is_empty() {
+        let mut anc = parent_path;
+        anc.push(idx);
+        panel_refit_ancestors(po, &anc)?;
+    }
+    Ok(child_names)
+}
+
+fn run_layout_edit(
+    cfb: &mut Cfb,
+    target_index: usize,
+    panel_group: Option<&str>,
+    panel: &str,
+    dry_run: bool,
+    f: impl FnOnce(&mut PanelObjects) -> Result<String, String>,
+) -> Result<OfflinePanelEditResult, String> {
+    let all_screens = screens::list_screens(cfb, target_index, false);
+    let mut screen = screens::find_screen(&all_screens, panel_group, panel)?.clone();
+    let comp_dir = comp_dir_of(&screen.dir);
+    let go_path = format!("{}/GraphicalObject", screen.dir);
+    let raw = crate::swx::stream(cfb, &go_path)
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| format!("panel '{}' has no objects (missing GraphicalObject)", screen.path()))?;
+    let mut po = PanelObjects::parse(&raw)?;
+    let lang = match crate::langdb::load(cfb, target_index) {
+        Some((_, Ok(l))) => Some(l),
+        _ => None,
+    };
+    let alarm_groups = if panel_has_smart_object(&po) {
+        load_tagdb(cfb, target_index)
+            .map(|db| smartobj::alarm_group_name_ids_with_cfb(cfb, &comp_dir, &db))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let change = f(&mut po)?;
+    let new_go = po.stream();
+    PanelObjects::parse(&new_go)
+        .map_err(|e| format!("internal verification failed after editing GraphicalObject: {e}"))?;
+    let objects = screens::parse_panel_objects_with_alarm_groups(&new_go, lang.as_ref(), &alarm_groups)?;
+    screen.objects = objects.len();
+
+    if !dry_run {
+        crate::swx::write_stream(cfb, &go_path, &new_go).map_err(|e| e.to_string())?;
+    }
+
+    Ok(OfflinePanelEditResult {
+        screen,
+        applied: !dry_run,
+        changes: vec![change],
+        objects,
+        warnings: Vec::new(),
+        notes: Vec::new(),
+    })
+}
+
+/// Moves `object` to the front-most Z-order position within its parent container or panel root.
+pub fn bring_to_front(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel: &str,
+    object: &str,
+    dry_run: bool,
+) -> Result<OfflinePanelEditResult, String> {
+    run_layout_edit(cfb, target_index, group, panel, dry_run, |po| {
+        reorder_panel_object(po, object, ZOrderOp::BringToFront)
+    })
+}
+
+/// Moves `object` to the back-most Z-order position within its parent container or panel root.
+pub fn send_to_back(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel: &str,
+    object: &str,
+    dry_run: bool,
+) -> Result<OfflinePanelEditResult, String> {
+    run_layout_edit(cfb, target_index, group, panel, dry_run, |po| {
+        reorder_panel_object(po, object, ZOrderOp::SendToBack)
+    })
+}
+
+/// Moves `object` one step forward (towards the front) in Z-order within its parent container.
+pub fn move_forward(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel: &str,
+    object: &str,
+    dry_run: bool,
+) -> Result<OfflinePanelEditResult, String> {
+    run_layout_edit(cfb, target_index, group, panel, dry_run, |po| {
+        reorder_panel_object(po, object, ZOrderOp::MoveForward)
+    })
+}
+
+/// Moves `object` one step backward (towards the back) in Z-order within its parent container.
+pub fn move_backward(
+    cfb: &mut Cfb,
+    target_index: usize,
+    group: Option<&str>,
+    panel: &str,
+    object: &str,
+    dry_run: bool,
+) -> Result<OfflinePanelEditResult, String> {
+    run_layout_edit(cfb, target_index, group, panel, dry_run, |po| {
+        reorder_panel_object(po, object, ZOrderOp::MoveBackward)
+    })
+}
+
+/// Groups 2 or more sibling objects in a panel into a new Vijeo-Designer 6.3 `Group` container.
+pub fn group(
+    cfb: &mut Cfb,
+    target_index: usize,
+    panel_group: Option<&str>,
+    panel: &str,
+    objects: &[String],
+    group_name: Option<&str>,
+    dry_run: bool,
+) -> Result<OfflinePanelEditResult, String> {
+    run_layout_edit(cfb, target_index, panel_group, panel, dry_run, |po| {
+        let name = group_panel_objects(po, objects, group_name)?;
+        Ok(format!("grouped {} objects into '{name}'", objects.len()))
+    })
+}
+
+/// Unwraps a plain `Group` node back into its parent container, preserving children in Z-order.
+pub fn ungroup(
+    cfb: &mut Cfb,
+    target_index: usize,
+    panel_group: Option<&str>,
+    panel: &str,
+    group_object: &str,
+    dry_run: bool,
+) -> Result<OfflinePanelEditResult, String> {
+    run_layout_edit(cfb, target_index, panel_group, panel, dry_run, |po| {
+        let children = ungroup_panel_object(po, group_object)?;
+        Ok(format!("ungrouped '{group_object}' into {} object(s): {}", children.len(), children.join(", ")))
     })
 }
 

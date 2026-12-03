@@ -1914,3 +1914,719 @@ impl Font {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Line styling & text alignment property editing (Rectangle, Ellipse, Line, Polyline, Polygon, Arc, Text)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Line stroke style (`LineStyle` in Vijeo-Designer 6.3 `public.xsd`, values `0..=5`, matching Win32 GDI `PS_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineStyle {
+    #[default]
+    Solid = 0,
+    Dash = 1,
+    Dot = 2,
+    DashDot = 3,
+    DashDotDot = 4,
+    Invisible = 5,
+}
+
+impl LineStyle {
+    pub fn from_u32(v: u32) -> Option<LineStyle> {
+        Some(match v {
+            0 => LineStyle::Solid,
+            1 => LineStyle::Dash,
+            2 => LineStyle::Dot,
+            3 => LineStyle::DashDot,
+            4 => LineStyle::DashDotDot,
+            5 => LineStyle::Invisible,
+            _ => return None,
+        })
+    }
+
+    pub fn to_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn to_u16(self) -> u16 {
+        self as u16
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineStyle::Solid => "Solid",
+            LineStyle::Dash => "Dash",
+            LineStyle::Dot => "Dot",
+            LineStyle::DashDot => "DashDot",
+            LineStyle::DashDotDot => "DashDotDot",
+            LineStyle::Invisible => "Invisible",
+        }
+    }
+
+    /// Parses a line style by name (`solid`, `dash`, `dot`, `dash_dot`, `dash_dot_dot`, `invisible`/`none`)
+    /// or integer code (`0..=5`).
+    pub fn parse_str(raw: &str) -> R<LineStyle> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "solid" => Ok(LineStyle::Solid),
+            "1" | "dash" | "dashed" => Ok(LineStyle::Dash),
+            "2" | "dot" | "dotted" => Ok(LineStyle::Dot),
+            "3" | "dashdot" | "dash_dot" | "dash-dot" => Ok(LineStyle::DashDot),
+            "4" | "dashdotdot" | "dash_dot_dot" | "dash-dot-dot" => Ok(LineStyle::DashDotDot),
+            "5" | "invisible" | "none" | "null" => Ok(LineStyle::Invisible),
+            other => Err(format!(
+                "invalid line_style '{other}' (expected solid/0, dash/1, dot/2, dash_dot/3, dash_dot_dot/4, or invisible/5)"
+            )),
+        }
+    }
+}
+
+/// Parses horizontal alignment (`left`/`0`, `center`/`middle`/`1`, `right`/`2`).
+pub fn parse_h_align(raw: &str) -> R<u16> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "left" => Ok(H_LEFT),
+        "1" | "center" | "centre" | "middle" => Ok(H_CENTER),
+        "2" | "right" => Ok(H_RIGHT),
+        other => Err(format!("invalid h_align '{other}' (expected left/0, center/1, or right/2)")),
+    }
+}
+
+/// Parses vertical alignment (`top`/`0`, `middle`/`center`/`1`, `bottom`/`2`).
+pub fn parse_v_align(raw: &str) -> R<u16> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "top" => Ok(V_TOP),
+        "1" | "middle" | "center" | "centre" => Ok(V_MIDDLE),
+        "2" | "bottom" => Ok(V_BOTTOM),
+        other => Err(format!("invalid v_align '{other}' (expected top/0, middle/1, or bottom/2)")),
+    }
+}
+
+/// Parses a `text_align` shorthand into `(h_align, v_align)`.
+///
+/// Accepts:
+/// - Single horizontal token: `"left"`, `"center"`, `"right"` -> `(Some(h), None)`.
+/// - Single vertical token: `"top"`, `"middle"`, `"bottom"` -> `(None, Some(v))`.
+/// - Two-token combinations separated by whitespace, `,`, `-`, or `_` (e.g. `"left top"`, `"center,middle"`,
+///   `"right_bottom"`, `"top-left"`).
+pub fn parse_text_align(raw: &str) -> R<(Option<u16>, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("text_align cannot be empty".into());
+    }
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '-' | '_' | '/'))
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 2 {
+        return Err(format!(
+            "invalid text_align '{trimmed}' (expected left/center/right, top/middle/bottom, or a pair like 'center middle')"
+        ));
+    }
+    if tokens.len() == 1 {
+        return match tokens[0].as_str() {
+            "left" => Ok((Some(H_LEFT), None)),
+            "center" | "centre" => Ok((Some(H_CENTER), None)),
+            "right" => Ok((Some(H_RIGHT), None)),
+            "top" => Ok((None, Some(V_TOP))),
+            "middle" => Ok((None, Some(V_MIDDLE))),
+            "bottom" => Ok((None, Some(V_BOTTOM))),
+            other => Err(format!(
+                "invalid text_align '{other}' (expected left/center/right or top/middle/bottom)"
+            )),
+        };
+    }
+    let mut h: Option<u16> = None;
+    let mut v: Option<u16> = None;
+    for tok in &tokens {
+        match tok.as_str() {
+            "left" if h.is_none() => h = Some(H_LEFT),
+            "right" if h.is_none() => h = Some(H_RIGHT),
+            "top" if v.is_none() => v = Some(V_TOP),
+            "bottom" if v.is_none() => v = Some(V_BOTTOM),
+            "center" | "centre" => {
+                if h.is_none() {
+                    h = Some(H_CENTER);
+                } else if v.is_none() {
+                    v = Some(V_MIDDLE);
+                } else {
+                    return Err(format!("duplicate alignment token '{tok}' in '{trimmed}'"));
+                }
+            }
+            "middle" => {
+                if v.is_none() {
+                    v = Some(V_MIDDLE);
+                } else if h.is_none() {
+                    h = Some(H_CENTER);
+                } else {
+                    return Err(format!("duplicate alignment token '{tok}' in '{trimmed}'"));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "invalid text_align '{trimmed}' (expected combination of left/center/right and top/middle/bottom)"
+                ));
+            }
+        }
+    }
+    Ok((h, v))
+}
+
+/// Parses a shape `line_width` value in pixels (`1..=9`, matching Vijeo-Designer 6.3 `public.xsd`).
+pub fn parse_line_width(raw: &str) -> R<f64> {
+    let clean = raw.trim().trim_end_matches("px").trim();
+    let v: f64 = clean
+        .parse()
+        .map_err(|_| format!("invalid line_width '{raw}' (expected number in 1..=9)"))?;
+    if !v.is_finite() || !(1.0..=9.0).contains(&v) {
+        return Err(format!("line_width {v} out of range (expected 1..=9)"));
+    }
+    Ok(v)
+}
+
+fn parse_arrows_str(raw: &str) -> R<Arrows> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "none" => Ok(Arrows::None),
+        "1" | "start" => Ok(Arrows::Start),
+        "2" | "end" => Ok(Arrows::End),
+        "3" | "both" => Ok(Arrows::Both),
+        other => Err(format!("invalid arrows '{other}' (expected none, start, end, or both)")),
+    }
+}
+
+fn parse_rec_shape_str(raw: &str) -> R<RecShape> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "normal" | "square" => Ok(RecShape::Normal),
+        "1" | "rounded" | "round" => Ok(RecShape::Rounded),
+        "2" | "cut" | "chamfer" => Ok(RecShape::Cut),
+        other => Err(format!("invalid corner_shape '{other}' (expected normal, rounded, or cut)")),
+    }
+}
+
+/// Returns `true` if `key` is a shape/line styling or text layout property handled by
+/// [`set_shape_properties`].
+pub fn is_shape_property_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "line_width"
+            | "linewidth"
+            | "line_style"
+            | "linestyle"
+            | "pattern"
+            | "arrows"
+            | "corner_shape"
+            | "rec_shape"
+            | "recshape"
+            | "line_spacing"
+            | "linespacing"
+            | "text_line_spacing"
+            | "rotation"
+            | "text_rotation"
+            | "textrotation"
+    )
+}
+
+/// Returns `true` if `key` is a text alignment or `word_wrap` property key.
+pub fn is_text_layout_property_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "text_align"
+            | "textalign"
+            | "align"
+            | "h_align"
+            | "halign"
+            | "horz_align"
+            | "horzalign"
+            | "horizontal_align"
+            | "v_align"
+            | "valign"
+            | "vert_align"
+            | "vertalign"
+            | "vertical_align"
+            | "word_wrap"
+            | "wordwrap"
+    )
+}
+
+/// Edits line styling (`line_width`, `line_style`, `pattern`, `arrows`, `corner_shape`) and `Text`
+/// layout properties (`h_align`, `v_align`, `text_align`, `line_spacing`, `rotation`) on basic
+/// graphical shapes (`Rectangle`, `Circle`, `Line`, `Polyline`, `Polygon`, `Arc`, `Text`).
+pub fn set_shape_properties(
+    node: &mut crate::objects::Node,
+    props: &std::collections::BTreeMap<String, String>,
+) -> R<Vec<String>> {
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let kind = node.kind();
+    let name = node.name();
+    let mut changes = Vec::new();
+    match kind.as_str() {
+        "Rectangle" => {
+            let mut r = Rectangle::parse(node.class_data())?;
+            for (k, v) in props {
+                match k.to_ascii_lowercase().as_str() {
+                    "line_width" | "linewidth" => {
+                        let w = parse_line_width(v)?;
+                        r.line_width = w;
+                        changes.push(format!("line_width = {w}"));
+                    }
+                    "line_style" | "linestyle" => {
+                        let ls = LineStyle::parse_str(v)?;
+                        r.line_style = ls.to_u32();
+                        changes.push(format!("line_style = {}", ls.as_str()));
+                    }
+                    "pattern" => {
+                        let p: u16 = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid pattern '{v}' (expected integer 0..=255)"))?;
+                        r.pattern = p;
+                        changes.push(format!("pattern = {p}"));
+                    }
+                    "corner_shape" | "rec_shape" | "recshape" => {
+                        let sh = parse_rec_shape_str(v)?;
+                        r.shape = sh;
+                        changes.push(format!("corner_shape = {}", sh.xml()));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Rectangle '{name}' does not support property '{k}' (supported: line_width, line_style, pattern, corner_shape)"
+                        ));
+                    }
+                }
+            }
+            node.set_class_data(&r.write())?;
+        }
+        "Circle" => {
+            let mut e = Ellipse::parse(node.class_data())?;
+            for (k, v) in props {
+                match k.to_ascii_lowercase().as_str() {
+                    "line_width" | "linewidth" => {
+                        let w = parse_line_width(v)?;
+                        e.line_width = w;
+                        changes.push(format!("line_width = {w}"));
+                    }
+                    "line_style" | "linestyle" => {
+                        let ls = LineStyle::parse_str(v)?;
+                        e.line_style = ls.to_u16();
+                        changes.push(format!("line_style = {}", ls.as_str()));
+                    }
+                    "pattern" => {
+                        let p: u16 = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid pattern '{v}' (expected integer 0..=255)"))?;
+                        e.pattern = p;
+                        changes.push(format!("pattern = {p}"));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Circle '{name}' does not support property '{k}' (supported: line_width, line_style, pattern)"
+                        ));
+                    }
+                }
+            }
+            node.set_class_data(&e.write())?;
+        }
+        "Line" => {
+            let mut l = Line::parse(node.class_data())?;
+            for (k, v) in props {
+                match k.to_ascii_lowercase().as_str() {
+                    "line_width" | "linewidth" => {
+                        let w = parse_line_width(v)?;
+                        l.line_width = w;
+                        changes.push(format!("line_width = {w}"));
+                    }
+                    "line_style" | "linestyle" => {
+                        let ls = LineStyle::parse_str(v)?;
+                        l.line_style = ls.to_u32();
+                        changes.push(format!("line_style = {}", ls.as_str()));
+                    }
+                    "arrows" => {
+                        let a = parse_arrows_str(v)?;
+                        l.arrows = a;
+                        changes.push(format!("arrows = {}", a.xml()));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Line '{name}' does not support property '{k}' (supported: line_width, line_style, arrows)"
+                        ));
+                    }
+                }
+            }
+            node.set_class_data(&l.write())?;
+        }
+        "Polyline" => {
+            let mut p = Polyline::parse(node.class_data())?;
+            for (k, v) in props {
+                match k.to_ascii_lowercase().as_str() {
+                    "line_width" | "linewidth" => {
+                        let w = parse_line_width(v)?;
+                        p.line_width = w;
+                        changes.push(format!("line_width = {w}"));
+                    }
+                    "line_style" | "linestyle" => {
+                        let ls = LineStyle::parse_str(v)?;
+                        p.line_style = ls.to_u32();
+                        changes.push(format!("line_style = {}", ls.as_str()));
+                    }
+                    "arrows" => {
+                        let a = parse_arrows_str(v)?;
+                        p.arrows = a;
+                        changes.push(format!("arrows = {}", a.xml()));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Polyline '{name}' does not support property '{k}' (supported: line_width, line_style, arrows)"
+                        ));
+                    }
+                }
+            }
+            node.set_class_data(&p.write())?;
+        }
+        "Polygon" => {
+            let mut p = Polygon::parse(node.class_data())?;
+            for (k, v) in props {
+                match k.to_ascii_lowercase().as_str() {
+                    "line_width" | "linewidth" => {
+                        let w = parse_line_width(v)?;
+                        p.line_width = w;
+                        changes.push(format!("line_width = {w}"));
+                    }
+                    "line_style" | "linestyle" => {
+                        let ls = LineStyle::parse_str(v)?;
+                        p.line_style = ls.to_u32();
+                        changes.push(format!("line_style = {}", ls.as_str()));
+                    }
+                    "pattern" => {
+                        let pat: u16 = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid pattern '{v}' (expected integer 0..=255)"))?;
+                        p.pattern = pat;
+                        changes.push(format!("pattern = {pat}"));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Polygon '{name}' does not support property '{k}' (supported: line_width, line_style, pattern)"
+                        ));
+                    }
+                }
+            }
+            node.set_class_data(&p.write())?;
+        }
+        "Arc" => {
+            let mut a = super::arc::Arc::parse(node.class_data())?;
+            for (k, v) in props {
+                match k.to_ascii_lowercase().as_str() {
+                    "line_width" | "linewidth" => {
+                        let w = parse_line_width(v)?;
+                        a.line_width = w;
+                        changes.push(format!("line_width = {w}"));
+                    }
+                    "line_style" | "linestyle" => {
+                        let ls = LineStyle::parse_str(v)?;
+                        a.line_style = ls.to_u32();
+                        changes.push(format!("line_style = {}", ls.as_str()));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Arc '{name}' does not support property '{k}' (supported: line_width, line_style)"
+                        ));
+                    }
+                }
+            }
+            node.set_class_data(&a.write())?;
+        }
+        "Text" => {
+            let mut t = Text::parse(node.class_data())?;
+            for (k, v) in props {
+                match k.to_ascii_lowercase().as_str() {
+                    "word_wrap" | "wordwrap" => {
+                        return Err(format!(
+                            "Text '{name}': Vijeo-Designer 6.3 does not support a binary word_wrap flag (insert explicit '\\n' line breaks in the text instead)"
+                        ));
+                    }
+                    "text_align" | "textalign" | "align" => {
+                        let (ha, va) = parse_text_align(v)?;
+                        if let Some(h) = ha {
+                            t.h_align = h;
+                            changes.push(format!("h_align = {}", H_ALIGN_XML[h as usize]));
+                        }
+                        if let Some(va_code) = va {
+                            t.v_align = va_code;
+                            changes.push(format!("v_align = {}", V_ALIGN_XML[va_code as usize]));
+                        }
+                    }
+                    "h_align" | "halign" | "horz_align" | "horzalign" | "horizontal_align" => {
+                        let h = parse_h_align(v)?;
+                        t.h_align = h;
+                        changes.push(format!("h_align = {}", H_ALIGN_XML[h as usize]));
+                    }
+                    "v_align" | "valign" | "vert_align" | "vertalign" | "vertical_align" => {
+                        let va_code = parse_v_align(v)?;
+                        t.v_align = va_code;
+                        changes.push(format!("v_align = {}", V_ALIGN_XML[va_code as usize]));
+                    }
+                    "line_width" | "linewidth" => {
+                        let w = parse_line_width(v)?;
+                        let wu = w.round() as u32;
+                        t.line_width = wu;
+                        changes.push(format!("line_width = {wu}"));
+                    }
+                    "line_style" | "linestyle" => {
+                        let ls = LineStyle::parse_str(v)?;
+                        t.line_style = ls.to_u32();
+                        changes.push(format!("line_style = {}", ls.as_str()));
+                    }
+                    "line_spacing" | "linespacing" | "text_line_spacing" => {
+                        let sp: u16 = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid line_spacing '{v}' (expected integer 0..=255)"))?;
+                        if sp > 255 {
+                            return Err(format!("line_spacing {sp} out of range (0..=255)"));
+                        }
+                        t.line_spacing = sp;
+                        changes.push(format!("line_spacing = {sp}"));
+                    }
+                    "rotation" | "text_rotation" | "textrotation" => {
+                        let q = match v.trim() {
+                            "0" => 0u32,
+                            "90" | "1" => 1,
+                            "180" | "2" => 2,
+                            "270" | "3" => 3,
+                            other => return Err(format!("invalid rotation '{other}' (expected 0, 90, 180, or 270)")),
+                        };
+                        t.rotation = q;
+                        changes.push(format!("rotation = {}deg", q * 90));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Text '{name}' does not support property '{k}' (supported: text_align, h_align, v_align, line_width, line_style, line_spacing, rotation)"
+                        ));
+                    }
+                }
+            }
+            node.set_class_data(&t.write())?;
+        }
+        other => {
+            return Err(format!(
+                "'{name}' ({other}) does not support shape styling properties (supported on: Rectangle, Circle, Line, Polyline, Polygon, Arc, Text)"
+            ));
+        }
+    }
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod style_and_align_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::objects::{guid_bytes, Node, EMPTY_EXTENSION};
+    use crate::widgets::arc::{Arc, GUID_ARC};
+
+    #[test]
+    fn line_style_and_alignment_parsers_cover_all_values() {
+        for (s, expected) in [
+            ("solid", LineStyle::Solid),
+            ("0", LineStyle::Solid),
+            ("dash", LineStyle::Dash),
+            ("dashed", LineStyle::Dash),
+            ("dot", LineStyle::Dot),
+            ("dotted", LineStyle::Dot),
+            ("dash_dot", LineStyle::DashDot),
+            ("dashdot", LineStyle::DashDot),
+            ("dash_dot_dot", LineStyle::DashDotDot),
+            ("invisible", LineStyle::Invisible),
+            ("none", LineStyle::Invisible),
+            ("5", LineStyle::Invisible),
+        ] {
+            assert_eq!(LineStyle::parse_str(s).unwrap(), expected);
+        }
+        assert!(LineStyle::parse_str("wavy").is_err());
+
+        assert_eq!(parse_h_align("left").unwrap(), 0);
+        assert_eq!(parse_h_align("center").unwrap(), 1);
+        assert_eq!(parse_h_align("right").unwrap(), 2);
+        assert!(parse_h_align("justify").is_err());
+
+        assert_eq!(parse_v_align("top").unwrap(), 0);
+        assert_eq!(parse_v_align("middle").unwrap(), 1);
+        assert_eq!(parse_v_align("bottom").unwrap(), 2);
+        assert!(parse_v_align("baseline").is_err());
+
+        assert_eq!(parse_text_align("top_left").unwrap(), (Some(0), Some(0)));
+        assert_eq!(parse_text_align("bottom-right").unwrap(), (Some(2), Some(2)));
+        assert_eq!(parse_text_align("center").unwrap(), (Some(1), None));
+        assert_eq!(parse_text_align("middle").unwrap(), (None, Some(1)));
+
+        assert_eq!(parse_line_width("1").unwrap(), 1.0);
+        assert_eq!(parse_line_width("9").unwrap(), 9.0);
+        assert!(parse_line_width("0").is_err());
+        assert!(parse_line_width("10").is_err());
+    }
+
+    #[test]
+    fn set_shape_properties_all_seven_shape_classes() {
+        // Rectangle
+        let mut rect_node = Node::new_leaf(
+            guid_bytes(GUID_RECTANGLE).unwrap(),
+            "Rect01",
+            [10, 20, 100, 50],
+            &EMPTY_EXTENSION,
+            &Rectangle::default_rectangle(100, 50).write(),
+        )
+        .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("line_width".into(), "4".into()),
+            ("line_style".into(), "dash_dot".into()),
+            ("pattern".into(), "2".into()),
+            ("corner_shape".into(), "rounded".into()),
+        ]
+        .into();
+        let ch = set_shape_properties(&mut rect_node, &props).unwrap();
+        assert_eq!(ch.len(), 4);
+        let r = Rectangle::parse(rect_node.class_data()).unwrap();
+        assert_eq!((r.line_width, r.line_style, r.pattern, r.shape), (4.0, 3, 2, RecShape::Rounded));
+
+        // Circle / Ellipse
+        let mut circ_node = Node::new_leaf(
+            guid_bytes(GUID_ELLIPSE).unwrap(),
+            "Circ01",
+            [10, 20, 60, 60],
+            &EMPTY_EXTENSION,
+            &Ellipse::default_ellipse().write(),
+        )
+        .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("line_width".into(), "3".into()),
+            ("line_style".into(), "dot".into()),
+            ("pattern".into(), "1".into()),
+        ]
+        .into();
+        set_shape_properties(&mut circ_node, &props).unwrap();
+        let e = Ellipse::parse(circ_node.class_data()).unwrap();
+        assert_eq!((e.line_width, e.line_style, e.pattern), (3.0, 2, 1));
+
+        // Line
+        let mut line_node = Node::new_leaf(
+            guid_bytes(GUID_LINE).unwrap(),
+            "Line01",
+            [0, 0, 100, 10],
+            &EMPTY_EXTENSION,
+            &Line::default_line(0, 0, 100, 10).write(),
+        )
+        .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("line_width".into(), "5".into()),
+            ("line_style".into(), "dash".into()),
+            ("arrows".into(), "both".into()),
+        ]
+        .into();
+        set_shape_properties(&mut line_node, &props).unwrap();
+        let l = Line::parse(line_node.class_data()).unwrap();
+        assert_eq!((l.line_width, l.line_style, l.arrows), (5.0, 1, Arrows::Both));
+
+        // Polyline
+        let mut pl = Polyline {
+            version: 2,
+            line_color: Color(0),
+            back_color: Color(0),
+            line_blink: Blink::None,
+            back_blink: Blink::None,
+            line_width: 1.0,
+            line_style: 0,
+            back_trans: 0,
+            line_trans: 0,
+            arrows: Arrows::None,
+            points: vec![(0.0, 0.0), (50.0, 50.0), (100.0, 0.0)],
+            reserved: 0,
+            shading: Some(0),
+        };
+        let mut pl_node =
+            Node::new_leaf(guid_bytes(GUID_POLYLINE).unwrap(), "Poly01", [0, 0, 101, 51], &EMPTY_EXTENSION, &pl.write())
+                .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("line_width".into(), "2".into()),
+            ("line_style".into(), "dash_dot_dot".into()),
+            ("arrows".into(), "end".into()),
+        ]
+        .into();
+        set_shape_properties(&mut pl_node, &props).unwrap();
+        pl = Polyline::parse(pl_node.class_data()).unwrap();
+        assert_eq!((pl.line_width, pl.line_style, pl.arrows), (2.0, 4, Arrows::End));
+
+        // Polygon
+        let mut pg = Polygon {
+            version: 2,
+            fore_color: Color(0),
+            line_color: Color(0),
+            back_color: Color(0),
+            fore_blink: Blink::None,
+            line_blink: Blink::None,
+            back_blink: Blink::None,
+            line_width: 1.0,
+            line_style: 0,
+            pattern: 0,
+            back_trans: 0,
+            fore_trans: 0,
+            line_trans: 0,
+            points: vec![(0.0, 0.0), (50.0, 0.0), (25.0, 50.0), (0.0, 0.0)],
+            reserved: 0,
+            fore_gradient: None,
+            line_gradient: None,
+        };
+        let mut pg_node =
+            Node::new_leaf(guid_bytes(GUID_POLYGON).unwrap(), "Gon01", [0, 0, 51, 51], &EMPTY_EXTENSION, &pg.write())
+                .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("line_width".into(), "6".into()),
+            ("line_style".into(), "invisible".into()),
+        ]
+        .into();
+        set_shape_properties(&mut pg_node, &props).unwrap();
+        pg = Polygon::parse(pg_node.class_data()).unwrap();
+        assert_eq!((pg.line_width, pg.line_style), (6.0, 5));
+
+        // Arc
+        let arc = Arc::default_arc();
+        let mut arc_node =
+            Node::new_leaf(guid_bytes(GUID_ARC).unwrap(), "Arc01", [0, 0, 80, 80], &EMPTY_EXTENSION, &arc.write())
+                .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("line_width".into(), "7".into()),
+            ("line_style".into(), "dash".into()),
+        ]
+        .into();
+        set_shape_properties(&mut arc_node, &props).unwrap();
+        let arc2 = Arc::parse(arc_node.class_data()).unwrap();
+        assert_eq!((arc2.line_width, arc2.line_style), (7.0, 1));
+
+        // Text: alignment + line styling + rotation + explicit word_wrap error.
+        let mut txt_node = Node::new_leaf(
+            guid_bytes(GUID_TEXT).unwrap(),
+            "Txt01",
+            [0, 0, 120, 40],
+            &EMPTY_EXTENSION,
+            &Text::default_text("Hello").write(),
+        )
+        .unwrap();
+        let props: BTreeMap<String, String> = [
+            ("text_align".into(), "bottom_right".into()),
+            ("line_width".into(), "2".into()),
+            ("line_style".into(), "solid".into()),
+            ("line_spacing".into(), "4".into()),
+            ("rotation".into(), "90".into()),
+        ]
+        .into();
+        set_shape_properties(&mut txt_node, &props).unwrap();
+        let t = Text::parse(txt_node.class_data()).unwrap();
+        assert_eq!((t.h_align, t.v_align, t.line_width, t.line_style, t.line_spacing, t.rotation), (2, 2, 2, 0, 4, 1));
+
+        let ww: BTreeMap<String, String> = [("word_wrap".into(), "true".into())].into();
+        let err = set_shape_properties(&mut txt_node, &ww).unwrap_err();
+        assert!(err.contains("word_wrap"), "{err}");
+    }
+}

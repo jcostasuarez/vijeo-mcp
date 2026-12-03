@@ -154,6 +154,7 @@ fn synthetic_expression_and_rule_parity_regression() {
         splash_file: None,
         startup: None,
         extended: None,
+        secondary: None,
         other_values: vec![],
         drivers: vec![IoDriverConfig {
             name: "ModbusTCP01".to_owned(),

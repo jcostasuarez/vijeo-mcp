@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use vijeo_core::*;
 
-use crate::{actions, diff, langdb, objects, panel_ops, render, screens, script, subsystems, swx, tagdb, usage, validate, validator, varcsv, vdz, vdz_validate};
+use crate::{actions, diff, langdb, objects, panel_ops, render, screens, script, subsystems, swx, tagdb, usage, validate, validator, varcsv, vdz, vdz_validate, widgets};
 
 use super::cache::unique_tmp_path;
 use super::{check_vdz_input, same_path, select_target, Cfb, Vd63Backend};
@@ -82,6 +82,7 @@ impl ConfigOps for Vd63Backend {
             && changes.eth2.is_none()
             && changes.props.is_none()
             && changes.extended.is_none()
+            && changes.secondary.is_none()
             && changes.drivers.is_empty()
             && changes.equipment.is_empty()
         {
@@ -119,15 +120,18 @@ impl ConfigOps for Vd63Backend {
             edit.changes.push(ch);
         }
         let ext_changes = apply_extended_target_settings(&mut cfb, &t, changes)?;
-        if !ext_changes.is_empty() {
+        let sec_changes = apply_secondary_target_settings(&mut cfb, &t, changes)?;
+        if !ext_changes.is_empty() || !sec_changes.is_empty() {
             edit.changes.extend(ext_changes);
-            // Refresh expected target doc fields (extended, other_values, startup, etc.) so
+            edit.changes.extend(sec_changes);
+            // Refresh expected target doc fields (extended, secondary, other_values, startup, etc.) so
             // round-trip verification matches the updated PrimaryTarget/Document exactly.
             if let Some(refreshed) = swx::read_targets(&mut cfb, None)
                 .into_iter()
                 .find(|x| x.storage == t.storage)
             {
                 edit.expected.extended = refreshed.extended;
+                edit.expected.secondary = refreshed.secondary;
                 edit.expected.other_values = refreshed.other_values;
                 edit.expected.startup = refreshed.startup;
                 edit.expected.download = refreshed.download;
@@ -834,21 +838,22 @@ impl ConfigOps for Vd63Backend {
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
         let targets = swx::read_targets(&mut cfb, None);
         let t = select_single_target(targets, req.target.as_deref())?;
-        let scan_rate_ms = resolve_scan_rate_ms(req.scan_mode, req.scan_interval.as_deref(), req.scan_rate_ms)?;
-        let swx_req = swx::OfflineEquipmentAdd {
-            driver: req.driver.clone(),
-            name: req.name.clone(),
-            clone_from: req.clone_from.clone(),
-            ip_address: req.ip_address.clone(),
-            port: req.port,
-            unit_id: req.unit_id,
-            scan_group_name: req.scan_group_name.clone(),
-            scan_rate_ms,
-        };
-        let added = swx::add_equipment_offline(&mut cfb, &t.storage, &swx_req)?;
-        let explicit_sg = req.scan_group_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let tagdb_sg_name = explicit_sg.unwrap_or(&added.equipment.name);
-        sync_scan_group_to_tagdb(&mut cfb, &t.name, added.ns_scan_group_id, tagdb_sg_name)?;
+        let added = apply_equipment_add_on_cfb(
+            &mut cfb,
+            &t,
+            &req.driver,
+            &req.name,
+            req.clone_from.as_deref(),
+            req.protocol_id.as_deref(),
+            &req.config_overrides,
+            req.ip_address.as_deref(),
+            req.port,
+            req.unit_id,
+            req.scan_group_name.as_deref(),
+            req.scan_mode,
+            req.scan_interval.as_deref(),
+            req.scan_rate_ms,
+        )?;
         if let Some(tpl) = &added.cloned_from {
             let addr_note = added
                 .equipment
@@ -927,28 +932,22 @@ impl ConfigOps for Vd63Backend {
         let targets = swx::read_targets(&mut cfb, None);
         let t = select_single_target(targets, req.target.as_deref())?;
 
-        let scan_rate_ms = resolve_scan_rate_ms(req.scan_mode, req.scan_interval.as_deref(), req.scan_rate_ms)?;
-        let (drv_name, drv_storage, eq_name, eq_storage, resolved_sg) = resolve_scan_group_location(
+        let (drv_name, eq_name, scan_group, changes) = apply_scangroup_edit_on_cfb(
             &mut cfb,
             &t,
+            req.op,
             req.driver.as_deref(),
             req.equipment.as_deref(),
             req.scan_group.as_deref(),
+            req.name.as_deref(),
+            req.clone_from.as_deref(),
+            req.new_name.as_deref(),
+            req.scan_mode,
+            req.scan_interval.as_deref(),
+            req.scan_rate_ms,
+            req.force,
+            &mut notes,
         )?;
-
-        let swx_changes = swx::ScanGroupChanges { new_name: req.new_name.clone(), scan_rate_ms };
-        let changes = swx::edit_scan_group(&mut cfb, &t.storage, &drv_storage, &eq_storage, &resolved_sg, &swx_changes)?;
-        if let Some(nn) = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !resolved_sg.eq_ignore_ascii_case(nn) || resolved_sg != nn {
-                sync_scan_group_rename_in_tagdb(&mut cfb, &t.name, &resolved_sg, nn)?;
-            }
-        }
-        let final_name = req.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&resolved_sg);
-        let updated_sg = swx::read_scan_groups(&mut cfb, &t.storage, &drv_storage, &eq_storage)?
-            .into_iter()
-            .find(|sg| sg.name.eq_ignore_ascii_case(final_name))
-            .map(map_scan_group)
-            .ok_or_else(|| VijeoError::Internal(format!("scan group \"{final_name}\" was not found after editing")))?;
 
         let written = if changes.is_empty() {
             notes.push("already had those values: nothing was written".into());
@@ -967,7 +966,7 @@ impl ConfigOps for Vd63Backend {
             target: t.name,
             driver: drv_name,
             equipment: eq_name,
-            scan_group: updated_sg,
+            scan_group,
             changes,
             notes,
         })
@@ -1591,6 +1590,278 @@ impl ConfigOps for Vd63Backend {
             total_string_ids: info.total_string_ids,
             notes,
         })
+    }
+
+    fn vdz_alarm_group_edit(&self, req: &VdzAlarmGroupEditRequest) -> VijeoResult<VdzAlarmGroupEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let names = swx::target_names(&mut cfb).unwrap_or_default();
+        let k = target_index(&names, req.target.as_deref())?;
+        let (final_name, alarm_group, unbound_variables, changes) =
+            apply_alarm_group_edit_on_cfb(&mut cfb, k, &req.spec, "alarm_group")?;
+        let written = if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("build it with project_build (path) to verify that Vijeo accepts it".into());
+            true
+        };
+        Ok(VdzAlarmGroupEditResult {
+            path: dest,
+            written,
+            target: names[k].clone(),
+            op: req.spec.op,
+            name: final_name,
+            alarm_group,
+            unbound_variables,
+            changes,
+            notes,
+        })
+    }
+
+    fn vdz_driver_edit(&self, req: &VdzDriverEditRequest) -> VijeoResult<VdzDriverEditResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_input("path", &req.path)?;
+        let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+        let mut cfb = self.swx_cache.open_vdz(&req.path)?;
+        let targets = swx::read_targets(&mut cfb, None);
+        let t = select_single_target(targets, req.target.as_deref())?;
+        let outcome = apply_driver_edit_on_cfb(
+            &mut cfb,
+            &t,
+            req.op,
+            req.driver.as_deref(),
+            req.family.as_deref(),
+            req.force,
+            req.from_vdz.as_deref(),
+            req.source_target.as_deref(),
+            req.source_driver.as_deref(),
+            req.new_name.as_deref(),
+            req.include_equipments,
+            req.equipment_name_prefix.as_deref(),
+            &req.driver_config_overrides,
+        )?;
+        let written = if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("build it with project_build (path) to verify that Vijeo accepts it".into());
+            true
+        };
+        Ok(VdzDriverEditResult {
+            path: dest,
+            written,
+            target: t.name,
+            op: req.op,
+            driver: outcome.driver,
+            manufacturer: outcome.manufacturer,
+            driver_id: outcome.driver_id,
+            storage: outcome.storage,
+            equipments: outcome.equipments,
+            scan_groups: outcome.scan_groups,
+            notes,
+        })
+    }
+
+    fn vdz_plc_dialog_table(&self, req: &VdzPlcDialogTableRequest) -> VijeoResult<VdzPlcDialogTableResult> {
+        self.require(Capability::OfflineVariables)?;
+        let effective_op = resolve_plc_dialog_table_op(
+            req.op,
+            req.equipment.as_deref(),
+            req.enabled.is_some()
+                || req.start_address.is_some()
+                || req.read_address.is_some()
+                || req.cycle_time_ms.is_some()
+                || req.alarm_group_name.is_some()
+                || req.alarm_group_id.is_some()
+                || req.plc_time_format.is_some()
+                || req.hmi_time_format.is_some()
+                || req.functions.is_some()
+                || !req.add_functions.is_empty()
+                || !req.remove_functions.is_empty()
+                || req.alarm_table_size.is_some()
+                || req.free_format_print_table_size.is_some(),
+        );
+        let (dest, mut notes, mut cfb) = if effective_op == PlcDialogTableOp::Edit {
+            check_vdz_input("path", &req.path)?;
+            let (d, n) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+            let c = self.swx_cache.open_vdz(&req.path)?;
+            (d, n, c)
+        } else {
+            check_vdz_or_swx_input("path", &req.path)?;
+            let c = self.open_vdz_or_swx(&req.path)?;
+            (req.path.clone(), Vec::new(), c)
+        };
+        let targets = swx::read_targets(&mut cfb, None);
+        let t = select_single_target(targets, req.target.as_deref())?;
+        let (tables, table, changes) = apply_plc_dialog_table_on_cfb(
+            &mut cfb,
+            &t,
+            effective_op,
+            req.driver.as_deref(),
+            req.equipment.as_deref(),
+            req.enabled,
+            req.start_address.as_deref(),
+            req.read_address.as_deref(),
+            req.cycle_time_ms,
+            req.alarm_group_name.as_deref(),
+            req.alarm_group_id,
+            req.plc_time_format.as_deref(),
+            req.hmi_time_format.as_deref(),
+            req.functions.as_deref(),
+            &req.add_functions,
+            &req.remove_functions,
+            req.alarm_table_size,
+            req.free_format_print_table_size,
+        )?;
+        let written = if effective_op != PlcDialogTableOp::Edit {
+            false
+        } else if changes.is_empty() {
+            notes.push("already had those values: nothing was written".into());
+            false
+        } else if req.dry_run {
+            notes.push("dry_run: nothing was written".into());
+            false
+        } else {
+            self.write_modified_vdz(&req.path, &dest, cfb)?;
+            notes.push("build it with project_build (path) to verify that Vijeo accepts it".into());
+            true
+        };
+        Ok(VdzPlcDialogTableResult {
+            path: dest,
+            written,
+            target: t.name,
+            op: effective_op,
+            tables,
+            table,
+            changes,
+            notes,
+        })
+    }
+
+    fn vdz_variable_export_csv(&self, req: &VdzVariableExportCsvRequest) -> VijeoResult<VdzVariableExportCsvResult> {
+        self.require(Capability::OfflineVariables)?;
+        check_vdz_or_swx_input("path", &req.path)?;
+        let save_dest = match &req.save_to {
+            Some(p) => Some(self.validate_safe_output_path("save_to", p, Some("csv"), req.overwrite)?),
+            None => None,
+        };
+        let bytes = std::fs::read(&req.path).map_err(|e| VijeoError::io(&req.path, e))?;
+        let filter = varcsv::CsvExportFilter {
+            target: req.target.clone(),
+            folder: req.folder.clone(),
+            source: req.source.clone(),
+            equipment: req.equipment.clone(),
+            prefix: req.prefix.clone(),
+            language: req.language.clone(),
+            include_system: req.include_system,
+            include_indirect: req.include_indirect,
+            vijeo_version: req.vijeo_version.clone(),
+        };
+        let exported = varcsv::export_variables_csv(&bytes, &filter)?;
+        if let Some(dest) = &save_dest {
+            Self::write_atomic_bytes(dest, exported.csv_text.as_bytes())?;
+        }
+        Ok(VdzVariableExportCsvResult {
+            csv_text: exported.csv_text,
+            variable_count: exported.variable_count,
+            target: exported.target,
+            language: exported.language,
+            folders: exported.folders,
+            skipped: exported.skipped,
+            saved_path: save_dest,
+        })
+    }
+
+    fn vdz_target_lifecycle(&self, req: &VdzTargetLifecycleRequest) -> VijeoResult<VdzTargetLifecycleResult> {
+        self.require(Capability::OfflineVariables)?;
+        match req.spec.op {
+            TargetLifecycleOp::List => {
+                check_vdz_or_swx_input("path", &req.path)?;
+                let details = if req.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("swxcf")) {
+                    let mut cfb = self.swx_cache.open_swx(&req.path)?;
+                    swx::list_targets_detailed_from_cfb(&mut cfb)?
+                } else {
+                    let bytes = std::fs::read(&req.path).map_err(|e| VijeoError::io(&req.path, e))?;
+                    swx::list_targets_detailed(&bytes)?
+                };
+                Ok(VdzTargetLifecycleResult {
+                    path: req.path.clone(),
+                    written: false,
+                    op: TargetLifecycleOp::List,
+                    targets: details.into_iter().map(map_target_detail).collect(),
+                    cloned: None,
+                    deleted: None,
+                    notes: Vec::new(),
+                })
+            }
+            TargetLifecycleOp::Clone => {
+                check_vdz_input("path", &req.path)?;
+                let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+                let bytes = std::fs::read(&req.path).map_err(|e| VijeoError::io(&req.path, e))?;
+                let src_target = resolve_clone_source_target(&bytes, req.spec.target.as_deref())?;
+                let new_name = req
+                    .spec
+                    .new_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| VijeoError::invalid("new_name", "`new_name` is required for target clone"))?;
+                let model_spec = self.resolve_clone_model_spec(&req.spec)?;
+                let (new_vdz, outcome) = swx::clone_target(&bytes, &src_target, new_name, model_spec.as_ref())?;
+                let written = if req.dry_run {
+                    notes.push("dry_run: nothing was written".into());
+                    false
+                } else {
+                    self.write_verified_vdz_bytes(&dest, &new_vdz)?;
+                    notes.push("build it with project_build (path) to verify that Vijeo accepts the cloned target".into());
+                    true
+                };
+                Ok(VdzTargetLifecycleResult {
+                    path: dest,
+                    written,
+                    op: TargetLifecycleOp::Clone,
+                    targets: Vec::new(),
+                    cloned: Some(map_clone_target_outcome(outcome)),
+                    deleted: None,
+                    notes,
+                })
+            }
+            TargetLifecycleOp::Delete => {
+                check_vdz_input("path", &req.path)?;
+                let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
+                let target_name = req
+                    .spec
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| VijeoError::invalid("target", "`target` is required for target delete"))?;
+                let bytes = std::fs::read(&req.path).map_err(|e| VijeoError::io(&req.path, e))?;
+                let (new_vdz, outcome) = swx::delete_target(&bytes, target_name)?;
+                let written = if req.dry_run {
+                    notes.push("dry_run: nothing was written".into());
+                    false
+                } else {
+                    self.write_verified_vdz_bytes(&dest, &new_vdz)?;
+                    notes.push("build it with project_build (path) to verify that Vijeo accepts the updated project".into());
+                    true
+                };
+                Ok(VdzTargetLifecycleResult {
+                    path: dest,
+                    written,
+                    op: TargetLifecycleOp::Delete,
+                    targets: Vec::new(),
+                    cloned: None,
+                    deleted: Some(map_delete_target_outcome(outcome)),
+                    notes,
+                })
+            }
+        }
     }
 }
 
@@ -2287,6 +2558,8 @@ pub(super) fn apply_variables_on_cfb(
             VariableEdit::DeleteAlarm { .. }
                 | VariableEdit::Delete { .. }
                 | VariableEdit::AddAlarmGroup { .. }
+                | VariableEdit::Retype { .. }
+                | VariableEdit::Set { data_type: Some(_), .. }
                 | VariableEdit::Clone { alarm_message: Some(_), .. }
         ) || matches!(e, VariableEdit::Add { settings, .. } | VariableEdit::Set { settings, .. } if settings.alarm.is_some())
     });
@@ -2325,11 +2598,20 @@ pub(super) fn apply_variables_on_cfb(
                     changes.push(line);
                     touched.push(name.trim().to_owned());
                 }
-                VariableEdit::Set { name, settings } => {
+                VariableEdit::Set { name, data_type, settings } => {
                     let mut line = format!("updated {}", name.trim());
+                    if let Some(dt) = data_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let rep = db
+                            .retype_variable(name, dt, settings.string_bytes, lang.as_mut())
+                            .map_err(fail)?;
+                        line = format!("retyped {} ({} → {})", rep.name, rep.old_type, rep.new_type);
+                        for w in rep.warnings {
+                            notes.push(format!("{field}: {w}"));
+                        }
+                    }
                     let extra = extra_settings_of(settings);
                     let has_extra = has_extra_settings(&extra);
-                    if has_plain_settings(settings) || (!has_extra && settings.alarm.is_none()) {
+                    if has_plain_settings(settings) || (!has_extra && settings.alarm.is_none() && data_type.is_none()) {
                         db.set_variable(name, &settings_of(settings)).map_err(fail)?;
                     }
                     if has_extra {
@@ -2341,6 +2623,20 @@ pub(super) fn apply_variables_on_cfb(
                     }
                     changes.push(line);
                     touched.push(name.trim().to_owned());
+                }
+                VariableEdit::Retype { name, data_type, string_bytes } => {
+                    let rep = db
+                        .retype_variable(name, data_type, *string_bytes, lang.as_mut())
+                        .map_err(fail)?;
+                    let mut line = format!("retyped {} ({} → {}, id {})", rep.name, rep.old_type, rep.new_type, rep.var_id);
+                    if !rep.cleared.is_empty() {
+                        line += &format!("; cleared: {}", rep.cleared.join(", "));
+                    }
+                    for w in rep.warnings {
+                        notes.push(format!("{field}: {w}"));
+                    }
+                    changes.push(line);
+                    touched.push(rep.name);
                 }
                 VariableEdit::DeleteAlarm { name } => {
                     let t = lang.as_mut().ok_or_else(|| fail(lang_missing.clone()))?;
@@ -2580,6 +2876,71 @@ pub(super) fn apply_variables_on_cfb(
                     let code = db.add_data_type(name, &specs).map_err(fail)?;
                     changes.push(format!("created structure type {} (code {code}, {} member(s))", name.trim(), specs.len()));
                 }
+                VariableEdit::EditDataType {
+                    name,
+                    new_name,
+                    add_members,
+                    remove_members,
+                    rename_members,
+                    retype_members,
+                } => {
+                    if let Some(nn) = new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        validate::identifier(&format!("{field}.new_name"), nn)?;
+                    }
+                    let dt_changes = tagdb::DataTypeChanges {
+                        new_name: new_name.clone(),
+                        add_members: add_members
+                            .iter()
+                            .map(|m| tagdb::MemberSpec { name: m.name.clone(), data_type: m.data_type.clone(), string_bytes: m.string_bytes })
+                            .collect(),
+                        remove_members: remove_members.clone(),
+                        rename_members: rename_members
+                            .iter()
+                            .map(|r| tagdb::MemberRename { old_name: r.old_name.clone(), new_name: r.new_name.clone() })
+                            .collect(),
+                        retype_members: retype_members
+                            .iter()
+                            .map(|r| tagdb::MemberRetype { name: r.name.clone(), data_type: r.data_type.clone(), string_bytes: r.string_bytes })
+                            .collect(),
+                    };
+                    let rep = db.edit_data_type(name, &dt_changes).map_err(fail)?;
+                    let mut parts = Vec::new();
+                    if rep.old_name != rep.new_name {
+                        parts.push(format!("renamed → {}", rep.new_name));
+                    }
+                    if !rep.members_added.is_empty() {
+                        parts.push(format!("+{}", rep.members_added.join(", +")));
+                    }
+                    if !rep.members_removed.is_empty() {
+                        parts.push(format!("-{}", rep.members_removed.join(", -")));
+                    }
+                    if !rep.members_renamed.is_empty() {
+                        let rs: Vec<String> = rep.members_renamed.iter().map(|(a, b)| format!("{a}→{b}")).collect();
+                        parts.push(format!("renamed members: {}", rs.join(", ")));
+                    }
+                    if !rep.members_retyped.is_empty() {
+                        let rs: Vec<String> = rep.members_retyped.iter().map(|(m, a, b)| format!("{m}: {a}→{b}")).collect();
+                        parts.push(format!("retyped members: {}", rs.join(", ")));
+                    }
+                    if !rep.instances_updated.is_empty() {
+                        parts.push(format!("{} instance(s) synced", rep.instances_updated.len()));
+                    }
+                    changes.push(format!(
+                        "edited structure type {} (code {}): {}",
+                        rep.old_name,
+                        rep.key,
+                        if parts.is_empty() { "no changes".into() } else { parts.join("; ") }
+                    ));
+                    touched.extend(rep.instances_updated);
+                }
+                VariableEdit::DeleteDataType { name, force } => {
+                    let rep = db.delete_data_type(name, *force).map_err(fail)?;
+                    let mut line = format!("deleted structure type {} (code {})", rep.name, rep.key);
+                    if !rep.deleted_variables.is_empty() {
+                        line += &format!(" (and {} instance(s))", rep.deleted_variables.len());
+                    }
+                    changes.push(line);
+                }
                 VariableEdit::AddStructureVariable { name, data_type, settings, member_settings } => {
                     names(name)?;
                     let ms: BTreeMap<String, tagdb::Settings> = member_settings.iter().map(|(k, v)| (k.clone(), settings_of(v))).collect();
@@ -2666,17 +3027,46 @@ pub(super) fn apply_variables_on_cfb(
     Ok((target, changes, touched, expected))
 }
 
+fn map_alarm_group(g: tagdb::AlarmGroupInfo) -> AlarmGroupInfo {
+    AlarmGroupInfo {
+        tagdb_id: g.tagdb_id,
+        name_id: g.name_id,
+        name: g.name,
+        description: g.description,
+        label_lang_id: g.label_lang_id,
+        history_records: g.history_records,
+        log_records: g.log_records,
+        alarm_behavior: g.alarm_behavior.as_vijeo_str().to_owned(),
+        save_to_file: g.save_to_file,
+        data_location: g.data_location,
+        save_to_subfolder: g.save_to_subfolder,
+        auto_increment: g.auto_increment,
+        batch_printing: g.batch_printing,
+        alarm_data_sharing: g.alarm_data_sharing.as_vijeo_str().to_owned(),
+        alarm_dynamic_enabled: g.alarm_dynamic_enabled,
+        alarm_max_dynamic_record_sram: g.alarm_max_dynamic_record_sram,
+        alarm_update_dynamic_text: g.alarm_update_dynamic_text.as_vijeo_str().to_owned(),
+        order: g.order,
+        variable_count: g.variable_count,
+    }
+}
+
 fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {
     let names = swx::target_names(cfb).unwrap_or_default();
     let k = target_index(&names, target)?;
-    let (security, recipes, data_logging) = match section {
+    let (security, recipes, data_logging, alarms) = match section {
         SubsystemSection::All => {
             let rep = subsystems::read_subsystems(cfb, k)?;
-            (Some(rep.security), Some(rep.recipes), Some(rep.data_logging))
+            let al = tagdb::read_alarm_groups(cfb, k)?.into_iter().map(map_alarm_group).collect();
+            (Some(rep.security), Some(rep.recipes), Some(rep.data_logging), Some(al))
         }
-        SubsystemSection::Security => (Some(subsystems::read_security(cfb, k)?), None, None),
-        SubsystemSection::Recipes => (None, Some(subsystems::read_recipes(cfb, k)?), None),
-        SubsystemSection::DataLogging => (None, None, Some(subsystems::read_data_logging(cfb, k)?)),
+        SubsystemSection::Security => (Some(subsystems::read_security(cfb, k)?), None, None, None),
+        SubsystemSection::Recipes => (None, Some(subsystems::read_recipes(cfb, k)?), None, None),
+        SubsystemSection::DataLogging => (None, None, Some(subsystems::read_data_logging(cfb, k)?), None),
+        SubsystemSection::Alarms => {
+            let al = tagdb::read_alarm_groups(cfb, k)?.into_iter().map(map_alarm_group).collect();
+            (None, None, None, Some(al))
+        }
     };
     let security_target_flags = if matches!(section, SubsystemSection::All | SubsystemSection::Security) {
         subsystems::read_security_target_flags(cfb, k)
@@ -2699,6 +3089,7 @@ fn subsystems_of(cfb: &mut Cfb, target: Option<&str>, section: SubsystemSection)
         security_target_flags,
         recipes,
         data_logging,
+        alarms,
     })
 }
 
@@ -2761,6 +3152,631 @@ pub(super) fn apply_extended_target_settings(
     swx::edit_target_extended_settings_in_cfb(cfb, &t.storage, &edits)
 }
 
+pub(super) fn apply_secondary_target_settings(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    changes: &ExtendedTargetConfigChanges,
+) -> VijeoResult<Vec<ConfigChange>> {
+    let Some(sec) = &changes.secondary else {
+        return Ok(Vec::new());
+    };
+    let user_application_location = match &sec.user_application_location {
+        Some(raw) => Some(
+            swx::TargetSecondarySettings::parse_data_location(raw)
+                .map_err(|e| VijeoError::invalid("secondary.user_application_location", e))?,
+        ),
+        None => None,
+    };
+    let web_server_files_location = match &sec.web_server_files_location {
+        Some(raw) => Some(
+            swx::TargetSecondarySettings::parse_data_location(raw)
+                .map_err(|e| VijeoError::invalid("secondary.web_server_files_location", e))?,
+        ),
+        None => None,
+    };
+    let runtime_data_location = match &sec.runtime_data_location {
+        Some(raw) => Some(
+            swx::TargetSecondarySettings::parse_data_location(raw)
+                .map_err(|e| VijeoError::invalid("secondary.runtime_data_location", e))?,
+        ),
+        None => None,
+    };
+    let edits = swx::TargetSecondarySettingsEdits {
+        eth1_dhcp_enabled: sec.eth1_dhcp_enabled,
+        eth1_dhcp_host_name: sec.eth1_dhcp_host_name.clone(),
+        eth1_dns_server: sec.eth1_dns_server.clone(),
+        eth2_dhcp_enabled: sec.eth2_dhcp_enabled,
+        eth2_dhcp_host_name: sec.eth2_dhcp_host_name.clone(),
+        eth2_dns_server: sec.eth2_dns_server.clone(),
+        user_application_location,
+        web_server_files_location,
+        runtime_data_location,
+        secondary_drive: sec.secondary_drive.clone(),
+        optional_drive: sec.optional_drive.clone(),
+        sram_data_flush_rate_ms: sec.sram_data_flush_rate_ms,
+        low_space_notification_size: sec.low_space_notification_size,
+        discard_queued_writes: sec.discard_queued_writes,
+        disable_key_control: sec.disable_key_control,
+        hide_mouse_cursor: sec.hide_mouse_cursor,
+        runtime_always_on_top: sec.runtime_always_on_top,
+        vjda_port: sec.vjda_port,
+        remote_save_password: sec.remote_save_password,
+    };
+    if edits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lines = swx::edit_target_secondary_settings_in_cfb(cfb, &t.storage, &edits)?;
+    Ok(lines
+        .into_iter()
+        .map(|line| {
+            let (field, after) = match line.split_once(':') {
+                Some((f, v)) => (f.trim().to_owned(), v.trim().to_owned()),
+                None => ("secondary".to_owned(), line),
+            };
+            ConfigChange { item: "secondary".into(), field, before: None, after }
+        })
+        .collect())
+}
+
+fn build_alarm_group_changes(spec: &AlarmGroupEditSpec, field: &str) -> VijeoResult<tagdb::AlarmGroupChanges> {
+    let alarm_behavior = match &spec.alarm_behavior {
+        Some(raw) => Some(tagdb::AlarmBehavior::parse_str(raw).ok_or_else(|| {
+            VijeoError::invalid(
+                format!("{field}.alarm_behavior"),
+                format!("invalid alarm_behavior '{raw}' (expected 'MandatoryACK' or 'OptionalACK')"),
+            )
+        })?),
+        None => None,
+    };
+    let alarm_data_sharing = match &spec.alarm_data_sharing {
+        Some(raw) => Some(tagdb::AlarmDataSharing::parse_str(raw).ok_or_else(|| {
+            VijeoError::invalid(
+                format!("{field}.alarm_data_sharing"),
+                format!("invalid alarm_data_sharing '{raw}' (expected 'None', 'ReadOnly', or 'Read/Write')"),
+            )
+        })?),
+        None => None,
+    };
+    let alarm_update_dynamic_text = match &spec.alarm_update_dynamic_text {
+        Some(raw) => Some(tagdb::AlarmUpdateDynamicText::parse_str(raw).ok_or_else(|| {
+            VijeoError::invalid(
+                format!("{field}.alarm_update_dynamic_text"),
+                format!("invalid alarm_update_dynamic_text '{raw}' (expected 'OnActiveState' or 'OnEveryState')"),
+            )
+        })?),
+        None => None,
+    };
+    Ok(tagdb::AlarmGroupChanges {
+        new_name: spec.new_name.clone(),
+        description: spec.description.clone(),
+        history_records: spec.history_records,
+        log_records: spec.log_records,
+        alarm_behavior,
+        save_to_file: spec.save_to_file,
+        data_location: spec.data_location.clone(),
+        save_to_subfolder: spec.save_to_subfolder,
+        auto_increment: spec.auto_increment,
+        alarm_data_sharing,
+        alarm_dynamic_enabled: spec.alarm_dynamic_enabled,
+        alarm_update_dynamic_text,
+    })
+}
+
+fn alarm_group_changes_has_edits(c: &tagdb::AlarmGroupChanges) -> bool {
+    c.new_name.is_some()
+        || c.description.is_some()
+        || c.history_records.is_some()
+        || c.log_records.is_some()
+        || c.alarm_behavior.is_some()
+        || c.save_to_file.is_some()
+        || c.data_location.is_some()
+        || c.save_to_subfolder.is_some()
+        || c.auto_increment.is_some()
+        || c.alarm_data_sharing.is_some()
+        || c.alarm_dynamic_enabled.is_some()
+        || c.alarm_update_dynamic_text.is_some()
+}
+
+pub(super) type AlarmGroupEditOutcome = (String, Option<AlarmGroupInfo>, Vec<String>, Vec<String>);
+
+pub(super) fn apply_alarm_group_edit_on_cfb(
+    cfb: &mut Cfb,
+    k: usize,
+    spec: &AlarmGroupEditSpec,
+    field: &str,
+) -> VijeoResult<AlarmGroupEditOutcome> {
+    let name = spec.name.trim();
+    if name.is_empty() {
+        return Err(VijeoError::invalid(format!("{field}.name"), "alarm group name cannot be empty"));
+    }
+    match spec.op {
+        AlarmGroupOp::Add => {
+            validate::identifier(&format!("{field}.name"), name)?;
+            let added = tagdb::add_alarm_group(cfb, k, name)?;
+            let mut changes_log = vec![format!("created alarm group '{}' (tagdb_id={})", added.name, added.tagdb_id)];
+            let mut ag_changes = build_alarm_group_changes(spec, field)?;
+            ag_changes.new_name = None;
+            let info = if alarm_group_changes_has_edits(&ag_changes) {
+                let edited = tagdb::edit_alarm_group_cfb(cfb, k, &added.name, &ag_changes)?;
+                changes_log.push(format!("applied initial settings to '{}'", edited.name));
+                map_alarm_group(edited)
+            } else {
+                tagdb::read_alarm_groups(cfb, k)?
+                    .into_iter()
+                    .find(|g| g.name.eq_ignore_ascii_case(&added.name))
+                    .map(map_alarm_group)
+                    .ok_or_else(|| VijeoError::Internal(format!("added alarm group '{}' not found on read-back", added.name)))?
+            };
+            Ok((info.name.clone(), Some(info), Vec::new(), changes_log))
+        }
+        AlarmGroupOp::Edit => {
+            if let Some(nn) = spec.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                validate::identifier(&format!("{field}.new_name"), nn)?;
+            }
+            let ag_changes = build_alarm_group_changes(spec, field)?;
+            if !alarm_group_changes_has_edits(&ag_changes) {
+                return Err(VijeoError::invalid(field, "no alarm group changes specified"));
+            }
+            let edited = tagdb::edit_alarm_group_cfb(cfb, k, name, &ag_changes)?;
+            let info = map_alarm_group(edited);
+            let changes_log = vec![format!("edited alarm group '{}' → '{}'", name, info.name)];
+            Ok((info.name.clone(), Some(info), Vec::new(), changes_log))
+        }
+        AlarmGroupOp::Delete => {
+            let deleted = tagdb::delete_alarm_group_cfb(cfb, k, name, spec.force)?;
+            let mut line = format!("deleted alarm group '{}'", deleted.name);
+            if !deleted.unbound_variables.is_empty() {
+                line += &format!(" (unbound {} variable(s))", deleted.unbound_variables.len());
+            }
+            Ok((deleted.name, None, deleted.unbound_variables, vec![line]))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_equipment_add_on_cfb(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    driver: &str,
+    name: &str,
+    clone_from: Option<&str>,
+    protocol_id: Option<&str>,
+    config_overrides: &BTreeMap<String, String>,
+    ip_address: Option<&str>,
+    port: Option<u16>,
+    unit_id: Option<u8>,
+    scan_group_name: Option<&str>,
+    scan_mode: Option<ScanRateMode>,
+    scan_interval: Option<&str>,
+    scan_rate_ms: Option<u32>,
+) -> VijeoResult<swx::OfflineEquipmentAddResult> {
+    let drv_match = t.drivers.iter().find(|d| d.name.eq_ignore_ascii_case(driver.trim()));
+    let is_legacy_modbus_tcp = drv_match
+        .is_some_and(|d| d.driver_id.as_deref() == Some("Schneider_Modbus_PDL_TCP") && !d.equipment.is_empty());
+    let use_multi_driver = protocol_id.is_some() || !config_overrides.is_empty() || !is_legacy_modbus_tcp;
+    if use_multi_driver {
+        let mut overrides = config_overrides.clone();
+        if let Some(ip) = ip_address.map(str::trim).filter(|s| !s.is_empty()) {
+            if !overrides.keys().any(|k| k.eq_ignore_ascii_case("ip") || k.eq_ignore_ascii_case("ip_address")) {
+                overrides.insert("ip_address".into(), ip.to_owned());
+            }
+        }
+        if let Some(p) = port {
+            if !overrides.keys().any(|k| k.eq_ignore_ascii_case("port")) {
+                overrides.insert("port".into(), p.to_string());
+            }
+        }
+        if let Some(u) = unit_id {
+            if !overrides.keys().any(|k| k.eq_ignore_ascii_case("unit_id") || k.eq_ignore_ascii_case("unit")) {
+                overrides.insert("unit_id".into(), u.to_string());
+            }
+        }
+        let multi_req = swx::MultiDriverEquipmentAdd {
+            driver: driver.to_owned(),
+            name: name.to_owned(),
+            clone_from: clone_from.map(str::to_owned),
+            protocol_id: protocol_id.map(str::to_owned),
+            config_overrides: overrides,
+            scan_group_name: scan_group_name.map(str::to_owned),
+            scan_mode,
+            scan_interval: scan_interval.map(str::to_owned),
+            scan_rate_ms,
+        };
+        // Note: `add_equipment_multi_driver` already syncs TagDatabase block 4010; do NOT double-sync.
+        swx::add_equipment_multi_driver(cfb, &t.storage, &multi_req)
+    } else {
+        let resolved_rate = resolve_scan_rate_ms(scan_mode, scan_interval, scan_rate_ms)?;
+        let swx_req = swx::OfflineEquipmentAdd {
+            driver: driver.to_owned(),
+            name: name.to_owned(),
+            clone_from: clone_from.map(str::to_owned),
+            ip_address: ip_address.map(str::to_owned),
+            port,
+            unit_id,
+            scan_group_name: scan_group_name.map(str::to_owned),
+            scan_rate_ms: resolved_rate,
+        };
+        let added = swx::add_equipment_offline(cfb, &t.storage, &swx_req)?;
+        let explicit_sg = scan_group_name.map(str::trim).filter(|s| !s.is_empty());
+        let tagdb_sg_name = explicit_sg.unwrap_or(&added.equipment.name);
+        sync_scan_group_to_tagdb(cfb, &t.name, added.ns_scan_group_id, tagdb_sg_name)?;
+        Ok(added)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_scangroup_edit_on_cfb(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    op: ScanGroupOp,
+    driver: Option<&str>,
+    equipment: Option<&str>,
+    scan_group: Option<&str>,
+    name: Option<&str>,
+    clone_from: Option<&str>,
+    new_name: Option<&str>,
+    scan_mode: Option<ScanRateMode>,
+    scan_interval: Option<&str>,
+    scan_rate_ms: Option<u32>,
+    force: bool,
+    notes: &mut Vec<String>,
+) -> VijeoResult<(String, String, ScanGroupInfo, Vec<ConfigChange>)> {
+    match op {
+        ScanGroupOp::Edit => {
+            let resolved_rate = resolve_scan_rate_ms(scan_mode, scan_interval, scan_rate_ms)?;
+            let sg_query = scan_group.or(name);
+            let (drv_name, drv_storage, eq_name, eq_storage, resolved_sg) =
+                resolve_scan_group_location(cfb, t, driver, equipment, sg_query)?;
+            let swx_changes = swx::ScanGroupChanges { new_name: new_name.map(str::to_owned), scan_rate_ms: resolved_rate };
+            let changes = swx::edit_scan_group(cfb, &t.storage, &drv_storage, &eq_storage, &resolved_sg, &swx_changes)?;
+            if let Some(nn) = new_name.map(str::trim).filter(|s| !s.is_empty()) {
+                if !resolved_sg.eq_ignore_ascii_case(nn) || resolved_sg != nn {
+                    sync_scan_group_rename_in_tagdb(cfb, &t.name, &resolved_sg, nn)?;
+                }
+            }
+            let final_name = new_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&resolved_sg);
+            let updated_sg = swx::read_scan_groups(cfb, &t.storage, &drv_storage, &eq_storage)?
+                .into_iter()
+                .find(|sg| sg.name.eq_ignore_ascii_case(final_name))
+                .map(map_scan_group)
+                .ok_or_else(|| VijeoError::Internal(format!("scan group \"{final_name}\" was not found after editing")))?;
+            Ok((drv_name, eq_name, updated_sg, changes))
+        }
+        ScanGroupOp::Add => {
+            let eq = equipment
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VijeoError::invalid("equipment", "`equipment` is required for scan group add"))?;
+            let sg_name = name
+                .or(new_name)
+                .or(scan_group)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VijeoError::invalid("name", "`name` (or `new_name`) is required for scan group add"))?;
+            let add_req = swx::OfflineScanGroupAdd {
+                driver: driver.map(str::to_owned),
+                equipment: eq.to_owned(),
+                name: sg_name.to_owned(),
+                clone_from: clone_from.map(str::to_owned),
+                scan_mode,
+                scan_interval: scan_interval.map(str::to_owned),
+                scan_rate_ms,
+            };
+            let added = swx::add_scan_group_offline(cfb, &t.storage, &add_req)?;
+            if let Some(cf) = &added.cloned_from {
+                notes.push(format!("cloned DeviceProperties from '{cf}'"));
+            }
+            let sg_info = map_scan_group(added.scan_group);
+            let change = ConfigChange {
+                item: format!("{}/{}", added.driver, added.equipment),
+                field: "scan_group_add".into(),
+                before: None,
+                after: sg_info.name.clone(),
+            };
+            Ok((added.driver, added.equipment, sg_info, vec![change]))
+        }
+        ScanGroupOp::Delete => {
+            if force {
+                notes.push("note: Vijeo refuses deleting the last scan group on an equipment or one referenced by variables even with force=true".into());
+            }
+            let sg_query = scan_group.or(name);
+            let (drv_name, _, eq_name, _, resolved_sg) = resolve_scan_group_location(cfb, t, driver, equipment, sg_query)?;
+            let deleted = swx::delete_scan_group_offline(cfb, &t.storage, Some(&drv_name), &eq_name, &resolved_sg)?;
+            let sg_info = ScanGroupInfo::from_raw(deleted.scan_group.clone(), deleted.storage, None, None);
+            let change = ConfigChange {
+                item: format!("{}/{}", deleted.driver, deleted.equipment),
+                field: "scan_group_delete".into(),
+                before: Some(deleted.scan_group),
+                after: String::new(),
+            };
+            Ok((deleted.driver, deleted.equipment, sg_info, vec![change]))
+        }
+    }
+}
+
+pub(super) struct DriverEditOutcome {
+    pub driver: String,
+    pub manufacturer: Option<String>,
+    pub driver_id: Option<String>,
+    pub storage: String,
+    pub equipments: Vec<String>,
+    pub scan_groups: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_driver_edit_on_cfb(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    op: DriverEditOp,
+    driver: Option<&str>,
+    family: Option<&str>,
+    force: bool,
+    from_vdz: Option<&Path>,
+    source_target: Option<&str>,
+    source_driver: Option<&str>,
+    new_name: Option<&str>,
+    include_equipments: bool,
+    equipment_name_prefix: Option<&str>,
+    driver_config_overrides: &BTreeMap<String, Option<String>>,
+) -> VijeoResult<DriverEditOutcome> {
+    match op {
+        DriverEditOp::Add => {
+            let fam = family
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VijeoError::invalid("family", "`family` is required for driver add (e.g. 'modbus_tcp', 'modbus_rtu', 'somachine')"))?;
+            let req = swx::OfflineDriverAdd {
+                family: fam.to_owned(),
+                name: new_name.or(driver).map(str::to_owned),
+                driver_config_overrides: driver_config_overrides.clone(),
+            };
+            let added = swx::add_driver_offline(cfb, &t.storage, &req)?;
+            Ok(DriverEditOutcome {
+                driver: added.driver,
+                manufacturer: Some(added.manufacturer),
+                driver_id: Some(added.driver_id),
+                storage: added.storage,
+                equipments: Vec::new(),
+                scan_groups: Vec::new(),
+            })
+        }
+        DriverEditOp::Delete => {
+            let drv = driver
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VijeoError::invalid("driver", "`driver` is required for driver delete"))?;
+            let deleted = swx::delete_driver_offline(cfb, &t.storage, drv, force)?;
+            Ok(DriverEditOutcome {
+                driver: deleted.driver,
+                manufacturer: None,
+                driver_id: Some(deleted.driver_id),
+                storage: deleted.storage,
+                equipments: deleted.removed_equipments,
+                scan_groups: deleted.removed_scan_groups,
+            })
+        }
+        DriverEditOp::Import => {
+            let src_path = from_vdz.ok_or_else(|| VijeoError::invalid("from_vdz", "`from_vdz` is required for driver import"))?;
+            check_vdz_or_swx_input("from_vdz", src_path)?;
+            let is_swx = src_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("swxcf"));
+            let mut src_cfb = if is_swx { swx::open_swx(src_path)? } else { swx::open_vdz(src_path)? };
+            let src_target_storage = match source_target.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => {
+                    let src_targets = swx::read_targets(&mut src_cfb, None);
+                    let found = src_targets
+                        .iter()
+                        .find(|st| st.name.eq_ignore_ascii_case(q) || st.storage.eq_ignore_ascii_case(q))
+                        .ok_or_else(|| {
+                            let avail: Vec<&str> = src_targets.iter().map(|st| st.name.as_str()).collect();
+                            VijeoError::invalid(
+                                "source_target",
+                                format!("source target '{q}' not found in {} (available: {})", src_path.display(), avail.join(", ")),
+                            )
+                        })?;
+                    Some(found.storage.clone())
+                }
+                None => None,
+            };
+            let import_req = swx::OfflineDriverImport {
+                source_target_storage: src_target_storage,
+                source_driver: source_driver.map(str::to_owned),
+                new_name: new_name.map(str::to_owned),
+                include_equipments,
+                equipment_name_prefix: equipment_name_prefix.map(str::to_owned),
+                driver_config_overrides: driver_config_overrides.clone(),
+            };
+            let imported = swx::import_driver_from_cfb(cfb, &t.storage, &mut src_cfb, &import_req)?;
+            Ok(DriverEditOutcome {
+                driver: imported.driver,
+                manufacturer: Some(imported.manufacturer),
+                driver_id: Some(imported.driver_id),
+                storage: imported.storage,
+                equipments: imported.imported_equipments,
+                scan_groups: imported.imported_scan_groups,
+            })
+        }
+    }
+}
+
+pub(super) fn resolve_plc_dialog_table_op(
+    explicit: Option<PlcDialogTableOp>,
+    equipment: Option<&str>,
+    has_edits: bool,
+) -> PlcDialogTableOp {
+    if let Some(op) = explicit {
+        return op;
+    }
+    if has_edits {
+        PlcDialogTableOp::Edit
+    } else if equipment.is_some_and(|e| !e.trim().is_empty()) {
+        PlcDialogTableOp::Read
+    } else {
+        PlcDialogTableOp::List
+    }
+}
+
+fn map_plc_dialog_table(cfg: swx::PlcDialogTableConfig) -> PlcDialogTableInfo {
+    PlcDialogTableInfo {
+        driver: cfg.driver,
+        driver_storage: cfg.driver_storage,
+        equipment: cfg.equipment,
+        equipment_storage: cfg.equipment_storage,
+        enabled: cfg.enabled,
+        start_address: cfg.start_address,
+        read_address: cfg.read_address,
+        cycle_time_ms: cfg.cycle_time_ms,
+        alarm_group_id: cfg.alarm_group_id,
+        alarm_group_name: cfg.alarm_group_name,
+        plc_time_format: cfg.plc_time_format.as_str().to_owned(),
+        hmi_time_format: cfg.hmi_time_format.as_str().to_owned(),
+        function_ids: cfg.function_ids,
+        functions: cfg.functions,
+        alarm_table_size: cfg.alarm_table_size,
+        free_format_print_table_size: cfg.free_format_print_table_size,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_plc_dialog_table_on_cfb(
+    cfb: &mut Cfb,
+    t: &TargetConfig,
+    op: PlcDialogTableOp,
+    driver: Option<&str>,
+    equipment: Option<&str>,
+    enabled: Option<bool>,
+    start_address: Option<&str>,
+    read_address: Option<&str>,
+    cycle_time_ms: Option<u32>,
+    alarm_group_name: Option<&str>,
+    alarm_group_id: Option<u32>,
+    plc_time_format: Option<&str>,
+    hmi_time_format: Option<&str>,
+    functions: Option<&[String]>,
+    add_functions: &[String],
+    remove_functions: &[String],
+    alarm_table_size: Option<i16>,
+    free_format_print_table_size: Option<i16>,
+) -> VijeoResult<(Vec<PlcDialogTableInfo>, Option<PlcDialogTableInfo>, Vec<ConfigChange>)> {
+    match op {
+        PlcDialogTableOp::List => {
+            let list = swx::list_plc_dialog_tables(cfb, &t.storage)?
+                .into_iter()
+                .map(map_plc_dialog_table)
+                .collect();
+            Ok((list, None, Vec::new()))
+        }
+        PlcDialogTableOp::Read => {
+            let eq = equipment
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VijeoError::invalid("equipment", "`equipment` is required for plc_dialog_table read"))?;
+            let cfg = map_plc_dialog_table(swx::read_plc_dialog_table(cfb, &t.storage, driver, eq)?);
+            Ok((vec![cfg.clone()], Some(cfg), Vec::new()))
+        }
+        PlcDialogTableOp::Edit => {
+            let eq = equipment
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| VijeoError::invalid("equipment", "`equipment` is required for plc_dialog_table edit"))?;
+            let plc_fmt = match plc_time_format {
+                Some(raw) => Some(
+                    swx::DialogTimeFormat::parse_str(raw)
+                        .map_err(|e| VijeoError::invalid("plc_time_format", e))?,
+                ),
+                None => None,
+            };
+            let hmi_fmt = match hmi_time_format {
+                Some(raw) => Some(
+                    swx::DialogTimeFormat::parse_str(raw)
+                        .map_err(|e| VijeoError::invalid("hmi_time_format", e))?,
+                ),
+                None => None,
+            };
+            let changes = swx::PlcDialogTableChanges {
+                enabled,
+                start_address: start_address.map(str::to_owned),
+                read_address: read_address.map(str::to_owned),
+                cycle_time_ms,
+                alarm_group_name: alarm_group_name.map(str::to_owned),
+                alarm_group_id,
+                plc_time_format: plc_fmt,
+                hmi_time_format: hmi_fmt,
+                functions: functions.map(<[String]>::to_vec),
+                add_functions: add_functions.to_vec(),
+                remove_functions: remove_functions.to_vec(),
+                alarm_table_size,
+                free_format_print_table_size,
+            };
+            let (cfg, log) = swx::edit_plc_dialog_table(cfb, &t.storage, driver, eq, &changes)?;
+            let info = map_plc_dialog_table(cfg);
+            Ok((vec![info.clone()], Some(info), log))
+        }
+    }
+}
+
+pub(super) fn resolve_clone_source_target(vdz_bytes: &[u8], requested: Option<&str>) -> VijeoResult<String> {
+    if let Some(t) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(t.to_owned());
+    }
+    let details = swx::list_targets_detailed(vdz_bytes)?;
+    match details.as_slice() {
+        [only] => Ok(only.name.clone()),
+        [] => Err(VijeoError::Refused("the project contains no targets".into())),
+        many => {
+            let names: Vec<&str> = many.iter().map(|t| t.name.as_str()).collect();
+            Err(VijeoError::invalid(
+                "target",
+                format!("the project has {} targets ({}): specify `target` / `source_target` to clone", many.len(), names.join(", ")),
+            ))
+        }
+    }
+}
+
+fn map_target_detail(d: swx::TargetDetail) -> TargetDetailInfo {
+    TargetDetailInfo {
+        storage: d.storage,
+        name: d.name,
+        target_id: d.target_id,
+        target_guid: d.target_guid,
+        ns_name_id: d.ns_name_id,
+        ns_root_group: d.ns_root_group,
+        component_ids: d.component_ids,
+        family: d.family,
+        model: d.model,
+        resolution: d.resolution,
+        download_ip: d.download_ip,
+        data_files_backup_dir: d.data_files_backup_dir,
+        data_files_count: d.data_files_count,
+    }
+}
+
+fn map_clone_target_outcome(o: swx::CloneTargetOutcome) -> CloneTargetInfo {
+    CloneTargetInfo {
+        source_name: o.source_name,
+        source_storage: o.source_storage,
+        source_target_id: o.source_target_id,
+        new_name: o.new_name,
+        new_storage: o.new_storage,
+        new_target_id: o.new_target_id,
+        new_component_ids: o.new_component_ids,
+        copied_streams: o.copied_streams,
+        remapped_ns_ids: o.remapped_ns_ids,
+        copied_backup_entries: o.copied_backup_entries,
+        model_changes: o.model_changes,
+    }
+}
+
+fn map_delete_target_outcome(o: swx::DeleteTargetOutcome) -> DeleteTargetInfo {
+    DeleteTargetInfo {
+        deleted_name: o.deleted_name,
+        deleted_storage: o.deleted_storage,
+        deleted_target_id: o.deleted_target_id,
+        removed_streams: o.removed_streams,
+        removed_backup_entries: o.removed_backup_entries,
+        remaining_targets: o.remaining_targets,
+    }
+}
+
 pub(super) fn build_panel_props_edit_changes(
     back_color: Option<&str>,
     description: Option<&str>,
@@ -2806,7 +3822,11 @@ pub(super) fn insert_panel_items_offline(
     frame_dir: Option<&Path>,
     dry_run: bool,
 ) -> VijeoResult<panel_ops::OfflinePanelInsertResult> {
-    let has_media_or_cross = items.iter().any(|it| it.image_path.is_some() || it.from_vdz.is_some());
+    let has_media_or_cross = items.iter().any(|it| {
+        it.image_path.is_some()
+            || it.from_vdz.is_some()
+            || it.create.as_ref().is_some_and(|c| matches!(c, NewObject::MessageDisplay { .. } | NewObject::ImageDisplay { .. }))
+    });
     if !has_media_or_cross {
         return panel_ops::insert_panel_offline(cfb, k, group, panel, items, frame_dir, dry_run)
             .map_err(|e| VijeoError::invalid("items", e));
@@ -2825,7 +3845,36 @@ pub(super) fn insert_panel_items_offline(
 
     for (i, item) in items.iter().enumerate() {
         let field = format!("items[{i}]");
-        let res = if let Some(img_path) = &item.image_path {
+        let res = if let Some(mut spec) = item.create.as_ref().and_then(widgets::build::native_list_spec_from_new_object) {
+            if item.image_path.is_some()
+                || item.toolchest.is_some()
+                || item.from_panel.is_some()
+                || item.from_vdz.is_some()
+                || item.object.is_some()
+                || !item.objects.is_empty()
+            {
+                return Err(VijeoError::invalid(
+                    &field,
+                    "`create` (message_display/image_display) cannot be combined with `image_path`, `toolchest`, `from_panel`, or `from_vdz`",
+                ));
+            }
+            if !item.properties.is_empty() || !item.replace.is_empty() {
+                return Err(VijeoError::invalid(&field, "`properties` and `replace` do not apply with `create`"));
+            }
+            if spec.visibility.is_none() {
+                spec.visibility = item.visibility.clone();
+            }
+            let nl = panel_ops::OfflineNativeListInsert {
+                spec,
+                x: item.x,
+                y: item.y,
+                width: item.width,
+                height: item.height,
+                name: item.name.clone(),
+            };
+            panel_ops::insert_native_lists_offline(cfb, k, group, panel, &[nl], step_dry_run)
+                .map_err(|e| VijeoError::invalid(&field, e))?
+        } else if let Some(img_path) = &item.image_path {
             if item.create.is_some()
                 || item.toolchest.is_some()
                 || item.from_panel.is_some()
@@ -3281,6 +4330,82 @@ impl Vd63Backend {
             self.swx_cache.invalidate(dest);
         }
         r
+    }
+
+    /// Writes raw `.vdz` bytes to a unique temp file, verifies `swx::open_vdz`, and atomically renames to `dest`.
+    pub(super) fn write_verified_vdz_bytes(&self, dest: &Path, vdz_bytes: &[u8]) -> VijeoResult<()> {
+        let tmp = unique_tmp_path(dest);
+        let r = (|| {
+            std::fs::write(&tmp, vdz_bytes).map_err(|e| VijeoError::io(&tmp, e))?;
+            swx::open_vdz(&tmp)?;
+            std::fs::rename(&tmp, dest).map_err(|e| VijeoError::io(dest, e))
+        })();
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            self.swx_cache.invalidate(dest);
+        }
+        r
+    }
+
+    /// Resolves optional model parameters for `vdz_target_lifecycle` (`op: "clone"`) via catalog or explicit overrides.
+    pub(super) fn resolve_clone_model_spec(&self, spec: &TargetLifecycleSpec) -> VijeoResult<Option<swx::CloneTargetModelSpec>> {
+        let has_model_selector = spec.new_model.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_explicit_model = spec.model.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_explicit_family = spec.family.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_explicit_dims = spec.width.is_some() || spec.height.is_some();
+        if !has_model_selector && !has_explicit_model && !has_explicit_family && !has_explicit_dims {
+            return Ok(None);
+        }
+        let selector_str = spec
+            .new_model
+            .as_deref()
+            .or(spec.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(fam), Some(mdl), Some(w), Some(h)) = (
+            spec.family.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            selector_str,
+            spec.width,
+            spec.height,
+        ) {
+            return Ok(Some(swx::CloneTargetModelSpec {
+                family: fam.to_owned(),
+                model: mdl.to_owned(),
+                width: w,
+                height: h,
+                display_unit_index: spec.display_unit_index,
+                color_mode: spec.color_mode,
+            }));
+        }
+        let sel_model = selector_str.ok_or_else(|| {
+            VijeoError::invalid("new_model", "specify `new_model` (or explicit `family`, `model`, `width`, `height`)")
+        })?;
+        let sel = ModelSelector {
+            model: sel_model.to_owned(),
+            display: spec.display.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        };
+        let cat = self.catalog.get().map_err(|_| {
+            VijeoError::invalid(
+                "new_model",
+                "Vijeo TargetInfo catalog is not available in pure offline mode: specify explicit `family`, `model`, `width`, and `height`",
+            )
+        })?;
+        let resolved = cat.resolve_migration_target(&sel)?;
+        Ok(Some(swx::CloneTargetModelSpec {
+            family: spec
+                .family
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(resolved.family),
+            model: resolved.model,
+            width: spec.width.unwrap_or(resolved.screen_width),
+            height: spec.height.unwrap_or(resolved.screen_height),
+            display_unit_index: spec.display_unit_index.or(Some(resolved.display_unit_index)),
+            color_mode: spec.color_mode.or(resolved.color_mode),
+        }))
     }
 
     /// Resolves target model parameters (from the Vijeo catalog when available, or explicit overrides)

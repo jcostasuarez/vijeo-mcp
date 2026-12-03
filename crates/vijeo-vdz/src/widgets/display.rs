@@ -652,6 +652,39 @@ impl DataDisplay {
     pub fn date_time(s: &DisplaySpec, time: bool, format: u16) -> DataDisplay {
         base(s, if time { kind::TIME } else { kind::DATE }, None, format)
     }
+
+    /// Updates horizontal and/or vertical label alignment (`0` Left/Top, `1` Center/Middle, `2` Right/Bottom)
+    /// on a `DataDisplay` node in place.
+    pub fn set_alignment(
+        node: &mut crate::objects::Node,
+        h_align: Option<u32>,
+        v_align: Option<u32>,
+    ) -> R<Vec<String>> {
+        if node.kind() != "DataDisplay" {
+            return Err(format!("'{}' is a {}, not a DataDisplay", node.name(), node.kind()));
+        }
+        if h_align.is_none() && v_align.is_none() {
+            return Err("no alignment changes specified".into());
+        }
+        let mut d = DataDisplay::parse(node.class_data())?;
+        let mut changes = Vec::new();
+        if let Some(h) = h_align {
+            if h > 2 {
+                return Err(format!("invalid h_align {h} (expected 0..=2)"));
+            }
+            d.labels.halign = h;
+            changes.push(format!("h_align = {}", super::shapes::H_ALIGN_XML[h as usize]));
+        }
+        if let Some(v) = v_align {
+            if v > 2 {
+                return Err(format!("invalid v_align {v} (expected 0..=2)"));
+            }
+            d.labels.valign = v;
+            changes.push(format!("v_align = {}", super::shapes::V_ALIGN_XML[v as usize]));
+        }
+        node.set_class_data(&d.to_bytes())?;
+        Ok(changes)
+    }
 }
 
 #[cfg(test)]

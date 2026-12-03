@@ -24,12 +24,24 @@ mod nameserver;
 mod props;
 mod types_indirect;
 
-pub use alarm_groups::{add_alarm_group, add_alarm_group_on_db, AlarmGroupAdded};
+pub use alarm_groups::{
+    add_alarm_group, add_alarm_group_on_db, delete_alarm_group, delete_alarm_group_cfb, delete_alarm_group_for_target,
+    edit_alarm_group, edit_alarm_group_cfb, edit_alarm_group_for_target, list_alarm_groups,
+    list_alarm_groups_for_target, read_alarm_groups, AlarmBehavior, AlarmDataSharing, AlarmGroupAdded,
+    AlarmGroupChanges, AlarmGroupDeleted, AlarmGroupInfo, AlarmGroupRecord, AlarmUpdateDynamicText, MAX_ALARM_RECORDS,
+    MIN_ALARM_RECORDS,
+};
 pub use csv_import::{CsvImportOptions, CsvImportReport};
-pub use edit::{AlarmSettings, DataScalingSpec, ExtraSettings, InputRangeSpec, NumericAlarmSettings, Settings, CREATABLE_TYPES};
+pub use edit::{
+    AlarmSettings, DataScalingSpec, ExtraSettings, InputRangeSpec, NumericAlarmSettings, RetypeReport, Settings,
+    CREATABLE_TYPES,
+};
 pub use nameserver::{NameServer, NsNode};
 pub use props::Prop;
-pub use types_indirect::MemberSpec;
+pub use types_indirect::{
+    DataTypeChanges, DataTypeDeleteReport, DataTypeEditReport, DataTypeReferences, MemberRename, MemberRetype,
+    MemberSpec,
+};
 
 use std::collections::{BTreeMap, HashMap};
 

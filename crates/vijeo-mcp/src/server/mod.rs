@@ -51,6 +51,7 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("target_migrate", Capability::ConfigEdit),
     ("vdz_variable_list", Capability::OfflineVariables),
     ("vdz_variable_edit", Capability::OfflineVariables),
+    ("vdz_variable_export_csv", Capability::OfflineVariables),
     ("vdz_cross_references", Capability::OfflineVariables),
     ("vdz_panel_list", Capability::OfflineVariables),
     ("vdz_panel_objects", Capability::OfflineVariables),
@@ -77,14 +78,18 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("vdz_equipment_add", Capability::OfflineVariables),
     ("vdz_equipment_remove", Capability::OfflineVariables),
     ("vdz_scangroup_edit", Capability::OfflineVariables),
+    ("vdz_driver_edit", Capability::OfflineVariables),
+    ("vdz_plc_dialog_table", Capability::OfflineVariables),
     ("vdz_panel_render", Capability::OfflineVariables),
     ("vdz_diff", Capability::OfflineVariables),
     ("vdz_doc_export", Capability::OfflineVariables),
     ("vdz_action_edit", Capability::OfflineVariables),
     ("vdz_subsystems", Capability::OfflineVariables),
+    ("vdz_alarm_group_edit", Capability::OfflineVariables),
     ("vdz_security_user_edit", Capability::OfflineVariables),
     ("vdz_recipes_edit", Capability::OfflineVariables),
     ("vdz_datalogging_edit", Capability::OfflineVariables),
+    ("vdz_target_lifecycle", Capability::OfflineVariables),
     ("vdz_batch", Capability::OfflineVariables),
     ("vdz_overview", Capability::OfflineVariables),
     ("project_export_xml", Capability::Reports),
@@ -808,13 +813,13 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_language_edit(&p)).await
     }
 
-    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_props_edit`, `panel_move`, `panel_folder_create`, `panel_folder_rename`, `panel_folder_delete`, `panel_import`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_rename`, `equipment_remove`, `scan_group_edit`, `security_users`, `recipes`, `data_logging`, `popup_window_edit`, `target_migrate`, `languages`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
+    /// Multi-step transactional batch on a `.vdz`: opens `.SwxCF` once in memory, executes `steps` in order (`variables`, `config`, `panel_create`, `panel_clone`, `panel_rename`, `panel_delete`, `panel_props_edit`, `panel_move`, `panel_folder_create`, `panel_folder_rename`, `panel_folder_delete`, `panel_import`, `panel_edit`, `panel_insert`, `actions`, `equipment_add`, `equipment_rename`, `equipment_remove`, `scan_group_edit`, `driver_edit`, `plc_dialog_table`, `alarm_group_edit`, `target_lifecycle`, `security_users`, `recipes`, `data_logging`, `popup_window_edit`, `target_migrate`, `languages`), optionally validates with `validate_after`, and writes atomically once (clean rollback if any step or validation fails). Example: `{"path":"C:\\p.vdz","steps":[{"step":"panel_create","name":"Pumps"},{"step":"panel_insert","panel":"Pumps","items":[{"create":{"type":"text","text":"OK"},"x":10,"y":10}]}],"validate_after":true}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_batch(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzBatchRequest>) -> ToolResult<VdzBatchResult> {
         self.blocking_with_progress(ctx, move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_batch(&p)).await
     }
 
-    /// Adds/clones a Modbus TCP equipment offline under an existing driver (`Schneider_Modbus_PDL_TCP`) directly in a `.vdz`, without opening Vijeo. Pass `clone_from` to choose the template equipment (required when existing equipment under the driver have differing Modbus `ProtocolConfig` profiles). Configure initial scan time via `scan_mode` (`"fast"` 50 ms, `"medium"` 250 ms, `"slow"` 1000 ms, `"user_defined"` with `scan_interval` `MM:SS` in `00:02..=60:00`) or validated `scan_rate_ms`. Supports `save_as`, `overwrite`, and `dry_run`.
+    /// Adds/clones an equipment offline under an existing driver (Modbus TCP, Modbus RTU, SoMachine OMS, or any driver with a template equipment) directly in a `.vdz`, without opening Vijeo. Pass `clone_from` to choose the template equipment, optional `protocol_id`, and `config_overrides` (`{key: value}`) for protocol-specific settings (e.g. `slave_address`, `ip_address`, `port`, `unit_id`). Configure initial scan time via `scan_mode` (`"fast"` 50 ms, `"medium"` 250 ms, `"slow"` 1000 ms, `"user_defined"` with `scan_interval` `MM:SS` in `00:02..=60:00`) or validated `scan_rate_ms`. Supports `save_as`, `overwrite`, and `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_equipment_add(&self, Parameters(p): Parameters<VdzEquipmentAddRequest>) -> ToolResult<VdzEquipmentAddResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_equipment_add(&p)).await
@@ -826,10 +831,22 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_equipment_remove(&p)).await
     }
 
-    /// Configures equipment / scan-group scan times across all 4 Vijeo-Designer 6.3 modes (`scan_mode`: `"fast"`=50 ms, `"medium"`=250 ms, `"slow"`=1000 ms, `"user_defined"` with `scan_interval` `MM:SS` in `00:02..=60:00` / `2..=3600` s, default `00:05`, or validated `scan_rate_ms`) and/or renames a scan group directly in a `.vdz`. Target by `equipment` directly (omitting `scan_group` when the equipment has a single scan group) or by `scan_group`. Supports `save_as`, `overwrite`, and `dry_run`.
+    /// Edits (`op: "edit"`, default), adds (`op: "add"` with `name` and optional `clone_from`), or deletes (`op: "delete"`) equipment scan groups directly in a `.vdz`. Supports all 4 Vijeo-Designer 6.3 scan-rate modes (`scan_mode`: `"fast"`=50 ms, `"medium"`=250 ms, `"slow"`=1000 ms, `"user_defined"` with `scan_interval` `MM:SS` in `00:02..=60:00` / `2..=3600` s, default `00:05`, or validated `scan_rate_ms`) and renaming via `new_name`. Target by `equipment` directly (omitting `scan_group` when the equipment has a single scan group) or by `scan_group`. Supports `save_as`, `overwrite`, and `dry_run`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn vdz_scangroup_edit(&self, Parameters(p): Parameters<VdzScanGroupEditRequest>) -> ToolResult<VdzScanGroupEditResult> {
         self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_scangroup_edit(&p)).await
+    }
+
+    /// Adds (`op: "add"`, built-in families `modbus_tcp`, `modbus_rtu`, `somachine`), deletes (`op: "delete"`, with optional `force: true` to cascade-remove equipments), or imports (`op: "import"` from another `.vdz`/`.SwxCF` via `from_vdz`, optional `source_target`, `source_driver`, `new_name`, `include_equipments`, `equipment_name_prefix`) an I/O Manager driver directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_driver_edit(&self, Parameters(p): Parameters<VdzDriverEditRequest>) -> ToolResult<VdzDriverEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_driver_edit(&p)).await
+    }
+
+    /// Lists (`op: "list"`, default when `equipment` omitted), reads (`op: "read"`, default when `equipment` set without edits), or edits (`op: "edit"`) an equipment's PLC Dialog Table (`enabled`, `start_address`, `read_address`, `cycle_time_ms`, `alarm_group_name`/`alarm_group_id`, `plc_time_format`/`hmi_time_format`, `functions`/`add_functions`/`remove_functions`, `alarm_table_size`, `free_format_print_table_size`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_plc_dialog_table(&self, Parameters(p): Parameters<VdzPlcDialogTableRequest>) -> ToolResult<VdzPlcDialogTableResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_plc_dialog_table(&p)).await
     }
 
     /// Renders a panel (base, popup, or master) from a `.vdz`/`.SwxCF` (`path`) or open project (`project`) to SVG 1.1 (and optionally PNG via `save_png` or `include_image: true`), detecting out-of-bounds or overlapping objects (`layout_issues`). With `save_svg`, `save_png`, or `include_image: true`, omits SVG from the JSON unless `include_svg: true`.
@@ -912,7 +929,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Reads target subsystems offline from a `.vdz`/`.SwxCF` (`path`) or open project (`project`): security (groups, users, password policy), recipes (groups, ingredients, recipes), and data logging (`data_logging`). Filter with `section`.
+    /// Reads target subsystems offline from a `.vdz`/`.SwxCF` (`path`) or open project (`project`): security (groups, users, password policy), recipes (groups, ingredients, recipes), data logging (`data_logging`), and alarm groups (`alarms`). Filter with `section`.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn vdz_subsystems(&self, Parameters(p): Parameters<VdzSubsystemsParams>) -> ToolResult<VdzSubsystemsResult> {
         self.blocking(move |b| {
@@ -924,6 +941,18 @@ impl VijeoServer {
             }
         })
         .await
+    }
+
+    /// Adds (`op: "add"`), edits (`op: "edit"`), or deletes (`op: "delete"`, with optional `force: true` to unbind referencing variables) alarm groups directly in a `.vdz` (`Alarms/AlarmUnitManager`, `Alarms/AlarmUnits`, `TagDatabase`, and `LangManagerData`). Supports all `AlarmGroupChanges` fields (`new_name`, `description`, `history_records`, `log_records`, `alarm_behavior`, `save_to_file`, `data_location`, `save_to_subfolder`, `auto_increment`, `alarm_data_sharing`, `alarm_dynamic_enabled`, `alarm_update_dynamic_text`), `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_alarm_group_edit(&self, Parameters(p): Parameters<VdzAlarmGroupEditRequest>) -> ToolResult<VdzAlarmGroupEditResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_alarm_group_edit(&p)).await
+    }
+
+    /// Lists (`op: "list"`), deep-clones (`op: "clone"`, with `new_name` and optional `new_model` via Vijeo catalog or explicit `family`/`model`/`width`/`height`/`display_unit_index`/`color_mode`), or deletes (`op: "delete"`, refusing to delete the last remaining target) targets directly in a `.vdz` offline. Supports `save_as`, `overwrite`, and `dry_run`.
+    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_target_lifecycle(&self, Parameters(p): Parameters<VdzTargetLifecycleRequest>) -> ToolResult<VdzTargetLifecycleResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_target_lifecycle(&p)).await
     }
 
     /// Creates, modifies, or deletes security users, groups, target security config, and password policy (`add`, `set`, `remove`, `add_group`, `set_group`, `remove_group`, `set_config` incl. logout panels, inactivity timeout, mode, `secured_object_display`, `webgate_security`, `data_manager_security`, `download_security`, and `set_password_policy`) directly in a `.vdz`. Supports `save_as`, `overwrite`, and `dry_run`.
@@ -1014,7 +1043,7 @@ impl VijeoServer {
         self.blocking(move |b| ops(b.build(), Capability::Build, b)?.feedback(ProjectId(p.project))).await
     }
 
-    /// Drivers, equipment (with `scan_group_details`: name, storage, `scan_mode`, `scan_interval`, `scan_rate_display`, `scan_rate_ms`, `data_sharing`), download properties, startup/time settings, and extended target settings (`extended`: buzzer, startup delay, download method, WebServer, WebGate, DataSharing, Remote Display) of each target (`project` or `path`).
+    /// Drivers, equipment (with `scan_group_details`: name, storage, `scan_mode`, `scan_interval`, `scan_rate_display`, `scan_rate_ms`, `data_sharing`), download properties, startup/time settings, extended target settings (`extended`: buzzer, startup delay, download method, WebServer, WebGate, DataSharing, Remote Display), and secondary target settings (`secondary`: DHCP/DNS, DataLocations, SRAM flush rate, low-space notification, Windows control, Design'Air port) of each target (`project` or `path`).
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn target_config(&self, Parameters(p): Parameters<TargetConfigParams>) -> ToolResult<ProjectConfig> {
         self.blocking(move |b| {
@@ -1028,7 +1057,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edits offline in a `.vdz`: ETH1 (`download`), ETH2 (`eth2`), target properties/rename/initial panel/welcome screen/time management (`props`), extended target settings (`extended`: buzzer, startup delay, code integrity, to_configuration, control_time_slice, download_method, include_editor_project, preserve_generated_data, set_ip_at_runtime, allow_ftp_at_runtime, target_host_name, web_server_enabled/port, file_browser_enabled, webgate_enabled/initial_panel_id/inactivity_timeout_min, data_sharing_enabled/port, remote_display_enabled/view_only, target_discovery_enabled), driver settings (`drivers`), and equipment (`equipment`, incl. renaming via `new_name`, serial/IEC/backup, and scan rate `scan_mode`/`scan_interval`/`scan_rate_ms`). Supports `dry_run` and `validate: true` (returns `validation_diff`).
+    /// Edits offline in a `.vdz`: ETH1 (`download`), ETH2 (`eth2`), target properties/rename/initial panel/welcome screen/time management (`props`), extended target settings (`extended`: buzzer, startup delay, code integrity, to_configuration, control_time_slice, download_method, include_editor_project, preserve_generated_data, set_ip_at_runtime, allow_ftp_at_runtime, target_host_name, web_server_enabled/port, file_browser_enabled, webgate_enabled/initial_panel_id/inactivity_timeout_min, data_sharing_enabled/port, remote_display_enabled/view_only, target_discovery_enabled), secondary target settings (`secondary`: DHCP/DNS for ETH1/ETH2, DataLocations, SRAM flush rate, low-space notification, discard_queued_writes, disable_key_control, hide_mouse_cursor, runtime_always_on_top, vjda_port, remote_save_password), driver settings (`drivers`), and equipment (`equipment`, incl. renaming via `new_name`, serial/IEC/backup, and scan rate `scan_mode`/`scan_interval`/`scan_rate_ms`). Supports `dry_run` and `validate: true` (returns `validation_diff`).
     #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
     async fn target_config_set(&self, Parameters(p): Parameters<TargetConfigSetParams>) -> ToolResult<ConfigEditResult> {
         self.blocking(move |b| {
@@ -1102,7 +1131,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edits variables and folders offline in a `.vdz`: `add`/`set` (incl. `sharing`, `retentive`, `input_range`, `data_scaling`, BOOL and numeric alarms `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `clone`, `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `add_structure_variable`, `add_indirect`, `set_indirect_template`, `add_alarm_group`, `rename_alarm_group`. Supports `validate: true` (returns `validation_diff`). See resource `vijeo://guide/variables-and-scripts`. Example: `{"path":"C:\\p.vdz","edits":[{"op":"add","name":"Plant.Temp","data_type":"REAL","initial_value":20.0}],"dry_run":true}`.
+    /// Edits variables, folders, and user data types (UDTs) offline in a `.vdz`: `add`/`set` (incl. optional in-place `data_type` retype, `sharing`, `retentive`, `input_range`, `data_scaling`, BOOL and numeric alarms `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `retype` (in-place variable data type change preserving `var_id`), `clone`, `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `edit_data_type` (`new_name`, `add_members`, `remove_members`, `rename_members`, `retype_members`), `delete_data_type` (`force`), `add_structure_variable`, `add_indirect`, `set_indirect_template`, `add_alarm_group`, `rename_alarm_group`. Supports `validate: true` (returns `validation_diff`). See resource `vijeo://guide/variables-and-scripts`. Example: `{"path":"C:\\p.vdz","edits":[{"op":"add","name":"Plant.Temp","data_type":"REAL","initial_value":20.0}],"dry_run":true}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn vdz_variable_edit(&self, Parameters(p): Parameters<VariablesEditRequest>) -> ToolResult<VariablesEditResult> {
         self.blocking(move |b| {
@@ -1125,6 +1154,12 @@ impl VijeoServer {
             Ok(res)
         })
         .await
+    }
+
+    /// Exports variables offline from a `.vdz`/`.SwxCF` to Vijeo-Designer 6.3 CSV format (round-trippable with `variables_import`). Supports filtering by `folder`, `source` (`Internal`/`External`), `equipment`, `prefix`, `include_system`, `include_indirect`, and optional `save_to` path (with `overwrite`) to write the CSV directly to disk.
+    #[tool(annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_variable_export_csv(&self, Parameters(p): Parameters<VdzVariableExportCsvRequest>) -> ToolResult<VdzVariableExportCsvResult> {
+        self.blocking(move |b| ops(b.config(), Capability::OfflineVariables, b)?.vdz_variable_export_csv(&p)).await
     }
 
     /// Checks whether a variable exists and its data type in an open project (`project`) or directly in a `.vdz` (`path`).
@@ -1504,7 +1539,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Edits panel objects (`rename`, `move`, `move_to`, `resize`, `scale`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`) on base, master/model, or popup panels: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). `scale` scales a whole panel or object (including groups recursively, refitting group bounds, and optionally scaling fonts via `scale_fonts: true`). `set_properties` supports fonts (`font`, `font_type`, `font_face`, `font_size`, `font_width`, `font_style`, `font_bold`) on `Text`, `Switch`, `Lamp`, `DataDisplay`, `BarGraph`, `Meter`, and `AlarmSummary`, direct variable rebinding (`variable`), numeric display formatting (`data_type`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `display_zero`, `digit_grouping`) on `DataDisplay` and `ValueAnimation`, as well as `NativeList`, `Lamp`/`NStateLamp` (`variable`/`bit0..bit4`), `BarGraph`, `Meter`, `TrendGraph` (`channel_1..channel_8`), and SmartObjects without deleting/re-creating objects. Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"set_properties","object":"NumericDisplay01","properties":{"decimal_digits":"2","whole_digits":"1"}}],"return_objects":false}`.
+    /// Edits panel objects (`rename`, `move`, `move_to`, `resize`, `scale`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`, and offline z-order/grouping ops: `bring_to_front`, `send_to_back`, `move_forward`, `move_backward`, `group` with `objects` + optional `group_name`, `ungroup`) on base, master/model, or popup panels: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). `scale` scales a whole panel or object (including groups recursively, refitting group bounds, and optionally scaling fonts via `scale_fonts: true`). `set_properties` supports fonts (`font`, `font_type`, `font_face`, `font_size`, `font_width`, `font_style`, `font_bold`), text alignment (`text_align`/`h_align`/`v_align`), line styling (`line_width`, `line_style`), touch animation (`touch_*`), direct variable rebinding (`variable`), numeric display formatting (`data_type`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `display_zero`, `digit_grouping`) on `DataDisplay` and `ValueAnimation`, as well as `NativeList`, `Lamp`/`NStateLamp` (`variable`/`bit0..bit4`), `BarGraph`, `Meter`, `TrendGraph` (`channel_1..channel_8`), and SmartObjects without deleting/re-creating objects. Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"set_properties","object":"NumericDisplay01","properties":{"decimal_digits":"2","whole_digits":"1"}}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_edit(&self, Parameters(p): Parameters<PanelEditParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1590,7 +1625,7 @@ impl VijeoServer {
         .await
     }
 
-    /// Inserts objects (`create`, `from_panel` + `object`, offline `image_path` PNG/JPG/BMP, offline `from_vdz` + `from_panel` cross-VDZ object copy, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
+    /// Inserts objects (`create` incl. `message_display`/`image_display` `NativeList` widgets, `from_panel` + `object`, offline `image_path` PNG/JPG/BMP, offline `from_vdz` + `from_panel` cross-VDZ object copy, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
     #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
     async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertParams>) -> ToolResult<PanelChangeOut> {
         let offline_only = self.state.profile.is_offline_only();
@@ -1841,6 +1876,11 @@ mod tests {
             "vdz_panel_import",
             "vdz_language_list",
             "vdz_language_edit",
+            "vdz_alarm_group_edit",
+            "vdz_driver_edit",
+            "vdz_plc_dialog_table",
+            "vdz_variable_export_csv",
+            "vdz_target_lifecycle",
             "panel_edit",
             "panel_insert",
             "variables_import",

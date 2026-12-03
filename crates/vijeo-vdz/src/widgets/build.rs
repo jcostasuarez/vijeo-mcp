@@ -18,6 +18,7 @@ use super::expr::Expr;
 use super::hmi::{col, label_kind, ColorBlock, ColorLibrary, LabelInfo, LabelStorage, LanguageData, LanguageDataList, LanguageFont, Row, StateColors, Widget};
 use super::lamp::{self, rm, Lamp, LampColors, LampLabels, LampSpec};
 use super::meter::{self, meter_col, Meter};
+use super::nativelist::{self, NativeList, NativeListKind, NativeListSpec};
 use super::shapes::{self, paint, Blink, Color, Ellipse, Gradient, Line, Polygon, Polyline, RecShape, Rectangle, Text};
 use super::switch::{ButtonSpec, Style, Switch};
 use super::trend::{self, TrendChannel, TrendGraph};
@@ -160,6 +161,9 @@ pub fn object_variables(o: &NewObject) -> Vec<&str> {
                 v.push(&ch.variable);
             }
         }
+        NewObject::MessageDisplay { variable, .. } | NewObject::ImageDisplay { variable, .. } => {
+            v.push(variable);
+        }
         _ => {}
     }
     v
@@ -254,6 +258,8 @@ fn default_size(o: &NewObject) -> (i32, i32) {
         NewObject::Polyline { .. } | NewObject::Polygon { .. } => (1, 1),
         NewObject::TrendGraph { .. } => (400, 240),
         NewObject::AlarmSummary { .. } => (400, 200),
+        NewObject::MessageDisplay { .. } => (120, 30),
+        NewObject::ImageDisplay { .. } => (60, 60),
     }
 }
 
@@ -856,6 +862,95 @@ pub fn new_object(
             a.unack_color.back_color = Color(solid_or(unack_back_color, 0x0001_FF01)?);
             leaf(alarm_summary::GUID_ALARM_SUMMARY, name, rect, &a.write())
         }
+        NewObject::MessageDisplay { .. } | NewObject::ImageDisplay { .. } => {
+            let mut spec = native_list_spec_from_new_object(o).expect("checked NativeList variant");
+            if spec.visibility.is_none() {
+                spec.visibility = visibility.map(str::to_owned);
+            }
+            new_native_list(&spec, name, x, y, width, height, false)
+        }
+    }
+}
+
+/// Converts a `NewObject::MessageDisplay` or `NewObject::ImageDisplay` into a [`NativeListSpec`].
+pub fn native_list_spec_from_new_object(o: &NewObject) -> Option<NativeListSpec> {
+    match o {
+        NewObject::MessageDisplay {
+            variable,
+            num_states,
+            text_resource_id,
+            color_resource_id,
+            style_name,
+            h_align,
+            v_align,
+            input_mode,
+            hold_delay,
+            visibility,
+            interlock,
+            blink,
+            touch_sound,
+            invisible_when_invalid,
+            security_group,
+        } => Some(NativeListSpec {
+            kind: NativeListKind::MessageDisplay,
+            variable: variable.clone(),
+            num_states: *num_states,
+            text_resource_id: text_resource_id.clone(),
+            color_resource_id: color_resource_id.clone(),
+            image_resource_id: String::new(),
+            disk_image_ids: Vec::new(),
+            disk_image_extra: 0,
+            style_name: style_name.clone(),
+            h_align: *h_align,
+            v_align: *v_align,
+            input_mode: *input_mode,
+            hold_delay: *hold_delay,
+            visibility: visibility.clone(),
+            interlock: interlock.clone(),
+            blink: blink.clone(),
+            touch_sound: *touch_sound,
+            invisible_when_invalid: *invisible_when_invalid,
+            security_group: security_group.clone(),
+        }),
+        NewObject::ImageDisplay {
+            variable,
+            num_states,
+            image_resource_id,
+            disk_image_ids,
+            disk_image_extra,
+            style_name,
+            h_align,
+            v_align,
+            input_mode,
+            hold_delay,
+            visibility,
+            interlock,
+            blink,
+            touch_sound,
+            invisible_when_invalid,
+            security_group,
+        } => Some(NativeListSpec {
+            kind: NativeListKind::ImageDisplay,
+            variable: variable.clone(),
+            num_states: *num_states,
+            text_resource_id: String::new(),
+            color_resource_id: String::new(),
+            image_resource_id: image_resource_id.clone(),
+            disk_image_ids: disk_image_ids.clone(),
+            disk_image_extra: *disk_image_extra,
+            style_name: style_name.clone(),
+            h_align: *h_align,
+            v_align: *v_align,
+            input_mode: *input_mode,
+            hold_delay: *hold_delay,
+            visibility: visibility.clone(),
+            interlock: interlock.clone(),
+            blink: blink.clone(),
+            touch_sound: *touch_sound,
+            invisible_when_invalid: *invisible_when_invalid,
+            security_group: security_group.clone(),
+        }),
+        _ => None,
     }
 }
 
@@ -1155,6 +1250,216 @@ pub fn set_colors(n: &mut Node, c: &ColorChange) -> Result<(), String> {
         _ => return Err(format!("colors for {kind} cannot be changed yet")),
     };
     n.set_class_data(&out)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// NativeList creation & extended property editing (alignment, line styling, TouchAnimation)
+// ---------------------------------------------------------------------------------------------------------
+
+/// Extracts all variable names referenced by a [`NativeListSpec`] (`variable`, `visibility`, `interlock`, `blink`).
+pub fn native_list_variables(spec: &NativeListSpec) -> Result<Vec<String>, String> {
+    let mut vars = Vec::new();
+    let mut push = |v: String| {
+        if !v.is_empty() && !vars.contains(&v) {
+            vars.push(v);
+        }
+    };
+    let nl = NativeList::build_disk(spec)?;
+    for e in nl.expressions() {
+        for v in e.referenced_vars() {
+            push(v);
+        }
+    }
+    Ok(vars)
+}
+
+/// Builds a `NativeList` (`MessageDisplay` or `ImageDisplay`) `Node::Leaf` at `(x, y)`.
+///
+/// When `on_disk` is `true`, serializes with `save_flags = 0` for direct `.SwxCF` offline insertion;
+/// when `false`, serializes with `save_flags = 9` for clipboard payloads.
+pub fn new_native_list(
+    spec: &NativeListSpec,
+    name: &str,
+    x: i32,
+    y: i32,
+    width: Option<i32>,
+    height: Option<i32>,
+    on_disk: bool,
+) -> Result<Node, String> {
+    let (dw, dh) = match spec.kind {
+        NativeListKind::MessageDisplay => (120, 30),
+        NativeListKind::ImageDisplay => (60, 60),
+    };
+    let (w, h) = (width.unwrap_or(dw), height.unwrap_or(dh));
+    if w < 2 || h < 2 {
+        return Err(format!("invalid size: {w}×{h}"));
+    }
+    let nl = if on_disk { NativeList::build_disk(spec)? } else { NativeList::build_clipboard(spec)? };
+    let bytes = nl.write();
+    let parsed = NativeList::parse(&bytes)
+        .map_err(|e| format!("internal verification failed for NativeList class_data: {e}"))?;
+    if parsed != nl {
+        return Err("internal verification failed: NativeList round-trip mismatch".into());
+    }
+    leaf(nativelist::GUID_NATIVE_LIST, name, [x, y, w, h], &bytes)
+}
+
+/// Applies text alignment (`text_align`, `h_align`, `v_align`) across all alignment-bearing widgets
+/// (`Text`, `DataDisplay`, `Switch`, `Lamp`, `NativeList`, `BarGraph`, `Meter`).
+///
+/// Rejects `word_wrap` with a clear explanation because Vijeo-Designer 6.3 binary objects do not have
+/// a word-wrap flag (explicit `\n` line breaks are used instead).
+pub fn set_text_alignment_properties(
+    n: &mut Node,
+    props: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    if props.is_empty() {
+        return Err("no alignment properties specified".into());
+    }
+    let kind = n.kind();
+    let name = n.name();
+    let mut h_opt: Option<u16> = None;
+    let mut v_opt: Option<u16> = None;
+    for (k, v) in props {
+        match k.to_ascii_lowercase().as_str() {
+            "word_wrap" | "wordwrap" => {
+                return Err(format!(
+                    "{kind} '{name}': Vijeo-Designer 6.3 does not support a binary word_wrap property (insert explicit '\\n' line breaks instead)"
+                ));
+            }
+            "text_align" | "textalign" | "align" => {
+                let (h, va) = shapes::parse_text_align(v)?;
+                if h.is_some() {
+                    h_opt = h;
+                }
+                if va.is_some() {
+                    v_opt = va;
+                }
+            }
+            "h_align" | "halign" | "horz_align" | "horzalign" | "horizontal_align" => {
+                h_opt = Some(shapes::parse_h_align(v)?);
+            }
+            "v_align" | "valign" | "vert_align" | "vertalign" | "vertical_align" => {
+                v_opt = Some(shapes::parse_v_align(v)?);
+            }
+            other => return Err(format!("unsupported text alignment property '{other}'")),
+        }
+    }
+    if h_opt.is_none() && v_opt.is_none() {
+        return Err("no alignment changes specified".into());
+    }
+    let apply_label_storage = |labels: &mut LabelStorage| -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(h) = h_opt {
+            labels.halign = u32::from(h);
+            out.push(format!("h_align = {}", shapes::H_ALIGN_XML[h as usize]));
+        }
+        if let Some(v) = v_opt {
+            labels.valign = u32::from(v);
+            out.push(format!("v_align = {}", shapes::V_ALIGN_XML[v as usize]));
+        }
+        out
+    };
+    match kind.as_str() {
+        "Text" => {
+            let mut t = Text::parse(n.class_data())?;
+            let mut out = Vec::new();
+            if let Some(h) = h_opt {
+                t.h_align = h;
+                out.push(format!("h_align = {}", shapes::H_ALIGN_XML[h as usize]));
+            }
+            if let Some(v) = v_opt {
+                t.v_align = v;
+                out.push(format!("v_align = {}", shapes::V_ALIGN_XML[v as usize]));
+            }
+            n.set_class_data(&t.write())?;
+            Ok(out)
+        }
+        "DataDisplay" => DataDisplay::set_alignment(n, h_opt.map(u32::from), v_opt.map(u32::from)),
+        "Switch" => {
+            let mut s = Switch::parse(n.class_data())?;
+            let out = apply_label_storage(&mut s.labels);
+            n.set_class_data(&s.to_bytes())?;
+            Ok(out)
+        }
+        "Lamp" => {
+            let mut l = Lamp::parse(n.class_data())?;
+            let out = apply_label_storage(&mut l.labels);
+            n.set_class_data(&l.to_bytes())?;
+            Ok(out)
+        }
+        "NativeList" => NativeList::set_alignment(n, h_opt.map(|x| x as u8), v_opt.map(|x| x as u8)),
+        "BarGraph" => {
+            let mut bg = BarGraph::parse(n.class_data())?;
+            let out = apply_label_storage(&mut bg.labels);
+            n.set_class_data(&bg.write())?;
+            Ok(out)
+        }
+        "Meter" => {
+            let mut m = Meter::parse(n.class_data())?;
+            let out = apply_label_storage(&mut m.labels);
+            n.set_class_data(&m.write())?;
+            Ok(out)
+        }
+        other => Err(format!(
+            "'{name}' ({other}) does not support text alignment (supported on: Text, DataDisplay, Switch, Lamp, NativeList, BarGraph, Meter)"
+        )),
+    }
+}
+
+/// Returns `true` if `key` is an extended graphics property handled by [`apply_extended_properties`]
+/// (text alignment, `word_wrap`, line/shape styling, or `TouchAnimation`).
+pub fn is_extended_property_key(key: &str) -> bool {
+    shapes::is_text_layout_property_key(key)
+        || shapes::is_shape_property_key(key)
+        || anim::is_touch_property_key(key)
+}
+
+/// Applies extended graphics properties (`text_align`/`h_align`/`v_align`/`word_wrap`,
+/// `line_width`/`line_style`/`pattern`/`arrows`/`corner_shape`/`line_spacing`/`rotation`,
+/// and `TouchAnimation` `touch_*` keys) to `node`.
+///
+/// Returns `(change_descriptions, referenced_variables)`.
+pub fn apply_extended_properties(
+    node: &mut Node,
+    props: &std::collections::BTreeMap<String, String>,
+    resolve_panel: &dyn Fn(bool, &str) -> Result<u16, String>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    if props.is_empty() {
+        return Err("no properties specified".into());
+    }
+    let mut align_props = std::collections::BTreeMap::new();
+    let mut shape_props = std::collections::BTreeMap::new();
+    let mut touch_props = std::collections::BTreeMap::new();
+    for (k, v) in props {
+        if shapes::is_text_layout_property_key(k) {
+            align_props.insert(k.clone(), v.clone());
+        } else if shapes::is_shape_property_key(k) {
+            shape_props.insert(k.clone(), v.clone());
+        } else if anim::is_touch_property_key(k) {
+            touch_props.insert(k.clone(), v.clone());
+        } else {
+            return Err(format!("unsupported extended property '{k}' on '{}'", node.name()));
+        }
+    }
+    let mut changes = Vec::new();
+    let mut vars = Vec::new();
+    if !align_props.is_empty() {
+        changes.extend(set_text_alignment_properties(node, &align_props)?);
+    }
+    if !shape_props.is_empty() {
+        changes.extend(shapes::set_shape_properties(node, &shape_props)?);
+    }
+    if !touch_props.is_empty() {
+        let (tc, tv) = anim::set_touch_properties(node, &touch_props, resolve_panel)?;
+        changes.extend(tc);
+        for v in tv {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    }
+    Ok((changes, vars))
 }
 
 #[cfg(test)]

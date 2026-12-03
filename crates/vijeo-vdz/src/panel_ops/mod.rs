@@ -36,8 +36,12 @@ pub(crate) use disk::{clone_panel_lang_strings, panel_has_lang_string_ids};
 #[cfg(test)]
 pub(crate) use disk::collect_panel_string_ids;
 #[allow(unused_imports)]
-pub use offline_edit::{edit_panel_offline, edit_panel_offline_with_frame};
-pub use offline_insert::insert_panel_offline;
+pub use offline_edit::{
+    bring_to_front, edit_panel_offline, edit_panel_offline_with_frame, group, group_panel_objects, move_backward,
+    move_forward, reorder_panel_object, send_to_back, ungroup, ungroup_panel_object, ZOrderOp, GUID_GROUP,
+};
+#[allow(unused_imports)]
+pub use offline_insert::{insert_native_lists_offline, insert_panel_offline, OfflineNativeListInsert};
 
 /// Result of [`edit_panel_offline`] / [`edit_panel_offline_with_frame`].
 #[allow(dead_code)]

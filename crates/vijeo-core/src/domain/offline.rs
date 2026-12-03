@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    default_true, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, ScanRateMode, SwitchAction,
-    TextReplace, ValidationReport, VariableEdit,
+    default_true, DriverEditOp, ExtendedTargetConfigChanges, PanelEditOp, PanelInsertItem, PanelKind, PlcDialogTableOp,
+    ScanGroupOp, ScanRateMode, SwitchAction, TextReplace, ValidationReport, VariableEdit,
 };
 
 /// Deserializes `Option<Option<T>>` so that an omitted field yields `None` (unchanged),
@@ -391,6 +391,7 @@ pub enum SubsystemSection {
     Security,
     Recipes,
     DataLogging,
+    Alarms,
 }
 
 /// Sentinel value in `SecurityManagerStream` meaning "Display Login Panel" (`0xFFDE`).
@@ -559,6 +560,134 @@ pub struct SecurityTargetFlagsInfo {
     pub usb_media_install: bool,
 }
 
+/// Alarm group configuration decoded from `Alarms/AlarmUnitManager`, `Alarms/AlarmUnits`, `TagDatabase`, and `LangManagerData`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AlarmGroupInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagdb_id: Option<u32>,
+    pub name_id: u32,
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_lang_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_records: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_records: Option<u16>,
+    /// `"MandatoryACK"` or `"OptionalACK"`.
+    pub alarm_behavior: String,
+    pub save_to_file: bool,
+    pub data_location: String,
+    pub save_to_subfolder: bool,
+    pub auto_increment: bool,
+    pub batch_printing: bool,
+    /// `"None"`, `"ReadOnly"`, or `"Read/Write"`.
+    pub alarm_data_sharing: String,
+    pub alarm_dynamic_enabled: bool,
+    pub alarm_max_dynamic_record_sram: u32,
+    /// `"OnActiveState"` or `"OnEveryState"`.
+    pub alarm_update_dynamic_text: String,
+    pub order: u32,
+    pub variable_count: usize,
+}
+
+/// Operation for `vdz_alarm_group_edit` and `VdzBatchStep::AlarmGroupEdit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmGroupOp {
+    Add,
+    Edit,
+    Delete,
+}
+
+/// Shared alarm group edit payload (flattened into `VdzAlarmGroupEditRequest` and boxed in `VdzBatchStep::AlarmGroupEdit`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct AlarmGroupEditSpec {
+    /// Operation: `"add"`, `"edit"`, or `"delete"`.
+    pub op: AlarmGroupOp,
+    /// Alarm group name to create, edit, or delete.
+    pub name: String,
+    /// New alarm group name (`op: "edit"`).
+    #[serde(default)]
+    pub new_name: Option<String>,
+    /// Localized alarm group label (`description`).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// History buffer record count (`1..=10000`; `null` disables history; omitted leaves unchanged).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub history_records: Option<Option<u16>>,
+    /// Log buffer record count (`1..=10000`; `null` disables log; omitted leaves unchanged).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub log_records: Option<Option<u16>>,
+    /// Alarm acknowledgment behavior: `"MandatoryACK"` / `"mandatory_ack"` or `"OptionalACK"` / `"optional_ack"`.
+    #[serde(default)]
+    pub alarm_behavior: Option<String>,
+    /// Enable saving alarms to file.
+    #[serde(default)]
+    pub save_to_file: Option<bool>,
+    /// Save destination folder string (`SaveTo` / `data_location`).
+    #[serde(default)]
+    pub data_location: Option<String>,
+    /// Save alarm files into a date subfolder.
+    #[serde(default)]
+    pub save_to_subfolder: Option<bool>,
+    /// Auto-increment alarm save file numbers.
+    #[serde(default)]
+    pub auto_increment: Option<bool>,
+    /// Alarm data sharing: `"None"`, `"ReadOnly"`, or `"Read/Write"`.
+    #[serde(default)]
+    pub alarm_data_sharing: Option<String>,
+    /// Enable dynamic alarm records in SRAM.
+    #[serde(default)]
+    pub alarm_dynamic_enabled: Option<bool>,
+    /// Dynamic alarm text update mode: `"OnActiveState"` or `"OnEveryState"`.
+    #[serde(default)]
+    pub alarm_update_dynamic_text: Option<String>,
+    /// With `op: "delete"`, unbind variables referencing this group instead of refusing.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Request for `vdz_alarm_group_edit`: creates, edits, or deletes an alarm group offline in a `.vdz`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzAlarmGroupEditRequest {
+    /// Absolute path of the `.vdz` (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    /// Target name (optional if the project has only one).
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(flatten)]
+    pub spec: AlarmGroupEditSpec,
+    /// Save to another `.vdz` (absolute path). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Validate and preview changes only, without writing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_alarm_group_edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzAlarmGroupEditResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub target: String,
+    pub op: AlarmGroupOp,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm_group: Option<AlarmGroupInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unbound_variables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
 /// Result of `vdz_subsystems`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VdzSubsystemsResult {
@@ -572,6 +701,8 @@ pub struct VdzSubsystemsResult {
     pub recipes: Option<RecipesReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_logging: Option<DataLoggingReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarms: Option<Vec<AlarmGroupInfo>>,
 }
 
 /// Security user, group, config, and password policy operation in `vdz_security_user_edit`.
@@ -1056,6 +1187,206 @@ pub struct VdzLanguageEditResult {
     pub notes: Vec<String>,
 }
 
+// ---------------------------------------------------------------- vdz_target_lifecycle
+
+/// Operation for `vdz_target_lifecycle` and `VdzBatchStep::TargetLifecycle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetLifecycleOp {
+    /// List all targets in the project with IDs, GUIDs, models, resolutions, IPs, and backup file counts.
+    List,
+    /// Deep-clone an existing target under a new name (optionally migrating its HMI model).
+    Clone,
+    /// Delete a target from a multi-target project (refuses to delete the last remaining target).
+    Delete,
+}
+
+/// Detailed target metadata returned by `vdz_target_lifecycle` (`op: "list"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetDetailInfo {
+    pub storage: String,
+    pub name: String,
+    pub target_id: u32,
+    pub target_guid: String,
+    pub ns_name_id: u32,
+    pub ns_root_group: u32,
+    pub component_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_files_backup_dir: Option<String>,
+    pub data_files_count: usize,
+}
+
+/// Outcome of `vdz_target_lifecycle` (`op: "clone"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CloneTargetInfo {
+    pub source_name: String,
+    pub source_storage: String,
+    pub source_target_id: u32,
+    pub new_name: String,
+    pub new_storage: String,
+    pub new_target_id: u32,
+    pub new_component_ids: Vec<u32>,
+    pub copied_streams: usize,
+    pub remapped_ns_ids: usize,
+    pub copied_backup_entries: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_changes: Vec<String>,
+}
+
+/// Outcome of `vdz_target_lifecycle` (`op: "delete"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteTargetInfo {
+    pub deleted_name: String,
+    pub deleted_storage: String,
+    pub deleted_target_id: u32,
+    pub removed_streams: usize,
+    pub removed_backup_entries: usize,
+    pub remaining_targets: Vec<String>,
+}
+
+/// Shared target lifecycle payload (flattened into `VdzTargetLifecycleRequest` and boxed in `VdzBatchStep::TargetLifecycle`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct TargetLifecycleSpec {
+    /// Operation: `"list"`, `"clone"`, or `"delete"`.
+    pub op: TargetLifecycleOp,
+    /// Target name/storage to clone (`source_target` alias) or delete. Required for `"clone"` and `"delete"` unless the project has a single target for `"clone"`.
+    #[serde(default, alias = "source_target")]
+    pub target: Option<String>,
+    /// Name of the newly cloned target (`op: "clone"`).
+    #[serde(default)]
+    pub new_name: Option<String>,
+    /// Optional HMI model selector for `op: "clone"` (e.g. `"HMIGTO2310"`, `"Model_HMIGTO2310"`, or `"Model_HMIG3U:HMIDT642"`), resolved via the Vijeo catalog.
+    #[serde(default)]
+    pub new_model: Option<String>,
+    /// Optional display module for modular models (e.g. `"HMIDT642"`) when resolving `new_model`.
+    #[serde(default)]
+    pub display: Option<String>,
+    /// Optional explicit family (`"Target_HMIGTO"`, etc.) for `op: "clone"` model override or pure offline mode.
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Optional explicit internal model code (`"Model_HMIGTO2310"`) for `op: "clone"`.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional explicit screen width in pixels for `op: "clone"`.
+    #[serde(default)]
+    pub width: Option<u16>,
+    /// Optional explicit screen height in pixels for `op: "clone"`.
+    #[serde(default)]
+    pub height: Option<u16>,
+    /// Optional explicit display unit index for `op: "clone"` (`0..N` for modular models, `65535` for non-modular).
+    #[serde(default)]
+    pub display_unit_index: Option<u16>,
+    /// Optional explicit `CTargetColorMode` enum code for `op: "clone"`.
+    #[serde(default)]
+    pub color_mode: Option<u16>,
+}
+
+/// Request for `vdz_target_lifecycle`: lists, clones, or deletes targets offline in a `.vdz`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct VdzTargetLifecycleRequest {
+    /// Absolute path of the `.vdz` file (offline).
+    #[serde(alias = "vdz_path", alias = "file")]
+    pub path: PathBuf,
+    #[serde(flatten)]
+    pub spec: TargetLifecycleSpec,
+    /// Save to another `.vdz` (absolute path; `clone`/`delete`). If omitted, overwrites `path`.
+    #[serde(default)]
+    pub save_as: Option<PathBuf>,
+    /// Replace `save_as` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Preview changes without writing (`clone`/`delete`).
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `vdz_target_lifecycle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VdzTargetLifecycleResult {
+    pub path: PathBuf,
+    pub written: bool,
+    pub op: TargetLifecycleOp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<TargetDetailInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloned: Option<CloneTargetInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<DeleteTargetInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Boxed payload for `VdzBatchStep::DriverEdit`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct BatchDriverEdit {
+    pub op: DriverEditOp,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub from_vdz: Option<PathBuf>,
+    #[serde(default)]
+    pub source_target: Option<String>,
+    #[serde(default)]
+    pub source_driver: Option<String>,
+    #[serde(default)]
+    pub new_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_equipments: bool,
+    #[serde(default)]
+    pub equipment_name_prefix: Option<String>,
+    #[serde(default)]
+    pub driver_config_overrides: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// Boxed payload for `VdzBatchStep::PlcDialogTable`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct BatchPlcDialogTable {
+    #[serde(default)]
+    pub op: Option<PlcDialogTableOp>,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub equipment: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub start_address: Option<String>,
+    #[serde(default)]
+    pub read_address: Option<String>,
+    #[serde(default)]
+    pub cycle_time_ms: Option<u32>,
+    #[serde(default)]
+    pub alarm_group_name: Option<String>,
+    #[serde(default)]
+    pub alarm_group_id: Option<u32>,
+    #[serde(default)]
+    pub plc_time_format: Option<String>,
+    #[serde(default)]
+    pub hmi_time_format: Option<String>,
+    #[serde(default)]
+    pub functions: Option<Vec<String>>,
+    #[serde(default)]
+    pub add_functions: Vec<String>,
+    #[serde(default)]
+    pub remove_functions: Vec<String>,
+    #[serde(default)]
+    pub alarm_table_size: Option<i16>,
+    #[serde(default)]
+    pub free_format_print_table_size: Option<i16>,
+}
+
 // ---------------------------------------------------------------- vdz_batch
 
 /// Single step of an offline transactional batch (`vdz_batch`).
@@ -1139,20 +1470,27 @@ pub enum VdzBatchStep {
     },
     /// Creates, updates, or deletes global and panel actions.
     Actions { operations: Vec<ActionEditOp> },
-    /// Adds/clones a Modbus TCP equipment item under an existing driver.
+    /// Adds/clones an equipment item under an existing driver (Modbus TCP, Modbus RTU, SoMachine OMS, or any driver with a template equipment).
     EquipmentAdd {
         driver: String,
         name: String,
-        /// Existing equipment under the same driver to clone `ProtocolConfig` and `DeviceProperties` from
-        /// (required if existing equipment under the driver have differing Modbus protocol configurations).
+        /// Existing equipment under the same driver to clone `ProtocolConfig` and `DeviceProperties` from.
         #[serde(default)]
         clone_from: Option<String>,
+        /// Optional explicit protocol ID override.
+        #[serde(default)]
+        protocol_id: Option<String>,
+        /// Optional protocol-specific configuration overrides.
+        #[serde(default)]
+        config_overrides: std::collections::BTreeMap<String, String>,
         #[serde(default, alias = "ip_address")]
         ip: Option<String>,
         #[serde(default)]
         port: Option<u16>,
         #[serde(default)]
         unit_id: Option<u8>,
+        #[serde(default)]
+        scan_group_name: Option<String>,
         #[serde(default)]
         scan_mode: Option<ScanRateMode>,
         #[serde(default, alias = "user_defined_interval", alias = "interval")]
@@ -1177,15 +1515,20 @@ pub enum VdzBatchStep {
         /// New equipment name (Vijeo identifier: starts with a letter, followed by letters, digits, or `_`).
         new_name: String,
     },
-    /// Edits the scan rate (`scan_mode` / `scan_interval` / `scan_rate_ms`) and/or renames a scan group.
-    /// When `scan_group` is omitted, targets the single/default scan group of `equipment`.
+    /// Edits (`op: "edit"`, default), adds (`op: "add"`), or deletes (`op: "delete"`) a scan group.
     ScanGroupEdit {
+        #[serde(default)]
+        op: ScanGroupOp,
         #[serde(default)]
         driver: Option<String>,
         #[serde(default)]
         equipment: Option<String>,
         #[serde(default)]
         scan_group: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        clone_from: Option<String>,
         #[serde(default)]
         scan_mode: Option<ScanRateMode>,
         #[serde(default, alias = "user_defined_interval", alias = "interval")]
@@ -1194,7 +1537,17 @@ pub enum VdzBatchStep {
         scan_rate_ms: Option<u32>,
         #[serde(default)]
         new_name: Option<String>,
+        #[serde(default)]
+        force: bool,
     },
+    /// Adds, deletes, or imports an I/O Manager driver (`step: "driver_edit"`).
+    DriverEdit(Box<BatchDriverEdit>),
+    /// Lists, reads, or edits an equipment's PLC Dialog Table (`step: "plc_dialog_table"`).
+    PlcDialogTable(Box<BatchPlcDialogTable>),
+    /// Adds, edits, or deletes an alarm group (`step: "alarm_group_edit"`).
+    AlarmGroupEdit(Box<AlarmGroupEditSpec>),
+    /// Lists, clones, or deletes targets (`step: "target_lifecycle"`).
+    TargetLifecycle(Box<TargetLifecycleSpec>),
     /// Creates, modifies, or deletes security users.
     SecurityUsers { operations: Vec<SecurityUserEditOp> },
     /// Creates, modifies, or deletes recipes and recipe groups.
@@ -1574,6 +1927,7 @@ mod tests {
             "Recipe",
             "DataLoggingReport",
             "DataLogGroup",
+            "AlarmGroupInfo",
         ] {
             assert!(json.contains(expected), "schema missing strongly-typed definition {expected}");
         }

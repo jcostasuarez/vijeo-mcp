@@ -2,6 +2,16 @@
 
 All notable changes to `vijeo-mcp` are documented in this file.
 
+## [1.7.0] - 2026-12-03
+
+### P0 Offline Capabilities Suite (78 tools full / 61 offline / 19 compact)
+- **Panel properties, Master Panel creation, and folder management (`vdz_panel_props_edit`, `vdz_panel_move`, `vdz_panel_folder_delete`, `panel_create` `kind: "master"`)**: edits `WindowObject` properties (`back_color`, `description`, `security_group`, `publish_to_webgate`, `panel_id`), creates offline Master Panels, moves panels between folders while preserving `PanelID`, and deletes empty folders across Base/Master/Popup trees.
+- **Complete Security privileges, target flags, and PasswordPolicy (`vdz_security_user_edit`, `vdz_subsystems`, `VD2105` validator fix)**: reads and edits `SecurityGroup` privileges (`level`, `download_security`, `data_manager_security`, `webgate_security`, `new_name`), target-level security flags (`secured_object_display`, `webgate_security`, `data_manager_security`, `download_security`), and full `PasswordPolicy` (`tail[0..38]`), resolving the `VD2105` validator mismatch.
+- **Extended Target Properties (`target_config` & `target_config_set` `extended`)**: decodes and edits 22 verified `PrimaryTarget/Document` settings covering WebServer/WebGate (`web_server_enabled`, `web_server_port`, `file_browser_enabled`, `webgate_enabled`, `webgate_initial_panel_id`, `webgate_inactivity_timeout_min`), Remote Display / Vijeo Design'Air (`remote_display_enabled`, `remote_view_only`, `target_discovery_enabled`), DataSharing (`data_sharing_enabled`, `data_sharing_port`), Download/Network (`download_method`, `include_editor_project`, `preserve_generated_data`, `set_ip_at_runtime`, `allow_ftp_at_runtime`, `target_host_name`), and Runtime/Startup (`buzzer_enabled`, `startup_delay_seconds`, `code_project_integrity_enabled`, `to_configuration`, `control_time_slice`).
+- **Offline image import from disk & cross-VDZ copy (`panel_insert` `image_path`/`from_vdz`, `vdz_panel_import`)**: imports PNG/JPG/BMP images from disk into `BitmapManager` as managed `Image` widgets (`GUID_IMAGE` v15), copies widgets across `.vdz` projects with automatic `LangManagerData`/font/bitmap/variable remapping, and imports complete base/popup panels from another `.vdz`.
+- **Offline Language Management & batch translations (`vdz_language_list`, `vdz_language_edit`)**: lists languages and string tables, adds/removes/renames languages, sets initial/active language and per-language default fonts, and exports/imports translations in batch.
+- **Full `vdz_batch` parity**: all new and extended operations (`panel_props_edit`, `panel_move`, `panel_folder_delete`, `panel_import`, `languages`, plus extended `security_users`, `config`, `panel_create`, `panel_insert`) are available inside atomic `vdz_batch` transactions.
+
 ## [1.6.0] - 2026-12-02
 
 ### Full Offline HMI Migration & Resolution Adaptation (72 tools full / 55 offline / 19 compact)

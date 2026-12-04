@@ -21,7 +21,7 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 ### 1. Download the Release
 
-Download **`vijeo-mcp-2.0.0.zip`** from [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract it to a fixed directory (for example `C:\tools\vijeo-mcp\`).
+Download **`vijeo-mcp-2.1.0.zip`** from [Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract it to a fixed directory (for example `C:\tools\vijeo-mcp\`).
 
 The package contains:
 - `vijeo-mcp.exe` (x64 MCP server, static CRT — no VC++ redistributable required).

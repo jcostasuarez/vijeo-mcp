@@ -2,6 +2,13 @@
 
 All notable changes to `vijeo-mcp` are documented in this file.
 
+## [2.1.0] - 2026-12-04
+
+### Offline-First Default Profile, Instant Project Creation & Complete Agent Guides
+- **Offline `.vdz` project creation (`vdz_project_new`)**: creates clean Vijeo-Designer 6.3 `.vdz` projects from scratch in milliseconds from an embedded 6.1 KB seed archive (`crates/vijeo-vdz/assets/seed_project.vdz`), supporting custom `project_name`, `target_name`, hardware `model` (resolved via `TargetInfo` or explicit `family`/`width`/`height` without Vijeo installed), `ip_address`/`subnet_mask`, `description`, protected-directory guards, and `overwrite` checks.
+- **New default `--profile offline-build` (75 tools)**: exposes all **73 offline tools** plus **`project_build`** and **`project_show_in_vijeo`**, hiding the 15 legacy UI-editing tools by default so AI agents stay offline-first and reserve `Vijeo-Frame.exe` for final compilation and display. Keeps `--profile offline` / `--offline-only` (73 tools), `--profile compact` (20 essential offline tools, now including `vdz_project_new`), and `--profile full` (all 90 tools).
+- **Updated MCP Resources & `README.md` catalog**: refreshed all 3 embedded guides (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`), server `INSTRUCTIONS`, and the full `README.md` Tool Catalog across all 90 tools.
+
 ## [2.0.0] - 2026-12-03
 
 ### Complete Offline Vijeo-Designer 6.3 Suite — P2 Wave (89 tools full / 72 offline / 19 compact)

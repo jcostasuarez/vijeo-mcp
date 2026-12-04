@@ -274,6 +274,54 @@ impl FileOps for Vd63Backend {
             notes: vec!["moved to the Recycle Bin: can be recovered from there (not permanently deleted)".into()],
         })
     }
+
+    fn create_project_vdz(&self, req: &VdzProjectNewRequest) -> VijeoResult<VdzProjectNewResult> {
+        self.require(Capability::VdzFiles)?;
+        let dest = validate::vdz_path("dest", &req.dest, &self.protected)?;
+        if dest.exists() && !req.overwrite {
+            return Err(VijeoError::invalid("dest", format!("{} already exists (use overwrite=true to replace it)", dest.display())));
+        }
+        self.refuse_open("dest", &dest)?;
+
+        let catalog_dirs: Vec<PathBuf> = if self.offline_only || self.inst.frame_dir.as_os_str().is_empty() {
+            Vec::new()
+        } else {
+            vec![self.inst.frame_dir.clone()]
+        };
+
+        let opts = vdz::NewProjectOptions {
+            project_name: req.project_name.clone().unwrap_or_default(),
+            target_name: req.target_name.clone(),
+            model: req.model.clone(),
+            family: req.family.clone(),
+            width: req.width,
+            height: req.height,
+            display_unit_index: req.display_unit_index,
+            color_mode: req.color_mode,
+            ip_address: req.ip_address.clone(),
+            subnet_mask: req.subnet_mask.clone(),
+            description: req.description.clone(),
+            overwrite: req.overwrite,
+        };
+
+        let outcome = vdz::create_project_offline(&dest, &opts, &catalog_dirs)?;
+        self.swx_cache.invalidate(&dest);
+
+        let mut notes = Vec::new();
+        notes.extend(self.vijeo_list_note(&outcome.project_name));
+        Ok(VdzProjectNewResult {
+            path: outcome.path,
+            project_name: outcome.project_name,
+            target_name: outcome.target_name,
+            family: outcome.family,
+            model: outcome.model,
+            resolution: outcome.resolution,
+            ip_address: outcome.ip_address,
+            migration_changes: outcome.migration_changes,
+            warnings: outcome.warnings,
+            notes,
+        })
+    }
 }
 
 /// Project name for a copy or rename: the requested one, or otherwise the destination filename stem if it is

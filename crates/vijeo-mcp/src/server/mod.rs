@@ -36,6 +36,7 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("project_close", Capability::ProjectLifecycle),
     ("project_rename", Capability::ProjectLifecycle),
     ("project_show_in_vijeo", Capability::ProjectLifecycle),
+    ("vdz_project_new", Capability::VdzFiles),
     ("vdz_copy", Capability::VdzFiles),
     ("vdz_rename", Capability::VdzFiles),
     ("vdz_delete", Capability::VdzFiles),
@@ -115,7 +116,7 @@ const TOOL_CAPS: &[(&str, Capability)] = &[
     ("toolchest_list", Capability::Toolchest),
 ];
 
-/// Tools that depend exclusively on `Vijeo-Frame.exe` UI (hidden with `--offline-only`).
+/// Tools that depend exclusively on `Vijeo-Frame.exe` UI (hidden with `--profile offline` / `--offline-only`).
 const ONLINE_ONLY_TOOLS: &[&str] = &[
     "project_new",
     "project_open",
@@ -136,10 +137,31 @@ const ONLINE_ONLY_TOOLS: &[&str] = &[
     "equipment_add",
 ];
 
-/// Compact set of core tools exposed with `--profile compact`.
+/// Legacy Vijeo-Frame UI-editing tools hidden in the default `--profile offline-build` preset
+/// (everything in `ONLINE_ONLY_TOOLS` except `project_build` and `project_show_in_vijeo`).
+const LEGACY_UI_TOOLS: &[&str] = &[
+    "project_new",
+    "project_open",
+    "project_info",
+    "project_save",
+    "project_close",
+    "project_rename",
+    "target_build",
+    "project_messages",
+    "project_export_xml",
+    "project_goto",
+    "target_list",
+    "target_add",
+    "target_rename",
+    "target_delete",
+    "equipment_add",
+];
+
+/// Compact set of 20 core offline tools exposed with `--profile compact`.
 const COMPACT_TOOLS: &[&str] = &[
     "vijeo_installations",
     "vijeo_status",
+    "vdz_project_new",
     "vdz_overview",
     "vdz_batch",
     "project_validate_offline",
@@ -160,24 +182,24 @@ const COMPACT_TOOLS: &[&str] = &[
 ];
 
 const INSTRUCTIONS: &str = "\
-Controls Vijeo-Designer (Schneider Electric HMI) without COM: combines fast direct offline editing on `.vdz` files with UI automation when needed.
+Controls Vijeo-Designer (Schneider Electric HMI) without COM: offline-first direct editing on `.vdz` files with live Vijeo-Frame build & display handoff.
+
+Golden offline-first workflow (default `--profile offline-build`, 75 tools):
+1. Create or orient: use `vdz_project_new` to create a brand-new `.vdz` offline for any model/resolution/IP, or `vdz_overview` to inspect any existing `.vdz` in a single call (targets, model/resolution, network, equipment, variables, screens, actions, subsystems).
+2. Edit offline in milliseconds: prefer `vdz_batch` (atomic in-memory multi-step transaction with rollback) and `vdz_*` / `target_config*` / `target_migrate` / `panel_*`/`variables_import`/`script_lint`/`variable_lookup` with `path` — they run without launching Vijeo.
+3. Validate & visually inspect: before finishing any `.vdz` edit, run `project_validate_offline` or `project_diagnose` (<1 s, Vijeo 6.3 compiler parity + `ScriptEngine.dll`; also via `validate: true` or `validate_after: true` in `vdz_batch`) and `vdz_panel_render` with `include_image: true` to inspect the PNG and `layout_issues`.
+4. Build & hand off: run `project_build(path)` (optionally `preflight: true`) to verify 0 errors in Vijeo-Designer 6.3, then `project_show_in_vijeo(path)` when the user wants the project imported into Vijeo-Manager and opened in the IDE (MCP-created/saved `.vdz` files do not appear in Vijeo-Manager until opened this way). Always tell the user the final `.vdz` path.
 
 Key rules:
-- Always start with `vdz_overview` to orient yourself on any `.vdz` in a single call (targets, model/resolution, network, equipment, variable totals, screens, actions, and subsystems) before drilling into details.
-- Prefer offline tools (`vdz_*`, `vdz_batch`, `target_config*`, and `panel_*`/`variables_import`/`script_lint`/`variable_lookup` with `path`) whenever sufficient: they run in milliseconds and do not launch Vijeo.
-- For multi-step changes to a `.vdz` (variables + panels + objects + actions + security), use `vdz_batch` to execute everything in memory and validate/write atomically once (on clients with tool limits, use `--profile compact`).
-- After creating or editing a screen, use `vdz_panel_render` with `include_image: true` to visually inspect the PNG result and check `layout_issues`.
-- Do not write to a `.vdz` that is currently open via `project_open` (`project_save` + `project_close` first), and do not work inside `Vijeo-Manager` or protected folders.
-- UI workflow (when you need to insert Toolchest parts, add new drivers, or run a full build): `project_open` / `project_new` → `project` (id) → operations → `project_save` → `project_close`.
-- `.vdz` files created/saved via the MCP do not appear in the Vijeo-Manager list until opened with `project_show_in_vijeo`. When finished, tell the user the path to the `.vdz`.
-- Before finishing any `.vdz` edit, run `project_validate_offline` or `project_diagnose` (<150 ms, 100% parity with the Vijeo 6.3 compiler + `ScriptEngine.dll` + actionable suggestions; also available via `validate: true` on offline mutators and `validate_after: true` in `vdz_batch`). If you need final verification in the IDE, use `project_build(path, preflight: true)`.
-- In `vdz_variable_list`, `vdz_cross_references`, `vdz_panel_objects`, and `vdz_action_list`, use filters (`folder`, `data_type`, `has_alarm`, `kind`, `text`, `only_unused`, `only_broken`) and pagination (`limit`/`offset`) on large projects. In `panel_edit`/`panel_insert`, use `defer_save: true` and `return_objects: false` when chaining changes.
+- Do not work inside `Vijeo-Manager` or protected folders, and do not write to a `.vdz` that is currently open via `project_open` (`--profile full`).
+- In `vdz_variable_list`, `vdz_cross_references`, `vdz_panel_objects`, and `vdz_action_list`, use filters (`folder`, `data_type`, `has_alarm`, `kind`, `text`, `only_unused`, `only_broken`) and pagination (`limit`/`offset`) on large projects. In `panel_edit`/`panel_insert`, use `return_objects: false` when chaining changes.
+- Legacy UI session tools (`project_open`, `project_new`, `project_export_xml`, `equipment_add`, `target_*`) are hidden by default and only exposed under `--profile full` (use `--profile offline` for pure offline or `--profile compact` on tool-limited clients).
 - No tools download to real HMIs. Ask the user for confirmation before calling `vdz_delete`.
 
 Detailed guides available as MCP resources (`resources/read`):
-- `vijeo://guide/offline-tools`: offline panels, `vdz_batch`, `vdz_validate`, extended `target_config_set`.
-- `vijeo://guide/variables-and-scripts`: `vdz_variable_edit` (UDT, structures, indirect, alarms, scaling), `variables_import`, `script_lint`.
-- `vijeo://guide/panels-and-ui`: UI workflow, `panel_edit`/`panel_insert`, Toolchest, and builds.";
+- `vijeo://guide/offline-tools`: profiles, offline workflow, `vdz_project_new`, `vdz_batch`, validation, I/O, subsystems, resources, peripherals.
+- `vijeo://guide/variables-and-scripts`: `vdz_variable_edit` (UDT, structures, indirect, alarms, retype), `vdz_action_edit`, `vdz_scripts`, `script_lint`.
+- `vijeo://guide/panels-and-ui`: offline panels/popups/languages, `panel_edit`/`panel_insert`, Toolchest, rendering, builds, and legacy UI mode.";
 
 pub struct State {
     pub registry: BackendRegistry,
@@ -185,7 +207,7 @@ pub struct State {
     pub backend: Option<Arc<dyn Backend>>,
     /// Why no backend is available (not installed, unsupported version, etc.).
     pub backend_error: Option<String>,
-    /// Active tool profile (`--profile full|offline|compact`, or `--offline-only`).
+    /// Active tool profile (`--profile offline-build|offline|compact|full`, or `--offline-only`).
     pub profile: ToolProfile,
 }
 
@@ -252,6 +274,11 @@ impl VijeoServer {
         }
         match state.profile {
             ToolProfile::Full => {}
+            ToolProfile::OfflineBuild => {
+                for tool in LEGACY_UI_TOOLS {
+                    router = router.with_disabled(*tool);
+                }
+            }
             ToolProfile::Offline => {
                 for tool in ONLINE_ONLY_TOOLS {
                     router = router.with_disabled(*tool);
@@ -488,6 +515,33 @@ impl VijeoServer {
     #[tool(annotations(destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn project_show_in_vijeo(&self, Parameters(p): Parameters<ProjectShowParams>) -> ToolResult<ShownProject> {
         self.blocking(move |b| ops(b.projects(), Capability::ProjectLifecycle, b)?.show_in_vijeo(p.path.as_deref(), p.project.map(ProjectId))).await
+    }
+
+    /// Creates a brand-new Vijeo-Designer 6.3 `.vdz` project completely offline (without launching Vijeo-Frame).
+    /// Supports custom project/target names, hardware model selection resolved via `TargetInfo` (e.g. `HMIGTO2310`,
+    /// `HMIG3U:HMIDT642`) or explicit `family`/`width`/`height`/`display_unit_index`/`color_mode`, plus optional
+    /// Ethernet IP/subnet and description. Works even when Vijeo-Designer is not installed.
+    #[tool(annotations(destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_project_new(&self, Parameters(p): Parameters<VdzProjectNewParams>) -> ToolResult<VdzProjectNewResult> {
+        self.blocking(move |b| {
+            let req = VdzProjectNewRequest {
+                dest: p.dest,
+                project_name: p.project_name,
+                target_name: p.target_name,
+                model: p.model,
+                family: p.family,
+                width: p.width,
+                height: p.height,
+                display_unit_index: p.display_unit_index,
+                color_mode: p.color_mode,
+                ip_address: p.ip_address,
+                subnet_mask: p.subnet_mask,
+                description: p.description,
+                overwrite: p.overwrite,
+            };
+            ops(b.files(), Capability::VdzFiles, b)?.create_project_vdz(&req)
+        })
+        .await
     }
 
     /// Copies a .vdz without opening Vijeo, using a different project name (defaults to the new filename) so it does
@@ -1873,6 +1927,12 @@ mod tests {
         for t in ONLINE_ONLY_TOOLS {
             assert!(all_router_names.iter().any(|n| n == t), "{t} in ONLINE_ONLY_TOOLS does not exist");
         }
+        for t in LEGACY_UI_TOOLS {
+            assert!(all_router_names.iter().any(|n| n == t), "{t} in LEGACY_UI_TOOLS does not exist");
+            assert!(ONLINE_ONLY_TOOLS.contains(t), "{t} in LEGACY_UI_TOOLS must be in ONLINE_ONLY_TOOLS");
+        }
+        assert_eq!(LEGACY_UI_TOOLS.len(), 15, "expected 15 legacy UI tools");
+        assert_eq!(ONLINE_ONLY_TOOLS.len(), 17, "expected 17 online-only tools");
 
         let full = VijeoServer::new(State {
             registry: BackendRegistry::new(),
@@ -1882,6 +1942,15 @@ mod tests {
             profile: ToolProfile::Full,
         });
         let full_names: Vec<String> = full.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
+
+        let ob = VijeoServer::new(State {
+            registry: BackendRegistry::new(),
+            installations: vec![],
+            backend: Some(Arc::new(FullCapsBackend(caps.clone()))),
+            backend_error: None,
+            profile: ToolProfile::OfflineBuild,
+        });
+        let ob_names: Vec<String> = ob.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
 
         let off = VijeoServer::new(State {
             registry: BackendRegistry::new(),
@@ -1893,15 +1962,22 @@ mod tests {
         let off_names: Vec<String> = off.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
 
         assert_eq!(full_names.len() - off_names.len(), ONLINE_ONLY_TOOLS.len());
+        assert_eq!(full_names.len() - ob_names.len(), LEGACY_UI_TOOLS.len());
         for t in ONLINE_ONLY_TOOLS {
             assert!(full_names.iter().any(|n| n == t), "full mode must include {t}");
             assert!(!off_names.iter().any(|n| n == t), "--offline-only must hide {t}");
         }
+        for t in LEGACY_UI_TOOLS {
+            assert!(!ob_names.iter().any(|n| n == t), "offline-build must hide {t}");
+        }
+        assert!(ob_names.iter().any(|n| n == "project_build"), "offline-build must expose project_build");
+        assert!(ob_names.iter().any(|n| n == "project_show_in_vijeo"), "offline-build must expose project_show_in_vijeo");
         // Offline and unified tools remain available in --offline-only.
         for keep in [
             "vijeo_installations",
             "vijeo_status",
             "catalog_list_models",
+            "vdz_project_new",
             "vdz_batch",
             "vdz_validate",
             "vdz_panel_objects",
@@ -1934,9 +2010,11 @@ mod tests {
             "variables_import",
         ] {
             assert!(off_names.iter().any(|n| n == keep), "--offline-only must keep {keep}");
+            assert!(ob_names.iter().any(|n| n == keep), "offline-build must keep {keep}");
         }
-        assert_eq!(full_names.len(), 89, "expected 89 tools in full profile");
-        assert_eq!(off_names.len(), 72, "expected 72 tools in offline profile");
+        assert_eq!(full_names.len(), 90, "expected 90 tools in full profile");
+        assert_eq!(ob_names.len(), 75, "expected 75 tools in offline-build profile");
+        assert_eq!(off_names.len(), 73, "expected 73 tools in offline profile");
     }
 
     #[test]
@@ -1959,6 +2037,7 @@ mod tests {
         });
         let compact_names: Vec<String> = compact.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
 
+        assert_eq!(compact_names.len(), 20, "expected 20 tools in compact profile");
         assert_eq!(compact_names.len(), COMPACT_TOOLS.len());
         for t in COMPACT_TOOLS {
             assert!(compact_names.iter().any(|n| n == t), "--profile compact must include {t}");

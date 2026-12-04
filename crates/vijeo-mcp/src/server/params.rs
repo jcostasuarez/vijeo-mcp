@@ -63,6 +63,49 @@ pub struct ProjectShowParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct VdzProjectNewParams {
+    /// Absolute path for the new `.vdz` file to create.
+    #[serde(alias = "path", alias = "save_as", alias = "vdz_path")]
+    pub dest: PathBuf,
+    /// Project name inside the `.vdz` (`<name>.SwxCF`). Defaults to the stem of `dest`.
+    #[serde(default, alias = "name")]
+    pub project_name: Option<String>,
+    /// Initial target name (defaults to `"Target1"`).
+    #[serde(default)]
+    pub target_name: Option<String>,
+    /// Hardware model selector resolved via `TargetInfo` (e.g. `"HMIGTO2310"`, `"HMIGTO5310"`, `"HMIG3U:HMIDT642"`, or `"Model_HMIGTO2310"`). Defaults to `Model_HMIGTO5310` (640x480).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional hardware family override (e.g. `"Target_HMIGTO"`, `"Target_HMIGTU"`), useful when running without `TargetInfo`.
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Optional screen width override in pixels (`1..=8192`).
+    #[serde(default)]
+    pub width: Option<u16>,
+    /// Optional screen height override in pixels (`1..=8192`).
+    #[serde(default)]
+    pub height: Option<u16>,
+    /// Optional modular display unit index (`0..N` for modular models, `65535` for fixed display).
+    #[serde(default)]
+    pub display_unit_index: Option<u16>,
+    /// Optional `CTargetColorMode` enum value (`3`=24-bit, `7`=64K, `6`=16-gray, etc.).
+    #[serde(default)]
+    pub color_mode: Option<u16>,
+    /// Optional Ethernet download IPv4 address (e.g. `"192.168.1.10"`).
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    /// Optional Ethernet download subnet mask (e.g. `"255.255.255.0"`).
+    #[serde(default)]
+    pub subnet_mask: Option<String>,
+    /// Optional target description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Overwrite `dest` if it already exists (default `false`).
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct VdzCopyParams {
     /// Absolute path to the source .vdz file (read-only).
     #[serde(alias = "vdz_path", alias = "file")]

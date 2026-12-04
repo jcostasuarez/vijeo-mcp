@@ -3,11 +3,13 @@
 //! temporary name ([`TEMP_PREFIX`]), which Vijeo unpacks into `Vijeo-Manager\<temp>`, and when saving
 //! re-packages that folder under the final name.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use vijeo_core::{VijeoError, VijeoResult};
+use serde::{Deserialize, Serialize};
+use vijeo_core::{DownloadChanges, ModelSelector, VijeoError, VijeoResult};
 
 /// Prefix for MCP temporary projects in the workspace; only folders with this prefix are deleted.
 pub const TEMP_PREFIX: &str = "MCP_TMP_";
@@ -271,6 +273,556 @@ pub fn target_screen_streams(cfb: &mut Cfb, target_index: usize, include_graphic
     })
 }
 
+/// Embedded minimal Vijeo-Designer 6.3 seed project archive (`SeedProject.SwxCF`, single target
+/// `Target1` on `Model_HMIGTO5310` 640x480, single base panel `Panel1`, 0 user variables, 0 drivers).
+pub const SEED_PROJECT_VDZ: &[u8] = include_bytes!("../assets/seed_project.vdz");
+
+const SEED_FAMILY: &str = "Target_HMIGTO";
+const SEED_MODEL: &str = "Model_HMIGTO5310";
+const SEED_WIDTH: u16 = 640;
+const SEED_HEIGHT: u16 = 480;
+const SEED_DISPLAY_UNIT_INDEX: u16 = u16::MAX;
+const SEED_COLOR_MODE: u16 = 7; // 64K Colors
+
+/// Options for creating a new Vijeo-Designer 6.3 `.vdz` project completely offline from the
+/// embedded minimal seed archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewProjectOptions {
+    /// Project name (becomes `<project_name>.SwxCF` inside the `.vdz`). When empty in
+    /// [`create_project_offline`], defaults to the destination filename stem.
+    #[serde(default)]
+    pub project_name: String,
+    /// Optional initial target name (defaults to `"Target1"`).
+    #[serde(default)]
+    pub target_name: Option<String>,
+    /// Optional hardware model selector (e.g. `"HMIGTO2310"`, `"HMIGTO5310"`,
+    /// `"HMIG3U:HMIDT642"`, or `"Model_HMIGTO2310"`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional hardware family override (e.g. `"Target_HMIGTO"`, `"Target_HMIGTU"`).
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Optional screen width override in pixels (`1..=8192`).
+    #[serde(default)]
+    pub width: Option<u16>,
+    /// Optional screen height override in pixels (`1..=8192`).
+    #[serde(default)]
+    pub height: Option<u16>,
+    /// Optional modular display unit index (`0..N` for modular models, `0xFFFF` for fixed display).
+    #[serde(default)]
+    pub display_unit_index: Option<u16>,
+    /// Optional `CTargetColorMode` enum value (`3`=24-bit, `7`=64K, `6`=16-gray, etc.).
+    #[serde(default)]
+    pub color_mode: Option<u16>,
+    /// Optional Ethernet download IPv4 address (e.g. `"192.168.1.10"`).
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    /// Optional Ethernet download subnet mask (e.g. `"255.255.255.0"`).
+    #[serde(default)]
+    pub subnet_mask: Option<String>,
+    /// Optional target description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether [`create_project_offline`] may replace an existing destination file.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Summary of an offline `.vdz` project created by [`create_project_bytes`] or
+/// [`create_project_offline`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewProjectOutcome {
+    pub path: PathBuf,
+    pub project_name: String,
+    pub target_name: String,
+    pub family: String,
+    pub model: String,
+    pub resolution: String,
+    pub ip_address: Option<String>,
+    pub migration_changes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Default Vijeo-Designer 6.3 installation `Vijeo-Frame` directories checked when `catalog_dirs` is empty.
+fn default_vijeo_frame_dirs() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame"),
+        PathBuf::from(r"C:\Program Files\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame"),
+    ]
+}
+
+/// Attempts to load a [`crate::catalog::Catalog`] from either a `Vijeo-Frame` directory (containing
+/// `TargetInfo/Targets.dat`) or a `TargetInfo` directory directly (containing `Targets.dat`).
+fn try_load_catalog_dir(dir: &Path) -> Option<crate::catalog::Catalog> {
+    if dir.join("TargetInfo").join("Targets.dat").is_file() {
+        return crate::catalog::Catalog::load(dir).ok();
+    }
+    if dir.join("Targets.dat").is_file() {
+        if let Some(parent) = dir.parent() {
+            return crate::catalog::Catalog::load(parent).ok();
+        }
+    }
+    None
+}
+
+/// Loads the first available HMI catalog from `catalog_dirs`, or from standard Windows Vijeo-Designer
+/// installation paths when `catalog_dirs` is empty.
+fn load_catalog(catalog_dirs: &[PathBuf]) -> Option<crate::catalog::Catalog> {
+    if !catalog_dirs.is_empty() {
+        for dir in catalog_dirs {
+            if let Some(cat) = try_load_catalog_dir(dir) {
+                return Some(cat);
+            }
+        }
+        return None;
+    }
+    for dir in default_vijeo_frame_dirs() {
+        if let Some(cat) = try_load_catalog_dir(&dir) {
+            return Some(cat);
+        }
+    }
+    None
+}
+
+/// Encodes a string as an MFC `CArchive` UTF-16 `CString` (`FF FE FF <len> + UTF-16LE`).
+fn mfc_encode_utf16(s: &str) -> Vec<u8> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut out = Vec::with_capacity(10 + units.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE, 0xFF]);
+    if units.len() < 0xFF {
+        out.push(units.len() as u8);
+    } else if units.len() < 0xFFFF {
+        out.push(0xFF);
+        out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+    } else {
+        out.push(0xFF);
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+    }
+    for u in units {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+/// Derives a deterministic 27-character ASCII `TargetRuntimeID` from the project and target names.
+fn derive_runtime_id(project_name: &str, target_name: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in project_name.as_bytes().iter().chain(b":").chain(target_name.as_bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("VIJEO-PROJ-{h:016X}")
+}
+
+/// Replaces `TargetRuntimeID` in `PrimaryTarget/Document` and verifies structural EOF integrity.
+fn update_target_runtime_id(doc: &[u8], new_id: &str) -> VijeoResult<Vec<u8>> {
+    let layout = crate::swx::parse_target_doc_layout(doc)
+        .ok_or_else(|| VijeoError::Internal("unrecognized PrimaryTarget/Document layout in seed project".into()))?;
+    let mut out = doc.to_vec();
+    out.splice(layout.target_runtime_id.start..layout.target_runtime_id.end, mfc_encode_utf16(new_id));
+    let rt = crate::swx::parse_target_doc_layout(&out)
+        .ok_or_else(|| VijeoError::Internal("PrimaryTarget/Document failed structural verification after TargetRuntimeID update".into()))?;
+    if rt.parsed_end != out.len() && layout.parsed_end == doc.len() {
+        return Err(VijeoError::Internal(format!(
+            "PrimaryTarget/Document length mismatch after TargetRuntimeID update ({} of {} bytes)",
+            rt.parsed_end,
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+struct ResolvedHardware {
+    family: String,
+    model: String,
+    width: u16,
+    height: u16,
+    display_unit_index: Option<u16>,
+    color_mode: Option<u16>,
+    dual_ethernet: bool,
+}
+
+fn is_seed_model_alias(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case(SEED_MODEL)
+        || raw.eq_ignore_ascii_case("HMIGTO5310")
+        || raw.eq_ignore_ascii_case("HMIGTO5310/5315")
+}
+
+fn resolve_hardware_spec(
+    opts: &NewProjectOptions,
+    catalog_dirs: &[PathBuf],
+    warnings: &mut Vec<String>,
+) -> VijeoResult<Option<ResolvedHardware>> {
+    let family_override = opts.family.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let has_any = opts.model.is_some()
+        || family_override.is_some()
+        || opts.width.is_some()
+        || opts.height.is_some()
+        || opts.display_unit_index.is_some()
+        || opts.color_mode.is_some();
+    if !has_any {
+        return Ok(None);
+    }
+
+    if let Some(raw_model) = opts.model.as_deref() {
+        let raw_model = raw_model.trim();
+        if raw_model.is_empty() {
+            return Err(VijeoError::invalid("model", "cannot be empty"));
+        }
+
+        let catalog = load_catalog(catalog_dirs);
+        if let Some(cat) = catalog {
+            let sel = ModelSelector { model: raw_model.to_owned(), display: None };
+            match cat.resolve_migration_target(&sel) {
+                Ok(spec) => {
+                    return Ok(Some(ResolvedHardware {
+                        family: family_override.map(str::to_owned).unwrap_or(spec.family),
+                        model: spec.model,
+                        width: opts.width.unwrap_or(spec.screen_width),
+                        height: opts.height.unwrap_or(spec.screen_height),
+                        display_unit_index: opts.display_unit_index.or(Some(spec.display_unit_index)),
+                        color_mode: opts.color_mode.or(spec.color_mode),
+                        dual_ethernet: spec.dual_ethernet,
+                    }));
+                }
+                Err(err) => {
+                    if let (Some(fam), Some(w), Some(h)) = (family_override, opts.width, opts.height) {
+                        warnings.push(format!(
+                            "model '{raw_model}' was not found in the local TargetInfo catalog; applying explicit family/model/resolution ({fam}, {w}x{h})"
+                        ));
+                        return Ok(Some(ResolvedHardware {
+                            family: fam.to_owned(),
+                            model: raw_model.to_owned(),
+                            width: w,
+                            height: h,
+                            display_unit_index: opts.display_unit_index,
+                            color_mode: opts.color_mode,
+                            dual_ethernet: false,
+                        }));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // Pure offline mode (no TargetInfo catalog available).
+        if let (Some(fam), Some(w), Some(h)) = (family_override, opts.width, opts.height) {
+            return Ok(Some(ResolvedHardware {
+                family: fam.to_owned(),
+                model: raw_model.to_owned(),
+                width: w,
+                height: h,
+                display_unit_index: opts.display_unit_index,
+                color_mode: opts.color_mode,
+                dual_ethernet: false,
+            }));
+        }
+        if is_seed_model_alias(raw_model) {
+            return Ok(Some(ResolvedHardware {
+                family: family_override.unwrap_or(SEED_FAMILY).to_owned(),
+                model: SEED_MODEL.to_owned(),
+                width: opts.width.unwrap_or(SEED_WIDTH),
+                height: opts.height.unwrap_or(SEED_HEIGHT),
+                display_unit_index: opts.display_unit_index.or(Some(SEED_DISPLAY_UNIT_INDEX)),
+                color_mode: opts.color_mode.or(Some(SEED_COLOR_MODE)),
+                dual_ethernet: false,
+            }));
+        }
+        return Err(VijeoError::invalid(
+            "model",
+            format!(
+                "Vijeo TargetInfo catalog is not available offline to resolve model '{raw_model}': specify explicit family, width, and height, or omit model to use the default seed target ({SEED_MODEL})"
+            ),
+        ));
+    }
+
+    // No model name provided, but explicit hardware overrides (family/resolution/display_unit/color_mode) were given.
+    Ok(Some(ResolvedHardware {
+        family: family_override.unwrap_or(SEED_FAMILY).to_owned(),
+        model: SEED_MODEL.to_owned(),
+        width: opts.width.unwrap_or(SEED_WIDTH),
+        height: opts.height.unwrap_or(SEED_HEIGHT),
+        display_unit_index: opts.display_unit_index,
+        color_mode: opts.color_mode,
+        dual_ethernet: false,
+    }))
+}
+
+struct SeedZipEntry {
+    name: String,
+    is_dir: bool,
+    data: Vec<u8>,
+}
+
+/// Unpacks the embedded seed `.vdz`, returning `(swx_bytes, non_swx_entries)`.
+fn unpack_seed_vdz() -> VijeoResult<(Vec<u8>, Vec<SeedZipEntry>)> {
+    let mut za = zip::ZipArchive::new(Cursor::new(SEED_PROJECT_VDZ))
+        .map_err(|e| VijeoError::Internal(format!("embedded seed_project.vdz is not a valid ZIP archive: {e}")))?;
+    let mut swx_bytes = None;
+    let mut others = Vec::with_capacity(za.len());
+    for i in 0..za.len() {
+        let mut f = za
+            .by_index(i)
+            .map_err(|e| VijeoError::Internal(format!("failed to read seed_project.vdz entry {i}: {e}")))?;
+        let ename = f.name().to_owned();
+        let is_dir = ename.ends_with('/');
+        if !ename.contains('/') && ename.to_ascii_lowercase().ends_with(".swxcf") {
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)
+                .map_err(|e| VijeoError::Internal(format!("failed to read seed .SwxCF: {e}")))?;
+            swx_bytes = Some(buf);
+        } else {
+            let mut buf = Vec::new();
+            if !is_dir {
+                f.read_to_end(&mut buf)
+                    .map_err(|e| VijeoError::Internal(format!("failed to read seed entry '{ename}': {e}")))?;
+            }
+            others.push(SeedZipEntry { name: ename, is_dir, data: buf });
+        }
+    }
+    let swx = swx_bytes.ok_or_else(|| VijeoError::Internal("embedded seed_project.vdz has no .SwxCF entry".into()))?;
+    Ok((swx, others))
+}
+
+/// Packs `<project_name>.SwxCF` and all non-`.SwxCF` seed entries into a `.vdz` ZIP byte vector.
+fn pack_vdz_bytes(project_name: &str, swx_bytes: &[u8], others: &[SeedZipEntry]) -> VijeoResult<Vec<u8>> {
+    use zip::write::SimpleFileOptions;
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        let zerr = |e: zip::result::ZipError| VijeoError::Internal(format!("failed to build .vdz archive: {e}"));
+        zw.start_file(format!("{project_name}.SwxCF"), opts).map_err(zerr)?;
+        zw.write_all(swx_bytes)
+            .map_err(|e| VijeoError::Internal(format!("failed to write .SwxCF to .vdz archive: {e}")))?;
+        for entry in others {
+            if entry.is_dir {
+                zw.add_directory(&entry.name, opts).map_err(zerr)?;
+            } else {
+                zw.start_file(&entry.name, opts).map_err(zerr)?;
+                zw.write_all(&entry.data)
+                    .map_err(|e| VijeoError::Internal(format!("failed to write '{}' to .vdz archive: {e}", entry.name)))?;
+            }
+        }
+        zw.finish().map_err(zerr)?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Creates a brand-new Vijeo-Designer 6.3 `.vdz` project completely in memory from the embedded
+/// minimal seed archive, applying optional target renaming, hardware model migration, and network /
+/// description configuration.
+///
+/// Works 100% offline even when Vijeo-Designer is not installed (uses the default seed hardware
+/// `Target_HMIGTO` / `Model_HMIGTO5310` 640x480 when `model` is omitted, or explicit
+/// `family`/`model`/`width`/`height` when `TargetInfo` is unavailable).
+pub fn create_project_bytes(
+    opts: &NewProjectOptions,
+    catalog_dirs: &[PathBuf],
+) -> VijeoResult<(Vec<u8>, NewProjectOutcome)> {
+    let project_name = opts.project_name.trim();
+    crate::validate::name("project_name", project_name)?;
+
+    let requested_target_name = match opts.target_name.as_deref() {
+        Some(raw) => {
+            let tn = raw.trim();
+            crate::validate::name("target_name", tn)?;
+            Some(tn.to_owned())
+        }
+        None => None,
+    };
+
+    let mut warnings = Vec::new();
+    let hw = resolve_hardware_spec(opts, catalog_dirs, &mut warnings)?;
+
+    let (swx_bytes, zip_others) = unpack_seed_vdz()?;
+    let mut cfb = cfb::CompoundFile::open(Cursor::new(swx_bytes))
+        .map_err(|e| VijeoError::Internal(format!("embedded seed .SwxCF is not a valid OLE compound file: {e}")))?;
+
+    let initial_targets = crate::swx::read_targets(&mut cfb, None);
+    let initial_target = initial_targets
+        .into_iter()
+        .next()
+        .ok_or_else(|| VijeoError::Internal("embedded seed project contains no targets".into()))?;
+    let storage = initial_target.storage.clone();
+    let doc_path = format!("/Targets/{storage}/PrimaryTarget/Document");
+
+    // 1. Hardware target migration (model / family / resolution / display_unit_index / color_mode).
+    let mut migration_changes = Vec::new();
+    let mut dual_ethernet = false;
+    if let Some(ref spec) = hw {
+        dual_ethernet = spec.dual_ethernet;
+        let doc = crate::swx::stream(&mut cfb, &doc_path)
+            .ok_or_else(|| VijeoError::Internal(format!("seed project is missing {doc_path}")))?;
+        let edits = crate::swx::TargetModelEdits {
+            family: &spec.family,
+            model: &spec.model,
+            width: spec.width,
+            height: spec.height,
+            display_unit_index: spec.display_unit_index,
+            color_mode: spec.color_mode,
+        };
+        let (new_doc, changes) =
+            crate::swx::edit_target_model(&doc, &edits).map_err(|e| VijeoError::invalid("model", e))?;
+        migration_changes = changes;
+        if new_doc != doc {
+            crate::swx::write_stream(&mut cfb, &doc_path, &new_doc)?;
+        }
+    }
+
+    // 2. Rename the initial target in /Services/NameServer if requested.
+    let final_target_name = requested_target_name.as_deref().unwrap_or(&initial_target.name);
+    if final_target_name != initial_target.name {
+        crate::swx::rename_target_in_nameserver(&mut cfb, &initial_target.name, final_target_name)?;
+    }
+
+    // 3. Assign a deterministic per-project TargetRuntimeID so generated projects never share the seed ID.
+    {
+        let doc = crate::swx::stream(&mut cfb, &doc_path)
+            .ok_or_else(|| VijeoError::Internal(format!("seed project is missing {doc_path}")))?;
+        let rtid = derive_runtime_id(project_name, final_target_name);
+        let new_doc = update_target_runtime_id(&doc, &rtid)?;
+        if new_doc != doc {
+            crate::swx::write_stream(&mut cfb, &doc_path, &new_doc)?;
+        }
+    }
+
+    // 4. Apply Ethernet download IP / subnet mask and target description if requested.
+    if opts.ip_address.is_some() || opts.subnet_mask.is_some() || opts.description.is_some() {
+        let current = crate::swx::read_targets(&mut cfb, None)
+            .into_iter()
+            .next()
+            .ok_or_else(|| VijeoError::Internal("target disappeared after migration".into()))?;
+        let download = if opts.ip_address.is_some() || opts.subnet_mask.is_some() {
+            Some(DownloadChanges {
+                ip_address: opts.ip_address.clone(),
+                subnet_mask: opts.subnet_mask.clone(),
+                default_gateway: None,
+            })
+        } else {
+            None
+        };
+        let props = opts.description.as_ref().map(|d| crate::swx::TargetPropsChanges {
+            description: Some(d.clone()),
+            ..Default::default()
+        });
+        let changes = crate::swx::ExtendedTargetChanges {
+            download,
+            props,
+            ..Default::default()
+        };
+        crate::swx::edit_target_extended(&mut cfb, &current, &changes, dual_ethernet)?;
+    }
+
+    // 5. Re-read final target metadata from the modified CFB for an authoritative outcome.
+    let final_target = crate::swx::read_targets(&mut cfb, None)
+        .into_iter()
+        .next()
+        .ok_or_else(|| VijeoError::Internal("created project contains no targets".into()))?;
+    let final_swx = crate::swx::into_bytes(cfb)?;
+    let vdz_bytes = pack_vdz_bytes(project_name, &final_swx, &zip_others)?;
+
+    let ip_address = final_target
+        .download
+        .ip_address
+        .filter(|ip| !ip.is_empty() && ip != "0.0.0.0");
+
+    let outcome = NewProjectOutcome {
+        path: PathBuf::new(),
+        project_name: project_name.to_owned(),
+        target_name: final_target.name,
+        family: final_target.family.unwrap_or_else(|| SEED_FAMILY.to_owned()),
+        model: final_target.model.unwrap_or_else(|| SEED_MODEL.to_owned()),
+        resolution: final_target.resolution.unwrap_or_else(|| format!("{SEED_WIDTH}x{SEED_HEIGHT}")),
+        ip_address,
+        migration_changes,
+        warnings,
+    };
+
+    Ok((vdz_bytes, outcome))
+}
+
+fn unique_sibling_tmp(dest: &Path) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = dest.file_name().unwrap_or_default().to_string_lossy();
+    dest.with_file_name(format!("{base}.mcp-tmp-{}-{n}", std::process::id()))
+}
+
+/// Creates a brand-new Vijeo-Designer 6.3 `.vdz` project on disk completely offline.
+///
+/// - If `opts.project_name` is empty, defaults to the stem of `dest`.
+/// - Refuses to overwrite an existing `dest` unless `opts.overwrite == true`.
+/// - Stages the archive to a sibling temp file, verifies it can be re-read as a valid `.vdz`/`.SwxCF`
+///   with the expected project name, and atomically moves it into `dest`.
+pub fn create_project_offline(
+    dest: &Path,
+    opts: &NewProjectOptions,
+    catalog_dirs: &[PathBuf],
+) -> VijeoResult<NewProjectOutcome> {
+    if !dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("vdz")) {
+        return Err(VijeoError::invalid("dest", "destination path must have a .vdz extension"));
+    }
+    if dest.exists() && !opts.overwrite {
+        return Err(VijeoError::invalid(
+            "dest",
+            format!("{} already exists (use overwrite=true to replace it)", dest.display()),
+        ));
+    }
+
+    let mut effective_opts = opts.clone();
+    if effective_opts.project_name.trim().is_empty() {
+        let stem = dest
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if stem.is_empty() {
+            return Err(VijeoError::invalid(
+                "project_name",
+                "cannot be empty and could not be derived from destination filename",
+            ));
+        }
+        effective_opts.project_name = stem.to_owned();
+    }
+
+    let (bytes, mut outcome) = create_project_bytes(&effective_opts, catalog_dirs)?;
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| VijeoError::io(parent, e))?;
+        }
+    }
+
+    // Stage to a sibling temporary file, verify readability and project name, then rename into place.
+    let tmp = unique_sibling_tmp(dest);
+    let write_res = (|| {
+        std::fs::write(&tmp, &bytes).map_err(|e| VijeoError::io(&tmp, e))?;
+        let mut reopened = crate::swx::open_vdz(&tmp)?;
+        let got_name = crate::swx::project_name(&tmp)?;
+        if got_name != outcome.project_name {
+            return Err(VijeoError::Internal(format!(
+                "created project ended up named \"{got_name}\" instead of \"{}\"",
+                outcome.project_name
+            )));
+        }
+        if crate::swx::read_targets(&mut reopened, None).is_empty() {
+            return Err(VijeoError::Internal("created project failed re-read target check".into()));
+        }
+        std::fs::rename(&tmp, dest).map_err(|e| VijeoError::io(dest, e))
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res?;
+
+    outcome.path = dest.to_path_buf();
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +954,259 @@ mod tests {
         assert_eq!(under_t2[0].1, b"wl2");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn open_vdz_bytes_as_cfb(vdz_bytes: &[u8]) -> (String, Cfb) {
+        let mut za = zip::ZipArchive::new(Cursor::new(vdz_bytes)).unwrap();
+        let swx_name = za
+            .file_names()
+            .find(|n| !n.contains('/') && n.to_ascii_lowercase().ends_with(".swxcf"))
+            .unwrap()
+            .to_owned();
+        let mut buf = Vec::new();
+        za.by_name(&swx_name).unwrap().read_to_end(&mut buf).unwrap();
+        let cfb = cfb::CompoundFile::open(Cursor::new(buf)).unwrap();
+        (swx_name, cfb)
+    }
+
+    #[test]
+    fn seed_project_is_compact_and_valid() {
+        assert!(
+            SEED_PROJECT_VDZ.len() <= 30_000,
+            "seed_project.vdz should be <= 30 KB (got {} bytes)",
+            SEED_PROJECT_VDZ.len()
+        );
+        let (swx_name, mut cfb) = open_vdz_bytes_as_cfb(SEED_PROJECT_VDZ);
+        assert_eq!(swx_name, "SeedProject.SwxCF");
+        let targets = crate::swx::read_targets(&mut cfb, None);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "Target1");
+        assert_eq!(targets[0].family.as_deref(), Some(SEED_FAMILY));
+        assert_eq!(targets[0].model.as_deref(), Some(SEED_MODEL));
+        assert_eq!(targets[0].resolution.as_deref(), Some("640x480"));
+        assert!(targets[0].drivers.is_empty());
+
+        let rep = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert!(rep.valid, "seed project must have 0 validation errors: {:?}", rep.diagnostics);
+        assert_eq!(rep.errors, 0);
+    }
+
+    #[test]
+    fn create_project_bytes_default_offline() {
+        let missing_catalog = vec![PathBuf::from(r"C:\nonexistent-vijeo-dir-for-test")];
+        let opts = NewProjectOptions {
+            project_name: "OfflineDemo".into(),
+            ..Default::default()
+        };
+        let (bytes, outcome) = create_project_bytes(&opts, &missing_catalog).unwrap();
+        assert_eq!(outcome.project_name, "OfflineDemo");
+        assert_eq!(outcome.target_name, "Target1");
+        assert_eq!(outcome.family, SEED_FAMILY);
+        assert_eq!(outcome.model, SEED_MODEL);
+        assert_eq!(outcome.resolution, "640x480");
+        assert_eq!(outcome.ip_address, None);
+        assert!(outcome.migration_changes.is_empty());
+
+        let (swx_name, mut cfb) = open_vdz_bytes_as_cfb(&bytes);
+        assert_eq!(swx_name, "OfflineDemo.SwxCF");
+        let doc = crate::swx::stream(&mut cfb, "/Targets/Target 1/PrimaryTarget/Document").unwrap();
+        let layout = crate::swx::parse_target_doc_layout(&doc).unwrap();
+        assert_ne!(layout.target_runtime_id.value, "VIJEO-SEED-0000000000000000");
+        assert!(layout.target_runtime_id.value.starts_with("VIJEO-PROJ-"));
+
+        let rep = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert!(rep.valid && rep.errors == 0, "{:?}", rep.diagnostics);
+    }
+
+    #[test]
+    fn create_project_bytes_rename_target_ip_and_description() {
+        let missing_catalog = vec![PathBuf::from(r"C:\nonexistent-vijeo-dir-for-test")];
+        let opts = NewProjectOptions {
+            project_name: "PlantLine1".into(),
+            target_name: Some("HMI_Line1".into()),
+            ip_address: Some("192.168.10.25".into()),
+            subnet_mask: Some("255.255.255.0".into()),
+            description: Some("Main operator panel".into()),
+            ..Default::default()
+        };
+        let (bytes, outcome) = create_project_bytes(&opts, &missing_catalog).unwrap();
+        assert_eq!(outcome.project_name, "PlantLine1");
+        assert_eq!(outcome.target_name, "HMI_Line1");
+        assert_eq!(outcome.ip_address.as_deref(), Some("192.168.10.25"));
+
+        let (swx_name, mut cfb) = open_vdz_bytes_as_cfb(&bytes);
+        assert_eq!(swx_name, "PlantLine1.SwxCF");
+        let targets = crate::swx::read_targets(&mut cfb, None);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "HMI_Line1");
+        assert_eq!(targets[0].download.ip_address.as_deref(), Some("192.168.10.25"));
+        assert_eq!(targets[0].download.subnet_mask.as_deref(), Some("255.255.255.0"));
+        assert_eq!(targets[0].description.as_deref(), Some("Main operator panel"));
+
+        let rep = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert!(rep.valid && rep.errors == 0, "{:?}", rep.diagnostics);
+    }
+
+    #[test]
+    fn create_project_bytes_explicit_hardware_without_catalog() {
+        let missing_catalog = vec![PathBuf::from(r"C:\nonexistent-vijeo-dir-for-test")];
+        let opts = NewProjectOptions {
+            project_name: "CompactHMI".into(),
+            model: Some("Model_HMIGTO2310".into()),
+            family: Some("Target_HMIGTO".into()),
+            width: Some(320),
+            height: Some(240),
+            display_unit_index: Some(u16::MAX),
+            color_mode: Some(7),
+            ..Default::default()
+        };
+        let (bytes, outcome) = create_project_bytes(&opts, &missing_catalog).unwrap();
+        assert_eq!(outcome.family, "Target_HMIGTO");
+        assert_eq!(outcome.model, "Model_HMIGTO2310");
+        assert_eq!(outcome.resolution, "320x240");
+        assert!(!outcome.migration_changes.is_empty());
+
+        let (_, mut cfb) = open_vdz_bytes_as_cfb(&bytes);
+        let targets = crate::swx::read_targets(&mut cfb, None);
+        assert_eq!(targets[0].model.as_deref(), Some("Model_HMIGTO2310"));
+        assert_eq!(targets[0].resolution.as_deref(), Some("320x240"));
+        let rep = crate::vdz_validate::validate_cfb(&mut cfb, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert!(rep.valid && rep.errors == 0, "{:?}", rep.diagnostics);
+
+        // Requesting a non-seed model without catalog and without explicit family/width/height must fail cleanly.
+        let incomplete = NewProjectOptions {
+            project_name: "NeedsCatalog".into(),
+            model: Some("HMIGTO2310".into()),
+            ..Default::default()
+        };
+        let err = create_project_bytes(&incomplete, &missing_catalog).unwrap_err().to_string();
+        assert!(err.contains("TargetInfo"), "{err}");
+    }
+
+    #[test]
+    fn create_project_bytes_validation_errors() {
+        let missing_catalog = vec![PathBuf::from(r"C:\nonexistent-vijeo-dir-for-test")];
+        for bad_proj in ["", "   ", "bad.name", "bad/name"] {
+            let opts = NewProjectOptions { project_name: bad_proj.into(), ..Default::default() };
+            assert!(create_project_bytes(&opts, &missing_catalog).is_err(), "{bad_proj:?}");
+        }
+        for bad_target in ["", "   ", "bad.target"] {
+            let opts = NewProjectOptions {
+                project_name: "ValidProj".into(),
+                target_name: Some(bad_target.into()),
+                ..Default::default()
+            };
+            assert!(create_project_bytes(&opts, &missing_catalog).is_err(), "{bad_target:?}");
+        }
+        let bad_ip = NewProjectOptions {
+            project_name: "ValidProj".into(),
+            ip_address: Some("0.0.0.0".into()),
+            ..Default::default()
+        };
+        assert!(create_project_bytes(&bad_ip, &missing_catalog).is_err());
+
+        let bad_mask = NewProjectOptions {
+            project_name: "ValidProj".into(),
+            subnet_mask: Some("255.0.255.0".into()),
+            ..Default::default()
+        };
+        assert!(create_project_bytes(&bad_mask, &missing_catalog).is_err());
+    }
+
+    #[test]
+    fn create_project_offline_atomic_write_default_name_and_overwrite() {
+        let missing_catalog = vec![PathBuf::from(r"C:\nonexistent-vijeo-dir-for-test")];
+        let dir = std::env::temp_dir().join(format!("vijeo-mcp-newproj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("MyPlant.vdz");
+
+        // Rejects non-.vdz extension.
+        assert!(create_project_offline(&dir.join("MyPlant.zip"), &NewProjectOptions::default(), &missing_catalog).is_err());
+
+        // Empty project_name defaults to destination stem ("MyPlant").
+        let opts = NewProjectOptions {
+            ip_address: Some("10.0.0.50".into()),
+            subnet_mask: Some("255.255.255.0".into()),
+            ..Default::default()
+        };
+        let out = create_project_offline(&dest, &opts, &missing_catalog).unwrap();
+        assert_eq!(out.path, dest);
+        assert_eq!(out.project_name, "MyPlant");
+        assert_eq!(out.ip_address.as_deref(), Some("10.0.0.50"));
+        assert_eq!(crate::swx::project_name(&dest).unwrap(), "MyPlant");
+
+        let rep = crate::vdz_validate::validate_vdz(&dest, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert!(rep.valid && rep.errors == 0, "{:?}", rep.diagnostics);
+
+        // Refuses overwrite when overwrite == false.
+        assert!(create_project_offline(&dest, &opts, &missing_catalog).is_err());
+
+        // Succeeds when overwrite == true and leaves no temporary sibling files.
+        let opts2 = NewProjectOptions {
+            project_name: "MyPlantV2".into(),
+            target_name: Some("HMI_Main".into()),
+            overwrite: true,
+            ..Default::default()
+        };
+        let out2 = create_project_offline(&dest, &opts2, &missing_catalog).unwrap();
+        assert_eq!(out2.project_name, "MyPlantV2");
+        assert_eq!(out2.target_name, "HMI_Main");
+        assert_eq!(crate::swx::project_name(&dest).unwrap(), "MyPlantV2");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".mcp-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_project_bytes_with_local_vijeo_catalog() {
+        let frame_dir = PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame");
+        let ti_dir = frame_dir.join("TargetInfo");
+        if !ti_dir.exists() {
+            return;
+        }
+
+        // Fixed-display GTO model via Vijeo-Frame directory.
+        let opts_gto = NewProjectOptions {
+            project_name: "GtoCompact".into(),
+            model: Some("HMIGTO2310".into()),
+            ..Default::default()
+        };
+        let (bytes_gto, out_gto) = create_project_bytes(&opts_gto, std::slice::from_ref(&frame_dir)).unwrap();
+        assert_eq!(out_gto.family, "Target_HMIGTO");
+        assert_eq!(out_gto.model, "Model_HMIGTO2310");
+        assert_eq!(out_gto.resolution, "320x240");
+        assert!(!out_gto.migration_changes.is_empty());
+        let (_, mut cfb_gto) = open_vdz_bytes_as_cfb(&bytes_gto);
+        let rep_gto = crate::vdz_validate::validate_cfb(&mut cfb_gto, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert!(rep_gto.valid && rep_gto.errors == 0, "{:?}", rep_gto.diagnostics);
+
+        // Modular dual-Ethernet GTU model passing TargetInfo directory directly.
+        let opts_gtu = NewProjectOptions {
+            project_name: "GtuModular".into(),
+            target_name: Some("HMI_GTU".into()),
+            model: Some("HMIG3U:HMIDT642".into()),
+            ip_address: Some("10.10.0.50".into()),
+            subnet_mask: Some("255.255.255.0".into()),
+            description: Some("Modular GTU station".into()),
+            ..Default::default()
+        };
+        let (bytes_gtu, out_gtu) = create_project_bytes(&opts_gtu, std::slice::from_ref(&ti_dir)).unwrap();
+        assert_eq!(out_gtu.family, "Target_HMIGTU");
+        assert_eq!(out_gtu.model, "Model_HMIG3U");
+        assert_eq!(out_gtu.target_name, "HMI_GTU");
+        assert_eq!(out_gtu.ip_address.as_deref(), Some("10.10.0.50"));
+        assert!(!out_gtu.migration_changes.is_empty());
+
+        let (_, mut cfb_gtu) = open_vdz_bytes_as_cfb(&bytes_gtu);
+        let doc = crate::swx::stream(&mut cfb_gtu, "/Targets/Target 1/PrimaryTarget/Document").unwrap();
+        let layout = crate::swx::parse_target_doc_layout(&doc).unwrap();
+        assert_eq!(layout.parsed_end, doc.len());
+        let rep_gtu = crate::vdz_validate::validate_cfb(&mut cfb_gtu, None, &crate::vdz_validate::ValidateOptions::default()).unwrap();
+        assert!(rep_gtu.valid && rep_gtu.errors == 0, "{:?}", rep_gtu.diagnostics);
     }
 }

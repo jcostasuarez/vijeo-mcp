@@ -539,6 +539,14 @@ pub trait FileOps: Send + Sync {
     fn rename_vdz(&self, src: &Path, dest: Option<&Path>, name: Option<&str>, overwrite: bool) -> VijeoResult<VdzFileResult>;
     /// Sends a `.vdz` file to the Recycle Bin.
     fn delete_vdz(&self, path: &Path) -> VijeoResult<VdzFileResult>;
+    /// Creates a brand-new Vijeo-Designer 6.3 `.vdz` project completely offline from the embedded seed.
+    fn create_project_vdz(&self, _req: &VdzProjectNewRequest) -> VijeoResult<VdzProjectNewResult> {
+        Err(VijeoError::Unsupported {
+            capability: Capability::VdzFiles,
+            version: String::new(),
+            reason: "create_project_vdz not supported".into(),
+        })
+    }
 }
 
 /// Objects in panels (base, popup, or master/model) of an open project (via Vijeo's clipboard) and Toolchest parts.

@@ -334,7 +334,8 @@ impl Vd63Backend {
         };
         let catalog = LazyCatalog::new(inst.clone(), cfg.cache_dir.clone());
         let workspace = workspace_dir(inst.product_version);
-        let protected = cfg.protected_dirs.clone();
+        let mut protected = vec![workspace.clone()];
+        protected.extend(cfg.protected_dirs.iter().cloned());
 
         const OFFLINE_CAPS: &[Capability] = &[
             Capability::OfflineVariables,

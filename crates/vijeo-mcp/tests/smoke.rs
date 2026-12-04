@@ -93,7 +93,7 @@ impl Drop for Client {
 
 #[test]
 fn smoke_list_and_catalog() {
-    let mut c = Client::start();
+    let mut c = Client::start_with_args(&["--profile", "full"]);
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"vijeo_installations"));
@@ -104,8 +104,9 @@ fn smoke_list_and_catalog() {
         eprintln!("no Vijeo installation: only testing global tools");
         return;
     }
+    assert_eq!(names.len(), 90, "expected 90 MCP tools in --profile full, got {}: {names:?}", names.len());
     // With 6.3 installed: unsupported capabilities are not listed.
-    for t in ["project_open", "target_add", "variable_lookup", "catalog_list_models"] {
+    for t in ["vdz_project_new", "project_open", "target_add", "variable_lookup", "catalog_list_models"] {
         assert!(names.contains(&t), "missing {t}");
     }
     assert!(names.contains(&"variables_import"));
@@ -690,8 +691,11 @@ fn smoke_wave6_offline_tools() {
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 89, "expected 89 MCP tools, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 75, "expected 75 MCP tools in default offline-build profile, got {}: {names:?}", names.len());
     for t in [
+        "vdz_project_new",
+        "project_build",
+        "project_show_in_vijeo",
         "vdz_panel_folder_rename",
         "vdz_popup_window_edit",
         "target_migrate",
@@ -983,7 +987,7 @@ fn smoke_offline_only_mode() {
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 72, "expected 72 tools with --offline-only, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 73, "expected 73 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",
@@ -1006,6 +1010,7 @@ fn smoke_offline_only_mode() {
         assert!(!names.contains(&hidden), "--offline-only must not expose {hidden}");
     }
     for kept in [
+        "vdz_project_new",
         "vdz_batch",
         "vdz_validate",
         "project_validate_offline",
@@ -1594,8 +1599,9 @@ fn smoke_compact_profile_and_ux() {
     let mut c = Client::start_with_args(&["--profile", "compact"]);
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 19, "expected 19 tools in --profile compact: {names:?}");
+    assert_eq!(names.len(), 20, "expected 20 tools in --profile compact: {names:?}");
     for expected in [
+        "vdz_project_new",
         "vdz_overview",
         "vdz_batch",
         "project_validate_offline",
@@ -1934,7 +1940,7 @@ fn smoke_p2_offline_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 72, "expected 72 tools in --offline-only: {names:?}");
+    assert_eq!(names.len(), 73, "expected 73 tools in --offline-only: {names:?}");
 
     // Seed variables for P2 recipes and native actions.
     let (err, vadd) = c.call(
@@ -2119,6 +2125,159 @@ fn smoke_p2_offline_tools() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// v2.1.0 tests: all 4 `--profile` presets (`offline-build` default = 75, `offline` = 73, `compact` = 20, `full` = 90)
+/// plus end-to-end `vdz_project_new` over MCP stdio (default seed, overwrite guard, model/IP/target options,
+/// protected-folder refusal, and `vdz_overview` + `project_validate_offline` verification).
+#[test]
+fn smoke_v21_profiles_and_vdz_project_new() {
+    // 1. Verify all 4 profiles when Vijeo is installed (and basic offline invariants otherwise).
+    let list_tools = |args: &[&str]| -> (bool, Vec<String>) {
+        let mut c = Client::start_with_args(args);
+        let (_, inst) = c.call("vijeo_installations", json!({}));
+        let has_vijeo = !inst["installations"].as_array().unwrap().is_empty();
+        let tools = c.request("tools/list", json!({}));
+        let names: Vec<String> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        (has_vijeo, names)
+    };
+
+    let (has_vijeo, default_names) = list_tools(&[]);
+    let (_, ob_names) = list_tools(&["--profile", "offline-build"]);
+    let (_, std_names) = list_tools(&["--profile", "standard"]);
+    let (_, off_names) = list_tools(&["--profile", "offline"]);
+    let (_, cmp_names) = list_tools(&["--profile", "compact"]);
+    let (_, full_names) = list_tools(&["--profile", "full"]);
+
+    assert_eq!(default_names, ob_names, "default profile must equal --profile offline-build");
+    assert_eq!(default_names, std_names, "--profile standard must alias offline-build");
+    assert!(default_names.iter().any(|n| n == "vdz_project_new"));
+    assert!(off_names.iter().any(|n| n == "vdz_project_new"));
+    assert!(cmp_names.iter().any(|n| n == "vdz_project_new"));
+    assert!(full_names.iter().any(|n| n == "vdz_project_new"));
+
+    if has_vijeo {
+        assert_eq!(default_names.len(), 75, "offline-build (default): {default_names:?}");
+        assert_eq!(off_names.len(), 73, "offline: {off_names:?}");
+        assert_eq!(cmp_names.len(), 20, "compact: {cmp_names:?}");
+        assert_eq!(full_names.len(), 90, "full: {full_names:?}");
+
+        // offline-build keeps project_build & project_show_in_vijeo and hides the 15 legacy UI tools.
+        assert!(default_names.iter().any(|n| n == "project_build"));
+        assert!(default_names.iter().any(|n| n == "project_show_in_vijeo"));
+        for legacy in [
+            "project_new",
+            "project_open",
+            "project_info",
+            "project_save",
+            "project_close",
+            "project_rename",
+            "project_messages",
+            "project_export_xml",
+            "project_goto",
+            "target_build",
+            "target_list",
+            "target_add",
+            "target_rename",
+            "target_delete",
+            "equipment_add",
+        ] {
+            assert!(!default_names.iter().any(|n| n == legacy), "offline-build must hide {legacy}");
+            assert!(full_names.iter().any(|n| n == legacy), "full must expose {legacy}");
+        }
+    }
+
+    // 2. End-to-end `vdz_project_new` via MCP stdio (using default offline-build profile).
+    let dir = std::env::temp_dir().join("vijeo-mcp-smoke-vdz-project-new");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut c = Client::start();
+
+    // 2a. Minimal call: derives project_name from `dest` stem, defaults to Target1 / Model_HMIGTO5310 640x480.
+    let vdz_default = dir.join("PlantSeed.vdz");
+    let (err, created) = c.call("vdz_project_new", json!({ "dest": vdz_default }));
+    assert!(!err, "vdz_project_new minimal failed: {created}");
+    assert_eq!(created["project_name"], "PlantSeed", "{created}");
+    assert_eq!(created["target_name"], "Target1", "{created}");
+    assert_eq!(created["family"], "Target_HMIGTO", "{created}");
+    assert_eq!(created["model"], "Model_HMIGTO5310", "{created}");
+    assert_eq!(created["resolution"], "640x480", "{created}");
+    assert!(vdz_default.is_file(), "expected created .vdz on disk");
+
+    // 2b. Overwrite refusal by default.
+    let (err, dup_msg) = c.call("vdz_project_new", json!({ "dest": vdz_default }));
+    assert!(err && dup_msg.as_str().unwrap().contains("already exists"), "{dup_msg}");
+
+    // 2c. Protected directory & invalid extension refusal.
+    let (err, prot_msg) = c.call(
+        "vdz_project_new",
+        json!({ "dest": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\Refused.vdz" }),
+    );
+    assert!(err && prot_msg.as_str().unwrap().contains("[refused]"), "{prot_msg}");
+
+    let (err, ext_msg) = c.call("vdz_project_new", json!({ "dest": dir.join("BadExt.txt") }));
+    assert!(err && ext_msg.as_str().unwrap().contains("[invalid_argument]"), "{ext_msg}");
+
+    // 2d. Custom project with `name` alias, `target_name`, hardware model (or explicit offline spec), IP/subnet, description, overwrite=true.
+    let custom_args = if has_vijeo {
+        json!({
+            "dest": vdz_default,
+            "name": "LineACustom",
+            "target_name": "HMI_LineA",
+            "model": "HMIGTO2310",
+            "ip_address": "192.168.10.25",
+            "subnet_mask": "255.255.255.0",
+            "description": "Created offline via MCP",
+            "overwrite": true
+        })
+    } else {
+        json!({
+            "dest": vdz_default,
+            "name": "LineACustom",
+            "target_name": "HMI_LineA",
+            "family": "Target_HMIGTO",
+            "model": "Model_HMIGTO2310",
+            "width": 320,
+            "height": 240,
+            "ip_address": "192.168.10.25",
+            "subnet_mask": "255.255.255.0",
+            "description": "Created offline via MCP",
+            "overwrite": true
+        })
+    };
+    let (err, custom) = c.call("vdz_project_new", custom_args);
+    assert!(!err, "vdz_project_new custom failed: {custom}");
+    assert_eq!(custom["project_name"], "LineACustom", "{custom}");
+    assert_eq!(custom["target_name"], "HMI_LineA", "{custom}");
+    assert_eq!(custom["model"], "Model_HMIGTO2310", "{custom}");
+    assert_eq!(custom["resolution"], "320x240", "{custom}");
+    assert_eq!(custom["ip_address"], "192.168.10.25", "{custom}");
+
+    // 2e. Verify created .vdz with vdz_overview, target_config, and project_validate_offline (0 errors).
+    let (err, ov) = c.call("vdz_overview", json!({ "path": vdz_default }));
+    assert!(!err, "vdz_overview failed: {ov}");
+    assert_eq!(ov["saved_version"], "6.3.0.103", "{ov}");
+    assert_eq!(ov["targets"][0]["name"], "HMI_LineA", "{ov}");
+    assert_eq!(ov["targets"][0]["model"], "Model_HMIGTO2310", "{ov}");
+    assert_eq!(ov["targets"][0]["resolution"], "320x240", "{ov}");
+    assert_eq!(ov["targets"][0]["ip_address"], "192.168.10.25", "{ov}");
+
+    let (err, tcfg) = c.call("target_config", json!({ "path": vdz_default }));
+    assert!(!err, "target_config failed: {tcfg}");
+    assert_eq!(tcfg["targets"][0]["description"], "Created offline via MCP", "{tcfg}");
+    assert_eq!(tcfg["targets"][0]["download"]["subnet_mask"], "255.255.255.0", "{tcfg}");
+
+    let (err, val) = c.call("project_validate_offline", json!({ "path": vdz_default }));
+    assert!(!err, "project_validate_offline failed: {val}");
+    assert_eq!(val["errors"], 0, "newly created project must validate with 0 errors: {val}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "live-vijeo")]
 #[test]
 fn live_project_roundtrip_over_mcp() {
@@ -2126,7 +2285,7 @@ fn live_project_roundtrip_over_mcp() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let vdz = dir.join("Smoke.vdz");
-    let mut c = Client::start();
+    let mut c = Client::start_with_args(&["--profile", "full"]);
 
     let (err, info) = c.call(
         "project_new",

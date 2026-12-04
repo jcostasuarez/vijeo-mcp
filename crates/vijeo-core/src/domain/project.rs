@@ -119,6 +119,78 @@ pub struct VdzFileResult {
     pub notes: Vec<String>,
 }
 
+/// Request to create a brand-new Vijeo-Designer 6.3 `.vdz` project completely offline.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct VdzProjectNewRequest {
+    /// Absolute destination `.vdz` path to create.
+    pub dest: PathBuf,
+    /// Project name inside the `.vdz` (`<name>.SwxCF`). Defaults to the stem of `dest`.
+    #[serde(default)]
+    pub project_name: Option<String>,
+    /// Optional initial target name (defaults to `"Target1"`).
+    #[serde(default)]
+    pub target_name: Option<String>,
+    /// Optional hardware model selector (e.g. `"HMIGTO2310"`, `"HMIG3U:HMIDT642"`, or `"Model_HMIGTO2310"`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional hardware family override (e.g. `"Target_HMIGTO"`, `"Target_HMIGTU"`).
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Optional screen width override in pixels (`1..=8192`).
+    #[serde(default)]
+    pub width: Option<u16>,
+    /// Optional screen height override in pixels (`1..=8192`).
+    #[serde(default)]
+    pub height: Option<u16>,
+    /// Optional modular display unit index (`0..N` for modular models, `0xFFFF` for fixed display).
+    #[serde(default)]
+    pub display_unit_index: Option<u16>,
+    /// Optional `CTargetColorMode` enum value (`3`=24-bit, `7`=64K, `6`=16-gray, etc.).
+    #[serde(default)]
+    pub color_mode: Option<u16>,
+    /// Optional Ethernet download IPv4 address (e.g. `"192.168.1.10"`).
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    /// Optional Ethernet download subnet mask (e.g. `"255.255.255.0"`).
+    #[serde(default)]
+    pub subnet_mask: Option<String>,
+    /// Optional target description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Overwrite `dest` if it already exists.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Result of `vdz_project_new`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct VdzProjectNewResult {
+    /// Path of the created `.vdz` file.
+    pub path: PathBuf,
+    /// Project name inside the `.vdz` (`<project_name>.SwxCF`).
+    pub project_name: String,
+    /// Initial target name.
+    pub target_name: String,
+    /// Hardware target family (e.g. `"Target_HMIGTO"`).
+    pub family: String,
+    /// Hardware target model (e.g. `"Model_HMIGTO5310"`).
+    pub model: String,
+    /// Screen resolution (e.g. `"640x480"`).
+    pub resolution: String,
+    /// Configured Ethernet download IPv4 address, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_address: Option<String>,
+    /// Hardware migration changes applied on top of the embedded seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migration_changes: Vec<String>,
+    /// Non-fatal warnings emitted while creating the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Additional informational notes (e.g. Vijeo-Manager workspace collision notice).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
 /// Result of Export Project.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct XmlExportResult {

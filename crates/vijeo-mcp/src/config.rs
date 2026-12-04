@@ -18,9 +18,10 @@ Options:
   --protect <dir>           Directory where opening or saving is never allowed (repeatable)
   --cache-dir <dir>         Cache directory for --probe-models (%LOCALAPPDATA%\\vijeo-mcp)
   --log-file <path>         Write logs to a file instead of stderr
-  --profile <profile>       MCP tool profile: `full` (default), `offline` (no Vijeo-Frame UI),
-                            or `compact` (~16 core offline tools)
-  --offline-only            Alias for `--profile offline` (hides tools requiring UI)
+  --profile <profile>       MCP tool profile: `offline-build` (default, 75 tools: 73 offline +
+                            project_build + project_show_in_vijeo), `offline` (73 pure offline),
+                            `compact` (20 core offline), or `full` (90 tools, incl. legacy UI)
+  --offline-only            Alias for `--profile offline` (hides all 17 Vijeo-Frame UI tools)
   --probe-models            Do not start the server: create and delete a target for each model in
                             Vijeo, cache which models are creatable, and exit (~15 s per model)
   --probe-only <text>       With --probe-models, only probe models whose code, name, or display
@@ -39,26 +40,32 @@ Logging: RUST_LOG env var (default: info). As a server, stdout is never written 
 /// Profile of tools exposed by the MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolProfile {
-    /// All tools supported by the backend.
+    /// Default offline-first profile: all 73 offline tools plus `project_build` and `project_show_in_vijeo` (75 tools).
+    /// Hides the 15 legacy Vijeo-Frame UI-editing tools.
     #[default]
+    OfflineBuild,
+    /// All tools supported by the backend (90 tools, including all 17 online UI tools).
     Full,
-    /// Hides tools that require `Vijeo-Frame.exe` UI (equivalent to `--offline-only`).
+    /// Hides all 17 tools that require `Vijeo-Frame.exe` UI (73 tools; equivalent to `--offline-only`).
     Offline,
-    /// Exposes only the compact set of ~16 core offline tools.
+    /// Exposes only the compact set of 20 core offline tools.
     Compact,
 }
 
 impl ToolProfile {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "offline-build" | "standard" | "default" => Ok(Self::OfflineBuild),
             "full" => Ok(Self::Full),
             "offline" => Ok(Self::Offline),
             "compact" => Ok(Self::Compact),
-            other => Err(format!("--profile: unknown value '{other}' (use full, offline, or compact)")),
+            other => Err(format!(
+                "--profile: unknown value '{other}' (use offline-build, offline, compact, or full)"
+            )),
         }
     }
 
-    /// Returns `true` if the profile disables online operations using the Vijeo-Frame UI.
+    /// Returns `true` if the profile disables all online operations using the Vijeo-Frame UI.
     pub fn is_offline_only(self) -> bool {
         matches!(self, Self::Offline | Self::Compact)
     }
@@ -151,13 +158,20 @@ mod tests {
 
     #[test]
     fn parses_profile() {
-        assert_eq!(parse("").unwrap().unwrap().profile, ToolProfile::Full);
+        assert_eq!(parse("").unwrap().unwrap().profile, ToolProfile::OfflineBuild);
+        assert_eq!(parse("--profile offline-build").unwrap().unwrap().profile, ToolProfile::OfflineBuild);
+        assert_eq!(parse("--profile OFFLINE-BUILD").unwrap().unwrap().profile, ToolProfile::OfflineBuild);
+        assert_eq!(parse("--profile standard").unwrap().unwrap().profile, ToolProfile::OfflineBuild);
+        assert_eq!(parse("--profile default").unwrap().unwrap().profile, ToolProfile::OfflineBuild);
         assert_eq!(parse("--profile full").unwrap().unwrap().profile, ToolProfile::Full);
         assert_eq!(parse("--profile offline").unwrap().unwrap().profile, ToolProfile::Offline);
         assert_eq!(parse("--profile compact").unwrap().unwrap().profile, ToolProfile::Compact);
         assert_eq!(parse("--profile COMPACT").unwrap().unwrap().profile, ToolProfile::Compact);
-        assert!(parse("--profile compact").unwrap().unwrap().profile.is_offline_only());
+        assert!(!parse("").unwrap().unwrap().profile.is_offline_only());
+        assert!(!parse("--profile offline-build").unwrap().unwrap().profile.is_offline_only());
         assert!(!parse("--profile full").unwrap().unwrap().profile.is_offline_only());
+        assert!(parse("--profile offline").unwrap().unwrap().profile.is_offline_only());
+        assert!(parse("--profile compact").unwrap().unwrap().profile.is_offline_only());
         assert!(parse("--profile").is_err());
         assert!(parse("--profile invalid").is_err());
     }

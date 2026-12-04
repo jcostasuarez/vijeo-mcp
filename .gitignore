@@ -19,6 +19,7 @@
 
 # Vijeo projects and exports (may belong to clients)
 *.vdz
+!crates/vijeo-vdz/assets/seed_project.vdz
 *.zdat
 *.vdat
 *.vxml

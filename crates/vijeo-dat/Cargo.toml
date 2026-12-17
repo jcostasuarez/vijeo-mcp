@@ -1,0 +1,12 @@
+[package]
+name = "vijeo-dat"
+description = "Decrypts encrypted Vijeo-Designer .dat files (TargetInfo and XML catalogs)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vjd-dat"
+path = "src/main.rs"
+
+[dependencies]

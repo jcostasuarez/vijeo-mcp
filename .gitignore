@@ -1,0 +1,46 @@
+# Build artifacts
+/target/
+/dist/
+/tools/vdobj/target/
+/*.log
+*.mcp-tmp
+
+# Local Claude Code configuration (machine-specific paths)
+/.mcp.json
+/.claude/settings.local.json
+
+# Working notes and reverse-engineering docs (local only, not published): progress and backlog,
+# analyzed Vijeo libraries and findings, file formats, test notes. Contains Schneider Electric
+# material (type library dumps, files copied from the installation).
+/docs/
+
+# Unpublished Schneider Electric material: .zdat decryption helper.
+/tools/vdat_decrypt32.ps1
+
+# Vijeo projects and exports (may belong to clients)
+*.vdz
+!crates/vijeo-vdz/assets/seed_project.vdz
+*.zdat
+*.vdat
+*.vxml
+*.SwxCF
+
+# Local SVG preview galleries
+print/
+
+# Private configuration, local fixtures, and release artifacts
+.env
+.env.*
+*.local.json
+/.codex/
+/.claude/
+/.vscode/
+**/tests/fixtures/
+*.mcp-tmp-*
+*.exe
+*.pdb
+*.zip
+*.pem
+*.key
+*.pfx
+__pycache__/

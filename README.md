@@ -19,16 +19,22 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 ## Quick Start
 
-### 1. Build from source
+### 1. Download or Build
 
-Version 1.0.0 is distributed as source only. Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.0.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK. Run these commands in PowerShell from the repository root.
+**Option A — Precompiled Windows binaries (recommended):**
+
+Download `vijeo-mcp-1.0.0.zip` (and optional `vijeo-mcp-1.0.0.zip.sha256`) from [GitHub Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract the `vijeo-mcp` folder (for example, to `C:\tools\vijeo-mcp`). Keep `vijeo-mcp.exe` and `vijeo-script-x86.exe` in the same directory.
+
+**Option B — Build from source:**
+
+Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.0.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then run these commands in PowerShell from the repository root:
 
 ```powershell
 rustup target add i686-pc-windows-msvc
 .\scripts\release.ps1 -SkipTests
 ```
 
-Use the two executables together in the generated `dist\vijeo-mcp` folder. The examples below assume that you copied the folder to `C:\tools\vijeo-mcp`. Substitute your actual directory if different.
+Use the two executables together in the generated `dist\vijeo-mcp` folder. The examples below assume the binaries are in `C:\tools\vijeo-mcp`; substitute your actual directory if different.
 
 ### 2. Verify the Environment
 
@@ -97,7 +103,7 @@ Example `--doctor` output:
 
 ### Primer proyecto desde cero (demo offline)
 
-En Windows, compilá el código como se indica en Quick Start y registrá el servidor en tu cliente MCP. El servidor incluye una plantilla mínima y tres guías MCP. No necesitás proyectos de terceros, la carpeta `docs/` ni la configuración de otra PC.
+En Windows, descargá el release o compilá el código como se indica en Quick Start y registrá el servidor en tu cliente MCP. El servidor incluye una plantilla mínima y tres guías MCP. No necesitás proyectos de terceros, la carpeta `docs/` ni la configuración de otra PC.
 
 Creá una carpeta de trabajo vacía fuera de Vijeo-Manager. Reemplazá `C:\projects` por su ruta absoluta en ambos ejemplos. Los bloques JSON son argumentos de herramientas MCP. También podés copiar este pedido en tu asistente con MCP habilitado y adjuntarle el bloque de `vdz_batch` de abajo.
 

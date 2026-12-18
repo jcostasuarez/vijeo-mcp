@@ -1,0 +1,69 @@
+name: Bug Report
+description: Report a bug in vijeo-mcp or its offline .vdz engine
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Please do not attach confidential client `.vdz`/`.SwxCF` projects, plant IP addresses, credentials, or proprietary Schneider Electric files.**
+        For security vulnerabilities, use [GitHub Private Vulnerability Reporting](https://github.com/jcostasuarez/vijeo-mcp/security/advisories/new) instead.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the MCP tool name, JSON arguments (sanitized), or CLI command.
+      placeholder: |
+        1. Create a blank project with `vdz_project_new`
+        2. Call `...` with `{ ... }`
+        3. Observe error: ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: vijeo-mcp version
+      description: Output of `vijeo-mcp.exe --version` or git commit SHA.
+      placeholder: "vijeo-mcp 1.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Server profile / CLI mode
+      options:
+        - offline-build (default)
+        - offline
+        - compact
+        - full
+        - CLI (`check`, `--doctor`, `--bench`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment details
+      description: Windows version, Vijeo-Designer version (or "not installed"), MCP client, and sanitized output of `vijeo-mcp.exe --doctor`.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: sanitization
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirmed this report contains no confidential client `.vdz` files, plant credentials, or proprietary vendor material.
+          required: true

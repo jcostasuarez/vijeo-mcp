@@ -2,7 +2,7 @@
 
 ## 1.0.0
 
-Initial source release for Vijeo-Designer 6.3 on Windows.
+Initial release for Vijeo-Designer 6.3 on Windows (precompiled Windows x64/x86 release zip + SHA-256 and source archive).
 
 - Create and edit projects offline with the embedded starter project.
 - Inspect targets, variables, alarms, panels, actions and device configuration.

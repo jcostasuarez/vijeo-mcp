@@ -10,7 +10,7 @@
 //! variable     u32 id | u32 4005 | EF×4 | u32 n | n × (u32 prop, u32 type, value) |
 //!              secondary properties (or indirect expressions) | u32 nchildren | children | MARK
 //!              (structure instance: one child per member, using the member index as id)
-//! value        type 2 = byte, 5 = double, 4/0x17 = u32 chars + UTF-16, 0x13 = 12 bytes, 0 = none, rest u32
+//! value        type 2 = byte, 5 = double, 4/0x17 = u32 chars + UTF-16, 0x12 = action blobs, 0x13 = 12 bytes, 0 = none, rest u32
 //! folder       u32 id | 4012 | EF×4 | u32 id | u32 parent (0 = root) | u32 container node | u32 name id | 0 | 1 | MARK
 //! NameServer   node tree (`u16 1 | u32 group | u16 kind | u16 n | n × (u32 id, u32 bytes, UTF-16+0) | u16 children`)
 //!              followed by a u32 with the last used id. Variable and folder names live in their folder's

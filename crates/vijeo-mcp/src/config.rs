@@ -22,6 +22,7 @@ Options:
                             project_build + project_show_in_vijeo), `offline` (76 pure offline),
                             `compact` (21 core offline), or `full` (93 tools, incl. legacy UI)
   --offline-only            Alias for `--profile offline` (hides all 17 Vijeo-Frame UI tools)
+  --no-output-schemas       Omit JSON outputSchema from `tools/list` to reduce client prompt size
   --probe-models            Do not start the server: create and delete a target for each model in
                             Vijeo, cache which models are creatable, and exit (~15 s per model)
   --probe-only <text>       With --probe-models, only probe models whose code, name, or display
@@ -77,6 +78,7 @@ pub struct Config {
     pub backend: BackendConfig,
     pub log_file: Option<PathBuf>,
     pub profile: ToolProfile,
+    pub no_output_schemas: bool,
     pub probe_models: bool,
     pub probe_only: Option<String>,
     pub doctor: bool,
@@ -106,6 +108,7 @@ impl Config {
                 "--cache-dir" => cfg.backend.cache_dir = Some(PathBuf::from(val(&a)?)),
                 "--profile" => cfg.profile = ToolProfile::parse(&val(&a)?)?,
                 "--offline-only" => cfg.profile = ToolProfile::Offline,
+                "--no-output-schemas" => cfg.no_output_schemas = true,
                 "--probe-models" => cfg.probe_models = true,
                 "--probe-only" => cfg.probe_only = Some(val(&a)?),
                 "--doctor" => cfg.doctor = true,
@@ -151,9 +154,10 @@ mod tests {
         assert!(c.probe_models && c.probe_only.as_deref() == Some("HMIG3U"));
         assert_eq!(c.backend.cache_dir, Some(PathBuf::from("C:\\c")));
         assert!(parse("--probe-only X").is_err(), "without --probe-models");
-        let c = parse("--offline-only").unwrap().unwrap();
+        let c = parse("--offline-only --no-output-schemas").unwrap().unwrap();
         assert_eq!(c.profile, ToolProfile::Offline);
         assert!(c.profile.is_offline_only());
+        assert!(c.no_output_schemas);
     }
 
     #[test]

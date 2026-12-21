@@ -1,7 +1,22 @@
-//! MCP resources (reference guides) to keep `INSTRUCTIONS` and docstrings compact.
+//! MCP resources (reference guides, live server/catalog views, and URI templates).
 
-use rmcp::model::{ListResourcesResult, ReadResourceResult, Resource, ResourceContents};
+use rmcp::model::{
+    Annotations, ListResourceTemplatesResult, ListResourcesResult, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, Role,
+};
 use rmcp::ErrorData as McpError;
+use vijeo_core::{DriverFilter, ModelFilter, Support};
+
+use crate::server::{BackendPool, DriversOut, FamiliesOut, InstallationOut, InstallationsOut, ModelsOut, StatusOut};
+
+pub const URI_STATUS: &str = "vijeo://status";
+pub const URI_INSTALLATIONS: &str = "vijeo://installations";
+pub const URI_CATALOG_FAMILIES: &str = "vijeo://catalog/families";
+pub const URI_TEMPLATE_MODELS: &str = "vijeo://catalog/models/{family}";
+pub const URI_TEMPLATE_DRIVERS: &str = "vijeo://catalog/drivers/{query}";
+
+/// Live resource URIs whose contents change when switching active Vijeo-Designer versions.
+pub const LIVE_RESOURCE_URIS: &[&str] = &[URI_STATUS, URI_INSTALLATIONS, URI_CATALOG_FAMILIES];
 
 struct Guide {
     uri: &'static str,
@@ -175,8 +190,20 @@ Only needed for `.vxml` export (`project_export_xml`), uncommon drivers without 
     },
 ];
 
+fn guide_annotations() -> Annotations {
+    Annotations::default()
+        .with_audience(vec![Role::Assistant])
+        .with_priority(0.8)
+}
+
+fn live_annotations(audience: Vec<Role>, priority: f32) -> Annotations {
+    Annotations::default()
+        .with_audience(audience)
+        .with_priority(priority)
+}
+
 pub fn list_resources() -> ListResourcesResult {
-    let resources = GUIDES
+    let mut resources: Vec<Resource> = GUIDES
         .iter()
         .map(|g| {
             Resource::new(g.uri, g.name)
@@ -184,9 +211,84 @@ pub fn list_resources() -> ListResourcesResult {
                 .with_description(g.description)
                 .with_mime_type("text/markdown")
                 .with_size(g.content.len() as u64)
+                .with_annotations(guide_annotations())
         })
         .collect();
+
+    resources.push(
+        Resource::new(URI_STATUS, "status")
+            .with_title("Active server status")
+            .with_description("Live JSON snapshot of the active Vijeo-Designer backend, capabilities, instances, open projects, and loaded backends.")
+            .with_mime_type("application/json")
+            .with_annotations(live_annotations(vec![Role::Assistant, Role::User], 0.9)),
+    );
+    resources.push(
+        Resource::new(URI_INSTALLATIONS, "installations")
+            .with_title("Discovered Vijeo-Designer installations")
+            .with_description("Live JSON list of discovered Vijeo-Designer installations, registered backends, and the currently selected version.")
+            .with_mime_type("application/json")
+            .with_annotations(live_annotations(vec![Role::Assistant, Role::User], 0.7)),
+    );
+    resources.push(
+        Resource::new(URI_CATALOG_FAMILIES, "catalog-families")
+            .with_title("HMI hardware families")
+            .with_description("Live JSON list of HMI hardware families from the active Vijeo-Designer installation catalog.")
+            .with_mime_type("application/json")
+            .with_annotations(live_annotations(vec![Role::Assistant], 0.6)),
+    );
+
     ListResourcesResult::with_all_items(resources)
+}
+
+pub fn list_resource_templates() -> ListResourceTemplatesResult {
+    let templates = vec![
+        ResourceTemplate::new(URI_TEMPLATE_MODELS, "catalog-models-by-family")
+            .with_title("HMI models by hardware family")
+            .with_description("Live JSON list of HMI models in the given hardware family (e.g. `vijeo://catalog/models/HMIGTO`).")
+            .with_mime_type("application/json")
+            .with_annotations(live_annotations(vec![Role::Assistant], 0.6)),
+        ResourceTemplate::new(URI_TEMPLATE_DRIVERS, "catalog-drivers-search")
+            .with_title("Communication drivers search")
+            .with_description("Live JSON list of installed communication drivers matching `{query}` (e.g. `vijeo://catalog/drivers/modbus`).")
+            .with_mime_type("application/json")
+            .with_annotations(live_annotations(vec![Role::Assistant], 0.5)),
+    ];
+    ListResourceTemplatesResult::with_all_items(templates)
+}
+
+pub fn is_known_uri(uri: &str) -> bool {
+    GUIDES.iter().any(|g| g.uri == uri)
+        || LIVE_RESOURCE_URIS.contains(&uri)
+        || uri.starts_with("vijeo://catalog/models/")
+        || uri.starts_with("vijeo://catalog/drivers/")
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn json_resource(uri: &str, value: &impl serde::Serialize) -> Result<ReadResourceResult, McpError> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| McpError::internal_error(format!("failed to serialize resource '{uri}': {e}"), None))?;
+    Ok(ReadResourceResult::new(vec![
+        ResourceContents::text(text, uri).with_mime_type("application/json"),
+    ]))
 }
 
 pub fn read_resource(uri: &str) -> Result<ReadResourceResult, McpError> {
@@ -196,6 +298,87 @@ pub fn read_resource(uri: &str) -> Result<ReadResourceResult, McpError> {
     Ok(ReadResourceResult::new(vec![
         ResourceContents::text(g.content, g.uri).with_mime_type("text/markdown"),
     ]))
+}
+
+pub fn read_resource_for_pool(uri: &str, pool: &BackendPool) -> Result<ReadResourceResult, McpError> {
+    if GUIDES.iter().any(|g| g.uri == uri) {
+        return read_resource(uri);
+    }
+    if uri == URI_INSTALLATIONS {
+        let active_backend = pool.active().map(|b| b.info());
+        let selected_dir = active_backend
+            .as_ref()
+            .filter(|info| !info.frame_dir.as_os_str().is_empty())
+            .map(|info| info.frame_dir.as_path());
+        let installations = pool
+            .installations()
+            .iter()
+            .map(|i| {
+                let d = pool.registry().describe(i);
+                InstallationOut {
+                    backend: d.map(|(id, _)| id.to_owned()),
+                    support: d.map(|(_, s)| s).unwrap_or(Support::No),
+                    selected: selected_dir == Some(i.frame_dir.as_path()),
+                    installation: i.clone(),
+                }
+            })
+            .collect();
+        let out = InstallationsOut {
+            installations,
+            backends: pool.registry().ids().into_iter().map(String::from).collect(),
+            active_backend,
+            error: pool.error(),
+        };
+        return json_resource(uri, &out);
+    }
+    if uri == URI_STATUS {
+        let Some(b) = pool.active() else {
+            let msg = pool.error().unwrap_or_else(|| "no backend available".into());
+            return json_resource(uri, &serde_json::json!({ "active_backend": null, "error": msg, "loaded_backends": pool.loaded() }));
+        };
+        let out = StatusOut {
+            backend: b.info(),
+            capabilities: b.capabilities().clone(),
+            status: b.status(),
+            projects: b.projects().map(|p| p.list()).unwrap_or_default(),
+            loaded_backends: pool.loaded(),
+        };
+        return json_resource(uri, &out);
+    }
+    if uri == URI_CATALOG_FAMILIES {
+        let families = pool
+            .active()
+            .and_then(|b| b.catalog().map(|c| c.families()))
+            .unwrap_or_default();
+        return json_resource(uri, &FamiliesOut { families });
+    }
+    if let Some(raw_family) = uri.strip_prefix("vijeo://catalog/models/") {
+        let family = percent_decode(raw_family);
+        let family = family.trim();
+        if family.is_empty() {
+            return Err(McpError::invalid_params("missing family segment in resource URI", None));
+        }
+        let filter = ModelFilter { family: Some(family.to_owned()), ..Default::default() };
+        let models = pool
+            .active()
+            .and_then(|b| b.catalog().map(|c| c.models(&filter)))
+            .unwrap_or_default();
+        return json_resource(uri, &ModelsOut { count: models.len(), models });
+    }
+    if let Some(raw_query) = uri.strip_prefix("vijeo://catalog/drivers/") {
+        let query = percent_decode(raw_query);
+        let query = query.trim();
+        let filter = DriverFilter {
+            text: (!query.is_empty() && query != "*").then(|| query.to_owned()),
+            ..Default::default()
+        };
+        let drivers = pool
+            .active()
+            .and_then(|b| b.catalog().map(|c| c.drivers(&filter)))
+            .unwrap_or_default();
+        return json_resource(uri, &DriversOut { count: drivers.len(), drivers });
+    }
+    Err(McpError::resource_not_found(format!("resource not found: {uri}"), None))
 }
 
 #[cfg(test)]
@@ -215,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_three_guides() {
+    fn lists_guides_and_live_resources_with_annotations_and_templates() {
         let list = list_resources();
         let uris: Vec<&str> = list.resources.iter().map(|r| r.uri.as_str()).collect();
         assert_eq!(
@@ -224,10 +407,22 @@ mod tests {
                 "vijeo://guide/offline-tools",
                 "vijeo://guide/variables-and-scripts",
                 "vijeo://guide/panels-and-ui",
+                URI_STATUS,
+                URI_INSTALLATIONS,
+                URI_CATALOG_FAMILIES,
             ]
         );
         for r in &list.resources {
-            assert!(r.size.unwrap_or(0) > 0, "empty guide: {}", r.uri);
+            assert!(r.annotations.is_some(), "missing annotations on {}", r.uri);
+            if r.uri.starts_with("vijeo://guide/") {
+                assert!(r.size.unwrap_or(0) > 0, "empty guide: {}", r.uri);
+            }
+        }
+        let templates = list_resource_templates();
+        let tmpl_uris: Vec<&str> = templates.resource_templates.iter().map(|t| t.uri_template.as_str()).collect();
+        assert_eq!(tmpl_uris, vec![URI_TEMPLATE_MODELS, URI_TEMPLATE_DRIVERS]);
+        for t in &templates.resource_templates {
+            assert!(t.annotations.is_some(), "missing annotations on template {}", t.uri_template);
         }
     }
 

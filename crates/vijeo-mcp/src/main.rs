@@ -40,7 +40,7 @@ fn build_state(cfg: &Config) -> State {
     let registry = registry();
     let installations = vijeo_ui::discover_installations();
     let pool = BackendPool::new(registry, installations, cfg.backend.clone(), cfg.vijeo_version.as_deref());
-    State { pool, profile: cfg.profile }
+    State { pool, profile: cfg.profile, no_output_schemas: cfg.no_output_schemas }
 }
 
 /// `--probe-models` (D5): probes models in Vijeo, saves the cache, and exits. Here stdout is not the MCP

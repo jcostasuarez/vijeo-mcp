@@ -5,7 +5,7 @@
 [![Language](https://img.shields.io/badge/Rust-100%25%20native-DEA584)](#architecture-and-building)
 [![MCP](https://img.shields.io/badge/MCP-78%20default%20%7C%2076%20offline%20%7C%2021%20compact%20%7C%2093%20full-2ea44f)](#tool-catalog)
 
-A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`rmcp` 3.12), to create, inspect, validate, render, edit, and build **Vijeo-Designer 6.2 SP9 / 6.3** projects from any AI agent.
+A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`rmcp` 3.16), to create, inspect, validate, render, edit, and build **Vijeo-Designer 6.2 SP9 / 6.3** projects from any AI agent.
 
 ### What It Offers
 
@@ -24,11 +24,11 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 **Option A — Precompiled Windows binaries (recommended):**
 
-Download `vijeo-mcp-1.1.0.zip` (and optional `vijeo-mcp-1.1.0.zip.sha256`) from [GitHub Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract the `vijeo-mcp` folder (for example, to `C:\tools\vijeo-mcp`). Keep `vijeo-mcp.exe` and `vijeo-script-x86.exe` in the same directory.
+Download `vijeo-mcp-1.2.0.zip` (and optional `vijeo-mcp-1.2.0.zip.sha256`) from [GitHub Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract the `vijeo-mcp` folder (for example, to `C:\tools\vijeo-mcp`). Keep `vijeo-mcp.exe` and `vijeo-script-x86.exe` in the same directory.
 
 **Option B — Build from source:**
 
-Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.1.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then run these commands in PowerShell from the repository root:
+Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.2.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then run these commands in PowerShell from the repository root:
 
 ```powershell
 rustup target add i686-pc-windows-msvc
@@ -170,6 +170,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 |---|---|
 | `--profile <offline-build\|offline\|compact\|full>` | Exposed tool profile: `offline-build` (**78**, default — all 76 offline tools + `project_build` + `project_show_in_vijeo`), `offline` (**76** pure offline tools), `compact` (**21** essential offline tools), or `full` (**93** — all 76 offline + all 17 online UI tools) |
 | `--offline-only` | Compatibility alias for `--profile offline` (hides all 17 online UI tools) |
+| `--no-output-schemas` | Omit JSON `outputSchema` from `tools/list` to reduce client prompt size (enabled by default for MCP `structuredContent` validation) |
 | `-V`, `--version` | Prints the `vijeo-mcp` version and exits |
 | `--doctor [--json]` | Environment diagnostics without starting the server (exit `0` if healthy) |
 | `--bench <path.vdz> [--json]` | Offline benchmark (cold vs. warm) on a `.vdz` or `.SwxCF` |
@@ -194,7 +195,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 
 ## Tool Catalog
 
-> **78 tools** in default `offline-build` mode (76 offline + `project_build` + `project_show_in_vijeo`) · **76 tools** with `--profile offline` / `--offline-only` · **21 tools** with `--profile compact` · **93 tools** with `--profile full` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
+> **78 tools** in default `offline-build` mode (76 offline + `project_build` + `project_show_in_vijeo`) · **76 tools** with `--profile offline` / `--offline-only` · **21 tools** with `--profile compact` · **93 tools** with `--profile full` · **6 MCP Resources** (3 guides + live `vijeo://status`, `vijeo://installations`, `vijeo://catalog/families`) · **2 Resource Templates** (`vijeo://catalog/models/{family}`, `vijeo://catalog/drivers/{query}`) · **5 MCP Prompts** (`audit_project`, `clone_equipment_and_variables`, `create_hmi_screen`, `document_project`, `review_alarms`) + `completion/complete`.
 >
 > Unified tools accept **`path`** (offline on `.vdz`, preferred) or **`project`** (open project in Vijeo-Frame under `--profile full`; on reads pass `sync_from_ui: true` only if you edited manually in the Vijeo window).
 
@@ -941,7 +942,7 @@ The offline writer binds both the ID and name when creating a summary, explicitl
 ## Performance, MCP Protocol, and Safety
 
 - **Caching and low latency**: lazy loading with disk cache (`%LOCALAPPDATA%\vijeo-mcp`) for `TargetInfo` and `Toolchest`; in-memory `SwxCache` keyed by `(path, mtime, size)` for `.vdz`/`.SwxCF`; native `vijeo-script-x86.exe` bridge in `< 1 ms` warm and persistent XSD worker in `~10 ms`.
-- **Full MCP protocol**: `notifications/progress` on long operations when the client sends `progressToken`, cooperative cancellation, structured `{code, message, hint}` errors with *"Did you mean...?"* suggestions, pagination/filters, 3 MCP Resources, and 5 MCP Prompts.
+- **Full MCP protocol (`rmcp` 3.16)**: typed JSON `outputSchema` on all 87 structured tools (opt-out via `--no-output-schemas`), readable `title` on all 93 tools, `notifications/progress` and cooperative cancellation on heavy offline and build operations, structured `{code, message, hint}` errors with *"Did you mean...?"* suggestions, pagination/filters, 6 MCP Resources (with `Annotations` and `resources/subscribe`), 2 Resource Templates, 5 typed MCP Prompts (`#[prompt_router]`), and `completion/complete`.
 - **Protection of real projects**: never opens or saves inside `Vijeo-Manager` (except its own temporary folders `MCP_TMP_<pid>_<n>`), the installation directory, or `--protect` paths. There are no HMI download tools.
 - **Atomic writes with verification**: all offline mutators (`vdz_project_new`, `vdz_batch`, `target_config_set`, `target_migrate`, `vdz_target_lifecycle`, `vdz_driver_edit`, `vdz_equipment_*`, `vdz_scangroup_edit`, `vdz_plc_dialog_table`, `vdz_variable_edit`, `variables_import`, `vdz_alarm_group_edit`, `panel_*`, `vdz_panel_*`, `vdz_popup_window_edit`, `vdz_language_edit`, `vdz_action_edit`, `vdz_scripts`, `vdz_security_user_edit`, `vdz_recipes_edit`, `vdz_datalogging_edit`, `vdz_resource_edit`, `vdz_data_files`, `vdz_function_keys`, `vdz_peripherals`) write to a unique temp file `<dest>.mcp-tmp-<pid>-<n>`, verify the full roundtrip before atomically renaming, and reject destinations currently open via `project_open`.
 - **Clean shutdown**: on `stdin` EOF or `Ctrl+C`, closes all Vijeo instances without saving and terminates child workers with no orphan processes left behind.
@@ -958,7 +959,7 @@ The workspace is split into 7 Rust crates:
 - `crates/vijeo-ui` — Win32/OLE automation, persistent STA clipboard, and process management.
 - `crates/vijeo-backend-vd63` — Vijeo-Designer 6.x driver (verified for 6.3, parameterized via `Vd6xProfile`/`UiProfile` and `Vd6xFactory` for future 6.2/6.4 profiles), UI automation, caching/orchestration, and offline fallback.
 - `crates/vijeo-script-x86` — native 32-bit COM bridge (`i686-pc-windows-msvc`) that loads `ScriptEngine.dll` directly from the selected installation's `Vijeo-Frame` directory (`DllGetClassObject`, with `CoCreateInstance` fallback).
-- `crates/vijeo-mcp` — MCP server (`rmcp` 3.12), CLI (`--profile`, `--doctor`, `--bench`, `--version`, `check`), MCP Resources, and MCP Prompts (decoupled from concrete backends except in `main.rs::registry()`).
+- `crates/vijeo-mcp` — MCP server (`rmcp` 3.16), CLI (`--profile`, `--no-output-schemas`, `--doctor`, `--bench`, `--version`, `check`), MCP Resources/Templates, Completions, and typed MCP Prompts (decoupled from concrete backends except in `main.rs::registry()`).
 
 ### Adding Support for Another Vijeo-Designer 6.x Version (6.2 / 6.4+)
 

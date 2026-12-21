@@ -17,11 +17,11 @@ impl Prop {
         STR_TYPES.contains(&self.ty).then(|| utf16(self.raw.get(4..)?)).flatten()
     }
 
-    /// Numeric value (byte or u32); `None` for strings, doubles, and other types.
+    /// Numeric value (byte or u32); `None` for strings, doubles, action blobs, and other types.
     pub fn int(&self) -> Option<u32> {
         match self.raw.len() {
             1 => Some(self.raw[0] as u32),
-            4 if !STR_TYPES.contains(&self.ty) => u32_at(&self.raw, 0),
+            4 if !STR_TYPES.contains(&self.ty) && self.ty != 0x12 => u32_at(&self.raw, 0),
             _ => None,
         }
     }
@@ -70,10 +70,24 @@ impl Prop {
 
 fn value_size(b: &[u8], ty: u32, at: usize) -> Option<usize> {
     Some(match ty {
-        4 | 0x17 => 4 + 2 * u32_at(b, at)? as usize,
+        4 | 0x17 => 4usize.checked_add(2usize.checked_mul(u32_at(b, at)? as usize)?)?,
         0 => 0,
         2 => 1,
         5 => 8,
+        0x12 => {
+            // Alarm action list (props 0x0E / 0x0F):
+            // u32 count | count × (u32 key, u32 blob_len, [u8; blob_len]).
+            let count = u32_at(b, at)? as usize;
+            let mut cur = at.checked_add(4)?;
+            for _ in 0..count {
+                let len = u32_at(b, cur.checked_add(4)?)? as usize;
+                cur = cur.checked_add(8)?.checked_add(len)?;
+                if cur > b.len() {
+                    return None;
+                }
+            }
+            cur - at
+        }
         0x13 => 12,
         _ => 4,
     })
@@ -149,5 +163,63 @@ pub(super) fn initial(ty: &str, v: &str) -> Result<Prop, String> {
             }
             Ok(Prop::u32_value(prop::INITIAL, 3, n as u32))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_ty12_raw(entries: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut raw = (entries.len() as u32).to_le_bytes().to_vec();
+        for &(key, blob) in entries {
+            raw.extend(key.to_le_bytes());
+            raw.extend((blob.len() as u32).to_le_bytes());
+            raw.extend(blob);
+        }
+        raw
+    }
+
+    #[test]
+    fn parse_and_roundtrip_ty12_empty_single_and_multi() {
+        for entries in [
+            vec![],
+            vec![(3u32, b"\x06\x00\x70\x00F1PopupPanel".as_slice())],
+            vec![(3u32, b"first".as_slice()), (7u32, b"second-blob-payload".as_slice())],
+        ] {
+            let p_actions = Prop { id: 0x0E, ty: 0x12, raw: encode_ty12_raw(&entries) };
+            let p_group = Prop::u32_value(0x4D, 0x14, 10);
+            let p_parent = Prop::u32_value(0x51, 0x15, 12);
+            let input = vec![p_actions.clone(), p_group.clone(), p_parent.clone()];
+
+            let bytes = encode_props(&input);
+            let (parsed, end) = parse_props(&bytes, 0).expect("parse ty=0x12 props");
+            assert_eq!(end, bytes.len());
+            assert_eq!(parsed, input);
+            assert_eq!(parsed[0].int(), None, "ty=0x12 must never be treated as numeric");
+        }
+    }
+
+    #[test]
+    fn parse_ty12_rejects_truncated_and_overflow() {
+        // Count = 1 but missing key/len header.
+        let mut buf = 1u32.to_le_bytes().to_vec();
+        buf.extend(0x0Eu32.to_le_bytes());
+        buf.extend(0x12u32.to_le_bytes());
+        buf.extend(1u32.to_le_bytes());
+        assert!(parse_props(&buf, 0).is_none());
+
+        // Count = 1, key = 3, len = 100, but only 2 payload bytes present.
+        buf.extend(3u32.to_le_bytes());
+        buf.extend(100u32.to_le_bytes());
+        buf.extend([0xAA, 0xBB]);
+        assert!(parse_props(&buf, 0).is_none());
+
+        // Huge count must bail out cleanly without panicking.
+        let mut huge = 1u32.to_le_bytes().to_vec();
+        huge.extend(0x0Eu32.to_le_bytes());
+        huge.extend(0x12u32.to_le_bytes());
+        huge.extend(u32::MAX.to_le_bytes());
+        assert!(parse_props(&huge, 0).is_none());
     }
 }

@@ -806,9 +806,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.0"
+version = "3.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc4fa9a7558c480e1817c0f02e9a73782001ac1f47fb9d26cc073915963282ea"
+checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -835,9 +835,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.12.0"
+version = "3.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43c1bf063ba32333267a8bc282ec33ae0edf56bf74890118cb0c7bf910a7a1c0"
+checksum = "9a56cadc8545b7f9a7e68a544a35da53bbed24a8c23a36720a3fbbe128292c4f"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -1372,7 +1372,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vijeo-backend-vd63"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "cfb",
  "roxmltree",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "vijeo-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1399,11 +1399,11 @@ dependencies = [
 
 [[package]]
 name = "vijeo-dat"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "vijeo-mcp"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rmcp",
  "schemars",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "vijeo-script-x86"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "roxmltree",
  "serde",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "vijeo-ui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "tracing",
  "vijeo-core",
@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "vijeo-vdz"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64 0.22.1",
  "cfb",

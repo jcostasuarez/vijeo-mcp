@@ -2,17 +2,18 @@
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::{tool, tool_router, Json};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_router, Json, RoleServer};
 use vijeo_core::*;
 
-use super::{error_result, ops, paginate, panel_object_matches, ToolResult, VijeoServer};
+use super::{error_result, ops, paginate, panel_object_matches, VijeoServer};
 use crate::server::outputs::*;
 use crate::server::params::*;
 #[tool_router(router = tools_panels, vis = "pub(super)")]
 impl VijeoServer {
     /// Lists screens (base with folders, masters, and popups) directly from a `.vdz` (`path`) or open project (`project`).
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_panel_list(&self, Parameters(p): Parameters<VdzPanelListParams>) -> ToolResult<ScreensOut> {
+    #[tool(title = "List Panels", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_panel_list(&self, Parameters(p): Parameters<VdzPanelListParams>) -> Result<Json<ScreensOut>, CallToolResult> {
         self.blocking(move |b| {
             let cfg = ops(b.offline_panels(), Capability::OfflinePanels, b)?;
             let sync = p.sync_from_ui.unwrap_or(false);
@@ -32,8 +33,8 @@ impl VijeoServer {
     }
 
     /// Reads objects from a base, master, or popup panel directly from a `.vdz` (`path`) or open project's `.SwxCF` (`project`), without using the clipboard. Supports filters (`kind`, `text`) and pagination (`limit`/`offset`).
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_panel_objects(&self, Parameters(p): Parameters<VdzPanelObjectsParams>) -> ToolResult<PanelObjectsOut> {
+    #[tool(title = "List Panel Objects", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_panel_objects(&self, Parameters(p): Parameters<VdzPanelObjectsParams>) -> Result<Json<PanelObjectsOut>, CallToolResult> {
         self.blocking(move |b| {
             let cfg = ops(b.offline_panels(), Capability::OfflinePanels, b)?;
             let res = match (p.project, &p.path) {
@@ -75,8 +76,8 @@ impl VijeoServer {
     }
 
     /// Report of panels and their actions read directly from a `.vdz` (`path`) or open project (`project`), without exporting XML.
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_panel_report(&self, Parameters(p): Parameters<VdzTargetSourceParams>) -> ToolResult<PanelReportsOut> {
+    #[tool(title = "Report Panel Actions", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_panel_report(&self, Parameters(p): Parameters<VdzTargetSourceParams>) -> Result<Json<PanelReportsOut>, CallToolResult> {
         self.blocking(move |b| {
             let cfg = ops(b.offline_panels(), Capability::OfflinePanels, b)?;
             let panels = match (p.project, &p.path) {
@@ -90,58 +91,62 @@ impl VijeoServer {
     }
 
     /// Clones a base, master, or popup panel in a `.vdz` without opening Vijeo (supports `group`, `panel_id`, `master_panel_id`, and `empty: true` on base panels). Use `panel_id_map` (old to new IDs) for native image, switch and panel navigation and `skip_on_open_scripts: true` to omit opening scripts. Java text is unchanged.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_clone(&self, Parameters(p): Parameters<VdzPanelCloneRequest>) -> ToolResult<VdzPanelCreateResult> {
+    #[tool(title = "Clone Panel (Offline)", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_clone(&self, Parameters(p): Parameters<VdzPanelCloneRequest>) -> Result<Json<VdzPanelCreateResult>, CallToolResult> {
         self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_clone(&p)).await
     }
 
     /// Creates a base panel folder in a `.vdz` without opening Vijeo.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_folder_create(&self, Parameters(p): Parameters<VdzPanelFolderCreateRequest>) -> ToolResult<VdzPanelFolderResult> {
+    #[tool(title = "Create Panel Folder", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_folder_create(&self, Parameters(p): Parameters<VdzPanelFolderCreateRequest>) -> Result<Json<VdzPanelFolderResult>, CallToolResult> {
         self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_folder_create(&p)).await
     }
 
     /// Renames (or repairs a corrupt/empty name on) a base, master, or popup panel folder in a `.vdz` without opening Vijeo. Matches each folder segment by decoded name or storage name (e.g. `Folder0` or `Window\Folder0`) and updates `/Services/NameServer`. Supports `save_as`, `overwrite`, and `dry_run`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_folder_rename(&self, Parameters(p): Parameters<VdzPanelFolderRenameRequest>) -> ToolResult<VdzPanelFolderResult> {
+    #[tool(title = "Rename Panel Folder", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_folder_rename(&self, Parameters(p): Parameters<VdzPanelFolderRenameRequest>) -> Result<Json<VdzPanelFolderResult>, CallToolResult> {
         self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_folder_rename(&p)).await
     }
 
     /// Deletes a panel folder (`Base Panels`, `Master Panels`, or `Popup Windows`) directly in a `.vdz`. Refuses non-empty folders unless `recursive: true`, prevents deleting the last base panel, and checks `PanelID` references unless `force: true`. Supports `save_as`, `overwrite`, and `dry_run`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_folder_delete(&self, Parameters(p): Parameters<VdzPanelFolderDeleteRequest>) -> ToolResult<VdzPanelFolderDeleteResult> {
+    #[tool(title = "Delete Panel Folder", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_folder_delete(&self, Parameters(p): Parameters<VdzPanelFolderDeleteRequest>) -> Result<Json<VdzPanelFolderDeleteResult>, CallToolResult> {
         self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_folder_delete(&p)).await
     }
 
     /// Reads and/or edits panel `WindowObject` properties (`back_color` `"RRGGBB"`, `description`, `security_group`, `publish_to_webgate` / `publish_to` `"HMIRuntime"`/`"WebGate"`/`"All"`, `panel_id`) directly in a `.vdz`. Omit all edit fields to read current properties without modifying the file. Supports `save_as`, `overwrite`, and `dry_run`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
-    async fn vdz_panel_props_edit(&self, Parameters(p): Parameters<VdzPanelPropsEditRequest>) -> ToolResult<VdzPanelPropsEditResult> {
+    #[tool(title = "Edit Panel Properties", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_panel_props_edit(&self, Parameters(p): Parameters<VdzPanelPropsEditRequest>) -> Result<Json<VdzPanelPropsEditResult>, CallToolResult> {
         self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_props_edit(&p)).await
     }
 
     /// Moves a base, master, or popup panel to another folder (or to root when `dest_folder` is omitted/empty) directly in a `.vdz` without changing its `PanelID` or `name_id`. Supports `save_as`, `overwrite`, and `dry_run`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_move(&self, Parameters(p): Parameters<VdzPanelMoveRequest>) -> ToolResult<VdzPanelMoveResult> {
+    #[tool(title = "Move Panel to Folder", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_move(&self, Parameters(p): Parameters<VdzPanelMoveRequest>) -> Result<Json<VdzPanelMoveResult>, CallToolResult> {
         self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_move(&p)).await
     }
 
     /// Imports a whole base panel or popup window (including all objects, remapped `LangManagerData` strings & fonts, embedded `BitmapManager` images, and destination variable OID resolution with missing-variable warnings) from another `.vdz` or `.SwxCF` (`from_vdz` + `from_panel`) directly into a `.vdz`. Supports `name`, `folder`, `replace`, `save_as`, `overwrite`, and `dry_run`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_panel_import(&self, Parameters(p): Parameters<VdzPanelImportRequest>) -> ToolResult<VdzPanelImportResult> {
-        self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_import(&p)).await
+    #[tool(title = "Import Panel from Another VDZ", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_panel_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzPanelImportRequest>) -> Result<Json<VdzPanelImportResult>, CallToolResult> {
+        self.blocking_with_progress(ctx, move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_panel_import(&p)).await
     }
 
     /// Edits a popup window's geometry (`width`, `height`, `top`, `left`) and display properties (`mode` `"Persistent"`/`"PanelOnly"`, `always_on_top`, `window_style` `"None"`/`"FrameOnly"`/`"FrameWithTitleBar"`, `lock_out_base_panel`, `description`) directly in a `.vdz` (`PageListProperties`). Supports `save_as`, `overwrite`, and `dry_run`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
-    async fn vdz_popup_window_edit(&self, Parameters(p): Parameters<VdzPopupWindowEditRequest>) -> ToolResult<VdzPopupWindowEditResult> {
+    #[tool(title = "Edit Popup Window Properties", annotations(destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_popup_window_edit(&self, Parameters(p): Parameters<VdzPopupWindowEditRequest>) -> Result<Json<VdzPopupWindowEditResult>, CallToolResult> {
         self.blocking(move |b| ops(b.offline_panels(), Capability::OfflinePanels, b)?.vdz_popup_window_edit(&p)).await
     }
 
     /// Renders a panel (base, popup, or master) from a `.vdz`/`.SwxCF` (`path`) or open project (`project`) to SVG 1.1 (and optionally PNG via `save_png` or `include_image: true`), detecting out-of-bounds or overlapping objects (`layout_issues`). With `save_svg`, `save_png`, or `include_image: true`, omits SVG from the JSON unless `include_svg: true`.
-    #[tool(annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false))]
-    async fn vdz_panel_render(&self, Parameters(p): Parameters<VdzPanelRenderParams>) -> Result<CallToolResult, CallToolResult> {
+    #[tool(
+        title = "Render Panel to SVG/PNG",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<VdzPanelRenderResult>(),
+        annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn vdz_panel_render(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzPanelRenderParams>) -> Result<CallToolResult, CallToolResult> {
         let Json(mut res) = self
-            .blocking(move |b| {
+            .blocking_with_progress(ctx, move |b| {
                 let cfg = ops(b.offline_panels(), Capability::OfflineRender, b)?;
                 match (p.project, &p.path) {
                     (Some(id), None) => cfg.render_project_panel(ProjectId(id), &p.options, p.sync_from_ui),
@@ -166,8 +171,8 @@ impl VijeoServer {
 
     /// Opens a panel (base, popup, or master/model) of the project in the Vijeo window (like double-clicking in the Navigator) so the user can
     /// view or edit it. Does not modify the project.
-    #[tool(annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    async fn project_goto(&self, Parameters(p): Parameters<GotoParams>) -> ToolResult<GotoOut> {
+    #[tool(title = "Open Panel in Vijeo IDE", annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    async fn project_goto(&self, Parameters(p): Parameters<GotoParams>) -> Result<Json<GotoOut>, CallToolResult> {
         self.blocking(move |b| {
             Ok(GotoOut {
                 opened: ops(b.targets(), Capability::PanelOpen, b)?.open_panel_in_group(
@@ -182,8 +187,8 @@ impl VijeoServer {
     }
 
     /// Creates an empty base panel (`kind: "base"`, default), a new popup window (`kind: "popup"`, with empty inner `Panel1`), or an empty master panel (`kind: "master"`, offline `path` mode) offline in a `.vdz` (`path`, with `folder`/`save_as`/`overwrite`/`dry_run`) or in an open project (`project`).
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_create(&self, Parameters(p): Parameters<PanelCreateParams>) -> ToolResult<PanelCreateOut> {
+    #[tool(title = "Create Panel", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_create(&self, Parameters(p): Parameters<PanelCreateParams>) -> Result<Json<PanelCreateOut>, CallToolResult> {
         let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
@@ -233,8 +238,8 @@ impl VijeoServer {
     }
 
     /// Renames a panel or popup window (including multi-panel, 0-panel, and unnamed/corrupt popup windows via `kind: "popup"` and name, `W<id>`, `UniqueNameK`, or `""`) offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or in an open project (`project`). Its ID does not change.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_rename(&self, Parameters(p): Parameters<PanelRenameParams>) -> ToolResult<PanelRenameOut> {
+    #[tool(title = "Rename Panel", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_rename(&self, Parameters(p): Parameters<PanelRenameParams>) -> Result<Json<PanelRenameOut>, CallToolResult> {
         let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
@@ -295,8 +300,8 @@ impl VijeoServer {
     }
 
     /// Deletes a panel or popup window offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or in an open project (`project`). Refuses if references exist unless `force: true`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_delete(&self, Parameters(p): Parameters<PanelDeleteParams>) -> ToolResult<PanelDeleteOut> {
+    #[tool(title = "Delete Panel", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_delete(&self, Parameters(p): Parameters<PanelDeleteParams>) -> Result<Json<PanelDeleteOut>, CallToolResult> {
         let offline_only = self.state.profile.is_offline_only();
         self.blocking(move |b| match (p.project, p.path) {
             (Some(id), None) => {
@@ -354,10 +359,10 @@ impl VijeoServer {
     }
 
     /// Edits panel objects (`rename`, `move`, `move_to`, `resize`, `scale`, `set_text`, `replace`, `delete`, `animate`, `remove_animations`, `set_actions`, `set_colors`, `set_properties`, `remap_panel_ids`, `set_master_panel`, and offline z-order/grouping ops: `bring_to_front`, `send_to_back`, `move_forward`, `move_backward`, `group` with `objects` + optional `group_name`, `ungroup`) on base, master/model, or popup panels: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). `scale` scales a whole panel or object (including groups recursively, refitting group bounds, and optionally scaling fonts via `scale_fonts: true`). `set_properties` supports fonts (`font`, `font_type`, `font_face`, `font_size`, `font_width`, `font_style`, `font_bold`), text alignment (`text_align`/`h_align`/`v_align`), line styling (`line_width`, `line_style`), touch animation (`touch_*`), direct variable rebinding (`variable`), numeric display formatting (`data_type`, `format`, `whole_digits`, `decimal_digits`, `zero_suppress`, `display_zero`, `digit_grouping`) on `DataDisplay` and `ValueAnimation`, as well as `NativeList`, `Lamp`/`NStateLamp` (`variable`/`bit0..bit4`), `BarGraph`, `Meter`, `TrendGraph` (`channel_1..channel_8`), and SmartObjects without deleting/re-creating objects. Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","operations":[{"op":"set_properties","object":"NumericDisplay01","properties":{"decimal_digits":"2","whole_digits":"1"}}],"return_objects":false}`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_edit(&self, Parameters(p): Parameters<PanelEditParams>) -> ToolResult<PanelChangeOut> {
+    #[tool(title = "Edit Panel Objects", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_edit(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<PanelEditParams>) -> Result<Json<PanelChangeOut>, CallToolResult> {
         let offline_only = self.state.profile.is_offline_only();
-        self.blocking(move |b| match (p.project, p.path) {
+        self.blocking_with_progress(ctx, move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
                     return Err(VijeoError::Refused("server is running in --offline-only mode: use `path` instead of `project`".into()));
@@ -440,10 +445,10 @@ impl VijeoServer {
     }
 
     /// Inserts objects (`create` incl. `message_display`/`image_display` `NativeList` widgets, `from_panel` + `object`, offline `image_path` PNG/JPG/BMP, offline `from_vdz` + `from_panel` cross-VDZ object copy, offline `toolchest_part` with `x`/`y`/optional `width`/`height`/`name`/`bindings`, or with `project`, `toolchest`) into a base, master/model, or popup panel: offline in a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or online in an open project (`project`, via Vijeo clipboard). Supports `group` and `return_objects`. Example: `{"path":"C:\\p.vdz","panel":"Start","items":[{"create":{"type":"text","text":"Hello"},"x":20,"y":20}],"return_objects":false}`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn panel_insert(&self, Parameters(p): Parameters<PanelInsertParams>) -> ToolResult<PanelChangeOut> {
+    #[tool(title = "Insert Panel Objects", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn panel_insert(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<PanelInsertParams>) -> Result<Json<PanelChangeOut>, CallToolResult> {
         let offline_only = self.state.profile.is_offline_only();
-        self.blocking(move |b| match (p.project, p.path) {
+        self.blocking_with_progress(ctx, move |b| match (p.project, p.path) {
             (Some(id), None) => {
                 if offline_only {
                     return Err(VijeoError::Refused("server is running in --offline-only mode: use `path` instead of `project`".into()));

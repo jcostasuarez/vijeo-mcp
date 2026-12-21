@@ -6,23 +6,31 @@ mod params;
 mod tools;
 
 pub use backends::BackendPool;
+pub(crate) use outputs::{DriversOut, FamiliesOut, InstallationOut, InstallationsOut, ModelsOut, StatusOut};
 
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 
+use rmcp::handler::server::common::reject_cursor;
+use rmcp::handler::server::prompt::PromptContext;
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
-    GetPromptResponse, Implementation, ListPromptsResult, ListResourcesResult, ListToolsResult,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
+    CompletionInfo, ContentBlock, GetPromptRequestParams, GetPromptResponse, Implementation,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
     PaginatedRequestParams, ProgressNotificationParam, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
+    ReadResourceResponse, Reference, ResourceUpdatedNotificationParam, ServerCapabilities,
+    ServerConfig, SubscribeRequestParams, Tool, UnsubscribeRequestParams,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{Peer, RequestContext};
 use rmcp::{ErrorData as McpError, Json, RoleServer, ServerHandler};
 use serde::Serialize;
 use vijeo_core::*;
 
 use crate::config::ToolProfile;
+use crate::prompts::PromptHandlers;
 
 type ToolResult<T> = Result<Json<T>, CallToolResult>;
 
@@ -210,12 +218,16 @@ pub struct State {
     pub pool: BackendPool,
     /// Active tool profile (`--profile offline-build|offline|compact|full`, or `--offline-only`).
     pub profile: ToolProfile,
+    /// When `true`, omits JSON `outputSchema` from `tools/list` (`--no-output-schemas`).
+    pub no_output_schemas: bool,
 }
 
 #[derive(Clone)]
 pub struct VijeoServer {
     state: Arc<State>,
     tool_router: Arc<RwLock<ToolRouter<Self>>>,
+    prompt_router: PromptRouter<PromptHandlers>,
+    subscribed_resources: Arc<RwLock<HashSet<String>>>,
 }
 
 #[derive(Serialize)]
@@ -265,8 +277,13 @@ fn cancelled_result() -> CallToolResult {
 // ---------- server ----------
 
 impl VijeoServer {
-    fn build_router(backend: Option<&Arc<dyn Backend>>, profile: ToolProfile) -> ToolRouter<Self> {
+    fn build_router(backend: Option<&Arc<dyn Backend>>, profile: ToolProfile, no_output_schemas: bool) -> ToolRouter<Self> {
         let mut router = Self::tool_router();
+        if no_output_schemas {
+            for route in router.map.values_mut() {
+                route.attr.output_schema = None;
+            }
+        }
         let caps = backend.map(|b| b.capabilities().clone()).unwrap_or_default();
         for (tool, cap) in TOOL_CAPS {
             if !caps.is_supported(*cap) {
@@ -299,18 +316,43 @@ impl VijeoServer {
 
     pub fn new(state: State) -> Self {
         let active = state.pool.active();
-        let router = Self::build_router(active.as_ref(), state.profile);
-        Self { state: Arc::new(state), tool_router: Arc::new(RwLock::new(router)) }
+        let router = Self::build_router(active.as_ref(), state.profile, state.no_output_schemas);
+        Self {
+            state: Arc::new(state),
+            tool_router: Arc::new(RwLock::new(router)),
+            prompt_router: crate::prompts::prompt_router(),
+            subscribed_resources: Arc::new(RwLock::new(HashSet::new())),
+        }
     }
 
     /// Rebuilds the active `ToolRouter` from the pool's currently active backend and returns `(exposed, disabled)`.
     pub fn refresh_router(&self) -> (usize, usize) {
         let active = self.state.pool.active();
-        let new_router = Self::build_router(active.as_ref(), self.state.profile);
+        let new_router = Self::build_router(active.as_ref(), self.state.profile, self.state.no_output_schemas);
         let total = new_router.map.len();
         let exposed = new_router.list_all().len();
         *self.tool_router.write().unwrap_or_else(|e| e.into_inner()) = new_router;
         (exposed, total.saturating_sub(exposed))
+    }
+
+    /// Sends `notifications/resources/updated` for any subscribed live `vijeo://` resources.
+    pub(super) async fn notify_subscribed_live_resources(&self, peer: &Peer<RoleServer>) {
+        let uris: Vec<String> = self
+            .subscribed_resources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|uri| {
+                crate::resources::LIVE_RESOURCE_URIS.contains(&uri.as_str())
+                    || uri.starts_with("vijeo://catalog/")
+            })
+            .cloned()
+            .collect();
+        for uri in uris {
+            if let Err(e) = peer.notify_resource_updated(ResourceUpdatedNotificationParam::new(uri.clone())).await {
+                tracing::debug!("failed to send resources/updated for {uri}: {e}");
+            }
+        }
     }
 
     #[cfg(test)]
@@ -449,6 +491,86 @@ fn ops<'a, T: ?Sized>(o: Option<&'a T>, cap: Capability, b: &dyn Backend) -> Vij
 
 
 
+fn filter_completions(candidates: impl IntoIterator<Item = String>, prefix: &str) -> CompleteResult {
+    let needle = prefix.trim().to_ascii_lowercase();
+    let mut matched: Vec<String> = candidates
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|v| needle.is_empty() || v.to_ascii_lowercase().contains(&needle))
+        .collect();
+    // Prefer prefix matches ahead of substring matches.
+    if !needle.is_empty() {
+        matched.sort_by_key(|v| (!v.to_ascii_lowercase().starts_with(&needle), v.to_ascii_lowercase()));
+    }
+    let total = matched.len();
+    let has_more = total > CompletionInfo::MAX_VALUES;
+    matched.truncate(CompletionInfo::MAX_VALUES);
+    let info = CompletionInfo::with_pagination(matched, Some(total as u32), has_more)
+        .unwrap_or_default();
+    CompleteResult::new(info)
+}
+
+fn complete_for_pool(request: &CompleteRequestParams, pool: &BackendPool) -> CompleteResult {
+    let arg_name = request.argument.name.as_str();
+    let arg_val = request.argument.value.as_str();
+    match &request.r#ref {
+        Reference::Resource(res_ref) => {
+            if res_ref.uri == crate::resources::URI_TEMPLATE_MODELS && arg_name == "family" {
+                let families: Vec<String> = pool
+                    .active()
+                    .and_then(|b| b.catalog().map(|c| c.families()))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|f| f.name)
+                    .collect();
+                return filter_completions(families, arg_val);
+            }
+            if res_ref.uri == crate::resources::URI_TEMPLATE_DRIVERS && arg_name == "query" {
+                let drivers = pool
+                    .active()
+                    .and_then(|b| b.catalog().map(|c| c.drivers(&DriverFilter::default())))
+                    .unwrap_or_default();
+                let mut terms = Vec::new();
+                for d in drivers {
+                    if !d.manufacturer.is_empty() {
+                        terms.push(d.manufacturer);
+                    }
+                    if !d.protocol.is_empty() {
+                        terms.push(d.protocol);
+                    }
+                }
+                return filter_completions(terms, arg_val);
+            }
+            CompleteResult::default()
+        }
+        Reference::Prompt(_prompt_ref) => {
+            if arg_name == "path" {
+                let paths: Vec<String> = pool
+                    .active()
+                    .and_then(|b| b.projects().map(|p| p.list()))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|p| p.path.map(|pb| pb.to_string_lossy().into_owned()))
+                    .collect();
+                return filter_completions(paths, arg_val);
+            }
+            if arg_name == "target" {
+                if let Some(ctx_path) = request.context.as_ref().and_then(|c| c.get_argument("path")) {
+                    let targets: Vec<String> = pool
+                        .active()
+                        .and_then(|b| b.config().and_then(|c| c.file_config(std::path::Path::new(ctx_path), None).ok()))
+                        .map(|cfg| cfg.targets.into_iter().map(|t| t.name).collect())
+                        .unwrap_or_default();
+                    return filter_completions(targets, arg_val);
+                }
+            }
+            CompleteResult::default()
+        }
+        _ => CompleteResult::default(),
+    }
+}
+
 impl ServerHandler for VijeoServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
@@ -456,7 +578,9 @@ impl ServerHandler for VijeoServer {
                 .enable_tools()
                 .enable_tool_list_changed()
                 .enable_resources()
+                .enable_resources_subscribe()
                 .enable_prompts()
+                .enable_completions()
                 .build(),
         )
         .with_server_info(Implementation::new("vijeo-mcp", env!("CARGO_PKG_VERSION")).with_title("Vijeo-Designer"))
@@ -475,9 +599,10 @@ impl ServerHandler for VijeoServer {
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        reject_cursor(request.as_ref())?;
         let tools = self.tool_router.read().unwrap_or_else(|e| e.into_inner()).list_all();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -488,10 +613,20 @@ impl ServerHandler for VijeoServer {
 
     async fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
+        reject_cursor(request.as_ref())?;
         Ok(crate::resources::list_resources())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        reject_cursor(request.as_ref())?;
+        Ok(crate::resources::list_resource_templates())
     }
 
     async fn read_resource(
@@ -499,23 +634,63 @@ impl ServerHandler for VijeoServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        crate::resources::read_resource(&request.uri).map(ReadResourceResponse::from)
+        let state = self.state.clone();
+        let uri = request.uri;
+        let res = tokio::task::spawn_blocking(move || crate::resources::read_resource_for_pool(&uri, &state.pool))
+            .await
+            .map_err(|e| McpError::internal_error(format!("resource task aborted: {e}"), None))??;
+        Ok(ReadResourceResponse::from(res))
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        if !crate::resources::is_known_uri(&request.uri) {
+            return Err(McpError::resource_not_found(format!("resource not found: {}", request.uri), None));
+        }
+        self.subscribed_resources.write().unwrap_or_else(|e| e.into_inner()).insert(request.uri);
+        Ok(())
+    }
+
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.subscribed_resources.write().unwrap_or_else(|e| e.into_inner()).remove(&request.uri);
+        Ok(())
     }
 
     async fn list_prompts(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
-        Ok(crate::prompts::list_prompts())
+        reject_cursor(request.as_ref())?;
+        Ok(ListPromptsResult::with_all_items(self.prompt_router.list_all()))
     }
 
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, McpError> {
-        crate::prompts::get_prompt(&request).map(GetPromptResponse::from)
+        let handlers = PromptHandlers;
+        let pctx = PromptContext::new(&handlers, request.name, request.arguments, context);
+        self.prompt_router.get_prompt(pctx).await
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, McpError> {
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || complete_for_pool(&request, &state.pool))
+            .await
+            .map_err(|e| McpError::internal_error(format!("completion task aborted: {e}"), None))
     }
 }
 
@@ -529,6 +704,7 @@ mod tests {
         State {
             pool: BackendPool::from_backend(BackendRegistry::new(), vec![], BackendConfig::default(), backend, backend_error),
             profile,
+            no_output_schemas: false,
         }
     }
 
@@ -849,7 +1025,7 @@ mod tests {
         ];
 
         let pool = BackendPool::new(reg, installs, BackendConfig::default(), None);
-        let server = VijeoServer::new(State { pool, profile: ToolProfile::Full });
+        let server = VijeoServer::new(State { pool, profile: ToolProfile::Full, no_output_schemas: false });
 
         // Initially picks newest Exact (6.3): vdz_simulate + vdz_batch visible, project_build hidden.
         assert_eq!(server.backend().unwrap().info().id, "vd63");
@@ -957,5 +1133,85 @@ mod tests {
         assert_eq!(fr.folder, "ComErrorCodes\\Folder0");
         assert_eq!(fr.new_name, "Modo");
         assert!(fr.dry_run);
+    }
+
+    #[test]
+    fn tools_have_titles_and_output_schemas_can_be_toggled() {
+        let mut caps = CapabilitySet::new();
+        for (_, cap) in TOOL_CAPS {
+            caps = caps.supported(*cap);
+        }
+        let s_with = VijeoServer::new(test_state(
+            Some(Arc::new(MockBackend::new("fake", "6.3.0.0", "", caps.clone(), Arc::new(AtomicUsize::new(0))))),
+            None,
+            ToolProfile::Full,
+        ));
+        let tools_with = s_with.tool_router.read().unwrap().list_all();
+        assert_eq!(tools_with.len(), 93);
+        for t in &tools_with {
+            assert!(t.title.as_deref().is_some_and(|s| !s.is_empty()), "tool '{}' missing title", t.name);
+        }
+        // All 87 typed struct tools (including vdz_panel_render) publish output_schema; only 6 dynamic Value tools omit it.
+        let with_schema_count = tools_with.iter().filter(|t| t.output_schema.is_some()).count();
+        assert_eq!(with_schema_count, 87, "expected 87 typed tools with output_schema");
+
+        // `--no-output-schemas` strips all output_schema fields cleanly.
+        let mut st = test_state(
+            Some(Arc::new(MockBackend::new("fake", "6.3.0.0", "", caps, Arc::new(AtomicUsize::new(0))))),
+            None,
+            ToolProfile::Full,
+        );
+        st.no_output_schemas = true;
+        let s_without = VijeoServer::new(st);
+        let tools_without = s_without.tool_router.read().unwrap().list_all();
+        assert!(tools_without.iter().all(|t| t.output_schema.is_none()), "--no-output-schemas must omit all output schemas");
+    }
+
+    #[test]
+    fn live_resources_and_completions_work_with_pool() {
+        use rmcp::model::{ArgumentInfo, ResourceContents};
+
+        let mut caps = CapabilitySet::new();
+        caps = caps.supported(Capability::ModelCatalog);
+        let pool = BackendPool::from_backend(
+            BackendRegistry::new(),
+            vec![],
+            BackendConfig::default(),
+            Some(Arc::new(MockBackend::new("fake", "6.3.0.0", "", caps, Arc::new(AtomicUsize::new(0))))),
+            None,
+        );
+
+        let status = crate::resources::read_resource_for_pool(crate::resources::URI_STATUS, &pool).unwrap();
+        let ResourceContents::TextResourceContents { text, mime_type, .. } = &status.contents[0] else {
+            panic!("expected text contents for status");
+        };
+        assert_eq!(mime_type.as_deref(), Some("application/json"));
+        assert!(text.contains("\"id\": \"fake\""), "unexpected status json: {text}");
+
+        let installs = crate::resources::read_resource_for_pool(crate::resources::URI_INSTALLATIONS, &pool).unwrap();
+        assert_eq!(installs.contents.len(), 1);
+
+        let families = crate::resources::read_resource_for_pool(crate::resources::URI_CATALOG_FAMILIES, &pool).unwrap();
+        assert_eq!(families.contents.len(), 1);
+
+        let models = crate::resources::read_resource_for_pool("vijeo://catalog/models/HMIGTO", &pool).unwrap();
+        assert_eq!(models.contents.len(), 1);
+
+        // Completion helper ranks prefix matches first and caps at MAX_VALUES.
+        let res = filter_completions(
+            vec!["Magelis GTU".into(), "HMIGTO".into(), "HMIG3U".into(), "XBTGT".into()],
+            "hmi",
+        );
+        assert_eq!(res.completion.values, vec!["HMIG3U", "HMIGTO"]);
+        assert_eq!(res.completion.total, Some(2));
+        assert_eq!(res.completion.has_more, Some(false));
+
+        // Unknown resource completion returns empty list cleanly.
+        let req = CompleteRequestParams::new(
+            Reference::for_resource(crate::resources::URI_TEMPLATE_MODELS),
+            ArgumentInfo::new("family", ""),
+        );
+        let c = complete_for_pool(&req, &pool);
+        assert!(c.completion.values.is_empty());
     }
 }

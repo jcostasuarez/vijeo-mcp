@@ -1573,8 +1573,8 @@ fn smoke_prompts() {
         names,
         vec![
             "audit_project",
-            "create_hmi_screen",
             "clone_equipment_and_variables",
+            "create_hmi_screen",
             "document_project",
             "review_alarms",
         ],
@@ -1626,6 +1626,65 @@ fn smoke_prompts() {
     // Missing required argument -> JSON-RPC error.
     let missing = c.request("prompts/get", json!({"name": "audit_project", "arguments": {}}));
     assert!(!missing["error"].is_null(), "should reject missing required argument: {missing}");
+}
+
+/// Live MCP resources, URI templates, subscriptions, completions, tool titles, and outputSchema toggle over stdio.
+#[test]
+fn smoke_rmcp_resources_templates_and_completions() {
+    let mut c = Client::start_with_args(&["--profile", "compact"]);
+
+    // tools/list: titles + outputSchema present by default.
+    let tools_resp = c.request("tools/list", json!({}));
+    let tools = tools_resp["result"]["tools"].as_array().unwrap_or_else(|| panic!("{tools_resp}"));
+    assert_eq!(tools.len(), 21);
+    assert!(tools.iter().all(|t| t["title"].as_str().is_some_and(|s| !s.is_empty())), "all tools must have title");
+    let schemas_present = tools.iter().filter(|t| t.get("outputSchema").is_some_and(|v| !v.is_null())).count();
+    assert_eq!(schemas_present, 20, "expected 20 typed tools with outputSchema in compact profile");
+
+    // resources/list: guides + live resources with annotations.
+    let res_list = c.request("resources/list", json!({}));
+    let resources = res_list["result"]["resources"].as_array().unwrap_or_else(|| panic!("{res_list}"));
+    let uris: Vec<&str> = resources.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert!(uris.contains(&"vijeo://status") && uris.contains(&"vijeo://installations") && uris.contains(&"vijeo://catalog/families"), "{res_list}");
+    assert!(resources.iter().all(|r| r.get("annotations").is_some_and(|a| !a.is_null())), "resources must carry annotations");
+
+    // resources/templates/list: catalog URI templates.
+    let tmpl_list = c.request("resources/templates/list", json!({}));
+    let templates = tmpl_list["result"]["resourceTemplates"].as_array().unwrap_or_else(|| panic!("{tmpl_list}"));
+    let tmpl_uris: Vec<&str> = templates.iter().map(|t| t["uriTemplate"].as_str().unwrap()).collect();
+    assert_eq!(tmpl_uris, vec!["vijeo://catalog/models/{family}", "vijeo://catalog/drivers/{query}"], "{tmpl_list}");
+
+    // resources/read on live JSON resources.
+    let status_res = c.request("resources/read", json!({"uri": "vijeo://status"}));
+    let status_text = status_res["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{status_res}"));
+    let status_json: Value = serde_json::from_str(status_text).expect("valid status json");
+    assert!(status_json.get("backend").is_some() || status_json.get("error").is_some(), "{status_json}");
+
+    // resources/subscribe & unsubscribe.
+    let sub = c.request("resources/subscribe", json!({"uri": "vijeo://status"}));
+    assert!(sub["error"].is_null(), "subscribe should succeed: {sub}");
+    let unsub = c.request("resources/unsubscribe", json!({"uri": "vijeo://status"}));
+    assert!(unsub["error"].is_null(), "unsubscribe should succeed: {unsub}");
+    let bad_sub = c.request("resources/subscribe", json!({"uri": "vijeo://does-not-exist"}));
+    assert!(!bad_sub["error"].is_null(), "unknown URI subscribe should fail: {bad_sub}");
+
+    // completion/complete on resource template.
+    let comp = c.request(
+        "completion/complete",
+        json!({
+            "ref": {"type": "ref/resource", "uri": "vijeo://catalog/models/{family}"},
+            "argument": {"name": "family", "value": ""}
+        }),
+    );
+    assert!(comp["error"].is_null(), "completion/complete failed: {comp}");
+    assert!(comp["result"]["completion"]["values"].is_array(), "{comp}");
+
+    // `--no-output-schemas` strips outputSchema from tools/list.
+    drop(c);
+    let mut c2 = Client::start_with_args(&["--profile", "compact", "--no-output-schemas"]);
+    let tools_resp2 = c2.request("tools/list", json!({}));
+    let tools2 = tools_resp2["result"]["tools"].as_array().unwrap_or_else(|| panic!("{tools_resp2}"));
+    assert!(tools2.iter().all(|t| t.get("outputSchema").is_none() || t["outputSchema"].is_null()), "--no-output-schemas must omit outputSchema");
 }
 
 /// `--profile compact`, parameter aliases, filtering/pagination on large reads, and `recovery_hint` on `invalid_argument`.

@@ -1,18 +1,19 @@
 //! Variable listing, editing, cross-references, lookup, and CSV generation/import/export.
 
 use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolResult;
 use rmcp::service::RequestContext;
-use rmcp::{tool, tool_router, RoleServer};
+use rmcp::{tool, tool_router, Json, RoleServer};
 use vijeo_core::*;
 
-use super::{ops, paginate, ToolResult, VijeoServer};
+use super::{ops, paginate, VijeoServer};
 use crate::server::outputs::*;
 use crate::server::params::*;
 #[tool_router(router = tools_variables, vis = "pub(super)")]
 impl VijeoServer {
     /// Lists variables directly from a `.vdz` (`path`) or open project (`project`), with filters (`folder`, `data_type`, `has_alarm`, `source`, `text`) and pagination (`limit`/`offset`).
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_variable_list(&self, Parameters(p): Parameters<VdzVariableListParams>) -> ToolResult<VariablesOut> {
+    #[tool(title = "List Variables", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_variable_list(&self, Parameters(p): Parameters<VdzVariableListParams>) -> Result<Json<VariablesOut>, CallToolResult> {
         self.blocking(move |b| {
             let text = p.text.as_deref().map(str::to_lowercase);
             let folder_prefix = p.folder.as_deref().map(|f| {
@@ -53,9 +54,9 @@ impl VijeoServer {
     }
 
     /// Edits variables, folders, and user data types (UDTs) offline in a `.vdz`: `add`/`set` (incl. optional in-place `data_type` retype, `sharing`, `retentive`, `input_range`, `data_scaling`, BOOL and numeric alarms `lolo`/`lo`/`hi`/`hihi`/`deadband`/`target`/`minor`/`major`), `retype` (in-place variable data type change preserving `var_id`), `clone`, `delete`, `rename`, `rename_folder`, `move`, `move_folder`, `delete_alarm`, `add_folder`, `delete_folder`, `add_data_type`, `edit_data_type` (`new_name`, `add_members`, `remove_members`, `rename_members`, `retype_members`), `delete_data_type` (`force`), `add_structure_variable`, `add_indirect`, `set_indirect_template`, `add_alarm_group`, `rename_alarm_group`. Supports `validate: true` (returns `validation_diff`). See resource `vijeo://guide/variables-and-scripts`. Example: `{"path":"C:\\p.vdz","edits":[{"op":"add","name":"Plant.Temp","data_type":"REAL","initial_value":20.0}],"dry_run":true}`.
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn vdz_variable_edit(&self, Parameters(p): Parameters<VariablesEditRequest>) -> ToolResult<VariablesEditResult> {
-        self.blocking(move |b| {
+    #[tool(title = "Edit Variables and UDTs", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn vdz_variable_edit(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VariablesEditRequest>) -> Result<Json<VariablesEditResult>, CallToolResult> {
+        self.blocking_with_progress(ctx, move |b| {
             let cfg = ops(b.offline_variables(), Capability::OfflineVariables, b)?;
             let want_validate = p.validate.unwrap_or(false) && !p.dry_run;
             let before = if want_validate {
@@ -78,14 +79,14 @@ impl VijeoServer {
     }
 
     /// Exports variables offline from a `.vdz`/`.SwxCF` to Vijeo-Designer 6.3 CSV format (round-trippable with `variables_import`). Supports filtering by `folder`, `source` (`Internal`/`External`), `equipment`, `prefix`, `include_system`, `include_indirect`, and optional `save_to` path (with `overwrite`) to write the CSV directly to disk.
-    #[tool(annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false))]
-    async fn vdz_variable_export_csv(&self, Parameters(p): Parameters<VdzVariableExportCsvRequest>) -> ToolResult<VdzVariableExportCsvResult> {
-        self.blocking(move |b| ops(b.offline_variables(), Capability::OfflineVariables, b)?.vdz_variable_export_csv(&p)).await
+    #[tool(title = "Export Variables to CSV", annotations(read_only_hint = false, idempotent_hint = true, open_world_hint = false))]
+    async fn vdz_variable_export_csv(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzVariableExportCsvRequest>) -> Result<Json<VdzVariableExportCsvResult>, CallToolResult> {
+        self.blocking_with_progress(ctx, move |b| ops(b.offline_variables(), Capability::OfflineVariables, b)?.vdz_variable_export_csv(&p)).await
     }
 
     /// Checks whether a variable exists and its data type in an open project (`project`) or directly in a `.vdz` (`path`).
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn variable_lookup(&self, Parameters(p): Parameters<VariableLookupParams>) -> ToolResult<VariableLookup> {
+    #[tool(title = "Look Up Variable", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn variable_lookup(&self, Parameters(p): Parameters<VariableLookupParams>) -> Result<Json<VariableLookup>, CallToolResult> {
         self.blocking(move |b| {
             let vars = ops(b.variables(), Capability::VariableLookup, b)?;
             match (p.project, &p.path) {
@@ -101,9 +102,9 @@ impl VijeoServer {
     }
 
     /// Variable cross-references (`path` or `project`), unused variables (`only_unused`), and broken links (`only_broken`), with pagination (`limit`/`offset`).
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn vdz_cross_references(&self, Parameters(p): Parameters<VdzCrossReferencesParams>) -> ToolResult<XrefOut> {
-        self.blocking(move |b| {
+    #[tool(title = "Find Variable Cross-References", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn vdz_cross_references(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VdzCrossReferencesParams>) -> Result<Json<XrefOut>, CallToolResult> {
+        self.blocking_with_progress(ctx, move |b| {
             if p.only_unused && p.only_broken {
                 return Err(VijeoError::invalid("only_unused/only_broken", "specify at most one of the two"));
             }
@@ -160,14 +161,14 @@ impl VijeoServer {
     /// Writes a variables CSV in Vijeo's Export Variables format, ready for Variables › Import Variables.
     /// Validates types, addresses, initial values, and alarms; with `project`, warns about existing names and
     /// unknown scan groups. Does not import anything into the project.
-    #[tool(annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
-    async fn variables_generate_csv(&self, Parameters(p): Parameters<VariableCsvRequest>) -> ToolResult<VariableCsvResult> {
+    #[tool(title = "Generate Variables CSV", annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    async fn variables_generate_csv(&self, Parameters(p): Parameters<VariableCsvRequest>) -> Result<Json<VariableCsvResult>, CallToolResult> {
         self.blocking(move |b| ops(b.files(), Capability::VariableCsv, b)?.variables_csv(&p)).await
     }
 
     /// Bulk-imports variables from CSV (`csv` / `csv_text`) or `variables`: offline into a `.vdz` (`path`, with `save_as`/`overwrite`/`dry_run`) or into an open project (`project`, via UI `Import Variables`).
-    #[tool(annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
-    async fn variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VariablesImportParams>) -> ToolResult<VariablesImportOut> {
+    #[tool(title = "Import Variables from CSV", annotations(destructive_hint = true, idempotent_hint = false, open_world_hint = false))]
+    async fn variables_import(&self, ctx: RequestContext<RoleServer>, Parameters(p): Parameters<VariablesImportParams>) -> Result<Json<VariablesImportOut>, CallToolResult> {
         let offline_only = self.state.profile.is_offline_only();
         self.blocking_with_progress(ctx, move |b| match (p.project, p.path) {
             (Some(id), None) => {

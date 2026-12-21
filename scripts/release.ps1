@@ -163,10 +163,10 @@ Get-ChildItem $Stage -Recurse -File | ForEach-Object {
 if ($Publish) {
     Step "Creating release $Tag and uploading assets"
     $notes = @"
-MCP server for Vijeo-Designer 6.3, version $Version.
+MCP server for Vijeo-Designer 6.2 SP9 / 6.3, version $Version.
 
-- ``$Name.exe``: Windows x64. Requires Vijeo-Designer 6.3 installed and an interactive desktop session for online tools.
-- ``$BridgeName.exe``: native 32-bit COM bridge for compiling scripts via ``ScriptEngine.dll``.
+- ``$Name.exe``: Windows x64. Supports Vijeo-Designer 6.2 SP9 (``6.2.9.36``) and 6.3 (``6.3.0.103``), pure offline mode without Vijeo installed, granular offline capabilities, and runtime version switching via ``vijeo_select_version``.
+- ``$BridgeName.exe``: native 32-bit COM bridge for compiling scripts via ``ScriptEngine.dll`` with dynamic TypeLib GUID resolution.
 
 Extract and register the executable in your agent (see README).
 "@

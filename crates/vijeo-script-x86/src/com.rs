@@ -16,6 +16,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoUninitialize,
     IClassFactory, IConnectionPoint, IConnectionPointContainer,
 };
+use windows::Win32::System::Ole::{LoadTypeLibEx, REGKIND_NONE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW, SetDllDirectoryW,
 };
@@ -25,12 +26,133 @@ use crate::tables::{ApiTables, BatchSymbols, TAG_TYPES};
 /// Raw COM `BSTR` pointer (`*const u16`). Null represents an empty string.
 type RawBstr = *const u16;
 
-// CLSID / IID constants from ScriptEngine.dll (see script_compile.ps1).
-const CLSID_PDSL_VALIDATE: GUID = GUID::from_u128(0x79575a22_58cd_4980_890b_803e6b29ccea);
-const IID_ISCRIPT_VALIDATE: GUID = GUID::from_u128(0x8890a1b1_c4a6_41c7_ad6b_44f7746c3d76);
-const IID_ISCRIPT_VALIDATE_EVENT: GUID = GUID::from_u128(0x9e100f5b_98f3_46f2_88f1_10fc2c1da2ca);
-const IID_IOBJECT_METHOD_VALIDATE: GUID = GUID::from_u128(0xdf1bac2b_c11d_49b4_accc_128b4f933559);
-const IID_IOBJECT_METHOD_VALIDATE2: GUID = GUID::from_u128(0xb134325e_cc50_4974_a437_2b41c0c04a7c);
+/// COM CLSID/IID set for a specific `ScriptEngine.dll` build.
+///
+/// Each Vijeo-Designer version (6.2.0, 6.2.9 SP9, 6.3.0, ...) generates fresh GUIDs for side-by-side
+/// coexistence while keeping identical COM vtable layouts. We resolve the public GUIDs dynamically
+/// from `ScriptEngine.dll`'s embedded TypeLib (`LoadTypeLibEx(..., REGKIND_NONE)`) and discover the
+/// internal `IObjectMethodValidate2` IID via a known-build table plus MIDL `_i.c` sequence scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScriptEngineGuids {
+    clsid_pdsl_validate: GUID,
+    iid_script_validate: GUID,
+    iid_script_validate_event: GUID,
+    iid_object_method_validate: GUID,
+    iid_object_method_validate2: GUID,
+}
+
+// Verified Vijeo-Designer 6.3 (`6.3.0.103`) GUIDs (default fallback when `frame_dir` is omitted).
+const VD63_GUIDS: ScriptEngineGuids = ScriptEngineGuids {
+    clsid_pdsl_validate: GUID::from_u128(0x79575a22_58cd_4980_890b_803e6b29ccea),
+    iid_script_validate: GUID::from_u128(0x8890a1b1_c4a6_41c7_ad6b_44f7746c3d76),
+    iid_script_validate_event: GUID::from_u128(0x9e100f5b_98f3_46f2_88f1_10fc2c1da2ca),
+    iid_object_method_validate: GUID::from_u128(0xdf1bac2b_c11d_49b4_accc_128b4f933559),
+    iid_object_method_validate2: GUID::from_u128(0xb134325e_cc50_4974_a437_2b41c0c04a7c),
+};
+
+// Verified Vijeo-Designer 6.2 SP9 (`6.2.9.36`) internal `IObjectMethodValidate` -> `IObjectMethodValidate2` pair.
+const VD62_SP9_IID_OBJECT_METHOD_VALIDATE: GUID = GUID::from_u128(0x776a525d_371a_428c_a193_56fe598d4b42);
+const VD62_SP9_IID_OBJECT_METHOD_VALIDATE2: GUID = GUID::from_u128(0x475b3b25_b91b_4b07_b42b_b17be9ff4461);
+
+fn guid_to_le_bytes(g: &GUID) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&g.data1.to_le_bytes());
+    out[4..6].copy_from_slice(&g.data2.to_le_bytes());
+    out[6..8].copy_from_slice(&g.data3.to_le_bytes());
+    out[8..16].copy_from_slice(&g.data4);
+    out
+}
+
+fn guid_from_le_bytes(b: &[u8]) -> GUID {
+    GUID::from_values(
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+    )
+}
+
+/// Locates the internal (non-TypeLib) `IID_IObjectMethodValidate2` in `ScriptEngine.dll`.
+///
+/// MIDL emits `_i.c` interface IIDs in IDL declaration order:
+/// `[IID_IScriptValidate, IID_IScriptValidateEvent, IID_IObjectMethodValidate, IID_IObjectMethodValidate2]`.
+fn find_object_method_validate2_iid(
+    dll_path: &Path,
+    iid_script_validate: GUID,
+    iid_script_validate_event: GUID,
+    iid_object_method_validate: GUID,
+) -> GUID {
+    if iid_object_method_validate == VD63_GUIDS.iid_object_method_validate {
+        return VD63_GUIDS.iid_object_method_validate2;
+    }
+    if iid_object_method_validate == VD62_SP9_IID_OBJECT_METHOD_VALIDATE {
+        return VD62_SP9_IID_OBJECT_METHOD_VALIDATE2;
+    }
+    if let Ok(bytes) = std::fs::read(dll_path) {
+        let mut prefix = [0u8; 48];
+        prefix[0..16].copy_from_slice(&guid_to_le_bytes(&iid_script_validate));
+        prefix[16..32].copy_from_slice(&guid_to_le_bytes(&iid_script_validate_event));
+        prefix[32..48].copy_from_slice(&guid_to_le_bytes(&iid_object_method_validate));
+        if let Some(pos) = bytes.windows(48).position(|w| w == prefix) {
+            if let Some(next) = bytes.get(pos + 48..pos + 64) {
+                return guid_from_le_bytes(next);
+            }
+        }
+    }
+    VD63_GUIDS.iid_object_method_validate2
+}
+
+/// Resolves the `ScriptEngine.dll` COM GUIDs from its embedded TypeLib (without mutating the registry).
+fn resolve_guids(dll_path: &Path) -> ScriptEngineGuids {
+    let path_h = HSTRING::from(dll_path.as_os_str());
+    let Ok(tlb) = (unsafe { LoadTypeLibEx(&path_h, REGKIND_NONE) }) else {
+        return VD63_GUIDS;
+    };
+
+    let mut clsid_pdsl_validate = None;
+    let mut iid_script_validate = None;
+    let mut iid_script_validate_event = None;
+    let mut iid_object_method_validate = None;
+
+    let count = unsafe { tlb.GetTypeInfoCount() };
+    for i in 0..count {
+        let Ok(ti) = (unsafe { tlb.GetTypeInfo(i) }) else { continue };
+        let mut name = BSTR::new();
+        let doc_ok = unsafe { ti.GetDocumentation(-1, Some(&mut name), None, ptr::null_mut(), None) }.is_ok();
+        if !doc_ok {
+            continue;
+        }
+        let Ok(ta_ptr) = (unsafe { ti.GetTypeAttr() }) else { continue };
+        let guid = unsafe { (*ta_ptr).guid };
+        unsafe { ti.ReleaseTypeAttr(ta_ptr) };
+
+        match name.to_string().as_str() {
+            "PDSLValidate" => clsid_pdsl_validate = Some(guid),
+            "IScriptValidate" => iid_script_validate = Some(guid),
+            "IScriptValidateEvent" => iid_script_validate_event = Some(guid),
+            "IObjectMethodValidate" => iid_object_method_validate = Some(guid),
+            _ => {}
+        }
+    }
+
+    if let (Some(clsid), Some(iv), Some(ie), Some(iomv)) = (
+        clsid_pdsl_validate,
+        iid_script_validate,
+        iid_script_validate_event,
+        iid_object_method_validate,
+    ) {
+        let iomv2 = find_object_method_validate2_iid(dll_path, iv, ie, iomv);
+        ScriptEngineGuids {
+            clsid_pdsl_validate: clsid,
+            iid_script_validate: iv,
+            iid_script_validate_event: ie,
+            iid_object_method_validate: iomv,
+            iid_object_method_validate2: iomv2,
+        }
+    } else {
+        VD63_GUIDS
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScriptMessage {
@@ -156,6 +278,7 @@ struct IScriptValidateEventVtbl {
 struct SinkCom {
     vtbl: *const IScriptValidateEventVtbl,
     refs: AtomicU32,
+    iid_event: GUID,
     errors: RefCell<Vec<ScriptMessage>>,
     warnings: RefCell<Vec<ScriptMessage>>,
 }
@@ -169,10 +292,11 @@ static SINK_VTBL: IScriptValidateEventVtbl = IScriptValidateEventVtbl {
 };
 
 impl SinkCom {
-    fn new() -> *mut Self {
+    fn new(iid_event: GUID) -> *mut Self {
         Box::into_raw(Box::new(Self {
             vtbl: &SINK_VTBL,
             refs: AtomicU32::new(1),
+            iid_event,
             errors: RefCell::new(Vec::new()),
             warnings: RefCell::new(Vec::new()),
         }))
@@ -187,8 +311,9 @@ unsafe extern "system" fn sink_qi(this: *mut c_void, riid: *const GUID, ppv: *mu
         unsafe { *ppv = null_mut() };
         return E_NOINTERFACE;
     }
+    let me = unsafe { &*(this as *const SinkCom) };
     let iid = unsafe { *riid };
-    if iid == IUnknown::IID || iid == IID_ISCRIPT_VALIDATE_EVENT {
+    if iid == IUnknown::IID || iid == me.iid_event {
         unsafe { sink_add_ref(this) };
         unsafe { *ppv = this };
         S_OK
@@ -297,6 +422,8 @@ struct IObjectMethodValidate2Vtbl {
 struct ValidatorCom {
     vtbl: *const IObjectMethodValidate2Vtbl,
     refs: AtomicU32,
+    iid_validate: GUID,
+    iid_validate2: GUID,
     tables: *const ApiTables,
     symbols: BatchSymbols,
 }
@@ -336,10 +463,12 @@ static VALIDATOR_VTBL: IObjectMethodValidate2Vtbl = IObjectMethodValidate2Vtbl {
 
 impl ValidatorCom {
     /// Creates a COM validator. Caller must ensure `tables` outlives this COM object.
-    fn new(tables: &ApiTables, symbols: BatchSymbols) -> *mut Self {
+    fn new(guids: &ScriptEngineGuids, tables: &ApiTables, symbols: BatchSymbols) -> *mut Self {
         Box::into_raw(Box::new(Self {
             vtbl: &VALIDATOR_VTBL,
             refs: AtomicU32::new(1),
+            iid_validate: guids.iid_object_method_validate,
+            iid_validate2: guids.iid_object_method_validate2,
             tables: tables as *const ApiTables,
             symbols,
         }))
@@ -354,8 +483,9 @@ unsafe extern "system" fn val_qi(this: *mut c_void, riid: *const GUID, ppv: *mut
         unsafe { *ppv = null_mut() };
         return E_NOINTERFACE;
     }
+    let me = unsafe { &*(this as *const ValidatorCom) };
     let iid = unsafe { *riid };
-    if iid == IUnknown::IID || iid == IID_IOBJECT_METHOD_VALIDATE || iid == IID_IOBJECT_METHOD_VALIDATE2 {
+    if iid == IUnknown::IID || iid == me.iid_validate || iid == me.iid_validate2 {
         unsafe { val_add_ref(this) };
         unsafe { *ppv = this };
         S_OK
@@ -639,6 +769,7 @@ impl Drop for DllGuard {
 }
 
 pub struct ScriptEngine {
+    guids: ScriptEngineGuids,
     validate: *mut IScriptValidateRaw,
     cp: IConnectionPoint,
     _unk: IUnknown,
@@ -651,18 +782,24 @@ pub struct ScriptEngine {
 impl ScriptEngine {
     /// Initializes COM and instantiates `PDSLValidate`.
     ///
-    /// When `frame_dir` is provided and contains `ScriptEngine.dll`, loads that exact DLL
-    /// in-process via `DllGetClassObject` (allowing side-by-side Vijeo versions such as 6.2/6.3/6.4
-    /// without colliding on the machine's global COM registry entry), falling back to `CoCreateInstance`
-    /// if direct loading fails.
+    /// When `frame_dir` is provided and contains `ScriptEngine.dll`, resolves its COM GUIDs from
+    /// its embedded TypeLib and loads that exact DLL in-process via `DllGetClassObject` (allowing
+    /// side-by-side Vijeo versions such as 6.2/6.2.9/6.3/6.4 without colliding on the machine's
+    /// global COM registry entry), falling back to `CoCreateInstance` if direct loading fails.
     pub fn init(frame_dir: Option<&Path>) -> Result<Self, String> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_err() {
             return Err(format!("CoInitializeEx failed: 0x{:08x}", hr.0 as u32));
         }
         let com = ComGuard;
-        let (dll, unk, validate, cp) = Self::create_inner(frame_dir)?;
+        let guids = frame_dir
+            .map(|d| d.join("ScriptEngine.dll"))
+            .filter(|p| p.is_file())
+            .map(|p| resolve_guids(&p))
+            .unwrap_or(VD63_GUIDS);
+        let (dll, unk, validate, cp) = Self::create_inner(frame_dir, &guids)?;
         Ok(Self {
+            guids,
             validate,
             cp,
             _unk: unk,
@@ -671,7 +808,7 @@ impl ScriptEngine {
         })
     }
 
-    fn create_from_frame_dir(frame_dir: &Path) -> Result<(DllGuard, IUnknown), String> {
+    fn create_from_frame_dir(frame_dir: &Path, guids: &ScriptEngineGuids) -> Result<(DllGuard, IUnknown), String> {
         let dll_path = frame_dir.join("ScriptEngine.dll");
         if !dll_path.is_file() {
             return Err(format!("{} not found", dll_path.display()));
@@ -688,7 +825,7 @@ impl ScriptEngine {
         let get_class_object: DllGetClassObjectFn = unsafe { std::mem::transmute(proc) };
 
         let mut raw_factory: *mut c_void = null_mut();
-        let hr = unsafe { get_class_object(&CLSID_PDSL_VALIDATE, &IClassFactory::IID, &mut raw_factory) };
+        let hr = unsafe { get_class_object(&guids.clsid_pdsl_validate, &IClassFactory::IID, &mut raw_factory) };
         if hr.is_err() || raw_factory.is_null() {
             return Err(format!("DllGetClassObject(PDSLValidate) failed: 0x{:08x}", hr.0 as u32));
         }
@@ -699,26 +836,29 @@ impl ScriptEngine {
         Ok((guard, unk))
     }
 
-    fn create_inner(frame_dir: Option<&Path>) -> Result<(Option<DllGuard>, IUnknown, *mut IScriptValidateRaw, IConnectionPoint), String> {
+    fn create_inner(
+        frame_dir: Option<&Path>,
+        guids: &ScriptEngineGuids,
+    ) -> Result<(Option<DllGuard>, IUnknown, *mut IScriptValidateRaw, IConnectionPoint), String> {
         let (dll, unk) = match frame_dir {
-            Some(dir) => match Self::create_from_frame_dir(dir) {
+            Some(dir) => match Self::create_from_frame_dir(dir, guids) {
                 Ok((g, u)) => (Some(g), u),
                 Err(direct_err) => {
                     let _ = trace_log(S_FALSE, &format!("direct ScriptEngine.dll load failed ({direct_err}); falling back to CoCreateInstance"));
-                    let u: IUnknown = unsafe { CoCreateInstance(&CLSID_PDSL_VALIDATE, None, CLSCTX_INPROC_SERVER) }
+                    let u: IUnknown = unsafe { CoCreateInstance(&guids.clsid_pdsl_validate, None, CLSCTX_INPROC_SERVER) }
                         .map_err(|e| format!("direct load failed ({direct_err}); CoCreateInstance(PDSLValidate) failed: {e}"))?;
                     (None, u)
                 }
             },
             None => {
-                let u: IUnknown = unsafe { CoCreateInstance(&CLSID_PDSL_VALIDATE, None, CLSCTX_INPROC_SERVER) }
+                let u: IUnknown = unsafe { CoCreateInstance(&guids.clsid_pdsl_validate, None, CLSCTX_INPROC_SERVER) }
                     .map_err(|e| format!("CoCreateInstance(PDSLValidate) failed: {e}"))?;
                 (None, u)
             }
         };
 
         let mut raw_validate: *mut c_void = null_mut();
-        let hr = unsafe { unk.query(&IID_ISCRIPT_VALIDATE, &mut raw_validate) };
+        let hr = unsafe { unk.query(&guids.iid_script_validate, &mut raw_validate) };
         if hr.is_err() || raw_validate.is_null() {
             return Err(format!("QueryInterface(IScriptValidate) failed: 0x{:08x}", hr.0 as u32));
         }
@@ -731,7 +871,7 @@ impl ScriptEngine {
             format!("QueryInterface(IConnectionPointContainer) failed: {e}")
         })?;
 
-        let cp = unsafe { cpc.FindConnectionPoint(&IID_ISCRIPT_VALIDATE_EVENT) }.map_err(|e| {
+        let cp = unsafe { cpc.FindConnectionPoint(&guids.iid_script_validate_event) }.map_err(|e| {
             unsafe {
                 let vtbl = &*(*(raw_validate as *mut IScriptValidateRaw)).vtbl;
                 (vtbl.release)(raw_validate);
@@ -748,7 +888,7 @@ impl ScriptEngine {
         symbols: BatchSymbols,
         scripts: &[String],
     ) -> Result<Vec<CompileResult>, String> {
-        let validator = ValidatorCom::new(tables, symbols);
+        let validator = ValidatorCom::new(&self.guids, tables, symbols);
         let mut results = Vec::with_capacity(scripts.len());
 
         let outcome: Result<(), String> = (|| {
@@ -757,7 +897,7 @@ impl ScriptEngine {
                 let normalized = format!("{}\r\n", raw_src.replace("\r\n", "\n").replace('\n', "\r\n"));
                 let _ = trace_log(S_OK, &format!("=== {}", normalized.replace("\r\n", "\\n")));
 
-                let sink = SinkCom::new();
+                let sink = SinkCom::new(self.guids.iid_script_validate_event);
                 // Borrow `sink` as `&IUnknown` without transferring our owning reference.
                 let sink_borrowed = std::mem::ManuallyDrop::new(unsafe { IUnknown::from_raw(sink as *mut c_void) });
                 let cookie = unsafe { self.cp.Advise(&*sink_borrowed) }

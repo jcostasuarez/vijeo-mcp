@@ -350,7 +350,7 @@ fn map_script_msg(m: script::Message) -> ScriptCompilerMessage {
 
 impl Vd63Backend {
     pub(super) fn run_vdz_scripts(&self, req: &VdzScriptsRequest) -> VijeoResult<VdzScriptsResult> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineActions)?;
         let mut notes = vec![
             "Vijeo-Designer 6.3 has no standalone User Functions / Script Library subsystem in .SwxCF (supports_user_functions=false); all scripts reside inside action 0x5A operations.".to_owned(),
         ];
@@ -769,7 +769,7 @@ pub(super) fn apply_resource_edit_ops_on_cfb(
 
 impl Vd63Backend {
     pub(super) fn run_vdz_resource_edit(&self, req: &VdzResourceEditRequest) -> VijeoResult<VdzResourceEditResult> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineSubsystems)?;
         check_vdz_input("path", &req.path)?;
         let (dest, mut notes) = self.prepare_vdz_write(&req.path, req.save_as.as_deref(), req.overwrite)?;
         let mut cfb = self.swx_cache.open_vdz(&req.path)?;
@@ -889,7 +889,7 @@ fn map_tc_param(p: panel_ops::ToolchestBindableParam) -> ToolchestBindableParamI
 
 impl Vd63Backend {
     pub(super) fn run_vdz_toolchest(&self, req: &VdzToolchestRequest) -> VijeoResult<VdzToolchestResult> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineSubsystems)?;
         let frame_dir = (!self.inst.frame_dir.as_os_str().is_empty()).then_some(self.inst.frame_dir.as_path());
         let roots = resolve_toolchest_roots(&req.roots, frame_dir);
         let mut notes = Vec::new();
@@ -1207,7 +1207,7 @@ pub(super) fn coalesce_data_ops(ops: &[vdz::DataFileOp]) -> Vec<vdz::DataFileOp>
 
 impl Vd63Backend {
     pub(super) fn run_vdz_data_files(&self, req: &VdzDataFilesRequest) -> VijeoResult<VdzDataFilesResult> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineSubsystems)?;
         if req.spec.op == DataFilesOp::List {
             check_vdz_or_swx_input("path", &req.path)?;
             let mut cfb = self.open_vdz_or_swx(&req.path)?;
@@ -1520,7 +1520,7 @@ pub(super) fn apply_function_keys_on_cfb(
 
 impl Vd63Backend {
     pub(super) fn run_vdz_function_keys(&self, req: &VdzFunctionKeysRequest) -> VijeoResult<VdzFunctionKeysResult> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineSubsystems)?;
         let is_read = matches!(req.spec.op, FunctionKeysOp::List | FunctionKeysOp::ListIlluminated);
         if is_read {
             check_vdz_or_swx_input("path", &req.path)?;
@@ -1804,7 +1804,7 @@ pub(super) fn apply_peripherals_on_cfb(
 
 impl Vd63Backend {
     pub(super) fn run_vdz_peripherals(&self, req: &VdzPeripheralsRequest) -> VijeoResult<VdzPeripheralsResult> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineSubsystems)?;
         if req.spec.op == PeripheralsOp::Read {
             check_vdz_or_swx_input("path", &req.path)?;
             let mut cfb = self.open_vdz_or_swx(&req.path)?;

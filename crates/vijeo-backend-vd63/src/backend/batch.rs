@@ -196,7 +196,7 @@ fn enrich_step_error(idx: usize, total: usize, kind: &str, err: VijeoError) -> V
 
 impl Vd63Backend {
     pub(super) fn run_vdz_batch(&self, req: &VdzBatchRequest) -> VijeoResult<VdzBatchResult> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineBatch)?;
         check_vdz_input("path", &req.path)?;
         if req.steps.is_empty() {
             return Err(VijeoError::invalid("steps", "no steps to execute"));
@@ -988,6 +988,7 @@ impl Vd63Backend {
 }
 
 #[cfg(test)]
+#[allow(unused_variables)]
 mod tests {
     use super::*;
 
@@ -1022,7 +1023,7 @@ mod tests {
         let before_bytes = std::fs::read(&work).unwrap();
 
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
 
         // Deleting a referenced panel with force=true leaves dangling references (Error 2010),
         // which triggers a regression in the parity validator and must perform an atomic rollback.
@@ -1040,7 +1041,7 @@ mod tests {
             fail_on_validation_errors: true,
             dry_run: false,
         };
-        let err = cfg.vdz_batch(&req).expect_err("should roll back on validation regression");
+        let err = analysis_ops.vdz_batch(&req).expect_err("should roll back on validation regression");
         let msg = err.to_string();
         assert!(msg.contains("nothing was written") && msg.contains("new error(s)"), "{msg}");
         assert_eq!(std::fs::read(&work).unwrap(), before_bytes, "the .vdz must not be modified after rollback");
@@ -1061,7 +1062,7 @@ mod tests {
         std::fs::copy(&corpus, &work).unwrap();
 
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
 
         // 1. Add LAB3_PLC_MT and give it a different word_order (4 vs 6) via ExtendedTargetConfigChanges.
         let step_add_lab3: VdzBatchStep = serde_json::from_value(serde_json::json!({
@@ -1083,7 +1084,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let res1 = cfg
+        let res1 = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1105,7 +1106,7 @@ mod tests {
             "ip": "10.0.5.10"
         }))
         .unwrap();
-        let err = cfg
+        let err = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1129,7 +1130,7 @@ mod tests {
             "unit_id": 2
         }))
         .unwrap();
-        let res2 = cfg
+        let res2 = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1177,10 +1178,10 @@ mod tests {
         std::fs::copy(&corpus, &work).unwrap();
 
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
 
         // 1. Direct offline `vdz_panel_create` with kind = Popup (and verify folder rejection).
-        let err = cfg
+        let err = panels_ops
             .vdz_panel_create(&VdzPanelCreateRequest {
                 path: work.clone(),
                 target: None,
@@ -1194,7 +1195,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("folder"), "{err}");
 
-        let pop_res = cfg
+        let pop_res = panels_ops
             .vdz_panel_create(&VdzPanelCreateRequest {
                 path: work.clone(),
                 target: None,
@@ -1213,7 +1214,7 @@ mod tests {
         assert!(pop_res.id >= 10_001);
 
         // 2. Direct offline `vdz_panel_folder_rename` targeting existing `Folder1` by storage name `Folder0`.
-        let ren_res = cfg
+        let ren_res = panels_ops
             .vdz_panel_folder_rename(&VdzPanelFolderRenameRequest {
                 path: work.clone(),
                 target: None,
@@ -1238,7 +1239,7 @@ mod tests {
             { "step": "panel_folder_rename", "group": "base", "path": "TempDir", "new_name": "DirFinal" }
         ]))
         .unwrap();
-        let batch_res = cfg
+        let batch_res = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1255,13 +1256,13 @@ mod tests {
         assert!(batch_res.step_summaries[0].contains("PopupBatch\\Panel1"), "{:?}", batch_res.step_summaries);
         assert!(batch_res.step_summaries[2].contains("DirFinal"), "{:?}", batch_res.step_summaries);
 
-        let screens = cfg.file_screens(&work, None).unwrap();
+        let screens = panels_ops.file_screens(&work, None).unwrap();
         assert!(screens.iter().any(|s| s.group == "Popup Windows" && s.window.as_deref() == Some("PopupDirect")));
         assert!(screens.iter().any(|s| s.group == "Popup Windows" && s.window.as_deref() == Some("PopupBatch")));
         assert!(screens.iter().any(|s| s.group == "Base Panels" && s.path == "CarpetaRenombrada\\Panel5"));
 
         // 4. Make PopupDirect a multi-panel popup window, test dry_run + direct vdz_panel_rename + batch panel_rename with kind="popup".
-        cfg.vdz_panel_clone(&VdzPanelCloneRequest {
+        panels_ops.vdz_panel_clone(&VdzPanelCloneRequest {
             path: work.clone(),
             target: None,
             group: Some("Popup Windows".into()),
@@ -1279,7 +1280,7 @@ mod tests {
         })
         .unwrap();
 
-        let dry = cfg
+        let dry = panels_ops
             .vdz_panel_rename(&VdzPanelRenameRequest {
                 path: work.clone(),
                 target: None,
@@ -1296,7 +1297,7 @@ mod tests {
         assert_eq!(dry.old_path, "PopupDirect");
         assert_eq!(dry.name, "PopupDryRun");
 
-        let direct_ren = cfg
+        let direct_ren = panels_ops
             .vdz_panel_rename(&VdzPanelRenameRequest {
                 path: work.clone(),
                 target: None,
@@ -1319,7 +1320,7 @@ mod tests {
             { "step": "panel_rename", "kind": "popup", "panel": "PopupBatchRenamed\\Panel2", "new_name": "Panel2Renamed" }
         ]))
         .unwrap();
-        let batch_ren = cfg
+        let batch_ren = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1333,7 +1334,7 @@ mod tests {
             .unwrap();
         assert!(batch_ren.written);
         assert_eq!(batch_ren.steps_executed, 2);
-        let screens_after = cfg.file_screens(&work, None).unwrap();
+        let screens_after = panels_ops.file_screens(&work, None).unwrap();
         assert_eq!(
             screens_after
                 .iter()
@@ -1355,7 +1356,7 @@ mod tests {
             return;
         }
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
         let dir = std::env::temp_dir().join("vijeo-mcp-test-scan-modes");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1371,7 +1372,7 @@ mod tests {
             "dry_run": true
         }))
         .unwrap();
-        let dry_res = cfg.vdz_scangroup_edit(&dry).unwrap();
+        let dry_res = io_ops.vdz_scangroup_edit(&dry).unwrap();
         assert!(!dry_res.written);
         assert_eq!(dry_res.scan_group.scan_rate_ms, Some(90_000));
         assert_eq!(dry_res.scan_group.scan_mode, Some(ScanRateMode::UserDefined));
@@ -1384,7 +1385,7 @@ mod tests {
             "scan_interval": "00:10"
         }))
         .unwrap();
-        let edit_res = cfg.vdz_scangroup_edit(&edit_req).unwrap();
+        let edit_res = io_ops.vdz_scangroup_edit(&edit_req).unwrap();
         assert!(edit_res.written);
         assert_eq!(edit_res.scan_group.scan_rate_ms, Some(10_000));
         assert_eq!(edit_res.scan_group.scan_rate_display.as_deref(), Some("UserDefined (00:10)"));
@@ -1400,7 +1401,7 @@ mod tests {
         assert_eq!(cfg_res.target.drivers[0].equipment[0].scan_group_details[0].scan_mode, Some(ScanRateMode::Fast));
 
         // 4. vdz_overview reports real scan group name and formatted scan rate (not raw "ScanGroup1").
-        let ov = cfg.overview_file(&work, None).unwrap();
+        let ov = analysis_ops.overview_file(&work, None).unwrap();
         assert_eq!(ov.targets[0].equipment[0].scan_groups, vec!["ModbusEquipment01SG01"]);
         assert_eq!(ov.targets[0].equipment[0].scan_rate.as_deref(), Some("Fast (50 ms)"));
 
@@ -1434,7 +1435,7 @@ mod tests {
             }
         ]))
         .unwrap();
-        let batch_res = cfg
+        let batch_res = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1450,7 +1451,7 @@ mod tests {
         assert_eq!(batch_res.steps_executed, 3);
 
         // 6. vdz_equipment_remove refuses while LAB5_Status still references LAB5_PLC_MT (prevents Error 1110).
-        let rem_err = cfg
+        let rem_err = io_ops
             .vdz_equipment_remove(&VdzEquipmentRemoveRequest {
                 path: work.clone(),
                 target: None,
@@ -1469,8 +1470,8 @@ mod tests {
             "edits": [{ "op": "delete", "name": "LAB5_Status", "force": true }]
         }))
         .unwrap();
-        cfg.edit_file_variables(&del_req).unwrap();
-        let rem_ok = cfg
+        vars_ops.edit_file_variables(&del_req).unwrap();
+        let rem_ok = io_ops
             .vdz_equipment_remove(&VdzEquipmentRemoveRequest {
                 path: work.clone(),
                 target: None,
@@ -1514,10 +1515,10 @@ mod tests {
         std::fs::write(&splash, b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xD9").unwrap();
 
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
 
         // Discover an existing base panel ID and text/shape object to verify scaling + font + security logout.
-        let screens_before = cfg.file_screens(&work, None).unwrap();
+        let screens_before = panels_ops.file_screens(&work, None).unwrap();
         let first_base = screens_before.iter().find(|s| s.group == screens::BASE).unwrap().clone();
 
         let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
@@ -1594,7 +1595,7 @@ mod tests {
         ]))
         .unwrap();
 
-        let res = cfg
+        let res = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1630,13 +1631,13 @@ mod tests {
         assert!(za.by_name("DataFilesBackup/T_1/Splash.jpg").is_ok());
 
         // 2. Verify popup window dimensions in vdz_panel_list (ScreenInfo).
-        let screens_after = cfg.file_screens(&work, None).unwrap();
+        let screens_after = panels_ops.file_screens(&work, None).unwrap();
         let pop = screens_after.iter().find(|s| s.window.as_deref() == Some("PopAlarma")).unwrap();
         assert_eq!(pop.window_width, Some(260));
         assert_eq!(pop.window_height, Some(180));
 
         // 3. Verify scaled geometry + scaled font on Title55.
-        let objs = cfg.file_panel_objects(&work, None, None, &first_base.path).unwrap();
+        let objs = panels_ops.file_panel_objects(&work, None, None, &first_base.path).unwrap();
         let title = objs.objects.iter().find(|o| o.name == "Title55").unwrap();
         assert_eq!((title.left, title.top, title.width, title.height), (10, 10, 100, 20));
         assert!(
@@ -1646,7 +1647,7 @@ mod tests {
         );
 
         // 4. Verify security logout panel & inactivity timeout.
-        let subs = cfg.file_subsystems(&work, None, SubsystemSection::Security).unwrap();
+        let subs = subs_ops.file_subsystems(&work, None, SubsystemSection::Security).unwrap();
         let sc = subs.security.unwrap().config.expect("security config");
         assert!(sc.target_security_enabled);
         assert!(sc.inactivity_timeout_enabled);
@@ -1703,10 +1704,10 @@ mod tests {
         std::fs::write(&bmp_path, tiny_bmp_2x2()).unwrap();
 
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
 
         // Read existing language & first translation row ID before editing.
-        let lang_before = cfg.file_languages(&work, None, true).unwrap();
+        let lang_before = subs_ops.file_languages(&work, None, true).unwrap();
         assert_eq!(lang_before.languages.len(), 1);
         let first_str_id = lang_before
             .translations
@@ -1844,7 +1845,7 @@ mod tests {
         ]))
         .unwrap();
 
-        let res = cfg
+        let res = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -1868,7 +1869,7 @@ mod tests {
         );
 
         // Verify P0 #2 security persistence.
-        let subs = cfg.file_subsystems(&work, None, SubsystemSection::Security).unwrap();
+        let subs = subs_ops.file_subsystems(&work, None, SubsystemSection::Security).unwrap();
         let sec = subs.security.unwrap();
         assert!(sec.groups.iter().any(|g| g.name == "Supervisors" && g.level == 4), "{:?}", sec.groups);
         let flags = subs.security_target_flags.expect("security_target_flags");
@@ -1900,11 +1901,11 @@ mod tests {
         assert_eq!(ext.target_discovery_enabled, Some(true));
 
         // Verify P0 #1 panels (master created, base moved, props read back, folder deleted).
-        let all_screens = cfg.file_screens(&work, None).unwrap();
+        let all_screens = panels_ops.file_screens(&work, None).unwrap();
         assert!(all_screens.iter().any(|s| s.group == "Master Panels" && s.name == "MasterP0"));
         assert!(all_screens.iter().any(|s| s.group == "Base Panels" && s.path == "FolderMoveDst\\PanelMoved"));
         assert!(all_screens.iter().any(|s| s.group == "Base Panels" && s.path == "FolderMoveDst\\ImportedAlarmasPanel"));
-        let props_read = cfg
+        let props_read = panels_ops
             .vdz_panel_props_edit(&VdzPanelPropsEditRequest {
                 path: work.clone(),
                 target: None,
@@ -1928,11 +1929,11 @@ mod tests {
         assert!(props_read.publish_to_webgate);
 
         // Verify P0 #4 inserted Image object on PanelMoved.
-        let objs = cfg.file_panel_objects(&work, None, Some("base"), "FolderMoveDst\\PanelMoved").unwrap();
+        let objs = panels_ops.file_panel_objects(&work, None, Some("base"), "FolderMoveDst\\PanelMoved").unwrap();
         assert!(objs.objects.iter().any(|o| o.name == "LogoP0" && o.kind == "Image"), "{:?}", objs.objects);
 
         // Verify P0 #5 languages & translations persisted.
-        let lang_after = cfg.file_languages(&work, None, true).unwrap();
+        let lang_after = subs_ops.file_languages(&work, None, true).unwrap();
         assert_eq!(lang_after.languages.len(), 2);
         let es = lang_after.languages.iter().find(|l| l.name == "Spanish").expect("Spanish");
         assert!(es.is_initial && es.is_active);
@@ -1963,7 +1964,7 @@ mod tests {
         std::fs::copy(&corpus, &work).unwrap();
 
         let backend = crate::Vd63Factory::create_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
 
         let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::json!([
             // P1 #4: UDT add/edit/delete + in-place variable retype
@@ -2177,7 +2178,7 @@ mod tests {
         ]))
         .unwrap();
 
-        let res = cfg
+        let res = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -2194,10 +2195,10 @@ mod tests {
 
         // Verify P1 #4: retyped variable + CSV export.
         let orig_target = res.target.clone();
-        let vars = cfg.file_variables(&work, Some(&orig_target), false, false).unwrap();
+        let vars = vars_ops.file_variables(&work, Some(&orig_target), false, false).unwrap();
         let p1_val = vars.iter().find(|v| v.name == "P1Val").expect("P1Val");
         assert_eq!(p1_val.data_type, "REAL");
-        let csv_res = cfg
+        let csv_res = vars_ops
             .vdz_variable_export_csv(&VdzVariableExportCsvRequest {
                 path: work.clone(),
                 target: Some(orig_target.clone()),
@@ -2218,13 +2219,13 @@ mod tests {
         assert!(csv_out.is_file());
 
         // Verify P1 #1: NativeList MessageDisplay + ungrouped BoxA & LblA.
-        let objs = cfg.file_panel_objects(&work, Some(&orig_target), Some("base"), "P1Graphics").unwrap();
+        let objs = panels_ops.file_panel_objects(&work, Some(&orig_target), Some("base"), "P1Graphics").unwrap();
         assert!(objs.objects.iter().any(|o| o.name == "MsgP1"), "{:?}", objs.objects);
         assert!(objs.objects.iter().any(|o| o.name == "BoxA"), "{:?}", objs.objects);
         assert!(objs.objects.iter().any(|o| o.name == "LblA"), "{:?}", objs.objects);
 
         // Verify P1 #2: AlarmGroups via vdz_subsystems(section=alarms).
-        let subs = cfg.file_subsystems(&work, Some(&orig_target), SubsystemSection::Alarms).unwrap();
+        let subs = subs_ops.file_subsystems(&work, Some(&orig_target), SubsystemSection::Alarms).unwrap();
         let alarms = subs.alarms.expect("alarms section");
         let ag = alarms.iter().find(|a| a.name == "P1AlarmsRenamed").expect("P1AlarmsRenamed");
         assert_eq!(ag.description, "P1 Critical Alarms");
@@ -2235,7 +2236,7 @@ mod tests {
         assert!(!alarms.iter().any(|a| a.name == "P1TempAlarm"));
 
         // Verify P1 #3: Driver + multi-driver equipment + PLC Dialog Table read-back.
-        let dlg = cfg
+        let dlg = io_ops
             .vdz_plc_dialog_table(&VdzPlcDialogTableRequest {
                 path: work.clone(),
                 target: Some(orig_target.clone()),
@@ -2295,7 +2296,7 @@ mod tests {
         std::fs::copy(&corpus, &work).unwrap();
 
         let backend = Vd63Backend::new_offline(&BackendConfig::default()).unwrap();
-        let cfg = backend.config().unwrap();
+        let cfg = backend.config().unwrap(); let vars_ops = backend.offline_variables().unwrap(); let panels_ops = backend.offline_panels().unwrap(); let io_ops = backend.offline_io().unwrap(); let subs_ops = backend.offline_subsystems().unwrap(); let analysis_ops = backend.offline_analysis().unwrap();
 
         let tc_roots = super::super::p2_ops::resolve_toolchest_roots(&[], None);
         let has_toolchest = !tc_roots.is_empty()
@@ -2423,7 +2424,7 @@ mod tests {
         let expected_steps = step_values.len();
         let steps: Vec<VdzBatchStep> = serde_json::from_value(serde_json::Value::Array(step_values)).unwrap();
 
-        let res = cfg
+        let res = analysis_ops
             .vdz_batch(&VdzBatchRequest {
                 path: work.clone(),
                 target: None,
@@ -2439,7 +2440,7 @@ mod tests {
         assert_eq!(res.steps_executed, expected_steps);
 
         // Verify P2 #1 & #3 via vdz_subsystems(All).
-        let subs = cfg.file_subsystems(&work, None, SubsystemSection::All).unwrap();
+        let subs = subs_ops.file_subsystems(&work, None, SubsystemSection::All).unwrap();
         let rec = subs.recipes.expect("recipes");
         assert_eq!(rec.project_identifier.as_deref(), Some("BATCH_P2"));
         assert_eq!(rec.download_to.as_deref(), Some("main_drive"));
@@ -2454,7 +2455,7 @@ mod tests {
         assert!(resources.image_resources.iter().any(|r| r.name == "BatchImg"));
 
         // Verify P2 #2 via vdz_scripts(List).
-        let scripts = cfg
+        let scripts = subs_ops
             .vdz_scripts(&VdzScriptsRequest {
                 path: work.clone(),
                 target: None,
@@ -2469,12 +2470,12 @@ mod tests {
 
         // Verify P2 #4 Toolchest object if Toolchest is installed.
         if has_toolchest {
-            let objs = cfg.file_panel_objects(&work, None, Some("base"), "Start").unwrap();
+            let objs = panels_ops.file_panel_objects(&work, None, Some("base"), "Start").unwrap();
             assert!(objs.objects.iter().any(|o| o.name == "BatchDate01"), "{:?}", objs.objects);
         }
 
         // Verify P2 #5a DataFiles in BOTH .SwxCF AND output .vdz ZIP (KeepTxt.txt present, TempTxt.txt absent!).
-        let df = cfg
+        let df = subs_ops
             .vdz_data_files(&VdzDataFilesRequest {
                 path: work.clone(),
                 target: None,
@@ -2521,7 +2522,7 @@ mod tests {
         }
 
         // Verify P2 #5b FunctionKeys & IlluminatedSwitches.
-        let fk = cfg
+        let fk = subs_ops
             .vdz_function_keys(&VdzFunctionKeysRequest {
                 path: work.clone(),
                 target: None,
@@ -2534,7 +2535,7 @@ mod tests {
         assert!(fk.function_keys.unwrap()["keys"].as_array().unwrap().iter().any(|k| k["key"] == "f2"));
 
         // Verify P2 #5c Target Peripherals.
-        let per = cfg
+        let per = subs_ops
             .vdz_peripherals(&VdzPeripheralsRequest {
                 path: work.clone(),
                 target: None,
@@ -2554,7 +2555,7 @@ mod tests {
         if illum_src.is_file() {
             let illum_work = dir.join("work_illum.vdz");
             std::fs::copy(&illum_src, &illum_work).unwrap();
-            let il_res = cfg
+            let il_res = subs_ops
                 .vdz_function_keys(&VdzFunctionKeysRequest {
                     path: illum_work.clone(),
                     target: None,

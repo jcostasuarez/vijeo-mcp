@@ -19,6 +19,9 @@ pub struct InstallationOut {
 pub struct InstallationsOut {
     pub installations: Vec<InstallationOut>,
     pub backends: Vec<String>,
+    /// Currently active backend (installed or pure offline).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_backend: Option<BackendInfo>,
     pub error: Option<String>,
 }
 
@@ -28,6 +31,22 @@ pub struct StatusOut {
     pub capabilities: CapabilitySet,
     pub status: BackendStatus,
     pub projects: Vec<ProjectSummary>,
+    /// All backends currently initialized and cached in this MCP server process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_backends: Vec<BackendInfo>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SelectVersionOut {
+    pub backend: BackendInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_backend: Option<BackendInfo>,
+    /// Whether an already-initialized backend from the pool was reused.
+    pub reused: bool,
+    pub capabilities: CapabilitySet,
+    pub exposed_tools: usize,
+    pub disabled_tools: usize,
+    pub loaded_backends: Vec<BackendInfo>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

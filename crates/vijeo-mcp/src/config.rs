@@ -9,7 +9,7 @@ pub const USAGE: &str = "\
 vijeo-mcp: MCP server (stdio) for Vijeo-Designer
 
 Options:
-  --vijeo-version <x.y>     Force using a specific Vijeo-Designer version (e.g. 6.3)
+  --vijeo-version <x.y>     Force using a specific Vijeo-Designer version (e.g. 6.2 or 6.3)
   --max-instances <n>       Maximum simultaneously open projects, one per Vijeo process (3)
   --start-timeout <s>       Maximum wait time when starting Vijeo (30)
   --call-timeout <s>        Timeout for a single operation: save, export, wizard (60)
@@ -18,9 +18,9 @@ Options:
   --protect <dir>           Directory where opening or saving is never allowed (repeatable)
   --cache-dir <dir>         Cache directory for --probe-models (%LOCALAPPDATA%\\vijeo-mcp)
   --log-file <path>         Write logs to a file instead of stderr
-  --profile <profile>       MCP tool profile: `offline-build` (default, 77 tools: 75 offline +
-                            project_build + project_show_in_vijeo), `offline` (75 pure offline),
-                            `compact` (20 core offline), or `full` (92 tools, incl. legacy UI)
+  --profile <profile>       MCP tool profile: `offline-build` (default, 78 tools: 76 offline +
+                            project_build + project_show_in_vijeo), `offline` (76 pure offline),
+                            `compact` (21 core offline), or `full` (93 tools, incl. legacy UI)
   --offline-only            Alias for `--profile offline` (hides all 17 Vijeo-Frame UI tools)
   --probe-models            Do not start the server: create and delete a target for each model in
                             Vijeo, cache which models are creatable, and exit (~15 s per model)
@@ -40,15 +40,15 @@ Logging: RUST_LOG env var (default: info). As a server, stdout is never written 
 /// Profile of tools exposed by the MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolProfile {
-    /// Default offline-first profile: all 75 offline tools plus `project_build` and `project_show_in_vijeo` (77 tools).
+    /// Default offline-first profile: all 76 offline tools plus `project_build` and `project_show_in_vijeo` (78 tools).
     /// Hides the 15 legacy Vijeo-Frame UI-editing tools.
     #[default]
     OfflineBuild,
-    /// All tools supported by the backend (92 tools, including all 17 online UI tools).
+    /// All tools supported by the backend (93 tools, including all 17 online UI tools).
     Full,
-    /// Hides all 17 tools that require `Vijeo-Frame.exe` UI (75 tools; equivalent to `--offline-only`).
+    /// Hides all 17 tools that require `Vijeo-Frame.exe` UI (76 tools; equivalent to `--offline-only`).
     Offline,
-    /// Exposes only the compact set of 20 core offline tools.
+    /// Exposes only the compact set of 21 core offline tools.
     Compact,
 }
 

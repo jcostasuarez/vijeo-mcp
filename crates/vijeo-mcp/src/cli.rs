@@ -756,8 +756,12 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
             }
         },
     };
-    let Some(cfg_ops) = backend.config() else {
-        eprintln!("--bench: selected backend '{}' does not support offline config operations", backend.info().id);
+    let (Some(var_ops), Some(panel_ops), Some(analysis_ops)) = (
+        backend.offline_variables(),
+        backend.offline_panels(),
+        backend.offline_analysis(),
+    ) else {
+        eprintln!("--bench: selected backend '{}' does not support offline benchmark operations", backend.info().id);
         return ExitCode::FAILURE;
     };
 
@@ -768,7 +772,7 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
         backend.as_ref(),
         "vdz_variable_list",
         || {},
-        || cfg_ops.file_variables(&vdz_path, None, false, false),
+        || var_ops.file_variables(&vdz_path, None, false, false),
         |vars| format!("{} variables", vars.len()),
     );
     benchmarks.push(entry);
@@ -778,7 +782,7 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
         backend.as_ref(),
         "vdz_panel_list",
         || {},
-        || cfg_ops.file_screens(&vdz_path, None),
+        || panel_ops.file_screens(&vdz_path, None),
         |screens| format!("{} panels", screens.len()),
     );
     benchmarks.push(entry);
@@ -788,7 +792,7 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
         backend.as_ref(),
         "vdz_cross_references",
         || {},
-        || cfg_ops.file_usage(&vdz_path, None, false),
+        || var_ops.file_usage(&vdz_path, None, false),
         |u| {
             let used = u.references.iter().filter(|r| !r.references.is_empty()).count();
             let unused = u.references.len().saturating_sub(used);
@@ -803,7 +807,7 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
         backend.as_ref(),
         "vdz_validate",
         || {},
-        || cfg_ops.validate_vdz(&vdz_path, &val_opts),
+        || analysis_ops.validate_vdz(&vdz_path, &val_opts),
         |r| format!("{} err, {} warn", r.errors, r.warnings),
     );
     benchmarks.push(entry);
@@ -842,7 +846,7 @@ pub fn run_bench(cfg: &Config, input: &Path, registry: &BackendRegistry) -> Exit
             backend.as_ref(),
             "vdz_panel_render",
             || {},
-            || cfg_ops.render_file_panel(&vdz_path, &opts),
+            || panel_ops.render_file_panel(&vdz_path, &opts),
             |r| format!("{} ({}x{}, {} objs, {} B)", r.panel, r.width, r.height, r.object_count, r.svg_bytes),
         );
         benchmarks.push(entry);

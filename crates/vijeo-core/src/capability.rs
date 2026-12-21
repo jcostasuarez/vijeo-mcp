@@ -25,8 +25,30 @@ pub enum Capability {
     ProjectConfig,
     /// Target download IP and equipment addresses written to the `.vdz`.
     ConfigEdit,
-    /// Variables and folders read and modified directly in the `.vdz`, without Vijeo.
+    /// Variables, folders, UDTs, cross-references, and CSV import/export directly in the `.vdz`, without Vijeo.
     OfflineVariables,
+    /// Panels, popups, folders, and graphical objects read/edited directly in the `.vdz`, without Vijeo.
+    OfflinePanels,
+    /// Offline rendering of panels from a `.vdz`/`.SwxCF` to SVG/PNG with layout issue detection.
+    OfflineRender,
+    /// Global/panel actions and target scripts read, edited, or recompiled directly in the `.vdz`.
+    OfflineActions,
+    /// Offline I/O Manager editing (drivers, equipment, scan groups, PLC Dialog Table) in the `.vdz`.
+    OfflineIo,
+    /// Offline subsystems (languages, resources, Toolchest, data files, function keys, peripherals, alarms, security, recipes, data logging).
+    OfflineSubsystems,
+    /// Offline static validation, diagnostics, diffing, unused audit, and rename/type/migration impact previews.
+    OfflineValidation,
+    /// Offline heartbeat/state simulation and invariant diagnosis (`vdz_simulate`).
+    OfflineSimulation,
+    /// Offline legacy project repair (`vdz_repair`).
+    OfflineRepair,
+    /// Offline target listing, cloning, and deletion (`vdz_target_lifecycle`).
+    OfflineTargets,
+    /// Offline executive overview, semantic diff, and Markdown documentation export.
+    OfflineAnalysis,
+    /// Atomic multi-step transactional offline batching (`vdz_batch`).
+    OfflineBatch,
     /// Copy, rename, and send `.vdz` files to the Recycle Bin, without Vijeo.
     VdzFiles,
     /// Validate a `.vxml` file against the installation's `public.xsd`, without Vijeo.
@@ -54,7 +76,23 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Capability; 22] = [
+    /// Granular offline `.vdz`/`.SwxCF` domain capabilities.
+    pub const OFFLINE_CAPABILITIES: [Capability; 12] = [
+        Capability::OfflineVariables,
+        Capability::OfflinePanels,
+        Capability::OfflineRender,
+        Capability::OfflineActions,
+        Capability::OfflineIo,
+        Capability::OfflineSubsystems,
+        Capability::OfflineValidation,
+        Capability::OfflineSimulation,
+        Capability::OfflineRepair,
+        Capability::OfflineTargets,
+        Capability::OfflineAnalysis,
+        Capability::OfflineBatch,
+    ];
+
+    pub const ALL: [Capability; 33] = [
         Capability::ProjectLifecycle,
         Capability::TargetManage,
         Capability::Build,
@@ -65,6 +103,17 @@ impl Capability {
         Capability::ProjectConfig,
         Capability::ConfigEdit,
         Capability::OfflineVariables,
+        Capability::OfflinePanels,
+        Capability::OfflineRender,
+        Capability::OfflineActions,
+        Capability::OfflineIo,
+        Capability::OfflineSubsystems,
+        Capability::OfflineValidation,
+        Capability::OfflineSimulation,
+        Capability::OfflineRepair,
+        Capability::OfflineTargets,
+        Capability::OfflineAnalysis,
+        Capability::OfflineBatch,
         Capability::VdzFiles,
         Capability::XmlValidate,
         Capability::ScriptLint,
@@ -91,6 +140,17 @@ impl Capability {
             Capability::ProjectConfig => "project_config",
             Capability::ConfigEdit => "config_edit",
             Capability::OfflineVariables => "offline_variables",
+            Capability::OfflinePanels => "offline_panels",
+            Capability::OfflineRender => "offline_render",
+            Capability::OfflineActions => "offline_actions",
+            Capability::OfflineIo => "offline_io",
+            Capability::OfflineSubsystems => "offline_subsystems",
+            Capability::OfflineValidation => "offline_validation",
+            Capability::OfflineSimulation => "offline_simulation",
+            Capability::OfflineRepair => "offline_repair",
+            Capability::OfflineTargets => "offline_targets",
+            Capability::OfflineAnalysis => "offline_analysis",
+            Capability::OfflineBatch => "offline_batch",
             Capability::VdzFiles => "vdz_files",
             Capability::XmlValidate => "xml_validate",
             Capability::ScriptLint => "script_lint",

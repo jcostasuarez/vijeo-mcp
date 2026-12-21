@@ -343,11 +343,13 @@ pub struct NewProjectOutcome {
     pub warnings: Vec<String>,
 }
 
-/// Default Vijeo-Designer 6.3 installation `Vijeo-Frame` directories checked when `catalog_dirs` is empty.
+/// Default Vijeo-Designer installation `Vijeo-Frame` directories checked when `catalog_dirs` is empty.
 fn default_vijeo_frame_dirs() -> Vec<PathBuf> {
     vec![
         PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame"),
         PathBuf::from(r"C:\Program Files\Schneider Electric\Vijeo-Designer 6.3\Vijeo-Frame"),
+        PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.2\Vijeo-Frame"),
+        PathBuf::from(r"C:\Program Files\Schneider Electric\Vijeo-Designer 6.2\Vijeo-Frame"),
     ]
 }
 

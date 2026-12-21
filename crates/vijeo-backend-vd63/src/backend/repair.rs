@@ -28,7 +28,7 @@ fn backup(path: &Path, bytes: &[u8]) -> VijeoResult<()> {
 
 impl Vd63Backend {
     pub(super) fn repair_project(&self, req: &VdzRepairRequest) -> VijeoResult<VdzRepairReport> {
-        self.require(Capability::OfflineVariables)?;
+        self.require(Capability::OfflineRepair)?;
         check_vdz_input("path", &req.path)?;
         let mut notes = vec![];
         let mut new_path = |path: &Path| -> VijeoResult<_> {
@@ -150,25 +150,26 @@ mod tests {
         let bytes = read(&src).unwrap();
         let backend = Vd63Backend::new_offline(&BackendConfig::default()).unwrap();
         let mut req: VdzRepairRequest = serde_json::from_value(json!({"path":src,"save_as":dst,"backup_path":bak})).unwrap();
-        let dry = backend.config().unwrap().vdz_repair(&req).unwrap();
+        let analysis = backend.offline_analysis().unwrap();
+        let dry = analysis.vdz_repair(&req).unwrap();
         assert!(dry.verified && !dry.written && !dst.exists() && !bak.exists());
         req.dry_run = false;
         req.save_as = Some(src.clone());
-        assert!(backend.config().unwrap().vdz_repair(&req).is_err());
+        assert!(analysis.vdz_repair(&req).is_err());
         req.save_as = Some(dst.clone());
-        let real = backend.config().unwrap().vdz_repair(&req).unwrap();
+        let real = analysis.vdz_repair(&req).unwrap();
         assert!(real.written && real.verified);
         assert_eq!(dry.changes, real.changes);
         assert_eq!(read(&src).unwrap(), bytes);
         assert_eq!(read(&bak).unwrap(), bytes);
         let repaired = read(&dst).unwrap();
         assert_ne!(repaired, bytes);
-        assert!(backend.config().unwrap().vdz_repair(&req).is_err());
+        assert!(analysis.vdz_repair(&req).is_err());
         assert_eq!(read(&dst).unwrap(), repaired);
         req.path = dst.clone();
         req.backup_path = None;
         req.save_as = Some(dir.join("unused.vdz"));
-        let noop = backend.config().unwrap().vdz_repair(&req).unwrap();
+        let noop = analysis.vdz_repair(&req).unwrap();
         assert!(!noop.written && noop.changes.is_empty() && !dir.join("unused.vdz").exists());
         for path in [src, dst, bak] {
             fs::remove_file(path).unwrap();

@@ -3,9 +3,9 @@
 [![Release](https://img.shields.io/github/v/release/jcostasuarez/vijeo-mcp?label=release)](https://github.com/jcostasuarez/vijeo-mcp/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](#requirements)
 [![Language](https://img.shields.io/badge/Rust-100%25%20native-DEA584)](#architecture-and-building)
-[![MCP](https://img.shields.io/badge/MCP-77%20default%20%7C%2075%20offline%20%7C%2020%20compact%20%7C%2092%20full-2ea44f)](#tool-catalog)
+[![MCP](https://img.shields.io/badge/MCP-78%20default%20%7C%2076%20offline%20%7C%2021%20compact%20%7C%2093%20full-2ea44f)](#tool-catalog)
 
-A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`rmcp` 3.12), to create, inspect, validate, render, edit, and build **Vijeo-Designer 6.3** projects from any AI agent.
+A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`rmcp` 3.12), to create, inspect, validate, render, edit, and build **Vijeo-Designer 6.2 SP9 / 6.3** projects from any AI agent.
 
 ### What It Offers
 
@@ -13,7 +13,8 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 - **Offline validation and script compilation** checks Vijeo-Designer 6.3 project structures, selected editor constraints and compiler diagnostics (`project_validate_offline`, `project_diagnose`, `project_validate_diff`). The 32-bit COM bridge `vijeo-script-x86.exe` compiles action scripts with `ScriptEngine.dll`.
 - **Atomic transactions (`vdz_batch`)**: chains up to 33 operation types on the same `.SwxCF` in memory, validates with `validate_after`, and writes the `.vdz` once (clean rollback on any error).
 - **Visual SVG/PNG preview, Executive Overview, Diff, and Documentation**: inspects a project in 1 call (`vdz_overview`), renders panels to SVG in `< 10 ms` and to **PNG** with multimodal preview (`include_image: true` / `save_png`) detecting overlaps (`vdz_panel_render`), compares two `.vdz` files (`vdz_diff`), and exports technical documentation in Markdown (`vdz_doc_export`).
-- **Offline-first default with live build & IDE handoff (`--profile offline-build`)**: by default exposes all **75 offline tools** plus **`project_build`** and **`project_show_in_vijeo`** (77 tools), hiding the 15 legacy UI-editing tools so agents stay fast and offline-first while still verifying builds in `Vijeo-Frame.exe` and opening finished projects for the user.
+- **Offline-first default with live build & IDE handoff (`--profile offline-build`)**: by default exposes all **76 offline tools** plus **`project_build`** and **`project_show_in_vijeo`** (78 tools), hiding the 15 legacy UI-editing tools so agents stay fast and offline-first while still verifying builds in `Vijeo-Frame.exe` and opening finished projects for the user.
+- **Multi-version runtime switching & granular capabilities**: manages multiple installed/offline Vijeo backends (`6.2 SP9`, `6.3`, pure offline) in one process via `vijeo_select_version`, dynamically rebuilding the exposed tool list per backend capability and emitting MCP `notifications/tools/list_changed`.
 
 ---
 
@@ -23,11 +24,11 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 **Option A — Precompiled Windows binaries (recommended):**
 
-Download `vijeo-mcp-1.0.0.zip` (and optional `vijeo-mcp-1.0.0.zip.sha256`) from [GitHub Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract the `vijeo-mcp` folder (for example, to `C:\tools\vijeo-mcp`). Keep `vijeo-mcp.exe` and `vijeo-script-x86.exe` in the same directory.
+Download `vijeo-mcp-1.1.0.zip` (and optional `vijeo-mcp-1.1.0.zip.sha256`) from [GitHub Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract the `vijeo-mcp` folder (for example, to `C:\tools\vijeo-mcp`). Keep `vijeo-mcp.exe` and `vijeo-script-x86.exe` in the same directory.
 
 **Option B — Build from source:**
 
-Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.0.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then run these commands in PowerShell from the repository root:
+Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.1.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then run these commands in PowerShell from the repository root:
 
 ```powershell
 rustup target add i686-pc-windows-msvc
@@ -49,16 +50,16 @@ Checks the Vijeo-Designer 6.3 installation, `vijeo-script-x86.exe` (cold and war
 **Claude Code:**
 
 ```bash
-# Default mode: offline-build (77 tools: all 75 offline + project_build + project_show_in_vijeo)
+# Default mode: offline-build (78 tools: all 76 offline + project_build + project_show_in_vijeo)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe
 
-# Pure offline mode (75 tools, zero Vijeo-Frame UI dependency)
+# Pure offline mode (76 tools, zero Vijeo-Frame UI dependency)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile offline
 
-# Compact mode (20 essential offline tools: vdz_project_new, vdz_overview, vdz_batch, project_validate_offline, vdz_panel_render, reads...)
+# Compact mode (21 essential offline tools: vijeo_select_version, vdz_project_new, vdz_overview, vdz_batch, project_validate_offline, vdz_panel_render, reads...)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile compact
 
-# Full mode (92 tools: all 75 offline + all 17 online Vijeo-Frame UI tools, for legacy UI workflows)
+# Full mode (93 tools: all 76 offline + all 17 online Vijeo-Frame UI tools, for legacy UI workflows)
 claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile full
 ```
 
@@ -75,7 +76,7 @@ claude mcp add vijeo -- C:\tools\vijeo-mcp\vijeo-mcp.exe --profile full
 }
 ```
 
-> Defaults to `--profile offline-build` (**77 tools**). Pass `["--profile", "offline"]` (or `["--offline-only"]`) for pure offline mode (**75 tools**), `["--profile", "compact"]` for the **20** core offline tools, or `["--profile", "full"]` to also expose all 15 legacy Vijeo-Frame UI-editing tools (**92 tools**).
+> Defaults to `--profile offline-build` (**78 tools**). Pass `["--profile", "offline"]` (or `["--offline-only"]`) for pure offline mode (**76 tools**), `["--profile", "compact"]` for the **21** core offline tools, or `["--profile", "full"]` to also expose all 15 legacy Vijeo-Frame UI-editing tools (**93 tools**).
 
 ---
 
@@ -167,7 +168,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 
 | Option | Description |
 |---|---|
-| `--profile <offline-build\|offline\|compact\|full>` | Exposed tool profile: `offline-build` (**77**, default — all 75 offline tools + `project_build` + `project_show_in_vijeo`), `offline` (**75** pure offline tools), `compact` (**20** essential offline tools), or `full` (**92** — all 75 offline + all 17 online UI tools) |
+| `--profile <offline-build\|offline\|compact\|full>` | Exposed tool profile: `offline-build` (**78**, default — all 76 offline tools + `project_build` + `project_show_in_vijeo`), `offline` (**76** pure offline tools), `compact` (**21** essential offline tools), or `full` (**93** — all 76 offline + all 17 online UI tools) |
 | `--offline-only` | Compatibility alias for `--profile offline` (hides all 17 online UI tools) |
 | `-V`, `--version` | Prints the `vijeo-mcp` version and exits |
 | `--doctor [--json]` | Environment diagnostics without starting the server (exit `0` if healthy) |
@@ -185,15 +186,15 @@ In a single call you can create variables with numeric alarms, create a panel, i
 
 ## Requirements
 
-- **Windows** (x64). For all 75 offline tools on `.vdz`/`.SwxCF` (`vdz_*`, `target_config*`, `target_migrate*`, `panel_*` with `path`, etc.), **Vijeo-Designer does not need to be installed**: if no installation is detected, the server automatically starts in pure offline mode.
-- **Vijeo-Designer 6.3** (`6.3.0.103` verified, with `TargetInfo`, `HMI IO`, `Toolchest`, and `ScriptEngine.dll`) and an interactive desktop session only for script compilation with `ScriptEngine.dll`, installation catalogs, and online tools that launch `Vijeo-Frame.exe` (`project_build`, `project_show_in_vijeo`, and legacy `--profile full` UI tools).
-- Only for `project_export_xml` (`--profile full`): registry key `HKLM\SOFTWARE\WOW6432Node\Schneider Electric\Vijeo-Designer63\Vijeo-Frame\Options\SupportsXMLImportExport = 1` (DWORD). No offline tool (`vdz_*`, `script_lint`, `variable_lookup`) requires this key or `Export Project`.
+- **Windows** (x64). For all 76 offline tools on `.vdz`/`.SwxCF` (`vdz_*`, `target_config*`, `target_migrate*`, `panel_*` with `path`, etc.), **Vijeo-Designer does not need to be installed**: if no installation is detected, the server automatically starts in pure offline mode.
+- **Vijeo-Designer 6.3** (`6.3.0.103` verified) or **Vijeo-Designer 6.2 SP9** (`6.2.9.36` verified, with `TargetInfo`, `HMI IO`, `Toolchest`, and `ScriptEngine.dll`) and an interactive desktop session only for script compilation with `ScriptEngine.dll`, installation catalogs, and online tools that launch `Vijeo-Frame.exe` (`project_build`, `project_show_in_vijeo`, and legacy `--profile full` UI tools). Use `--vijeo-version 6.2` or `--vijeo-version 6.3` when both are installed side by side.
+- Only for `project_export_xml` (`--profile full`): registry key `HKLM\SOFTWARE\WOW6432Node\Schneider Electric\Vijeo-Designer63\Vijeo-Frame\Options\SupportsXMLImportExport = 1` (or `Vijeo-Designer62B` on 6.2 SP9, DWORD). No offline tool (`vdz_*`, `script_lint`, `variable_lookup`) requires this key or `Export Project`.
 
 ---
 
 ## Tool Catalog
 
-> **77 tools** in default `offline-build` mode (75 offline + `project_build` + `project_show_in_vijeo`) · **75 tools** with `--profile offline` / `--offline-only` · **20 tools** with `--profile compact` · **92 tools** with `--profile full` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
+> **78 tools** in default `offline-build` mode (76 offline + `project_build` + `project_show_in_vijeo`) · **76 tools** with `--profile offline` / `--offline-only` · **21 tools** with `--profile compact` · **93 tools** with `--profile full` · **3 MCP Resources** (`vijeo://guide/offline-tools`, `vijeo://guide/variables-and-scripts`, `vijeo://guide/panels-and-ui`) · **5 MCP Prompts** (`audit_project`, `create_hmi_screen`, `clone_equipment_and_variables`, `document_project`, `review_alarms`).
 >
 > Unified tools accept **`path`** (offline on `.vdz`, preferred) or **`project`** (open project in Vijeo-Frame under `--profile full`; on reads pass `sync_from_ui: true` only if you edited manually in the Vijeo window).
 
@@ -294,7 +295,7 @@ In a single call you can create variables with numeric alarms, create a panel, i
 
 | Tool | What It Does |
 |---|---|
-| `vijeo_installations`, `vijeo_status` | Detected installations, capabilities, open instances, and orphaned temporary folders |
+| `vijeo_installations`, `vijeo_select_version`, `vijeo_status` | Detected installations, runtime version/offline backend switching (rebuilds `tools/list` + emits `notifications/tools/list_changed`), capabilities, loaded backends, open instances, and orphaned temporary folders |
 | `catalog_list_models`, `catalog_list_families`, `catalog_list_drivers` | Installed HMI and communication driver catalogs (lazy-loaded with disk cache) |
 | `toolchest_list` | Libraries and cached indexed search of installed Toolchest parts |
 | `xml_validate`, `data_convert` | Validates `.vxml` against `public.xsd` (persistent worker) and converts `.rcp`/`.dat` ↔ CSV with `DataConverter.exe` |

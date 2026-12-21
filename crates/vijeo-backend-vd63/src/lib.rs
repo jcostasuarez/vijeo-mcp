@@ -8,8 +8,8 @@ pub mod toolchest;
 mod ui_project;
 mod xsd;
 
-pub use backend::{Vd63Backend, Vd63Factory, Vd6xFactory};
-pub use profile::{UiProfile, Vd6xProfile, VD63_PROFILE, VD63_UI_PROFILE};
+pub use backend::{Vd62Factory, Vd63Backend, Vd63Factory, Vd6xFactory};
+pub use profile::{UiProfile, Vd6xProfile, VD62_PROFILE, VD62_UI_PROFILE, VD63_PROFILE, VD63_UI_PROFILE};
 pub use vijeo_vdz::{
     actions, catalog, diff, drivers, format, langdb, lint, objects, panel_ops, peripherals, probe, render, render_png,
     reports, screens, script, subsystems, swx, tagdb, usage, validate, validator, varcsv, vdz, vdz_validate, vxml,

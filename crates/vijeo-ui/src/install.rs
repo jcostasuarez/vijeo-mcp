@@ -93,6 +93,36 @@ fn is_version_key(s: &str) -> bool {
     b.len() == 5 && b[2] == b'.' && b.iter().enumerate().all(|(i, c)| i == 2 || c.is_ascii_digit())
 }
 
+fn norm_dir_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Deduplicates installations pointing to the same `Vijeo-Frame` directory (e.g. Vijeo 6.2 SP9
+/// registers both `Vijeo-Designer62\06.20` and `Vijeo-Designer62B\06.20` for the same folder),
+/// preferring the entry with the highest `(product_version, registry_version, registry_key)`.
+fn dedupe_installations(entries: Vec<(Installation, Version)>) -> Vec<Installation> {
+    let mut best_by_dir: std::collections::BTreeMap<String, (Installation, Version)> = std::collections::BTreeMap::new();
+    for (inst, reg_ver) in entries {
+        let key = norm_dir_key(&inst.frame_dir);
+        let replace = match best_by_dir.get(&key) {
+            None => true,
+            Some((cur, cur_reg)) => {
+                (inst.product_version, reg_ver, inst.registry_key.as_str())
+                    > (cur.product_version, *cur_reg, cur.registry_key.as_str())
+            }
+        };
+        if replace {
+            best_by_dir.insert(key, (inst, reg_ver));
+        }
+    }
+    let mut out: Vec<Installation> = best_by_dir.into_values().map(|(i, _)| i).collect();
+    out.sort_by_key(|i| std::cmp::Reverse(i.product_version));
+    out
+}
+
 /// Lists discovered installations, sorted from highest version to lowest.
 pub fn discover_installations() -> Vec<Installation> {
     let Some(vendor) = open(HKEY_LOCAL_MACHINE, VENDOR_KEY) else {
@@ -111,14 +141,15 @@ pub fn discover_installations() -> Vec<Installation> {
                 tracing::debug!("{} does not exist; skipping registry key {product}\\{ver}", exe.display());
                 continue;
             }
-            let product_version = file_version(&exe)
-                .or_else(|| get_sz(&pk, &ver, Some("Version")).and_then(|v| Version::parse(&v)))
-                .unwrap_or_default();
-            out.push(Installation { product_version, frame_dir, registry_key: format!(r"HKLM\{VENDOR_KEY}\{product}\{ver}") });
+            let reg_ver = get_sz(&pk, &ver, Some("Version")).and_then(|v| Version::parse(&v));
+            let product_version = file_version(&exe).or(reg_ver).unwrap_or_default();
+            out.push((
+                Installation { product_version, frame_dir, registry_key: format!(r"HKLM\{VENDOR_KEY}\{product}\{ver}") },
+                reg_ver.unwrap_or_default(),
+            ));
         }
     }
-    out.sort_by_key(|i| std::cmp::Reverse(i.product_version));
-    out
+    dedupe_installations(out)
 }
 
 /// Reads `SupportsXMLImportExport` (DWORD) under `Vijeo-Frame\Options` for the installation.
@@ -155,7 +186,28 @@ mod tests {
         assert!(!is_version_key("6.30"));
     }
 
-    /// Informative: the dev VM has Vijeo 6.3 installed.
+    #[test]
+    fn dedupes_same_frame_dir_preferring_sp_key() {
+        let dir = PathBuf::from(r"C:\Program Files (x86)\Schneider Electric\Vijeo-Designer 6.2\Vijeo-Frame");
+        let base = Installation {
+            product_version: Version::new(6, 2, 9, 36),
+            frame_dir: dir.clone(),
+            registry_key: r"HKLM\SOFTWARE\Schneider Electric\Vijeo-Designer62\06.20".into(),
+        };
+        let sp9 = Installation {
+            product_version: Version::new(6, 2, 9, 36),
+            frame_dir: PathBuf::from(r"c:\program files (x86)\schneider electric\vijeo-designer 6.2\vijeo-frame\"),
+            registry_key: r"HKLM\SOFTWARE\Schneider Electric\Vijeo-Designer62B\06.20".into(),
+        };
+        let res = dedupe_installations(vec![
+            (base, Version::new(6, 2, 0, 0)),
+            (sp9, Version::new(6, 2, 9, 0)),
+        ]);
+        assert_eq!(res.len(), 1);
+        assert!(res[0].registry_key.contains("Vijeo-Designer62B"));
+    }
+
+    /// Informative: prints discovered Vijeo installations on the current machine.
     #[test]
     fn discover_does_not_panic() {
         for i in discover_installations() {

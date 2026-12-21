@@ -97,7 +97,7 @@ mod live {
     }
 
     /// `BP:\…` paths of a target's base panels, read without XML (`vdz_panel_list` with `project`).
-    fn base_refs(c: &dyn vijeo_core::ConfigOps, p: vijeo_core::ProjectId, target: &str) -> Vec<String> {
+    fn base_refs(c: &dyn vijeo_core::OfflinePanelOps, p: vijeo_core::ProjectId, target: &str) -> Vec<String> {
         c.project_screens(p, Some(target)).unwrap().into_iter().filter_map(|s| s.panel_ref).collect()
     }
 
@@ -167,7 +167,7 @@ mod live {
         let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["Pantalla1", "AA", "MM"]);
         assert!(list[1].1.starts_with("Model_HMIG5U") && list[2].1 == "Model_HMIS5T", "{list:?}");
-        assert!(!base_refs(backend.config().unwrap(), p, "Pantalla1").is_empty());
+        assert!(!base_refs(backend.offline_panels().unwrap(), p, "Pantalla1").is_empty());
         assert!(backend.reports().unwrap().actions(p, None).unwrap().is_empty());
 
         let b = backend.build().unwrap().build_target(p, "Pantalla1").unwrap();
@@ -202,7 +202,7 @@ mod live {
         let target = info.targets[0].name.clone();
         let reports = backend.reports().unwrap();
 
-        let vars = backend.config().unwrap().project_variables(p, None, false, false).unwrap();
+        let vars = backend.offline_variables().unwrap().project_variables(p, None, false, false).unwrap();
         eprintln!("{} variables; external: {:?}", vars.len(), vars.iter().filter(|v| v.source == "External").map(|v| &v.name).take(5).collect::<Vec<_>>());
         let ext = vars.iter().find(|v| v.name == "MyController.Alarms.xAlarmEStop_1").expect("external variable");
         assert!(ext.address.as_deref().unwrap_or_default().starts_with("%M"));
@@ -214,7 +214,7 @@ mod live {
 
         let panels = reports.panels(p, None).unwrap();
         let mut base: Vec<String> = panels.iter().filter_map(|x| x.panel_ref.clone()).collect();
-        let mut listed: Vec<String> = base_refs(backend.config().unwrap(), p, &target);
+        let mut listed: Vec<String> = base_refs(backend.offline_panels().unwrap(), p, &target);
         base.sort();
         listed.sort();
         assert!(!base.is_empty());
@@ -223,7 +223,7 @@ mod live {
         eprintln!("{actions:#?}");
         assert!(!actions.is_empty());
         // Usage read from the working copy (without XML): same used variables as in the exported XML below.
-        let usage = backend.config().unwrap().project_usage(p, None, false).unwrap();
+        let usage = backend.offline_variables().unwrap().project_usage(p, None, false).unwrap();
         assert!(usage.references.iter().any(|r| !r.references.is_empty()));
         assert!(usage.broken.is_empty(), "{:?}", usage.broken);
 
@@ -700,7 +700,7 @@ mod live {
     /// `panel_ref`. The resulting `.vdz` is `McpCarpetas.vdz` in the `docs/` corpus.
     #[test]
     fn live_offline_panel_list() {
-        use vijeo_core::{ConfigOps, ProjectOps, TargetOps};
+        use vijeo_core::{OfflinePanelOps, ProjectOps, TargetOps};
         let Some(src) = modbus() else { return };
         let inst = installation().expect("Vijeo 6.3");
         let cfg = BackendConfig { cache_dir: Some(std::env::temp_dir().join("vijeo-mcp-live").join("no-cache")), ..Default::default() };
@@ -712,7 +712,7 @@ mod live {
         eprintln!("{:?}", b.probe_node_command(p, &target, &base, 0xC07B));
         eprintln!("{:?}", b.probe_node_command(p, &target, &["Graphical Panels", "Base Panels", "Folder1"], 0xC065));
         eprintln!("{:?}", b.probe_node_command(p, &target, &["Graphical Panels", "Base Panels", "Folder1"], 0xC07B));
-        let open = ConfigOps::project_screens(&b, p, None).unwrap();
+        let open = OfflinePanelOps::project_screens(&b, p, None).unwrap();
         eprintln!("{open:#?}");
         let inside: Vec<_> = open.iter().filter(|s| s.path.contains('\\') && s.group == "Base Panels").collect();
         assert_eq!(inside.len(), 1, "{open:#?}");
@@ -736,7 +736,7 @@ mod live {
         let out = dir.join("McpCarpetas.vdz");
         ProjectOps::save(&b, p, Some(&out), true).unwrap();
         ProjectOps::close(&b, p, true).unwrap();
-        let file = ConfigOps::file_screens(&b, &out, None).unwrap();
+        let file = OfflinePanelOps::file_screens(&b, &out, None).unwrap();
         assert_eq!(key(&file), expected, "vdz_panel_list (path) / XML");
     }
 
@@ -785,7 +785,7 @@ mod live {
             serde_json::from_value(serde_json::json!({"project": p.0, "target": target, "driver": "modbustcp", "name": "PLC2", "ip_address": "172.20.10.170", "unit_id": 3})).unwrap();
         let eq = TargetOps::add_equipment(&b, &req).unwrap();
         assert_eq!(eq.equipment, "PLC2");
-        let vars = vijeo_core::ConfigOps::project_variables(&b, p, None, false, false).unwrap();
+        let vars = vijeo_core::OfflineVariableOps::project_variables(&b, p, None, false, false).unwrap();
         assert_eq!(vars.iter().filter(|v| v.name.starts_with("McpNav.")).count(), 4);
         ProjectOps::close(&b, p, true).unwrap();
     }
@@ -796,7 +796,7 @@ mod live {
     /// ScanGroup1).
     #[test]
     fn live_generated_csv_imports() {
-        use vijeo_core::{BuildOps, FileOps, ProjectOps, ConfigOps, VariableCsvRequest, VariableImportRequest, VariableOps};
+        use vijeo_core::{BuildOps, FileOps, OfflineVariableOps, ProjectOps, VariableCsvRequest, VariableImportRequest, VariableOps};
         let Some(src) = modbus() else { return };
         let inst = installation().expect("Vijeo 6.3");
         let cfg = BackendConfig { cache_dir: Some(std::env::temp_dir().join("vijeo-mcp-live").join("no-cache")), ..Default::default() };
@@ -839,9 +839,9 @@ mod live {
         assert_eq!(r.imported, Some(vars.len()), "{r:?}");
         assert_eq!(r.target, target);
         // Offline read of the open project already sees them without project_save (the .vdz did not change).
-        let fresh = ConfigOps::project_variables(&b, p, None, false, false).unwrap();
+        let fresh = OfflineVariableOps::project_variables(&b, p, None, false, false).unwrap();
         assert_eq!(fresh.iter().filter(|v| v.name.starts_with("McpCsv.")).count(), vars.len());
-        assert_eq!(ConfigOps::file_variables(&b, &src, None, false, false).unwrap().iter().filter(|v| v.name.starts_with("McpCsv.")).count(), 0);
+        assert_eq!(OfflineVariableOps::file_variables(&b, &src, None, false, false).unwrap().iter().filter(|v| v.name.starts_with("McpCsv.")).count(), 0);
 
         // Passing variables inline in the request: one new and one existing (untouched without replace_existing).
         let more = serde_json::json!([
@@ -854,7 +854,7 @@ mod live {
         assert!(r.warnings.iter().any(|w| w.contains("McpCsv.Interno.Factor")), "{:?}", r.warnings);
         assert!(r.imported.is_some(), "{r:?}");
         vars.push(serde_json::json!({"name": "McpCsv.Interno.Extra"}));
-        let got: Vec<_> = ConfigOps::project_variables(&b, p, Some(&target), false, false).unwrap().into_iter().filter(|v| v.name.starts_with("McpCsv.")).collect();
+        let got: Vec<_> = OfflineVariableOps::project_variables(&b, p, Some(&target), false, false).unwrap().into_iter().filter(|v| v.name.starts_with("McpCsv.")).collect();
         for v in &got {
             eprintln!("{} {} {} {:?} {:?} {:?}", v.name, v.data_type, v.source, v.address, v.description, v.extra);
         }
@@ -1022,7 +1022,7 @@ mod live {
         let base = b.build().unwrap().build_file(&src, None).unwrap();
         let dir = work_dir("offline_variables");
         let vdz = dir.join("McpVariables.vdz");
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let req: VariablesEditRequest = serde_json::from_value(serde_json::json!({
             "path": src, "save_as": vdz, "overwrite": true,
             "edits": [
@@ -1100,7 +1100,7 @@ mod live {
         let base = b.build().unwrap().build_file(&src, None).unwrap();
         let dir = work_dir("offline_alarms");
         let vdz = dir.join("McpAlarmasModbus.vdz");
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let a = "MyController.Alarms";
         let req: VariablesEditRequest = serde_json::from_value(serde_json::json!({
             "path": src, "save_as": vdz, "overwrite": true,
@@ -1167,7 +1167,7 @@ mod live {
         use vijeo_core::VariablesEditRequest;
         let Some(src) = modbus() else { return };
         let b = backend();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let dir = work_dir("offline_broken");
         let vdz = dir.join("McpRotas.vdz");
         std::fs::copy(&src, &vdz).unwrap();
@@ -1201,7 +1201,7 @@ mod live {
         use vijeo_core::VariablesEditRequest;
         let Some(src) = modbus() else { return };
         let b = backend();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let dir = work_dir("offline_rename");
         let vdz = dir.join("McpRenombrar.vdz");
         std::fs::copy(&src, &vdz).unwrap();
@@ -1261,7 +1261,7 @@ mod live {
         use vijeo_core::VariablesEditRequest;
         let Some(src) = modbus() else { return };
         let b = backend();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let dir = work_dir("offline_rename_folders");
         let vdz = dir.join("McpCarpetasVar.vdz");
         std::fs::copy(&src, &vdz).unwrap();
@@ -1325,7 +1325,7 @@ mod live {
         use vijeo_core::VariablesEditRequest;
         let Some(src) = modbus() else { return };
         let b = backend();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let dir = work_dir("offline_move");
         let vdz = dir.join("McpMover.vdz");
         std::fs::copy(&src, &vdz).unwrap();
@@ -1382,7 +1382,7 @@ mod live {
         use vijeo_core::VariablesEditRequest;
         let Some(src) = modbus() else { return };
         let b = backend();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let dir = work_dir("offline_move_folders");
         let vdz = dir.join("McpMoverCarpetas.vdz");
         std::fs::copy(&src, &vdz).unwrap();
@@ -1444,7 +1444,7 @@ mod live {
             return;
         }
         let b = backend();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_variables().unwrap();
         let dir = work_dir("offline_two_targets");
         let vdz = dir.join("McpDosTargetsEdit.vdz");
         std::fs::copy(&src, &vdz).unwrap();
@@ -1538,7 +1538,7 @@ mod live {
         let info = b.projects().unwrap().open(&src).unwrap();
         let (p, target) = (info.id, info.targets[0].name.clone());
         let tops = b.targets().unwrap();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_panels().unwrap();
         let names = || -> Vec<String> { base_refs(cfg, p, &target) };
         let start = names();
 
@@ -1668,7 +1668,7 @@ mod live {
         let info = b.projects().unwrap().open(&src).unwrap();
         let (p, target) = (info.id, info.targets[0].name.clone());
         let tops = b.targets().unwrap();
-        let cfg = b.config().unwrap();
+        let cfg = b.offline_panels().unwrap();
         let names = || -> Vec<String> { base_refs(cfg, p, &target) };
         let has = |n: &str| names().iter().any(|x| x == n);
 
@@ -2288,7 +2288,7 @@ mod live {
         assert!(cosas_swx.is_file(), "missing corpus {}", cosas_swx.display());
 
         let b = backend();
-        let cfg = b.config().unwrap();
+        let cfg = b.config().unwrap(); let vars_ops = b.offline_variables().unwrap(); let panels_ops = b.offline_panels().unwrap(); let io_ops = b.offline_io().unwrap(); let subs_ops = b.offline_subsystems().unwrap(); let analysis_ops = b.offline_analysis().unwrap();
         let build = b.build().unwrap();
         let dir = work_dir("offline_writes_e2e");
 
@@ -2328,7 +2328,7 @@ mod live {
             ]
         }))
         .unwrap();
-        let var_res = cfg.edit_file_variables(&var_req).unwrap();
+        let var_res = vars_ops.edit_file_variables(&var_req).unwrap();
         assert!(var_res.written, "edit_file_variables did not write: {var_res:#?}");
         eprintln!("numeric alarm changes: {:?}", var_res.changes);
 
@@ -2338,7 +2338,7 @@ mod live {
             "name": "McpOfflinePanel"
         }))
         .unwrap();
-        let created = cfg.vdz_panel_create(&create_req).unwrap();
+        let created = panels_ops.vdz_panel_create(&create_req).unwrap();
         assert!(created.written);
         eprintln!("panel created: {} (id={})", created.panel_path, created.id);
 
@@ -2374,7 +2374,7 @@ mod live {
             ]
         }))
         .unwrap();
-        let ins_res = cfg.vdz_panel_insert(&ins_req).unwrap();
+        let ins_res = panels_ops.vdz_panel_insert(&ins_req).unwrap();
         assert!(ins_res.written && ins_res.applied, "vdz_panel_insert: {ins_res:#?}");
         assert!(ins_res.warnings.is_empty(), "warnings on insert: {:?}", ins_res.warnings);
         assert_eq!(ins_res.objects.len(), 6);
@@ -2390,7 +2390,7 @@ mod live {
             ]
         }))
         .unwrap();
-        let edit_res = cfg.vdz_panel_edit(&edit_req).unwrap();
+        let edit_res = panels_ops.vdz_panel_edit(&edit_req).unwrap();
         assert!(edit_res.written && edit_res.applied, "vdz_panel_edit: {edit_res:#?}");
         assert!(edit_res.warnings.is_empty(), "warnings on edit: {:?}", edit_res.warnings);
         eprintln!("panel edit changes: {:?}", edit_res.changes);
@@ -2413,7 +2413,7 @@ mod live {
             include_svg: Some(true),
             include_image: false,
         };
-        let rendered = cfg.render_file_panel(&vdz, &render_opts).unwrap();
+        let rendered = panels_ops.render_file_panel(&vdz, &render_opts).unwrap();
         assert_eq!(rendered.object_count, 6);
         assert!(rendered.svg_bytes > 200);
         assert!(svg_path.is_file());
@@ -2447,7 +2447,7 @@ mod live {
             ]
         }))
         .unwrap();
-        let act_res = cfg.vdz_action_edit(&act_req).unwrap();
+        let act_res = subs_ops.vdz_action_edit(&act_req).unwrap();
         assert!(act_res.written, "vdz_action_edit: {act_res:#?}");
         assert!(act_res.warnings.is_empty(), "action warnings: {:?}", act_res.warnings);
         eprintln!("action changes: {:?}", act_res.changes);
@@ -2470,7 +2470,7 @@ mod live {
                 "scan_rate_ms": 5000
             }))
             .unwrap();
-            let eq_res = cfg.vdz_equipment_add(&eq_req).unwrap();
+            let eq_res = io_ops.vdz_equipment_add(&eq_req).unwrap();
             assert!(eq_res.written);
             let sg_req: VdzScanGroupEditRequest = serde_json::from_value(serde_json::json!({
                 "path": vdz,
@@ -2480,14 +2480,14 @@ mod live {
                 "scan_rate_ms": 250
             }))
             .unwrap();
-            let sg_res = cfg.vdz_scangroup_edit(&sg_req).unwrap();
+            let sg_res = io_ops.vdz_scangroup_edit(&sg_req).unwrap();
             assert!(sg_res.written);
             assert_eq!(sg_res.scan_group.scan_rate_ms, Some(250));
             eprintln!("I/O on McpAlarmas: eq={}, sg rate=250ms", eq_res.equipment.name);
         }
 
         // 1h. Offline static validation (`validate_vdz`) + real Vijeo 6.3 Build All.
-        let val = cfg.validate_vdz(&vdz, &ValidateOptions::default()).unwrap();
+        let val = analysis_ops.validate_vdz(&vdz, &ValidateOptions::default()).unwrap();
         eprintln!("validate_vdz (McpOfflineE2e): valid={}, errors={}, warnings={}, diagnostics={:#?}", val.valid, val.errors, val.warnings, val.diagnostics);
         assert!(val.valid && val.errors == 0, "validate_vdz failed: {val:#?}");
 
@@ -2501,7 +2501,7 @@ mod live {
         // ── 2. Offline I/O on McpCarpetas.vdz (ModbusTCP driver) ──
         let io_vdz = dir.join("McpCarpetasIo.vdz");
         std::fs::copy(&carpetas_src, &io_vdz).unwrap();
-        let io_val_base = cfg.validate_vdz(&io_vdz, &ValidateOptions::default()).unwrap();
+        let io_val_base = analysis_ops.validate_vdz(&io_vdz, &ValidateOptions::default()).unwrap();
         let io_base = build.build_file(&io_vdz, None).unwrap();
         eprintln!(
             "Baseline (McpCarpetas): validate_errors={}, build_errors={}, build_warnings={}, duration_ms={}",
@@ -2519,7 +2519,7 @@ mod live {
             "scan_rate_ms": 5000
         }))
         .unwrap();
-        let eq_res = cfg.vdz_equipment_add(&eq_req).unwrap();
+        let eq_res = io_ops.vdz_equipment_add(&eq_req).unwrap();
         assert!(eq_res.written);
         eprintln!("vdz_equipment_add (McpCarpetas): eq={}, sg={:?}", eq_res.equipment.name, eq_res.scan_group);
 
@@ -2531,12 +2531,12 @@ mod live {
             "scan_rate_ms": 250
         }))
         .unwrap();
-        let sg_res = cfg.vdz_scangroup_edit(&sg_req).unwrap();
+        let sg_res = io_ops.vdz_scangroup_edit(&sg_req).unwrap();
         assert!(sg_res.written);
         assert_eq!(sg_res.scan_group.scan_rate_ms, Some(250));
         eprintln!("vdz_scangroup_edit (McpCarpetas): {:?}", sg_res.changes);
 
-        let io_val = cfg.validate_vdz(&io_vdz, &ValidateOptions::default()).unwrap();
+        let io_val = analysis_ops.validate_vdz(&io_vdz, &ValidateOptions::default()).unwrap();
         eprintln!("validate_vdz (McpCarpetasIo): valid={}, errors={}, warnings={}", io_val.valid, io_val.errors, io_val.warnings);
         assert_eq!(
             io_val.errors, io_val_base.errors,
@@ -2598,12 +2598,12 @@ mod live {
             ]
         }))
         .unwrap();
-        let sec_res = cfg.vdz_security_user_edit(&sec_req).unwrap();
+        let sec_res = subs_ops.vdz_security_user_edit(&sec_req).unwrap();
         assert!(sec_res.written);
         assert_eq!(sec_res.users.len(), 4);
         eprintln!("vdz_security_user_edit (cosas): {:?}", sec_res.changes);
 
-        let sec_val = cfg.validate_vdz(&sec_vdz, &ValidateOptions::default()).unwrap();
+        let sec_val = analysis_ops.validate_vdz(&sec_vdz, &ValidateOptions::default()).unwrap();
         eprintln!("validate_vdz (McpCosasSec): valid={}, errors={}, warnings={}", sec_val.valid, sec_val.errors, sec_val.warnings);
         assert!(sec_val.valid && sec_val.errors == 0, "validate_vdz failed on McpCosasSec: {sec_val:#?}");
 

@@ -308,6 +308,12 @@ impl FileOps for Vd63Backend {
         self.swx_cache.invalidate(&dest);
 
         let mut notes = Vec::new();
+        if self.profile.exact_minor < 3 {
+            notes.push(format!(
+                "created from the embedded Vijeo 6.3 seed archive; Vijeo-Designer {} cannot open newer 6.3 .vdz files (edit an existing {} .vdz when targeting the {} IDE)",
+                self.profile.ui.version_label, self.profile.ui.version_label, self.profile.ui.version_label
+            ));
+        }
         notes.extend(self.vijeo_list_note(&outcome.project_name));
         Ok(VdzProjectNewResult {
             path: outcome.path,

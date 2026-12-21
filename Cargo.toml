@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -33,7 +33,6 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "io-std", "
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 windows = { version = "0.62.2", features = [
@@ -51,6 +50,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Ole",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",

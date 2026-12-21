@@ -133,6 +133,21 @@ pub trait Backend: Send + Sync {
     fn config(&self) -> Option<&dyn ConfigOps> {
         None
     }
+    fn offline_variables(&self) -> Option<&dyn OfflineVariableOps> {
+        None
+    }
+    fn offline_panels(&self) -> Option<&dyn OfflinePanelOps> {
+        None
+    }
+    fn offline_io(&self) -> Option<&dyn OfflineIoOps> {
+        None
+    }
+    fn offline_subsystems(&self) -> Option<&dyn OfflineSubsystemOps> {
+        None
+    }
+    fn offline_analysis(&self) -> Option<&dyn OfflineAnalysisOps> {
+        None
+    }
     fn files(&self) -> Option<&dyn FileOps> {
         None
     }
@@ -198,50 +213,28 @@ pub trait BuildOps: Send + Sync {
     fn feedback(&self, p: ProjectId) -> VijeoResult<FeedbackLog>;
 }
 
+/// Target hardware, network, driver configuration, migration, and lifecycle operations on `.vdz` files.
 pub trait ConfigOps: Send + Sync {
     /// Configuration of the open project, read from its `.vdz` (last saved state).
-    fn project_config(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<ProjectConfig>;
+    fn project_config(&self, _p: ProjectId, _target: Option<&str>) -> VijeoResult<ProjectConfig> {
+        Err(VijeoError::Unsupported { capability: Capability::ProjectConfig, version: String::new(), reason: "project_config not supported".into() })
+    }
     /// Configuration of any `.vdz`, without opening it in Vijeo.
-    fn file_config(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<ProjectConfig>;
+    fn file_config(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<ProjectConfig> {
+        Err(VijeoError::Unsupported { capability: Capability::ProjectConfig, version: String::new(), reason: "file_config not supported".into() })
+    }
     /// Applies `changes` to a target in `vdz` without Vijeo and writes the result to `save_as` (or `vdz`).
     /// `target` may be omitted if the project has only one. With `dry_run`, nothing is written.
     fn edit_file_config(
         &self,
-        vdz: &Path,
-        target: Option<&str>,
-        changes: &TargetConfigChanges,
-        save_as: Option<&Path>,
-        overwrite: bool,
-        dry_run: bool,
-    ) -> VijeoResult<ConfigEditResult>;
-    /// Variables of a `.vdz` read from its variable database, without Vijeo: for `target` or, if omitted, all targets.
-    /// With `elements`, also includes structure instance members; with `system`, includes system variables (`_…`).
-    fn file_variables(&self, vdz: &Path, target: Option<&str>, elements: bool, system: bool) -> VijeoResult<Vec<VariableInfo>>;
-    /// Same as `file_variables` on an open project: saves its working copy in Vijeo (without touching the `.vdz`) and reads it.
-    fn project_variables(&self, p: ProjectId, target: Option<&str>, elements: bool, system: bool) -> VijeoResult<Vec<VariableInfo>>;
-    /// Where each variable in a `.vdz` is used (screens and their objects, actions, alarms, other variables, etc.), without
-    /// Vijeo, plus links pointing to variables that no longer exist. With `system`, includes system variables.
-    fn file_usage(&self, vdz: &Path, target: Option<&str>, system: bool) -> VijeoResult<VariableUsage>;
-    /// Same as `file_usage` on an open project: saves its working copy in Vijeo (without touching the `.vdz`) and reads it.
-    fn project_usage(&self, p: ProjectId, target: Option<&str>, system: bool) -> VijeoResult<VariableUsage>;
-    /// Screens of a `.vdz` (base panels with their folders, master panels, and popup windows), without Vijeo:
-    /// for `target` or, if omitted, all targets.
-    fn file_screens(&self, vdz: &Path, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>>;
-    /// Same as `file_screens` on an open project: saves its working copy in Vijeo (without touching the `.vdz`) and reads it.
-    fn project_screens(&self, p: ProjectId, target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>>;
-    /// Creates, modifies, and deletes variables and folders directly in a `.vdz`, without Vijeo.
-    fn edit_file_variables(&self, req: &VariablesEditRequest) -> VijeoResult<VariablesEditResult>;
-    /// Variant of `project_variables` with explicit `sync_from_ui` control (`false` skips the 2–8s `Ctrl+S`).
-    fn project_variables_sync(&self, p: ProjectId, target: Option<&str>, elements: bool, system: bool, _sync_from_ui: bool) -> VijeoResult<Vec<VariableInfo>> {
-        self.project_variables(p, target, elements, system)
-    }
-    /// Variant of `project_usage` with explicit `sync_from_ui` control.
-    fn project_usage_sync(&self, p: ProjectId, target: Option<&str>, system: bool, _sync_from_ui: bool) -> VijeoResult<VariableUsage> {
-        self.project_usage(p, target, system)
-    }
-    /// Variant of `project_screens` with explicit `sync_from_ui` control.
-    fn project_screens_sync(&self, p: ProjectId, target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<ScreenInfo>> {
-        self.project_screens(p, target)
+        _vdz: &Path,
+        _target: Option<&str>,
+        _changes: &TargetConfigChanges,
+        _save_as: Option<&Path>,
+        _overwrite: bool,
+        _dry_run: bool,
+    ) -> VijeoResult<ConfigEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::ConfigEdit, version: String::new(), reason: "edit_file_config not supported".into() })
     }
     /// Extended target configuration editing (ETH1, ETH2, properties/rename, `DriverConfig`, equipment).
     fn edit_file_config_extended(
@@ -255,9 +248,76 @@ pub trait ConfigOps: Send + Sync {
     ) -> VijeoResult<ConfigEditResult> {
         Err(VijeoError::Unsupported { capability: Capability::ConfigEdit, version: String::new(), reason: "edit_file_config_extended not supported".into() })
     }
+    /// Migrates a target's hardware model, family, resolution, display unit, and color mode offline in a `.vdz`.
+    fn target_migrate(&self, _req: &TargetMigrateRequest) -> VijeoResult<TargetMigrateResult> {
+        Err(VijeoError::Unsupported { capability: Capability::ConfigEdit, version: String::new(), reason: "target_migrate not supported".into() })
+    }
+    /// Lists, clones, or deletes targets offline in a `.vdz`.
+    fn vdz_target_lifecycle(&self, _req: &VdzTargetLifecycleRequest) -> VijeoResult<VdzTargetLifecycleResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineTargets, version: String::new(), reason: "vdz_target_lifecycle not supported".into() })
+    }
+}
+
+/// Offline variable database operations (listing, cross-references, editing, CSV import/export).
+pub trait OfflineVariableOps: Send + Sync {
+    /// Variables of a `.vdz` read from its variable database, without Vijeo: for `target` or, if omitted, all targets.
+    /// With `elements`, also includes structure instance members; with `system`, includes system variables (`_…`).
+    fn file_variables(&self, _vdz: &Path, _target: Option<&str>, _elements: bool, _system: bool) -> VijeoResult<Vec<VariableInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_variables not supported".into() })
+    }
+    /// Same as `file_variables` on an open project: saves its working copy in Vijeo (without touching the `.vdz`) and reads it.
+    fn project_variables(&self, _p: ProjectId, _target: Option<&str>, _elements: bool, _system: bool) -> VijeoResult<Vec<VariableInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_variables not supported".into() })
+    }
+    /// Variant of `project_variables` with explicit `sync_from_ui` control (`false` skips the 2–8s `Ctrl+S`).
+    fn project_variables_sync(&self, p: ProjectId, target: Option<&str>, elements: bool, system: bool, _sync_from_ui: bool) -> VijeoResult<Vec<VariableInfo>> {
+        self.project_variables(p, target, elements, system)
+    }
+    /// Where each variable in a `.vdz` is used (screens and their objects, actions, alarms, other variables, etc.), without
+    /// Vijeo, plus links pointing to variables that no longer exist. With `system`, includes system variables.
+    fn file_usage(&self, _vdz: &Path, _target: Option<&str>, _system: bool) -> VijeoResult<VariableUsage> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_usage not supported".into() })
+    }
+    /// Same as `file_usage` on an open project: saves its working copy in Vijeo (without touching the `.vdz`) and reads it.
+    fn project_usage(&self, _p: ProjectId, _target: Option<&str>, _system: bool) -> VijeoResult<VariableUsage> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_usage not supported".into() })
+    }
+    /// Variant of `project_usage` with explicit `sync_from_ui` control.
+    fn project_usage_sync(&self, p: ProjectId, target: Option<&str>, system: bool, _sync_from_ui: bool) -> VijeoResult<VariableUsage> {
+        self.project_usage(p, target, system)
+    }
+    /// Creates, modifies, and deletes variables and folders directly in a `.vdz`, without Vijeo.
+    fn edit_file_variables(&self, _req: &VariablesEditRequest) -> VijeoResult<VariablesEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "edit_file_variables not supported".into() })
+    }
+    /// Bulk-imports variables from CSV or a structured list directly into a `.vdz`, without opening Vijeo.
+    fn vdz_variables_import(&self, _req: &VdzVariablesImportRequest) -> VijeoResult<VdzVariablesImportResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_variables_import not supported".into() })
+    }
+    /// Exports variables from a `.vdz`/`.SwxCF` to Vijeo-Designer CSV format (and optionally writes to disk).
+    fn vdz_variable_export_csv(&self, _req: &VdzVariableExportCsvRequest) -> VijeoResult<VdzVariableExportCsvResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_variable_export_csv not supported".into() })
+    }
+}
+
+/// Offline panel, popup window, folder, graphical object, and SVG/PNG rendering operations on `.vdz` files.
+pub trait OfflinePanelOps: Send + Sync {
+    /// Screens of a `.vdz` (base panels with their folders, master panels, and popup windows), without Vijeo:
+    /// for `target` or, if omitted, all targets.
+    fn file_screens(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "file_screens not supported".into() })
+    }
+    /// Same as `file_screens` on an open project: saves its working copy in Vijeo (without touching the `.vdz`) and reads it.
+    fn project_screens(&self, _p: ProjectId, _target: Option<&str>) -> VijeoResult<Vec<ScreenInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "project_screens not supported".into() })
+    }
+    /// Variant of `project_screens` with explicit `sync_from_ui` control.
+    fn project_screens_sync(&self, p: ProjectId, target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<ScreenInfo>> {
+        self.project_screens(p, target)
+    }
     /// Objects of a panel (base, popup, or master) read offline from the `.vdz`.
     fn file_panel_objects(&self, _vdz: &Path, _target: Option<&str>, _group: Option<&str>, _panel: &str) -> VijeoResult<PanelObjectsResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_panel_objects not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "file_panel_objects not supported".into() })
     }
     /// Objects of a panel (base, popup, or master) read from an open project's `.SwxCF` (without using the clipboard).
     fn project_panel_objects_sync(
@@ -268,250 +328,247 @@ pub trait ConfigOps: Send + Sync {
         _panel: &str,
         _sync_from_ui: bool,
     ) -> VijeoResult<PanelObjectsResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_panel_objects_sync not supported".into() })
-    }
-    /// Global actions of a `.vdz` read offline from its `.SwxCF`.
-    fn file_actions(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_actions not supported".into() })
-    }
-    /// Global actions of an open project read from its `.SwxCF` with explicit `sync_from_ui` control.
-    fn project_actions_sync(&self, _p: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<ActionInfo>> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_actions_sync not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "project_panel_objects_sync not supported".into() })
     }
     /// Report of panels and their actions read offline from the `.vdz`.
     fn file_panel_reports(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<PanelReport>> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_panel_reports not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "file_panel_reports not supported".into() })
     }
     /// Report of panels and their actions for an open project read from its `.SwxCF` with explicit `sync_from_ui` control.
     fn project_panel_reports_sync(&self, _p: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<PanelReport>> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_panel_reports_sync not supported".into() })
-    }
-    /// Offline pre-build static validation of a `.vdz`.
-    fn validate_vdz(&self, _vdz: &Path, _opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_vdz not supported".into() })
-    }
-    fn vdz_simulate(&self, _req: &SimRequest) -> VijeoResult<SimReport> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_simulate not supported".into() })
-    }
-    fn vdz_repair(&self, _req: &VdzRepairRequest) -> VijeoResult<VdzRepairReport> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_repair not supported".into() })
-    }
-    /// Offline static validation on the working copy of an open project.
-    fn validate_project(&self, _p: ProjectId, _opts: &ValidateOptions, _sync_from_ui: bool) -> VijeoResult<ValidationReport> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_project not supported".into() })
-    }
-    /// Offline static validation with 100% parity with the Vijeo-Designer 6.3 compiler
-    /// (Feedback Zone + `BuildResult` + `ScriptEngine.dll`), without opening `Vijeo-Frame.exe`.
-    fn validate_offline(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<BuildResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_offline not supported".into() })
-    }
-    /// Compares offline diagnostics between two `.vdz` files (`before` vs `after`).
-    fn validate_diff(&self, _before: &Path, _after: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "validate_diff not supported".into() })
-    }
-    /// Offline diagnostics with actionable suggestions (Levenshtein, ExprMgr, capabilities, I/O, security).
-    fn diagnose_offline(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "diagnose_offline not supported".into() })
-    }
-    /// Quick audit of unused variables, panels, and popups plus cross-references.
-    fn audit_unused(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "audit_unused not supported".into() })
-    }
-    /// Simulates migrating a target to another HMI model and reports new errors/capability issues.
-    fn check_target_migration(&self, _vdz: &Path, _target: &str, _new_model: &str) -> VijeoResult<serde_json::Value> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "check_target_migration not supported".into() })
-    }
-    /// Simulates changing a variable's data type and reports broken expressions/actions.
-    fn check_variable_type_impact(&self, _vdz: &Path, _variable: &str, _new_type: &str, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "check_variable_type_impact not supported".into() })
-    }
-    /// Previews the impact of renaming a variable (validity, collisions, references).
-    fn preview_variable_rename(&self, _vdz: &Path, _old_name: &str, _new_name: &str) -> VijeoResult<serde_json::Value> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "preview_variable_rename not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "project_panel_reports_sync not supported".into() })
     }
     /// Creates an empty base panel or popup window in a `.vdz` without opening Vijeo.
     fn vdz_panel_create(&self, _req: &VdzPanelCreateRequest) -> VijeoResult<VdzPanelCreateResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_create not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_create not supported".into() })
     }
     /// Clones a base panel in a `.vdz` without opening Vijeo.
     fn vdz_panel_clone(&self, _req: &VdzPanelCloneRequest) -> VijeoResult<VdzPanelCreateResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_clone not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_clone not supported".into() })
     }
     /// Renames a panel or popup window in a `.vdz` without opening Vijeo.
     fn vdz_panel_rename(&self, _req: &VdzPanelRenameRequest) -> VijeoResult<VdzPanelRenameResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_rename not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_rename not supported".into() })
     }
     /// Deletes a panel or popup window in a `.vdz` without opening Vijeo.
     fn vdz_panel_delete(&self, _req: &VdzPanelDeleteRequest) -> VijeoResult<VdzPanelDeleteResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_delete not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_delete not supported".into() })
     }
     /// Creates a base panel folder in a `.vdz` without opening Vijeo.
     fn vdz_panel_folder_create(&self, _req: &VdzPanelFolderCreateRequest) -> VijeoResult<VdzPanelFolderResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_folder_create not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_folder_create not supported".into() })
     }
     /// Renames (or repairs a corrupt/empty name on) a panel folder in a `.vdz` without opening Vijeo.
     fn vdz_panel_folder_rename(&self, _req: &VdzPanelFolderRenameRequest) -> VijeoResult<VdzPanelFolderResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_folder_rename not supported".into() })
-    }
-    /// Bulk-imports variables from CSV or a structured list directly into a `.vdz`, without opening Vijeo.
-    fn vdz_variables_import(&self, _req: &VdzVariablesImportRequest) -> VijeoResult<VdzVariablesImportResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_variables_import not supported".into() })
-    }
-    /// Edits objects on a panel (base, popup, or master) directly in a `.vdz`, without opening Vijeo or using the clipboard.
-    fn vdz_panel_edit(&self, _req: &VdzPanelEditRequest) -> VijeoResult<VdzPanelEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_edit not supported".into() })
-    }
-    /// Inserts objects (created or copied from another panel) directly into a `.vdz`, without opening Vijeo or using the clipboard.
-    fn vdz_panel_insert(&self, _req: &VdzPanelInsertRequest) -> VijeoResult<VdzPanelInsertResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_insert not supported".into() })
-    }
-    /// Adds/clones a Modbus TCP equipment item under an existing driver directly in a `.vdz`, without opening Vijeo.
-    fn vdz_equipment_add(&self, _req: &VdzEquipmentAddRequest) -> VijeoResult<VdzEquipmentAddResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_equipment_add not supported".into() })
-    }
-    /// Removes an equipment item from a driver directly in a `.vdz`, without opening Vijeo.
-    fn vdz_equipment_remove(&self, _req: &VdzEquipmentRemoveRequest) -> VijeoResult<VdzEquipmentRemoveResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_equipment_remove not supported".into() })
-    }
-    /// Edits the scan rate (`scan_rate_ms`) and/or renames a scan group directly in a `.vdz`, without opening Vijeo.
-    fn vdz_scangroup_edit(&self, _req: &VdzScanGroupEditRequest) -> VijeoResult<VdzScanGroupEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_scangroup_edit not supported".into() })
-    }
-    /// Renders a panel from a `.vdz`/`.SwxCF` to SVG without opening Vijeo.
-    fn render_file_panel(&self, _vdz: &Path, _opts: &PanelRenderOptions) -> VijeoResult<VdzPanelRenderResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "render_file_panel not supported".into() })
-    }
-    /// Renders a panel from an open project (from its working `.SwxCF`) to SVG.
-    fn render_project_panel(&self, _p: ProjectId, _opts: &PanelRenderOptions, _sync_from_ui: bool) -> VijeoResult<VdzPanelRenderResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "render_project_panel not supported".into() })
-    }
-    /// Offline semantic comparison between two `.vdz`/`.SwxCF` files.
-    fn diff_vdz(&self, _path_a: &Path, _path_b: &Path, _opts: &VdzDiffOptions) -> VijeoResult<VdzDiffResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "diff_vdz not supported".into() })
-    }
-    /// Exports complete Markdown documentation for a `.vdz`/`.SwxCF` without opening Vijeo.
-    fn export_file_docs(&self, _vdz: &Path, _opts: &VdzDocExportOptions) -> VijeoResult<VdzDocExportResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "export_file_docs not supported".into() })
-    }
-    /// Exports complete Markdown documentation for an open project (from its working `.SwxCF`).
-    fn export_project_docs(&self, _p: ProjectId, _opts: &VdzDocExportOptions, _sync_from_ui: bool) -> VijeoResult<VdzDocExportResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "export_project_docs not supported".into() })
-    }
-    /// Edits global and panel actions offline in a `.vdz` (compiling scripts via `vijeo-script-x86.exe`).
-    fn vdz_action_edit(&self, _req: &VdzActionEditRequest) -> VijeoResult<VdzActionEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_action_edit not supported".into() })
-    }
-    /// Reads subsystems (security, recipes, data logging) from a `.vdz`/`.SwxCF` without opening Vijeo.
-    fn file_subsystems(&self, _vdz: &Path, _target: Option<&str>, _section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_subsystems not supported".into() })
-    }
-    /// Reads subsystems (security, recipes, data logging) from an open project.
-    fn project_subsystems(&self, _p: ProjectId, _target: Option<&str>, _section: SubsystemSection, _sync_from_ui: bool) -> VijeoResult<VdzSubsystemsResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_subsystems not supported".into() })
-    }
-    /// Creates, modifies, or deletes security users offline in a `.vdz`.
-    fn vdz_security_user_edit(&self, _req: &VdzSecurityUserEditRequest) -> VijeoResult<VdzSecurityUserEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_security_user_edit not supported".into() })
-    }
-    /// Creates, modifies, or deletes recipes and recipe groups offline in a `.vdz`.
-    fn vdz_recipes_edit(&self, _req: &VdzRecipesEditRequest) -> VijeoResult<VdzRecipesEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_recipes_edit not supported".into() })
-    }
-    /// Creates, modifies, or deletes data logging groups and schedule offline in a `.vdz`.
-    fn vdz_datalogging_edit(&self, _req: &VdzDataLoggingEditRequest) -> VijeoResult<VdzDataLoggingEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_datalogging_edit not supported".into() })
-    }
-    /// Runs a multi-step transactional batch on a `.vdz`, opening and writing the `.SwxCF` only once.
-    fn vdz_batch(&self, _req: &VdzBatchRequest) -> VijeoResult<VdzBatchResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_batch not supported".into() })
-    }
-    /// Offline executive overview of a `.vdz`/`.SwxCF` in a single call.
-    fn overview_file(&self, _path: &Path, _target: Option<&str>) -> VijeoResult<VdzOverviewResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "overview_file not supported".into() })
-    }
-    /// Executive overview of an open project (from its working `.SwxCF`) in a single call.
-    fn overview_project(&self, _id: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<VdzOverviewResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "overview_project not supported".into() })
-    }
-    /// Edits a popup window's geometry (`width`, `height`, `top`, `left`) and style offline in a `.vdz`.
-    fn vdz_popup_window_edit(&self, _req: &VdzPopupWindowEditRequest) -> VijeoResult<VdzPopupWindowEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_popup_window_edit not supported".into() })
-    }
-    /// Migrates a target's hardware model, family, resolution, display unit, and color mode offline in a `.vdz`.
-    fn target_migrate(&self, _req: &TargetMigrateRequest) -> VijeoResult<TargetMigrateResult> {
-        Err(VijeoError::Unsupported { capability: Capability::ConfigEdit, version: String::new(), reason: "target_migrate not supported".into() })
-    }
-    /// Reads and/or edits panel `WindowObject` properties offline in a `.vdz`.
-    fn vdz_panel_props_edit(&self, _req: &VdzPanelPropsEditRequest) -> VijeoResult<VdzPanelPropsEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_props_edit not supported".into() })
-    }
-    /// Moves a panel across folders (or to root) within Base, Master, or a Popup Window offline in a `.vdz`.
-    fn vdz_panel_move(&self, _req: &VdzPanelMoveRequest) -> VijeoResult<VdzPanelMoveResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_move not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_folder_rename not supported".into() })
     }
     /// Deletes a panel folder offline in a `.vdz`.
     fn vdz_panel_folder_delete(&self, _req: &VdzPanelFolderDeleteRequest) -> VijeoResult<VdzPanelFolderDeleteResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_folder_delete not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_folder_delete not supported".into() })
+    }
+    /// Reads and/or edits panel `WindowObject` properties offline in a `.vdz`.
+    fn vdz_panel_props_edit(&self, _req: &VdzPanelPropsEditRequest) -> VijeoResult<VdzPanelPropsEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_props_edit not supported".into() })
+    }
+    /// Moves a panel across folders (or to root) within Base, Master, or a Popup Window offline in a `.vdz`.
+    fn vdz_panel_move(&self, _req: &VdzPanelMoveRequest) -> VijeoResult<VdzPanelMoveResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_move not supported".into() })
     }
     /// Imports a whole base panel or popup window from another `.vdz` / `.SwxCF` offline.
     fn vdz_panel_import(&self, _req: &VdzPanelImportRequest) -> VijeoResult<VdzPanelImportResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_panel_import not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_import not supported".into() })
     }
-    /// Lists target languages (and optionally exports all translation rows) from a `.vdz`/`.SwxCF` offline.
-    fn file_languages(&self, _vdz: &Path, _target: Option<&str>, _include_translations: bool) -> VijeoResult<VdzLanguageListResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "file_languages not supported".into() })
+    /// Edits objects on a panel (base, popup, or master) directly in a `.vdz`, without opening Vijeo or using the clipboard.
+    fn vdz_panel_edit(&self, _req: &VdzPanelEditRequest) -> VijeoResult<VdzPanelEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_edit not supported".into() })
     }
-    /// Lists target languages (and optionally exports all translation rows) from an open project.
-    fn project_languages(&self, _p: ProjectId, _target: Option<&str>, _include_translations: bool, _sync_from_ui: bool) -> VijeoResult<VdzLanguageListResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "project_languages not supported".into() })
+    /// Inserts objects (created or copied from another panel) directly into a `.vdz`, without opening Vijeo or using the clipboard.
+    fn vdz_panel_insert(&self, _req: &VdzPanelInsertRequest) -> VijeoResult<VdzPanelInsertResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_panel_insert not supported".into() })
     }
-    /// Adds, removes, renames, configures languages and batch-imports translations offline in a `.vdz`.
-    fn vdz_language_edit(&self, _req: &VdzLanguageEditRequest) -> VijeoResult<VdzLanguageEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_language_edit not supported".into() })
+    /// Edits a popup window's geometry (`width`, `height`, `top`, `left`) and style offline in a `.vdz`.
+    fn vdz_popup_window_edit(&self, _req: &VdzPopupWindowEditRequest) -> VijeoResult<VdzPopupWindowEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflinePanels, version: String::new(), reason: "vdz_popup_window_edit not supported".into() })
     }
-    /// Creates, edits, or deletes an alarm group offline in a `.vdz`.
-    fn vdz_alarm_group_edit(&self, _req: &VdzAlarmGroupEditRequest) -> VijeoResult<VdzAlarmGroupEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_alarm_group_edit not supported".into() })
+    /// Renders a panel from a `.vdz`/`.SwxCF` to SVG without opening Vijeo.
+    fn render_file_panel(&self, _vdz: &Path, _opts: &PanelRenderOptions) -> VijeoResult<VdzPanelRenderResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineRender, version: String::new(), reason: "render_file_panel not supported".into() })
+    }
+    /// Renders a panel from an open project (from its working `.SwxCF`) to SVG.
+    fn render_project_panel(&self, _p: ProjectId, _opts: &PanelRenderOptions, _sync_from_ui: bool) -> VijeoResult<VdzPanelRenderResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineRender, version: String::new(), reason: "render_project_panel not supported".into() })
+    }
+}
+
+/// Offline I/O Manager operations (drivers, equipment, scan groups, PLC Dialog Table).
+pub trait OfflineIoOps: Send + Sync {
+    /// Adds/clones an equipment item under an existing driver directly in a `.vdz`, without opening Vijeo.
+    fn vdz_equipment_add(&self, _req: &VdzEquipmentAddRequest) -> VijeoResult<VdzEquipmentAddResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineIo, version: String::new(), reason: "vdz_equipment_add not supported".into() })
+    }
+    /// Removes an equipment item from a driver directly in a `.vdz`, without opening Vijeo.
+    fn vdz_equipment_remove(&self, _req: &VdzEquipmentRemoveRequest) -> VijeoResult<VdzEquipmentRemoveResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineIo, version: String::new(), reason: "vdz_equipment_remove not supported".into() })
+    }
+    /// Edits the scan rate (`scan_rate_ms`) and/or renames a scan group directly in a `.vdz`, without opening Vijeo.
+    fn vdz_scangroup_edit(&self, _req: &VdzScanGroupEditRequest) -> VijeoResult<VdzScanGroupEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineIo, version: String::new(), reason: "vdz_scangroup_edit not supported".into() })
     }
     /// Adds, deletes, or imports an I/O Manager driver offline in a `.vdz`.
     fn vdz_driver_edit(&self, _req: &VdzDriverEditRequest) -> VijeoResult<VdzDriverEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_driver_edit not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineIo, version: String::new(), reason: "vdz_driver_edit not supported".into() })
     }
     /// Lists, reads, or edits an equipment's PLC Dialog Table offline in a `.vdz`.
     fn vdz_plc_dialog_table(&self, _req: &VdzPlcDialogTableRequest) -> VijeoResult<VdzPlcDialogTableResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_plc_dialog_table not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineIo, version: String::new(), reason: "vdz_plc_dialog_table not supported".into() })
     }
-    /// Exports variables from a `.vdz`/`.SwxCF` to Vijeo-Designer 6.3 CSV format (and optionally writes to disk).
-    fn vdz_variable_export_csv(&self, _req: &VdzVariableExportCsvRequest) -> VijeoResult<VdzVariableExportCsvResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_variable_export_csv not supported".into() })
+}
+
+/// Offline actions, scripts, and subsystem operations (languages, alarms, security, recipes, data logging, resources, toolchest, data files, function keys, peripherals).
+pub trait OfflineSubsystemOps: Send + Sync {
+    /// Global actions of a `.vdz` read offline from its `.SwxCF`.
+    fn file_actions(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<Vec<ActionInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineActions, version: String::new(), reason: "file_actions not supported".into() })
     }
-    /// Lists, clones, or deletes targets offline in a `.vdz`.
-    fn vdz_target_lifecycle(&self, _req: &VdzTargetLifecycleRequest) -> VijeoResult<VdzTargetLifecycleResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_target_lifecycle not supported".into() })
+    /// Global actions of an open project read from its `.SwxCF` with explicit `sync_from_ui` control.
+    fn project_actions_sync(&self, _p: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<Vec<ActionInfo>> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineActions, version: String::new(), reason: "project_actions_sync not supported".into() })
     }
-    /// Lists, validates, or recompiles target scripts offline (`supports_user_functions: false` in Vijeo 6.3).
+    /// Edits global and panel actions offline in a `.vdz` (compiling scripts via `vijeo-script-x86.exe`).
+    fn vdz_action_edit(&self, _req: &VdzActionEditRequest) -> VijeoResult<VdzActionEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineActions, version: String::new(), reason: "vdz_action_edit not supported".into() })
+    }
+    /// Lists, validates, or recompiles target scripts offline.
     fn vdz_scripts(&self, _req: &VdzScriptsRequest) -> VijeoResult<VdzScriptsResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_scripts not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineActions, version: String::new(), reason: "vdz_scripts not supported".into() })
+    }
+    /// Reads subsystems (security, recipes, data logging, alarms, resources) from a `.vdz`/`.SwxCF` without opening Vijeo.
+    fn file_subsystems(&self, _vdz: &Path, _target: Option<&str>, _section: SubsystemSection) -> VijeoResult<VdzSubsystemsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "file_subsystems not supported".into() })
+    }
+    /// Reads subsystems (security, recipes, data logging, alarms, resources) from an open project.
+    fn project_subsystems(&self, _p: ProjectId, _target: Option<&str>, _section: SubsystemSection, _sync_from_ui: bool) -> VijeoResult<VdzSubsystemsResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "project_subsystems not supported".into() })
+    }
+    /// Lists target languages (and optionally exports all translation rows) from a `.vdz`/`.SwxCF` offline.
+    fn file_languages(&self, _vdz: &Path, _target: Option<&str>, _include_translations: bool) -> VijeoResult<VdzLanguageListResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "file_languages not supported".into() })
+    }
+    /// Lists target languages (and optionally exports all translation rows) from an open project.
+    fn project_languages(&self, _p: ProjectId, _target: Option<&str>, _include_translations: bool, _sync_from_ui: bool) -> VijeoResult<VdzLanguageListResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "project_languages not supported".into() })
+    }
+    /// Adds, removes, renames, configures languages and batch-imports translations offline in a `.vdz`.
+    fn vdz_language_edit(&self, _req: &VdzLanguageEditRequest) -> VijeoResult<VdzLanguageEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_language_edit not supported".into() })
+    }
+    /// Creates, edits, or deletes an alarm group offline in a `.vdz`.
+    fn vdz_alarm_group_edit(&self, _req: &VdzAlarmGroupEditRequest) -> VijeoResult<VdzAlarmGroupEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_alarm_group_edit not supported".into() })
+    }
+    /// Creates, modifies, or deletes security users offline in a `.vdz`.
+    fn vdz_security_user_edit(&self, _req: &VdzSecurityUserEditRequest) -> VijeoResult<VdzSecurityUserEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_security_user_edit not supported".into() })
+    }
+    /// Creates, modifies, or deletes recipes and recipe groups offline in a `.vdz`.
+    fn vdz_recipes_edit(&self, _req: &VdzRecipesEditRequest) -> VijeoResult<VdzRecipesEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_recipes_edit not supported".into() })
+    }
+    /// Creates, modifies, or deletes data logging groups and schedule offline in a `.vdz`.
+    fn vdz_datalogging_edit(&self, _req: &VdzDataLoggingEditRequest) -> VijeoResult<VdzDataLoggingEditResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_datalogging_edit not supported".into() })
     }
     /// Creates, edits, or deletes ResourceLibrary entries (`TextLibrary`, `ColorLibrary`, `ImageLibrary`) offline in a `.vdz`.
     fn vdz_resource_edit(&self, _req: &VdzResourceEditRequest) -> VijeoResult<VdzResourceEditResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_resource_edit not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_resource_edit not supported".into() })
     }
-    /// Browses/searches and inspects installed Vijeo 6.3 Toolchest parts offline.
+    /// Browses/searches and inspects installed Vijeo Toolchest parts offline.
     fn vdz_toolchest(&self, _req: &VdzToolchestRequest) -> VijeoResult<VdzToolchestResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_toolchest not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_toolchest not supported".into() })
     }
     /// Lists, adds, deletes, or edits properties of target DataFiles offline in a `.vdz`.
     fn vdz_data_files(&self, _req: &VdzDataFilesRequest) -> VijeoResult<VdzDataFilesResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_data_files not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_data_files not supported".into() })
     }
     /// Lists or edits target FunctionKeys and IlluminatedSwitches offline in a `.vdz`.
     fn vdz_function_keys(&self, _req: &VdzFunctionKeysRequest) -> VijeoResult<VdzFunctionKeysResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_function_keys not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_function_keys not supported".into() })
     }
     /// Reads or edits target peripherals (`backlight_timezone`, `email`, `printer`, and read-only `forms`) offline in a `.vdz`.
     fn vdz_peripherals(&self, _req: &VdzPeripheralsRequest) -> VijeoResult<VdzPeripheralsResult> {
-        Err(VijeoError::Unsupported { capability: Capability::OfflineVariables, version: String::new(), reason: "vdz_peripherals not supported".into() })
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSubsystems, version: String::new(), reason: "vdz_peripherals not supported".into() })
+    }
+}
+
+/// Offline validation, diagnostics, simulation, repair, overview, diff, documentation export, and batching operations.
+pub trait OfflineAnalysisOps: Send + Sync {
+    /// Offline pre-build static validation of a `.vdz`.
+    fn validate_vdz(&self, _vdz: &Path, _opts: &ValidateOptions) -> VijeoResult<ValidationReport> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "validate_vdz not supported".into() })
+    }
+    /// Offline static validation on the working copy of an open project.
+    fn validate_project(&self, _p: ProjectId, _opts: &ValidateOptions, _sync_from_ui: bool) -> VijeoResult<ValidationReport> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "validate_project not supported".into() })
+    }
+    /// Offline static validation with compiler parity (Feedback Zone + `BuildResult` + `ScriptEngine.dll`), without opening `Vijeo-Frame.exe`.
+    fn validate_offline(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<BuildResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "validate_offline not supported".into() })
+    }
+    /// Compares offline diagnostics between two `.vdz` files (`before` vs `after`).
+    fn validate_diff(&self, _before: &Path, _after: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "validate_diff not supported".into() })
+    }
+    /// Offline diagnostics with actionable suggestions (Levenshtein, ExprMgr, capabilities, I/O, security).
+    fn diagnose_offline(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "diagnose_offline not supported".into() })
+    }
+    /// Quick audit of unused variables, panels, and popups plus cross-references.
+    fn audit_unused(&self, _vdz: &Path, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "audit_unused not supported".into() })
+    }
+    /// Simulates migrating a target to another HMI model and reports new errors/capability issues.
+    fn check_target_migration(&self, _vdz: &Path, _target: &str, _new_model: &str) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "check_target_migration not supported".into() })
+    }
+    /// Simulates changing a variable's data type and reports broken expressions/actions.
+    fn check_variable_type_impact(&self, _vdz: &Path, _variable: &str, _new_type: &str, _target: Option<&str>) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "check_variable_type_impact not supported".into() })
+    }
+    /// Previews the impact of renaming a variable (validity, collisions, references).
+    fn preview_variable_rename(&self, _vdz: &Path, _old_name: &str, _new_name: &str) -> VijeoResult<serde_json::Value> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineValidation, version: String::new(), reason: "preview_variable_rename not supported".into() })
+    }
+    /// Offline heartbeat and state simulation (`vdz_simulate`).
+    fn vdz_simulate(&self, _req: &SimRequest) -> VijeoResult<SimReport> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineSimulation, version: String::new(), reason: "vdz_simulate not supported".into() })
+    }
+    /// Offline legacy project repair (`vdz_repair`).
+    fn vdz_repair(&self, _req: &VdzRepairRequest) -> VijeoResult<VdzRepairReport> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineRepair, version: String::new(), reason: "vdz_repair not supported".into() })
+    }
+    /// Offline executive overview of a `.vdz`/`.SwxCF` in a single call.
+    fn overview_file(&self, _path: &Path, _target: Option<&str>) -> VijeoResult<VdzOverviewResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineAnalysis, version: String::new(), reason: "overview_file not supported".into() })
+    }
+    /// Executive overview of an open project (from its working `.SwxCF`) in a single call.
+    fn overview_project(&self, _id: ProjectId, _target: Option<&str>, _sync_from_ui: bool) -> VijeoResult<VdzOverviewResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineAnalysis, version: String::new(), reason: "overview_project not supported".into() })
+    }
+    /// Offline semantic comparison between two `.vdz`/`.SwxCF` files.
+    fn diff_vdz(&self, _path_a: &Path, _path_b: &Path, _opts: &VdzDiffOptions) -> VijeoResult<VdzDiffResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineAnalysis, version: String::new(), reason: "diff_vdz not supported".into() })
+    }
+    /// Exports complete Markdown documentation for a `.vdz`/`.SwxCF` without opening Vijeo.
+    fn export_file_docs(&self, _vdz: &Path, _opts: &VdzDocExportOptions) -> VijeoResult<VdzDocExportResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineAnalysis, version: String::new(), reason: "export_file_docs not supported".into() })
+    }
+    /// Exports complete Markdown documentation for an open project (from its working `.SwxCF`).
+    fn export_project_docs(&self, _p: ProjectId, _opts: &VdzDocExportOptions, _sync_from_ui: bool) -> VijeoResult<VdzDocExportResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineAnalysis, version: String::new(), reason: "export_project_docs not supported".into() })
+    }
+    /// Runs a multi-step transactional batch on a `.vdz`, opening and writing the `.SwxCF` only once.
+    fn vdz_batch(&self, _req: &VdzBatchRequest) -> VijeoResult<VdzBatchResult> {
+        Err(VijeoError::Unsupported { capability: Capability::OfflineBatch, version: String::new(), reason: "vdz_batch not supported".into() })
     }
 }
 
@@ -662,22 +719,27 @@ impl BackendRegistry {
         best
     }
 
-    /// Selects the best offline-capable factory (optionally pinned to `version`, e.g. `"6.2"` or `"6.4"`)
-    /// and instantiates its pure offline backend.
-    pub fn create_offline(&self, version: Option<&str>, cfg: &BackendConfig) -> Option<(&'static str, VijeoResult<Arc<dyn Backend>>)> {
+    /// Selects the best offline-capable factory (optionally pinned to `version`, e.g. `"6.2"` or `"6.4"`).
+    pub fn select_offline(&self, version: Option<&str>) -> Option<&dyn BackendFactory> {
         let wanted = match version {
             Some(raw) => Some(Version::parse(raw)?),
             None => None,
         };
-        let best = self
-            .factories
+        self.factories
             .iter()
             .filter_map(|f| {
                 let s = f.supports_offline(wanted);
                 (s != Support::No).then_some((s, f.as_ref()))
             })
-            .max_by_key(|(s, _)| *s)?;
-        Some((best.1.id(), best.1.create_offline(cfg)?))
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, f)| f)
+    }
+
+    /// Selects the best offline-capable factory (optionally pinned to `version`, e.g. `"6.2"` or `"6.4"`)
+    /// and instantiates its pure offline backend.
+    pub fn create_offline(&self, version: Option<&str>, cfg: &BackendConfig) -> Option<(&'static str, VijeoResult<Arc<dyn Backend>>)> {
+        let factory = self.select_offline(version)?;
+        Some((factory.id(), factory.create_offline(cfg)?))
     }
 
     /// Which backend would be used for each installation (for `vijeo_installations`).

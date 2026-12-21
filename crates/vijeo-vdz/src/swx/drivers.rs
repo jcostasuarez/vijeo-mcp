@@ -71,7 +71,7 @@ impl DriverListStream {
             return None;
         }
         let version = u32_at(b, 0)?;
-        if version != 6 {
+        if version != 5 && version != 6 {
             return None;
         }
         let reserved = u32_at(b, 4)?;

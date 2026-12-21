@@ -173,7 +173,8 @@ pub fn symbols_from_tagdb(db: &crate::tagdb::TagDb) -> Vec<Symbol> {
 }
 
 /// Locates the native 32-bit COM bridge (`vijeo-script-x86.exe`), first next to the current binary
-/// and then in `target/i686-pc-windows-msvc/{release,debug}` (for `cargo test` / `cargo run`).
+/// and then under an ancestor Cargo target directory's `i686-pc-windows-msvc/{release,debug}`
+/// (supporting both default `target/` and custom `CARGO_TARGET_DIR` in `cargo test` / `cargo run`).
 pub fn native_bridge_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -182,9 +183,10 @@ pub fn native_bridge_exe() -> Option<PathBuf> {
         return Some(sibling);
     }
     for anc in dir.ancestors().take(4) {
-        if anc.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")) {
+        let x86 = anc.join("i686-pc-windows-msvc");
+        if x86.is_dir() {
             for profile in ["release", "debug"] {
-                let cand = anc.join("i686-pc-windows-msvc").join(profile).join("vijeo-script-x86.exe");
+                let cand = x86.join(profile).join("vijeo-script-x86.exe");
                 if cand.is_file() {
                     return Some(cand);
                 }

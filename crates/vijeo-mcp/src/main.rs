@@ -13,11 +13,14 @@ use tracing_subscriber::EnvFilter;
 use vijeo_core::{BackendRegistry, ModelFilter, ProbeOutcome};
 
 use config::{Config, USAGE};
-use server::{State, VijeoServer};
+use server::{BackendPool, State, VijeoServer};
 
 /// Registry of known backends. For a new version: add its factory here.
+/// Registered from older to newer so pure-offline default (without `--vijeo-version`) prefers 6.3.
 fn registry() -> BackendRegistry {
-    BackendRegistry::new().register(Box::new(vijeo_backend_vd63::Vd63Factory))
+    BackendRegistry::new()
+        .register(Box::new(vijeo_backend_vd63::Vd62Factory))
+        .register(Box::new(vijeo_backend_vd63::Vd63Factory))
 }
 
 fn init_logging(cfg: &Config) -> Result<(), String> {
@@ -36,45 +39,16 @@ fn init_logging(cfg: &Config) -> Result<(), String> {
 fn build_state(cfg: &Config) -> State {
     let registry = registry();
     let installations = vijeo_ui::discover_installations();
-    let (backend, backend_error) = match registry.select(&installations, cfg.vijeo_version.as_deref()) {
-        None => {
-            let msg = if installations.is_empty() {
-                "no Vijeo-Designer installation found".to_owned()
-            } else {
-                let found: Vec<String> = installations.iter().map(|i| i.product_version.to_string()).collect();
-                format!("no backend supports the installed versions ({})", found.join(", "))
-            };
-            match registry.create_offline(cfg.vijeo_version.as_deref(), &cfg.backend) {
-                Some((id, Ok(b))) => {
-                    tracing::warn!("{msg}; starting in pure offline mode via '{id}' (.vdz/.SwxCF)");
-                    (Some(b), Some(format!("{msg}; using pure offline mode (.vdz/.SwxCF)")))
-                }
-                Some((id, Err(e))) => (None, Some(format!("{msg} (offline fallback '{id}' failed: {e})"))),
-                None => (None, Some(format!("{msg} (no offline backend available)"))),
-            }
-        }
-        Some(sel) => {
-            tracing::info!(version = %sel.installation.product_version, backend = sel.factory.id(), support = ?sel.support, "selected installation");
-            match sel.factory.create(&sel.installation, sel.support, &cfg.backend) {
-                Ok(b) => (Some(b), None),
-                Err(e) => (None, Some(e.to_string())),
-            }
-        }
-    };
-    if backend.is_none() {
-        if let Some(e) = &backend_error {
-            tracing::error!("{e}");
-        }
-    }
-    State { registry, installations, backend, backend_error, profile: cfg.profile }
+    let pool = BackendPool::new(registry, installations, cfg.backend.clone(), cfg.vijeo_version.as_deref());
+    State { pool, profile: cfg.profile }
 }
 
 /// `--probe-models` (D5): probes models in Vijeo, saves the cache, and exits. Here stdout is not the MCP
 /// channel: it carries the JSON result; progress goes to stderr.
 async fn probe_models(cfg: &Config) -> ExitCode {
     let state = build_state(cfg);
-    let Some(backend) = state.backend else {
-        eprintln!("{}", state.backend_error.unwrap_or_default());
+    let Some(backend) = state.pool.active() else {
+        eprintln!("{}", state.pool.error().unwrap_or_default());
         return ExitCode::FAILURE;
     };
     let filter = ModelFilter { text: cfg.probe_only.clone(), ..Default::default() };
@@ -186,14 +160,13 @@ fn run_check_cli(args: &[String]) -> ExitCode {
     // Try using the installed backend (with catalog + ScriptEngine.dll), or fall back to pure offline.
     let cfg = Config { vijeo_version, ..Config::default() };
     let state = build_state(&cfg);
-    let result = match state.backend.as_ref().and_then(|b| b.config()) {
-        Some(c) => c.validate_offline(&vdz_path, target.as_deref()),
+    let active = state.pool.active();
+    let result = match active.as_ref().and_then(|b| b.offline_analysis()) {
+        Some(a) => a.validate_offline(&vdz_path, target.as_deref()),
         None => vijeo_vdz::validator::validate_vdz_offline(&vdz_path, None, target.as_deref()),
     };
 
-    if let Some(b) = &state.backend {
-        let _ = b.shutdown();
-    }
+    let _ = state.pool.shutdown_all();
     vijeo_vdz::script::shutdown_worker();
 
     let build = match result {
@@ -311,7 +284,7 @@ async fn main() -> ExitCode {
     }
 
     let server = VijeoServer::new(build_state(&cfg));
-    let backend = server.backend();
+    let server_for_shutdown = server.clone();
     let service = match server.serve(rmcp::transport::stdio()).await {
         Ok(s) => s,
         Err(e) => {
@@ -327,10 +300,8 @@ async fn main() -> ExitCode {
         }
         _ = tokio::signal::ctrl_c() => tracing::info!("Ctrl+C"),
     }
-    // Close before Exit on all instances to avoid leaving orphan processes or M5DTemPHolder dirs.
-    if let Some(b) = backend {
-        let _ = tokio::task::spawn_blocking(move || b.shutdown()).await;
-    }
+    // Close before Exit on all initialized backends (active + cached) to avoid leaving orphan processes or M5DTemPHolder dirs.
+    let _ = tokio::task::spawn_blocking(move || server_for_shutdown.shutdown_all()).await;
     tracing::info!("shutdown complete");
     ExitCode::SUCCESS
 }

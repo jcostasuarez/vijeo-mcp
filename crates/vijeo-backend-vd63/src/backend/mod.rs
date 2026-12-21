@@ -27,7 +27,7 @@ use vijeo_core::*;
 use vijeo_ui::process;
 
 use crate::catalog::{split_hmi_type, Catalog, LazyCatalog};
-use crate::profile::{Vd6xProfile, VD63_PROFILE};
+use crate::profile::{Vd6xProfile, VD62_PROFILE, VD63_PROFILE};
 use crate::ui_project::{NewTarget, Timeouts, UiProject};
 use crate::{dataconv, drivers, feedback, probe, script, swx, toolchest, validate, vdz, xsd};
 
@@ -259,7 +259,6 @@ impl Vd63Backend {
             Capability::VariableLookup,
             // Written binary format is only verified for the exact profile version.
             Capability::ConfigEdit,
-            Capability::OfflineVariables,
             Capability::VdzFiles,
             Capability::VariableCsv,
             Capability::ScriptLint,
@@ -270,7 +269,10 @@ impl Vd63Backend {
             Capability::VariableImport,
             // Binary format of objects and editor commands verified for the exact profile version.
             Capability::PanelObjects,
-        ] {
+        ]
+        .into_iter()
+        .chain(Capability::OFFLINE_CAPABILITIES)
+        {
             caps = gate(caps, cap);
         }
         // Installation tools and schema: work with any 6.x version.
@@ -346,8 +348,7 @@ impl Vd63Backend {
         let mut protected = vec![workspace.clone()];
         protected.extend(cfg.protected_dirs.iter().cloned());
 
-        const OFFLINE_CAPS: &[Capability] = &[
-            Capability::OfflineVariables,
+        const EXTRA_OFFLINE_CAPS: &[Capability] = &[
             Capability::VdzFiles,
             Capability::ConfigEdit,
             Capability::ProjectConfig,
@@ -363,7 +364,7 @@ impl Vd63Backend {
 
         let mut caps = CapabilitySet::new();
         for cap in Capability::ALL {
-            caps = if OFFLINE_CAPS.contains(&cap) {
+            caps = if Capability::OFFLINE_CAPABILITIES.contains(&cap) || EXTRA_OFFLINE_CAPS.contains(&cap) {
                 caps.supported(cap)
             } else {
                 caps.unsupported(cap, REASON)
@@ -707,6 +708,21 @@ impl Backend for Vd63Backend {
     fn config(&self) -> Option<&dyn ConfigOps> {
         Some(self)
     }
+    fn offline_variables(&self) -> Option<&dyn OfflineVariableOps> {
+        Some(self)
+    }
+    fn offline_panels(&self) -> Option<&dyn OfflinePanelOps> {
+        Some(self)
+    }
+    fn offline_io(&self) -> Option<&dyn OfflineIoOps> {
+        Some(self)
+    }
+    fn offline_subsystems(&self) -> Option<&dyn OfflineSubsystemOps> {
+        Some(self)
+    }
+    fn offline_analysis(&self) -> Option<&dyn OfflineAnalysisOps> {
+        Some(self)
+    }
     fn files(&self) -> Option<&dyn FileOps> {
         Some(self)
     }
@@ -771,6 +787,38 @@ impl BackendFactory for Vd6xFactory {
 
     fn create_offline(&self, cfg: &BackendConfig) -> Option<VijeoResult<Arc<dyn Backend>>> {
         Some(Vd63Backend::new_offline_with_profile(self.profile, cfg))
+    }
+}
+
+/// Factory for the verified Vijeo-Designer 6.2 backend (wrapper around [`Vd6xFactory::new(&VD62_PROFILE)`]).
+pub struct Vd62Factory;
+
+impl Vd62Factory {
+    /// Creates a 6.2 backend in offline mode when Vijeo-Designer is not installed on the machine.
+    pub fn create_offline(cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
+        Vd63Backend::new_offline_with_profile(&VD62_PROFILE, cfg)
+    }
+}
+
+impl BackendFactory for Vd62Factory {
+    fn id(&self) -> &'static str {
+        Vd6xFactory::new(&VD62_PROFILE).id()
+    }
+
+    fn supports(&self, inst: &Installation) -> Support {
+        Vd6xFactory::new(&VD62_PROFILE).supports(inst)
+    }
+
+    fn create(&self, inst: &Installation, support: Support, cfg: &BackendConfig) -> VijeoResult<Arc<dyn Backend>> {
+        Vd6xFactory::new(&VD62_PROFILE).create(inst, support, cfg)
+    }
+
+    fn supports_offline(&self, version: Option<Version>) -> Support {
+        Vd6xFactory::new(&VD62_PROFILE).supports_offline(version)
+    }
+
+    fn create_offline(&self, cfg: &BackendConfig) -> Option<VijeoResult<Arc<dyn Backend>>> {
+        Vd6xFactory::new(&VD62_PROFILE).create_offline(cfg)
     }
 }
 
@@ -943,23 +991,30 @@ mod tests {
         assert!(backend.catalog().is_none());
         assert!(backend.panels().is_none());
         assert!(backend.config().is_some());
+        assert!(backend.offline_variables().is_some());
+        assert!(backend.offline_panels().is_some());
+        assert!(backend.offline_io().is_some());
+        assert!(backend.offline_subsystems().is_some());
+        assert!(backend.offline_analysis().is_some());
         assert!(backend.files().is_some());
         assert!(backend.reports().is_some());
         assert!(backend.variables().is_some());
 
-        let expected_supported = [
-            Capability::OfflineVariables,
-            Capability::VdzFiles,
-            Capability::ConfigEdit,
-            Capability::ProjectConfig,
-            Capability::VariableLookup,
-            Capability::VariableCsv,
-            Capability::VariableImport,
-            Capability::PanelCreate,
-            Capability::PanelManage,
-            Capability::PanelObjects,
-            Capability::ScriptLint,
-        ];
+        let expected_supported: Vec<Capability> = Capability::OFFLINE_CAPABILITIES
+            .into_iter()
+            .chain([
+                Capability::VdzFiles,
+                Capability::ConfigEdit,
+                Capability::ProjectConfig,
+                Capability::VariableLookup,
+                Capability::VariableCsv,
+                Capability::VariableImport,
+                Capability::PanelCreate,
+                Capability::PanelManage,
+                Capability::PanelObjects,
+                Capability::ScriptLint,
+            ])
+            .collect();
         let caps = backend.capabilities();
         for cap in Capability::ALL {
             let should_be_supported = expected_supported.contains(&cap);
@@ -973,6 +1028,42 @@ mod tests {
         // Factory helper delegates cleanly as well.
         let via_factory = Vd63Factory::create_offline(&cfg).expect("create_offline succeeds");
         assert_eq!(via_factory.info().id, "vd63-offline");
+
+        let vd62_offline = Vd62Factory::create_offline(&cfg).expect("vd62 create_offline succeeds");
+        assert_eq!(vd62_offline.info().id, "vd62-offline");
+        assert_eq!(vd62_offline.info().product_version, Version::new(6, 2, 0, 0));
+
+        // Multi-version registry selects vd62 Exact for 6.2.9.36, vd63 Exact for 6.3.x,
+        // and defaults to vd63 in pure offline mode without --vijeo-version.
+        let reg = BackendRegistry::new()
+            .register(Box::new(Vd62Factory))
+            .register(Box::new(Vd63Factory));
+        let inst62 = Installation {
+            product_version: Version::new(6, 2, 9, 36),
+            frame_dir: PathBuf::from(r"C:\vd62\Vijeo-Frame"),
+            registry_key: r"HKLM\SOFTWARE\Schneider Electric\Vijeo-Designer62B\06.20".into(),
+        };
+        let inst63 = Installation {
+            product_version: Version::new(6, 3, 0, 103),
+            frame_dir: PathBuf::from(r"C:\vd63\Vijeo-Frame"),
+            registry_key: r"HKLM\SOFTWARE\Schneider Electric\Vijeo-Designer63\06.30".into(),
+        };
+        let sel62 = reg.select(std::slice::from_ref(&inst62), None).unwrap();
+        assert_eq!(sel62.factory.id(), "vd62");
+        assert_eq!(sel62.support, Support::Exact);
+
+        let sel_both = reg.select(&[inst62.clone(), inst63.clone()], None).unwrap();
+        assert_eq!(sel_both.factory.id(), "vd63");
+        assert_eq!(sel_both.support, Support::Exact);
+
+        let sel_pin62 = reg.select(&[inst62, inst63], Some("6.2")).unwrap();
+        assert_eq!(sel_pin62.factory.id(), "vd62");
+        assert_eq!(sel_pin62.support, Support::Exact);
+
+        let (off_default, _) = reg.create_offline(None, &cfg).unwrap();
+        assert_eq!(off_default, "vd63");
+        let (off_62, _) = reg.create_offline(Some("6.2"), &cfg).unwrap();
+        assert_eq!(off_62, "vd62");
     }
 
     #[test]

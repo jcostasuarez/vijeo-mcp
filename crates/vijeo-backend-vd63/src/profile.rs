@@ -164,6 +164,37 @@ pub const VD63_UI_PROFILE: UiProfile = UiProfile {
     wiz_finish: 12325,
 };
 
+/// Verified UI profile for Vijeo-Designer 6.2 (`6.2.9.36` SP9 / `6.2.0.458`, `Main.ENU`).
+///
+/// Menu command IDs and dialog control IDs match 6.3 except `cmd_export_project` (`0xC0A7` in
+/// `Main.ENU` 6.2 Menu 1008/6112 vs `0xC147` in 6.3) and the registry product key (`Vijeo-Designer62B`
+/// on SP9 / `Vijeo-Designer62` on base 6.2).
+pub const VD62_UI_PROFILE: UiProfile = UiProfile {
+    version_label: "6.2",
+    registry_product_key: "Vijeo-Designer62B",
+    cmd_export_project: 0xC0A7,
+    ..VD63_UI_PROFILE
+};
+
+/// Verified backend profile for Vijeo-Designer 6.2 (`6.2.9.36` SP9).
+///
+/// Offers `Support::Exact` for `6.2.x` (`6.2.9.36` verified on `Main.ENU`, `ScriptEngine.dll`,
+/// `TargetInfo`, `HMI IO`, `Toolchest`, `XML\public.xsd`, and `DataConverter.exe`).
+pub const VD62_PROFILE: Vd6xProfile = Vd6xProfile {
+    id: "vd62",
+    offline_id: "vd62-offline",
+    exact_major: 6,
+    exact_minor: 2,
+    compatible_min_minor: 2,
+    compatible_max_minor: Some(2),
+    public_xsd: r"XML\public.xsd",
+    wizard_model_names: &[
+        ("Model_Tablets", "Android"),
+        ("Model_iOS", "iOS"),
+    ],
+    ui: VD62_UI_PROFILE,
+};
+
 /// Verified backend profile for Vijeo-Designer 6.3 (`6.3.0.103`).
 ///
 /// Offers `Support::Exact` for `6.3.x` and `Support::Compatible` (read-only installation catalogs,
@@ -201,21 +232,13 @@ mod tests {
     }
 
     #[test]
-    fn derived_profile_overrides_only_deltas() {
-        const VD62_SAMPLE: Vd6xProfile = Vd6xProfile {
-            id: "vd62",
-            offline_id: "vd62-offline",
-            exact_minor: 2,
-            ui: UiProfile {
-                version_label: "6.2",
-                registry_product_key: "Vijeo-Designer62",
-                ..VD63_PROFILE.ui
-            },
-            ..VD63_PROFILE
-        };
-        assert_eq!(VD62_SAMPLE.support_for(Version::new(6, 2, 10, 0)), Support::Exact);
-        assert_eq!(VD62_SAMPLE.support_for(Version::new(6, 3, 0, 103)), Support::Compatible);
-        assert_eq!(VD62_SAMPLE.ui.cmd_build_all, VD63_PROFILE.ui.cmd_build_all);
-        assert_eq!(VD62_SAMPLE.ui.version_label, "6.2");
+    fn vd62_profile_support_matrix_and_deltas() {
+        assert_eq!(VD62_PROFILE.support_for(Version::new(6, 2, 9, 36)), Support::Exact);
+        assert_eq!(VD62_PROFILE.support_for(Version::new(6, 2, 0, 458)), Support::Exact);
+        assert_eq!(VD62_PROFILE.support_for(Version::new(6, 3, 0, 103)), Support::No);
+        assert_eq!(VD62_PROFILE.support_for(Version::new(6, 1, 0, 0)), Support::No);
+        assert_eq!(VD62_PROFILE.ui.cmd_build_all, VD63_PROFILE.ui.cmd_build_all);
+        assert_eq!(VD62_PROFILE.ui.cmd_export_project, 0xC0A7);
+        assert_eq!(VD62_PROFILE.ui.version_label, "6.2");
     }
 }

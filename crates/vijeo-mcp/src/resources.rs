@@ -21,10 +21,10 @@ const GUIDES: &[Guide] = &[
 
 ## Tool profiles & golden offline-first workflow
 `vijeo-mcp` exposes four `--profile` presets:
-- **`offline-build` (default, 77 tools)**: all **75 offline tools** + `project_build` + `project_show_in_vijeo`. Keeps agents offline-first and uses Vijeo-Frame only to compile and display the finished `.vdz`.
-- **`offline` / `--offline-only` (75 tools)**: pure offline `.vdz`/`.SwxCF` tools with zero Vijeo-Frame UI dependency.
-- **`compact` (20 tools)**: core offline orientation, batching, validation, rendering, and project creation tools (`vdz_project_new`, `vdz_overview`, `vdz_batch`, `project_validate_offline`, `project_diagnose`, `vdz_panel_render`, read tools) for token-constrained clients.
-- **`full` (92 tools)**: all 75 offline tools + all 17 online Vijeo-Frame UI tools (for legacy UI sessions or XML export).
+- **`offline-build` (default, 78 tools)**: all **76 offline tools** + `project_build` + `project_show_in_vijeo`. Keeps agents offline-first and uses Vijeo-Frame only to compile and display the finished `.vdz`.
+- **`offline` / `--offline-only` (76 tools)**: pure offline `.vdz`/`.SwxCF` tools with zero Vijeo-Frame UI dependency.
+- **`compact` (21 tools)**: core offline orientation, version switching, batching, validation, rendering, and project creation tools (`vijeo_select_version`, `vdz_project_new`, `vdz_overview`, `vdz_batch`, `project_validate_offline`, `project_diagnose`, `vdz_panel_render`, read tools) for token-constrained clients.
+- **`full` (93 tools)**: all 76 offline tools + all 17 online Vijeo-Frame UI tools (for legacy UI sessions or XML export).
 
 Recommended offline-first workflow:
 1. **Create or orient**: `vdz_project_new` (create a brand-new `.vdz` offline for any model/resolution/IP) or `vdz_overview` (1-call executive summary of an existing `.vdz`).

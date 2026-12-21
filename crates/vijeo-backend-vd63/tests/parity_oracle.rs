@@ -373,7 +373,7 @@ fn live_differential_parity_against_vijeo_build() {
         .expect("failed to create Vd63Backend");
 
     for (path, _, _, added) in parity_cases().into_iter().take(3) {
-        let offline = backend.config().unwrap().validate_offline(&path, None).unwrap();
+        let offline = backend.offline_analysis().unwrap().validate_offline(&path, None).unwrap();
         let live = backend.build().unwrap().build_file(&path, None).unwrap();
 
         eprintln!(

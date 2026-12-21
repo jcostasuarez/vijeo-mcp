@@ -11,6 +11,7 @@ struct Client {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next: u64,
+    notifications: Vec<Value>,
 }
 
 impl Client {
@@ -34,7 +35,7 @@ impl Client {
             .unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut c = Client { child, stdin, stdout, next: 1 };
+        let mut c = Client { child, stdin, stdout, next: 1, notifications: Vec::new() };
         let init = c.request(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}),
@@ -59,6 +60,9 @@ impl Client {
             let v: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("not valid JSON ({e}): {line}"));
             if v["id"] == id {
                 return v;
+            }
+            if v.get("id").is_none() && v.get("method").is_some() {
+                self.notifications.push(v);
             }
         }
     }
@@ -96,6 +100,16 @@ fn selected_version(inst: &Value) -> vijeo_core::Version {
     serde_json::from_value(selected["product_version"].clone()).unwrap()
 }
 
+fn protected_workspace_file(inst: &Value, file: &str) -> String {
+    let short = inst["installations"]
+        .as_array()
+        .and_then(|a| a.iter().find(|i| i["selected"] == true))
+        .and_then(|i| serde_json::from_value::<vijeo_core::Version>(i["product_version"].clone()).ok())
+        .map(|v| v.short())
+        .unwrap_or_else(|| "6.3".to_owned());
+    format!(r"C:\Users\Public\Documents\Vijeo-Designer {short}\Vijeo-Manager\{file}")
+}
+
 #[test]
 fn smoke_list_and_catalog() {
     let mut c = Client::start_with_args(&["--profile", "full"]);
@@ -109,7 +123,7 @@ fn smoke_list_and_catalog() {
         eprintln!("no Vijeo installation: only testing global tools");
         return;
     }
-    assert_eq!(names.len(), 92, "expected 92 MCP tools in --profile full, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 93, "expected 93 MCP tools in --profile full, got {}: {names:?}", names.len());
     // With 6.3 installed: unsupported capabilities are not listed.
     for t in ["vdz_project_new", "project_open", "target_add", "variable_lookup", "catalog_list_models"] {
         assert!(names.contains(&t), "missing {t}");
@@ -140,14 +154,24 @@ fn smoke_list_and_catalog() {
 
     let (err, models) = c.call("catalog_list_models", json!({"creatable": true}));
     assert!(!err, "{models}");
-    // The 6.3.1 catalog adds a P6 Atom model and one driver.
-    let has_atom = selected_version(&inst).patch == 1;
-    assert_eq!(models["count"], if has_atom { 57 } else { 56 });
-    assert_eq!(models["models"].as_array().unwrap().iter().any(|m| m["internal_name"] == "TARGET_HMI_P6_ATOM"), has_atom);
+    let ver = selected_version(&inst);
+    if ver.minor == 3 {
+        // The 6.3.1 catalog adds a P6 Atom model and one driver.
+        let has_atom = ver.patch == 1;
+        assert_eq!(models["count"], if has_atom { 57 } else { 56 });
+        assert_eq!(models["models"].as_array().unwrap().iter().any(|m| m["internal_name"] == "TARGET_HMI_P6_ATOM"), has_atom);
+    } else {
+        assert!(models["count"].as_u64().unwrap_or(0) >= 50, "expected >=50 creatable models on {ver}: {models}");
+    }
 
     let (err, drivers) = c.call("catalog_list_drivers", json!({}));
     assert!(!err, "{drivers}");
-    assert_eq!(drivers["count"], if has_atom { 65 } else { 64 });
+    if ver.minor == 3 {
+        let has_atom = ver.patch == 1;
+        assert_eq!(drivers["count"], if has_atom { 65 } else { 64 });
+    } else {
+        assert!(drivers["count"].as_u64().unwrap_or(0) >= 50, "expected >=50 drivers on {ver}: {drivers}");
+    }
     let (err, modbus) = c.call("catalog_list_drivers", json!({"manufacturer": "schneider", "transport": "ethernet", "text": "modbus"}));
     assert!(!err, "{modbus}");
     assert!(modbus["drivers"].as_array().unwrap().iter().any(|d| d["id"] == "Schneider_Modbus_TCP"), "{modbus}");
@@ -176,7 +200,8 @@ fn smoke_list_and_catalog() {
         assert!(!err && r["name"] == "Otro", "{r}");
         let (err, msg) = c.call("vdz_rename", json!({"path": b, "name": "Otro"}));
         assert!(err && msg.as_str().unwrap().contains("already named"), "{msg}");
-        for bad in [json!({"path": example, "dest": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\x.vdz"}), json!({"path": example, "dest": dir.join("x.txt")}), json!({"path": example, "dest": dir.join("y.vdz"), "name": "a.b"})] {
+        let protected_x = protected_workspace_file(&inst, "x.vdz");
+        for bad in [json!({"path": example, "dest": protected_x}), json!({"path": example, "dest": dir.join("x.txt")}), json!({"path": example, "dest": dir.join("y.vdz"), "name": "a.b"})] {
             let (err, msg) = c.call("vdz_copy", bad);
             let m = msg.as_str().unwrap();
             assert!(err && (m.contains("[invalid_argument]") || m.contains("[refused]")), "{m}");
@@ -370,7 +395,7 @@ fn smoke_list_and_catalog() {
     assert!(err && msg.as_str().unwrap().contains("[invalid_argument]"), "{msg}");
     let (err, msg) = c.call(
         "project_open",
-        json!({"path": "C:\\Users\\Public\\Documents\\Vijeo-Designer 6.3\\Vijeo-Manager\\x.vdz"}),
+        json!({"path": protected_workspace_file(&inst, "x.vdz")}),
     );
     assert!(err && msg.as_str().unwrap().contains("[refused]"), "{msg}");
     let (err, msg) = c.call("project_info", json!({"project": 99}));
@@ -700,7 +725,7 @@ fn smoke_wave6_offline_tools() {
 
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 77, "expected 77 MCP tools in default offline-build profile, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 78, "expected 78 MCP tools in default offline-build profile, got {}: {names:?}", names.len());
     for t in [
         "vdz_project_new",
         "project_build",
@@ -755,15 +780,16 @@ fn smoke_wave6_offline_tools() {
         assert!(std::fs::read_to_string(&svg_out).unwrap().contains("<svg"));
 
         // Protected path rejected for save_svg and save_png.
+        let (_, inst_info) = c.call("vijeo_installations", json!({}));
         let (err, msg) = c.call(
             "vdz_panel_render",
-            json!({"path": modbus, "panel": "Energy", "save_svg": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\bad.svg"}),
+            json!({"path": modbus, "panel": "Energy", "save_svg": protected_workspace_file(&inst_info, "bad.svg")}),
         );
         assert!(err && msg.as_str().unwrap().contains("[refused]"), "{msg}");
 
         let (err, msg) = c.call(
             "vdz_panel_render",
-            json!({"path": modbus, "panel": "Energy", "save_png": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\bad.png"}),
+            json!({"path": modbus, "panel": "Energy", "save_png": protected_workspace_file(&inst_info, "bad.png")}),
         );
         assert!(err && msg.as_str().unwrap().contains("[refused]"), "{msg}");
 
@@ -996,7 +1022,7 @@ fn smoke_offline_only_mode() {
     }
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 75, "expected 75 tools with --offline-only, got {}: {names:?}", names.len());
+    assert_eq!(names.len(), 76, "expected 76 tools with --offline-only, got {}: {names:?}", names.len());
     for hidden in [
         "project_new",
         "project_open",
@@ -1608,7 +1634,7 @@ fn smoke_compact_profile_and_ux() {
     let mut c = Client::start_with_args(&["--profile", "compact"]);
     let tools = c.request("tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 20, "expected 20 tools in --profile compact: {names:?}");
+    assert_eq!(names.len(), 21, "expected 21 tools in --profile compact: {names:?}");
     for expected in [
         "vdz_project_new",
         "vdz_overview",
@@ -1916,7 +1942,8 @@ fn smoke_p1_offline_tools() {
     assert!(
         !err
             && csv["variable_count"].as_u64().unwrap() > 0
-            && csv["csv_text"].as_str().unwrap().contains("Vijeo-Designer 6.3.0 CSV output")
+            && csv["csv_text"].as_str().unwrap().contains("Vijeo-Designer 6.")
+            && csv["csv_text"].as_str().unwrap().contains("CSV output")
             && csv["csv_text"].as_str().unwrap().contains("Type,Name,Data Type"),
         "{csv}"
     );
@@ -1960,7 +1987,7 @@ fn smoke_p2_offline_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 75, "expected 75 tools in --offline-only: {names:?}");
+    assert_eq!(names.len(), 76, "expected 76 tools in --offline-only: {names:?}");
 
     // Seed variables for P2 recipes and native actions.
     let (err, vadd) = c.call(
@@ -2180,10 +2207,10 @@ fn smoke_v21_profiles_and_vdz_project_new() {
     assert!(full_names.iter().any(|n| n == "vdz_project_new"));
 
     if has_vijeo {
-        assert_eq!(default_names.len(), 77, "offline-build (default): {default_names:?}");
-        assert_eq!(off_names.len(), 75, "offline: {off_names:?}");
-        assert_eq!(cmp_names.len(), 20, "compact: {cmp_names:?}");
-        assert_eq!(full_names.len(), 92, "full: {full_names:?}");
+        assert_eq!(default_names.len(), 78, "offline-build (default): {default_names:?}");
+        assert_eq!(off_names.len(), 76, "offline: {off_names:?}");
+        assert_eq!(cmp_names.len(), 21, "compact: {cmp_names:?}");
+        assert_eq!(full_names.len(), 93, "full: {full_names:?}");
 
         // offline-build keeps project_build & project_show_in_vijeo and hides the 15 legacy UI tools.
         assert!(default_names.iter().any(|n| n == "project_build"));
@@ -2216,6 +2243,7 @@ fn smoke_v21_profiles_and_vdz_project_new() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let mut c = Client::start();
+    let (_, inst) = c.call("vijeo_installations", json!({}));
 
     // 2a. Minimal call: derives project_name from `dest` stem, defaults to Target1 / Model_HMIGTO5310 640x480.
     let vdz_default = dir.join("PlantSeed.vdz");
@@ -2235,7 +2263,7 @@ fn smoke_v21_profiles_and_vdz_project_new() {
     // 2c. Protected directory & invalid extension refusal.
     let (err, prot_msg) = c.call(
         "vdz_project_new",
-        json!({ "dest": r"C:\Users\Public\Documents\Vijeo-Designer 6.3\Vijeo-Manager\Refused.vdz" }),
+        json!({ "dest": protected_workspace_file(&inst, "Refused.vdz") }),
     );
     assert!(err && prot_msg.as_str().unwrap().contains("[refused]"), "{prot_msg}");
 
@@ -2386,4 +2414,75 @@ fn smoke_vdz_repair_is_opt_in_and_never_overwrites() {
     let (err, _) = c.call("vdz_repair", json!({"path":seed, "target":"Unknown"}));
     assert!(err);
     assert_eq!(std::fs::read(&seed).unwrap(), before);
+}
+
+#[test]
+fn smoke_select_version_runtime_switch() {
+    let mut c = Client::start_with_args(&["--profile", "full"]);
+    let (err, inst) = c.call("vijeo_installations", json!({}));
+    assert!(!err, "{inst}");
+    let has_vijeo = !inst["installations"].as_array().unwrap().is_empty();
+    let initial_id = inst["active_backend"]["id"].as_str().map(str::to_owned);
+
+    // 1. Switch to pure offline 6.3 backend at runtime.
+    c.notifications.clear();
+    let (err, sw63) = c.call("vijeo_select_version", json!({ "version": "6.3", "offline": true }));
+    assert!(!err, "{sw63}");
+    assert_eq!(sw63["backend"]["id"], "vd63-offline", "{sw63}");
+    assert!(
+        c.notifications.iter().any(|n| n["method"] == "notifications/tools/list_changed"),
+        "expected tools/list_changed notification, got: {:?}",
+        c.notifications
+    );
+    let tools_off = c.request("tools/list", json!({}));
+    let off_names: Vec<&str> = tools_off["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!off_names.contains(&"project_open"), "pure offline must hide project_open");
+    assert!(!off_names.contains(&"project_build"), "pure offline must hide project_build");
+    assert!(!off_names.contains(&"catalog_list_models"), "pure offline must hide catalog_list_models");
+    assert!(off_names.contains(&"vdz_variable_list"), "pure offline must expose vdz_variable_list");
+    assert!(off_names.contains(&"vdz_batch"), "pure offline must expose vdz_batch");
+    assert!(off_names.contains(&"vijeo_select_version"), "global tool must remain visible");
+
+    // 2. Switch to pure offline 6.2 backend and verify both cached backends are tracked.
+    let (err, sw62) = c.call("vijeo_select_version", json!({ "version": "6.2", "offline": true }));
+    assert!(!err, "{sw62}");
+    assert_eq!(sw62["backend"]["id"], "vd62-offline", "{sw62}");
+    let loaded_ids: Vec<&str> = sw62["loaded_backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert!(loaded_ids.contains(&"vd63-offline"), "{sw62}");
+    assert!(loaded_ids.contains(&"vd62-offline"), "{sw62}");
+
+    // 3. Switch back to 6.3 offline -> reused must be true.
+    let (err, sw63_again) = c.call("vijeo_select_version", json!({ "version": "6.3", "offline": true }));
+    assert!(!err, "{sw63_again}");
+    assert_eq!(sw63_again["reused"], true, "{sw63_again}");
+
+    // 4. If Vijeo is installed on this host, switching back to "auto" restores the installed backend & full 93 tools.
+    if has_vijeo {
+        let (err, sw_auto) = c.call("vijeo_select_version", json!({ "version": "auto", "offline": false }));
+        assert!(!err, "{sw_auto}");
+        assert_eq!(sw_auto["reused"], true, "should reuse initial installed backend: {sw_auto}");
+        if let Some(orig) = initial_id {
+            assert_eq!(sw_auto["backend"]["id"], orig, "{sw_auto}");
+        }
+        let tools_full = c.request("tools/list", json!({}));
+        let full_names: Vec<&str> = tools_full["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(full_names.len(), 93, "restored installed backend should expose 93 tools");
+        assert!(full_names.contains(&"project_open"));
+        assert!(full_names.contains(&"catalog_list_models"));
+    }
 }

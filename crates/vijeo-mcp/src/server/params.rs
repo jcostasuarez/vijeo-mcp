@@ -9,6 +9,16 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SelectVersionParams {
+    /// Target Vijeo-Designer version (e.g. `"6.2"`, `"6.3"`, `"6.2.9"`, or `"auto"` for the best available).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// When `true`, select the pure offline backend for that version (`.vdz`/`.SwxCF` without requiring an installation).
+    #[serde(default)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ProjectParam {
     /// ID returned by project_open/project_new.
     pub project: u32,

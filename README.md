@@ -102,23 +102,23 @@ Example `--doctor` output:
 [OK] Helpers       public.xsd: OK | DataConverter.exe: OK
 ```
 
-### Primer proyecto desde cero (demo offline)
+### First Project from Scratch (Offline Demo)
 
-En Windows, descargá el release o compilá el código como se indica en Quick Start y registrá el servidor en tu cliente MCP. El servidor incluye una plantilla mínima y tres guías MCP. No necesitás proyectos de terceros, la carpeta `docs/` ni la configuración de otra PC.
+On Windows, download the release or build from source as shown in Quick Start, and register the server in your MCP client. The server includes a minimal seed template and three MCP guides. You do not need third-party projects, the `docs/` folder, or another PC's configuration.
 
-Creá una carpeta de trabajo vacía fuera de Vijeo-Manager. Reemplazá `C:\projects` por su ruta absoluta en ambos ejemplos. Los bloques JSON son argumentos de herramientas MCP. También podés copiar este pedido en tu asistente con MCP habilitado y adjuntarle el bloque de `vdz_batch` de abajo.
+Create an empty working folder outside `Vijeo-Manager`. Replace `C:\projects` with its absolute path in both examples. The JSON blocks are MCP tool arguments. You can also paste this prompt into your MCP-enabled assistant and attach the `vdz_batch` block below:
 
-> Trabajá offline en C:\projects sin sobrescribir archivos. Creá Plant.vdz con vdz_project_new y verificá el modelo y la pantalla inicial con vdz_overview. Aplicá el ejemplo de vdz_batch en Plant_v2.vdz. Validá esa copia con project_validate_offline, mostrame los errores y advertencias y renderizá Tanks con vdz_panel_render y include_image=true. No abras el IDE ni transfieras nada al equipo.
+> Work offline in C:\projects without overwriting files. Create Plant.vdz with vdz_project_new and verify the model and initial screen with vdz_overview. Apply the vdz_batch example into Plant_v2.vdz. Validate that copy with project_validate_offline, show me the errors and warnings, and render Tanks with vdz_panel_render and include_image=true. Do not open the IDE or transfer anything to the HMI.
 
-Para el primer paso, llamá a `vdz_project_new` con estos argumentos.
+For the first step, call `vdz_project_new` with these arguments:
 
 ```json
 { "dest": "C:\\projects\\Plant.vdz" }
 ```
 
-La demo usa HMIGTO5310 de 640 × 480. En la copia deben quedar dos pantallas. `Panel1` sigue siendo la inicial y `Tanks` muestra una barra vinculada a `TankLevel`. Se esperan cero errores offline y pueden aparecer advertencias de red y seguridad.
+The demo uses an `HMIGTO5310` at 640 × 480. The copy should contain two screens: `Panel1` remains the initial screen, and `Tanks` shows a bar graph bound to `TankLevel`. Expect zero offline errors; network and security warnings may appear.
 
-Para un proyecto real, confirmá con el equipo el modelo y la resolución, el protocolo, la red, las direcciones y tipos de variables, las unidades, las alarmas y la navegación. Los valores de la demo son ficticios. Revisá las advertencias y verificá la compilación con `project_build` en una PC con Vijeo-Designer 6.3 y el perfil predeterminado. Para compilar scripts conservá `vijeo-script-x86.exe` junto al servidor.
+For a real project, confirm with your team the HMI model and resolution, protocol, network settings, variable addresses and types, engineering units, alarms, and navigation. The demo values are fictional. Review all warnings and verify compilation with `project_build` on a PC with Vijeo-Designer 6.2 SP9 / 6.3 and the default profile. Keep `vijeo-script-x86.exe` next to the server binary to compile scripts.
 
 ### Transactional Batch with `vdz_batch`
 

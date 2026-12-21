@@ -1,4 +1,4 @@
-//! Global server tools (ijeo_*), installation catalogs, XML validation, Toolchest, and DataConverter.
+//! Global server tools (`vijeo_*`), installation catalogs, XML validation, Toolchest, and DataConverter.
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;

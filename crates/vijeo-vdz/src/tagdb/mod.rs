@@ -40,7 +40,10 @@ pub use edit::{
     CREATABLE_TYPES,
 };
 pub use nameserver::{NameServer, NsNode};
-pub use props::Prop;
+pub use props::{
+    prop_ty, AlarmActionKey, AlarmActionList, GlobalTagRef, Prop, TouchCondition, TouchFunction, TouchFunctionBody,
+    TouchFunctionCommon,
+};
 pub use types_indirect::{
     DataTypeChanges, DataTypeDeleteReport, DataTypeEditReport, DataTypeReferences, MemberRename, MemberRetype,
     MemberSpec,
@@ -80,6 +83,10 @@ pub mod prop {
     pub const ALARM_MESSAGE: u32 = 0x0B;
     /// BOOL alarm trigger condition (type 12): 2 = When Low; omitted = When High.
     pub const ALARM_TRIGGER: u32 = 0x0C;
+    /// Alarm active/attached function-key actions (`ty = 0x12`, `CFuncKeyArrayWrapper`).
+    pub const ALARM_ACTIONS: u32 = 0x0E;
+    /// Alternate/secondary alarm actions (`ty = 0x12`, `CFuncKeyArrayWrapper`).
+    pub const ALARM_ALT_ACTIONS: u32 = 0x0F;
     /// Alarm severity (type 3); omitted = 1.
     pub const ALARM_SEVERITY: u32 = 0x10;
     pub const INPUT_RANGE: u32 = 0x14;
@@ -113,6 +120,14 @@ pub mod prop {
     pub const ALARM_FLAG: u32 = 0x26;
     pub const BYTES: u32 = 0x29;
     pub const ADDRESS: u32 = 0x2B;
+    /// PLC/device data encoding format (`ty = 0x0E`, `TagDataFormat`: Binary, BCD, ...).
+    pub const DATA_FORMAT: u32 = 0x2F;
+    /// Integer signedness (`ty = 0x0F`, `TagSigned`: Unsigned, Signed).
+    pub const SIGNED: u32 = 0x30;
+    /// Structure/address word or byte offset (`ty = 0x03`).
+    pub const DATA_OFFSET: u32 = 0x34;
+    /// Bit offset within word/register (`ty = 0x03`).
+    pub const BIT_OFFSET: u32 = 0x35;
     /// Data scaling enabled (type 2, byte 1; verified against Packaging_TempCtrl_HW_M221.vdz/.vxml).
     pub const DATA_SCALING: u32 = 0x36;
     /// RawMin / RawMax / ScaledMin / ScaledMax (type 3 for integers, 5 for REAL).
@@ -120,13 +135,81 @@ pub mod prop {
     pub const RAW_MAX: u32 = 0x38;
     pub const SCALED_MIN: u32 = 0x39;
     pub const SCALED_MAX: u32 = 0x3A;
+    /// Editor-managed / system variable kind (`ty = 0x11`, `EditorManagedTagType`).
+    pub const EDITOR_MANAGED_TYPE: u32 = 0x40;
     pub const ALARM_GROUP: u32 = 0x4D;
     pub const LOGGING_GROUP: u32 = 0x4E;
     pub const SCAN_GROUP: u32 = 0x4F;
+    /// System/internal variable read-only flag (`ty = 0x02`).
+    pub const SYSTEM_FLAG: u32 = 0x50;
     pub const PARENT: u32 = 0x51;
     pub const EXTERNAL: u32 = 0x56;
+    /// Linked symbol / external source identifier (`ty = 0x04`).
+    pub const SYMBOL_LINK: u32 = 0x5C;
     pub const INDIRECT: u32 = 0x5F;
     pub const INDIRECT_ADDRESS: u32 = 0x60;
+    /// Shared/extended flag (`ty = 0x02`).
+    pub const SHARED_FLAG: u32 = 0x61;
+
+    /// Human-readable name for every known `TagDatabase` property ID.
+    pub fn name(id: u32) -> Option<&'static str> {
+        Some(match id {
+            TYPE => "Type",
+            NAME => "Name",
+            DESCRIPTION => "Description",
+            SHARING => "Sharing",
+            INITIAL => "InitialValue",
+            RETENTIVE => "Retentive",
+            ALARM => "AlarmEnabled",
+            ALARM_MESSAGE => "AlarmMessage",
+            ALARM_TRIGGER => "AlarmTrigger",
+            ALARM_ACTIONS => "AlarmActions",
+            ALARM_ALT_ACTIONS => "AlarmAltActions",
+            ALARM_SEVERITY => "AlarmSeverity",
+            INPUT_RANGE => "InputRange",
+            MIN => "Min",
+            MAX => "Max",
+            ALARM_TYPE => "AlarmType",
+            ALARM_DEADBAND => "AlarmDeadband",
+            ALARM_LOLO_ENABLED => "AlarmLoLoEnabled",
+            ALARM_LOLO => "AlarmLoLo",
+            ALARM_LO_ENABLED => "AlarmLoEnabled",
+            ALARM_LO => "AlarmLo",
+            ALARM_HI_ENABLED => "AlarmHiEnabled",
+            ALARM_HI => "AlarmHi",
+            ALARM_HIHI_ENABLED => "AlarmHiHiEnabled",
+            ALARM_HIHI => "AlarmHiHi",
+            ALARM_TARGET => "AlarmTarget",
+            ALARM_MINOR_ENABLED => "AlarmMinorEnabled",
+            ALARM_MINOR => "AlarmMinor",
+            ALARM_MAJOR_ENABLED => "AlarmMajorEnabled",
+            ALARM_MAJOR => "AlarmMajor",
+            ALARM_FLAG => "AlarmFlag",
+            BYTES => "Bytes",
+            ADDRESS => "Address",
+            DATA_FORMAT => "DataFormat",
+            SIGNED => "Signed",
+            DATA_OFFSET => "DataOffset",
+            BIT_OFFSET => "BitOffset",
+            DATA_SCALING => "DataScaling",
+            RAW_MIN => "RawMin",
+            RAW_MAX => "RawMax",
+            SCALED_MIN => "ScaledMin",
+            SCALED_MAX => "ScaledMax",
+            EDITOR_MANAGED_TYPE => "EditorManagedType",
+            ALARM_GROUP => "AlarmGroup",
+            LOGGING_GROUP => "LoggingGroup",
+            SCAN_GROUP => "ScanGroup",
+            SYSTEM_FLAG => "SystemFlag",
+            PARENT => "Parent",
+            EXTERNAL => "External",
+            SYMBOL_LINK => "SymbolLink",
+            INDIRECT => "Indirect",
+            INDIRECT_ADDRESS => "IndirectAddress",
+            SHARED_FLAG => "SharedFlag",
+            _ => return None,
+        })
+    }
 }
 
 fn u32_at(b: &[u8], i: usize) -> Option<u32> {

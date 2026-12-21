@@ -102,6 +102,7 @@ const KINDS: &[(&str, &str)] = &[
     ("{22A41009-62E3-4612-B997-032976965397}", "Circle"),
     ("{94122865-3DE8-4419-9FC8-FDBFC6AD2092}", "Arc"),
     ("{C0E3BF5B-3D58-4D95-86B1-570E00856691}", "Pie"),
+    ("{40DCF99F-4F72-4324-9579-1CCC57F811FA}", "SymPolygon"),
     ("{975F1095-4FAF-4F39-9E70-3AF003F4AC52}", "Dot"),
     ("{C3E49131-12E1-4B0B-B800-16EB9D8115F7}", "BezierCurve"),
     ("{F8D146D0-E08B-4233-ACF8-67AC80415EBA}", "Lamp"),
@@ -115,6 +116,8 @@ const KINDS: &[(&str, &str)] = &[
     ("{23969996-F01C-4DEA-9110-6EF30136B91D}", "NativeList"),
     ("{3030F383-8DB4-47E6-A77A-1E63AD52D861}", "TabletPart"),
     ("{86C17F2F-F0DF-4BC0-9DC0-68AB418587C3}", "AlarmSummary"),
+    ("{93DFF242-5B73-4354-BC32-DC7248C981A9}", "Selector"),
+    ("{C49EBE06-AFBE-4FE1-8C39-2A9728A815B2}", "Video"),
 ];
 
 fn kind_of(guid: &str) -> Option<&'static str> {

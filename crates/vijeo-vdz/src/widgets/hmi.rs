@@ -366,22 +366,28 @@ impl ImageLibrary {
     }
 }
 
-/// CFontLibrary::Save: u32 5, BSTR name, u8 has_texts; per-language texts, or u32 font ID.
+/// CFontLibrary::Save: u32 version (1..=5; 5 in Vijeo 6.2/6.3, 1 in legacy v1 ResourceManagerStream),
+/// BSTR name, u8 has_texts; per-language texts, or u32 font ID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontLibrary {
+    pub version: u32,
     pub name: String,
     pub value: LabelText,
 }
 
 impl FontLibrary {
     pub fn parse(r: &mut Reader) -> R<FontLibrary> {
-        r.expect_u32(5, "CFontLibrary")?;
+        let at = r.p;
+        let version = r.u32()?;
+        if !(1..=5).contains(&version) {
+            return Err(format!("CFontLibrary: unsupported version {version} at {at:#x}"));
+        }
         let name = r.bstr()?;
         let value = if r.u8()? != 0 { LabelText::Texts(LanguageDataList::parse(r)?) } else { LabelText::StringId(r.u32()?) };
-        Ok(FontLibrary { name, value })
+        Ok(FontLibrary { version, name, value })
     }
     pub fn write(&self, w: &mut Writer) {
-        w.u32(5);
+        w.u32(self.version);
         w.bstr(&self.name);
         match &self.value {
             LabelText::StringId(id) => {

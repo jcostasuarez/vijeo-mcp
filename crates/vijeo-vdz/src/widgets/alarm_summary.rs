@@ -300,14 +300,14 @@ pub struct AlarmSummary {
     pub clip_alarm_group: Option<String>,
     /// 10-byte footer header (`u32(4), u32(0), u16(button_size)`).
     pub footer_head: [u8; 10],
-    /// Custom button descriptors (empty in default summaries; e.g. 6 entries with custom bitmaps/styles).
-    pub buttons: Vec<AlarmButton>,
-    /// 12-byte footer tail before `use_severity_colors`.
-    pub footer_tail: [u8; 12],
+    /// Four custom button lists (`4 × (u32 count, count × AlarmButton)`).
+    pub button_groups: [Vec<AlarmButton>; 4],
     pub use_severity_colors: u32,
     pub severity_mode: u16,
     pub severities: Vec<SeverityEntry>,
     pub group_flag: u8,
+    /// `true` if `alarm_group_name` was serialized as a null BSTR (`00 00 00 00`) rather than empty (`02 00 00 00 00 00`).
+    pub alarm_group_null: bool,
     /// Alarm group name (`AlarmGroup="AlarmGroup1"`).
     pub alarm_group_name: String,
     pub tail: [u8; 5],
@@ -360,16 +360,18 @@ impl AlarmSummary {
         let unack_color = AlarmStateColor::parse(&mut r)?;
         let clip_alarm_group = if message_font.save_flags == 9 { Some(r.bstr()?) } else { None };
         let footer_head: [u8; 10] = r.bytes(10)?.try_into().unwrap();
-        let btn_at = r.p;
-        let btn_count = r.u32()? as usize;
-        if btn_count > 64 {
-            return Err(format!("AlarmSummary: too many buttons ({btn_count}) at {btn_at:#x}"));
+        let mut button_groups: [Vec<AlarmButton>; 4] = Default::default();
+        for group in &mut button_groups {
+            let btn_at = r.p;
+            let btn_count = r.u32()? as usize;
+            if btn_count > 64 {
+                return Err(format!("AlarmSummary: too many buttons ({btn_count}) at {btn_at:#x}"));
+            }
+            group.reserve(btn_count);
+            for _ in 0..btn_count {
+                group.push(AlarmButton::parse(&mut r)?);
+            }
         }
-        let mut buttons = Vec::with_capacity(btn_count);
-        for _ in 0..btn_count {
-            buttons.push(AlarmButton::parse(&mut r)?);
-        }
-        let footer_tail: [u8; 12] = r.bytes(12)?.try_into().unwrap();
         let use_severity_colors = r.u32()?;
         let severity_mode = r.u16()?;
         let sev_count = r.u16()? as usize;
@@ -381,6 +383,7 @@ impl AlarmSummary {
             severities.push(SeverityEntry::parse(&mut r)?);
         }
         let group_flag = r.u8()?;
+        let alarm_group_null = r.b.get(r.p..r.p + 4) == Some(&[0u8, 0, 0, 0][..]);
         let alarm_group_name = r.bstr()?;
         let tail: [u8; 5] = r.bytes(5)?.try_into().unwrap();
         if r.left() != 0 {
@@ -417,12 +420,12 @@ impl AlarmSummary {
             unack_color,
             clip_alarm_group,
             footer_head,
-            buttons,
-            footer_tail,
+            button_groups,
             use_severity_colors,
             severity_mode,
             severities,
             group_flag,
+            alarm_group_null,
             alarm_group_name,
             tail,
         })
@@ -472,11 +475,12 @@ impl AlarmSummary {
             w.bstr(g);
         }
         w.bytes(&self.footer_head);
-        w.u32(self.buttons.len() as u32);
-        for b in &self.buttons {
-            b.write(&mut w);
+        for group in &self.button_groups {
+            w.u32(group.len() as u32);
+            for b in group {
+                b.write(&mut w);
+            }
         }
-        w.bytes(&self.footer_tail);
         w.u32(self.use_severity_colors);
         w.u16(self.severity_mode);
         w.u16(self.severities.len() as u16);
@@ -484,7 +488,11 @@ impl AlarmSummary {
             s.write(&mut w);
         }
         w.u8(self.group_flag);
-        w.bstr(&self.alarm_group_name);
+        if self.alarm_group_null && self.alarm_group_name.is_empty() {
+            w.u32(0);
+        } else {
+            w.bstr(&self.alarm_group_name);
+        }
         w.bytes(&self.tail);
         w.o
     }
@@ -580,12 +588,12 @@ impl AlarmSummary {
             unack_color: AlarmStateColor { enabled: 1, back_color: Color(0x0001_FF01), blink: 0 },
             clip_alarm_group: Some(alarm_group.to_owned()),
             footer_head,
-            buttons: Vec::new(),
-            footer_tail: [0u8; 12],
+            button_groups: Default::default(),
             use_severity_colors: 0,
             severity_mode: 2,
             severities: vec![SeverityEntry::default_entry(1)],
             group_flag: 0,
+            alarm_group_null: false,
             alarm_group_name: alarm_group.to_owned(),
             tail: [0u8; 5],
         }
@@ -866,7 +874,8 @@ mod tests {
                     let mut parsed = AlarmSummary::parse(n.class_data())
                         .unwrap_or_else(|e| panic!("{} {}: {e}", scr.name, n.name()));
                     assert_eq!(parsed.write(), n.class_data(), "{} {} byte-exact roundtrip", scr.name, n.name());
-                    assert_eq!(parsed.buttons.len(), 6, "{} {} custom buttons", scr.name, n.name());
+                    let total_btns: usize = parsed.button_groups.iter().map(Vec::len).sum();
+                    assert_eq!(total_btns, 6, "{} {} custom buttons", scr.name, n.name());
                     assert!(
                         parsed.alarm_group_name == "Alarmas_LAB1" || parsed.alarm_group_name == "Alarmas_LAB3",
                         "unexpected group {}",

@@ -31,8 +31,8 @@
 //!
 //! ## 3. Data Logging
 //! - **`/Targets/Target N/Component M/DataLogging/DataLoggingStream`**:
-//!   `version: u8 (6) | u32 | group_count: u8 | group_count × LoggingGroup | tail(14B)`
-//!   Each `LoggingGroup`: `name: BSTR | sampling_type: u8 (0=Periodic, 1=Trigger) | deviation: f32 | [trigger_cond: u8, trigger: CExpression, has_status: u8, [status: CExpression]] | interval_sec: u32 | storage_type: u8 | ram_records: u16 | file_limit: u8 | num_days: u16 | num_files_to_keep: u16 | u8 | 0x1CED50DA`
+//!   `version: u8 (3..=6) | u32 | group_count: u8 | group_count × LoggingGroup | tail`
+//!   Each `LoggingGroup`: `name: BSTR | sampling_type: u8 (0=Periodic, 1=Trigger) | [ver>=6: deviation: f32] | [trigger_cond: u8, trigger: CExpression, has_status: u8, [status: CExpression]] | interval_sec: u32 | storage_type: u8 (0=DRAM, 1=SRAM, 2=SRAMANDFILE) | ram_records: u16 | [storage==2: file_limit: u8, num_days: u16, num_files_to_keep: u16] | [ver>=4: u8, 0x1CED50DA]`
 
 
 mod data_logging;
@@ -500,7 +500,7 @@ mod tests {
                 sampling_type: Some("Periodic".into()),
                 interval_sec: Some(15),
                 deviation: Some(1.5),
-                storage_type: Some("FILE".into()),
+                storage_type: Some("SRAMANDFILE".into()),
                 ram_records: Some(250),
                 file_limit: Some("Records".into()),
                 num_days: Some(14),
@@ -513,10 +513,10 @@ mod tests {
                 interval_sec: Some(120),
                 deviation: Some(0.25),
                 storage_type: Some("SRAM".into()),
-                ram_records: Some(500),
+                ram_records: Some(250),
                 file_limit: None,
                 num_days: None,
-                num_files_to_keep: Some(5),
+                num_files_to_keep: None,
             },
             DataLogEditOp::SetSchedule {
                 flush_time: Some("02:30".into()),
@@ -540,15 +540,15 @@ mod tests {
         assert_eq!(g2.interval_seconds, 120);
         assert_eq!(g2.deviation, 0.25);
         assert_eq!(g2.storage_type, "SRAM");
-        assert_eq!(g2.ram_records, 500);
-        assert_eq!(g2.num_files_to_keep, 5);
+        assert_eq!(g2.ram_records, 250);
+        assert_eq!(g2.num_files_to_keep, 0);
 
         let g3 = &dl.groups[2];
         assert_eq!(g3.name, "LoggingGroup03");
         assert_eq!(g3.sampling_type, "Periodic");
         assert_eq!(g3.interval_seconds, 15);
         assert_eq!(g3.deviation, 1.5);
-        assert_eq!(g3.storage_type, "FILE");
+        assert_eq!(g3.storage_type, "SRAMANDFILE");
         assert_eq!(g3.ram_records, 250);
         assert_eq!(g3.file_limit, "Records");
         assert_eq!(g3.num_days, 14);

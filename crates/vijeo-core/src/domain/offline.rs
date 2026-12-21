@@ -569,7 +569,7 @@ pub struct DataLogGroup {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_variable: Option<String>,
     pub interval_seconds: u32,
-    /// `"SRAM"`, `"FILE"`, or `"SRAMANDFILE"`.
+    /// `"DRAM"`, `"SRAM"`, or `"SRAMANDFILE"`.
     pub storage_type: String,
     pub ram_records: u16,
     /// `"Days"` or `"Records"`.

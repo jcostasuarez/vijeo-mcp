@@ -1703,8 +1703,8 @@ impl Text {
     pub fn parse(b: &[u8]) -> R<Text> {
         let mut r = Reader::new(b);
         let version = r.u32()?;
-        if version != 11 {
-            return Err(format!("Text: unsupported version {version} (only 11 is supported)"));
+        if version != 10 && version != 11 {
+            return Err(format!("Text: unsupported version {version} (only 10..=11 are supported)"));
         }
         let text_blink = Blink::from_u16(r.u16()?);
         let back_blink = Blink::from_u16(r.u16()?);
@@ -1723,10 +1723,14 @@ impl Text {
         let string_id = r.u32()?;
         let save_flags = r.u32()?;
         let languages = if save_flags & 1 != 0 {
-            match r.u32()? {
-                0 => None,
-                1 => Some(LanguageDataList::parse(&mut r)?),
-                o => return Err(format!("Text: invalid text list flag {o}")),
+            if version >= 11 {
+                match r.u32()? {
+                    0 => None,
+                    1 => Some(LanguageDataList::parse(&mut r)?),
+                    o => return Err(format!("Text: invalid text list flag {o}")),
+                }
+            } else {
+                Some(LanguageDataList::parse(&mut r)?)
             }
         } else {
             None
@@ -1798,12 +1802,16 @@ impl Text {
         w.u32(self.string_id);
         w.u32(self.save_flags);
         if self.save_flags & 1 != 0 {
-            match &self.languages {
-                None => w.u32(0),
-                Some(l) => {
-                    w.u32(1);
-                    l.write(&mut w);
+            if self.version >= 11 {
+                match &self.languages {
+                    None => w.u32(0),
+                    Some(l) => {
+                        w.u32(1);
+                        l.write(&mut w);
+                    }
                 }
+            } else if let Some(l) = &self.languages {
+                l.write(&mut w);
             }
         }
         w.u32(self.line_color.0);

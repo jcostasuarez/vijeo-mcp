@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+Zero-opacity `.vdz` / `.SwxCF` binary format coverage (Vijeo-Designer 6.2 SP9 & 6.3) and full binary specification.
+
+- **All 25 widget classes decoded byte-exact**: added lossless parsers/writers and inspection for all 9 remaining widgets (`Dot`, `Pie`, `SymPolygon`, `BezierCurve`, `Scale`, `JpegViewer`, `Video`, `TabletPart`, `Selector` v1–v5), added `Text` v10 (Vijeo 6.2) and `AlarmSummary` 4 button groups, and eliminated all 30 opaque bytes in `BarGraph` (`BarGraph.dll`). Verified 14,687 / 14,687 widgets byte-exact across all 9 official VD 6.2 SP9 samples.
+- **All 15 CFB metadata & auxiliary stream families decoded byte-exact**: added `vijeo_vdz::metadata` covering `ProjectVersion`, `ProjectDocument`, `CommonSecurity`, `RevisionHistory`, `TargetsDocument`, `TargetDocument`, `ComponentStatus`, `VersionTag`, `ExpressionManager`, `DefinitionObjManagerStream`, `ScreenCaptureStream`, `VideoTabInfoStream`, `JpegThumbnails`, `ScriptEditorProperties`, and legacy `/Services/TISNameServer/NameService` (`NameService.dll`). Verified 1,076 / 1,076 metadata streams byte-exact and 7,960 / 7,960 total CFB streams classified with zero opacity.
+- **Complete `TagDatabase` decoding**: mapped all `PropertyDataType` tags (`0x00..=0x18`) and observed `PropertyID`s, added lossless structured decoders/writers for `ty = 0x12` alarm action blobs (`CFuncKeyArrayWrapper` + all 7 `CTouchFunction` subclasses) and `ty = 0x13` (`CGlobalTagReference`).
+- **`LangManagerData`, `ResourceManagerStream`, `DataLoggingStream` & `CNativeAction`**: decoded the `LangManagerData` tail (`CLanguageManager::Save`: system languages, custom font map, status flags, slack), added `DataLoggingStream` v3/v5/v6 + real `DRAM`/`SRAM`/`SRAMANDFILE` codes, `ResourceManagerStream` v1 + `CTextLibrary` v4 legacy blob decoding + `BitmapManagerData.free_ids`, and verified 0 unnamed `CNativeAction` opcodes across all 92 `eNP_ACTION_TYPE` codes.
+- **Complete format documentation**: added [VDZ_FORMAT.md](VDZ_FORMAT.md) documenting the entire `.vdz` / `.SwxCF` binary format and the Vijeo 6.2 SP9 vs 6.3 compatibility matrix.
+
 ## 1.2.0
 
 MCP protocol upgrade (`rmcp` 3.16.0) and `TagDatabase` binary parser fix for Vijeo 6.2 SP9 & 6.3.

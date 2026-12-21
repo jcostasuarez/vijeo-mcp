@@ -19,12 +19,15 @@ pub mod bin;
 pub mod build;
 pub mod display;
 pub mod expr;
+pub mod geometry;
 pub mod hmi;
 pub mod image;
 pub mod inspect;
 pub mod lamp;
+pub mod media;
 pub mod meter;
 pub mod nativelist;
+pub mod selector;
 pub mod shapes;
 pub mod smartobj;
 pub mod switch;
@@ -53,6 +56,16 @@ mod corpus {
             "BarGraph" => super::bargraph::BarGraph::parse(data).map(|s| s.write()),
             "Meter" => super::meter::Meter::parse(data).map(|s| s.write()),
             "Arc" => super::arc::Arc::parse(data).map(|s| s.write()),
+            "Dot" => super::geometry::Dot::parse(data).map(|s| s.write()),
+            "Pie" => super::geometry::Pie::parse(data).map(|s| s.write()),
+            "SymPolygon" => super::geometry::SymPolygon::parse(data).map(|s| s.write()),
+            "BezierCurve" => super::geometry::BezierCurve::parse(data).map(|s| s.write()),
+            "Scale" => super::geometry::Scale::parse(data).map(|s| s.write()),
+            "JpegViewer" => super::media::JpegViewer::parse(data).map(|s| s.write()),
+            "Video" => super::media::Video::parse(data).map(|s| s.write()),
+            "TabletPart" => super::media::TabletPart::parse(data).map(|s| s.write()),
+            "Selector" => super::selector::Selector::parse(data).map(|s| s.write()),
+            "AlarmSummary" => super::alarm_summary::AlarmSummary::parse(data).map(|s| s.write()),
             _ => return None,
         })
     }
@@ -147,5 +160,82 @@ mod corpus {
             eprintln!("{k}: {ok}/{n}");
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn installed_vd62_samples_roundtrip_new_widgets() {
+        let root = std::path::Path::new(r"C:\Users\Public\Documents\Vijeo-Designer 6.2\Vijeo-Manager");
+        if !root.is_dir() {
+            return;
+        }
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    collect(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("swxcf")) {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(root, &mut files);
+        files.sort();
+
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut bad = Vec::new();
+        let mut unparsed = std::collections::BTreeMap::<String, usize>::new();
+
+        fn walk_node(
+            n: &Node,
+            ctx: &str,
+            counts: &mut std::collections::BTreeMap<String, usize>,
+            unparsed: &mut std::collections::BTreeMap<String, usize>,
+            bad: &mut Vec<String>,
+        ) {
+            for (_, c) in n.children() {
+                walk_node(c, ctx, counts, unparsed, bad);
+            }
+            if n.is_group() {
+                return;
+            }
+            let kind = n.kind();
+            let data = n.class_data();
+            if let Some(res) = class_roundtrip(&kind, data) {
+                match res {
+                    Ok(out) if out == data => *counts.entry(kind).or_default() += 1,
+                    Ok(out) => bad.push(format!("{ctx} {} ({kind}): roundtrip len {} != {}", n.name(), out.len(), data.len())),
+                    Err(err) => bad.push(format!("{ctx} {} ({kind}): {err}", n.name())),
+                }
+            } else {
+                *unparsed.entry(kind).or_default() += 1;
+            }
+        }
+
+        for f in &files {
+            let mut cfb = crate::swx::open_swx(f).unwrap();
+            for (path, bytes) in crate::swx::all_streams(&mut cfb) {
+                if !(path.ends_with("/GraphicalObject") || path.ends_with("\\GraphicalObject")) || bytes.is_empty() {
+                    continue;
+                }
+                let Ok(po) = crate::objects::PanelObjects::parse_fast(&bytes) else { continue };
+                let ctx = format!("{}::{path}", f.file_name().unwrap().to_string_lossy());
+                for (_, obj) in &po.objects {
+                    walk_node(obj, &ctx, &mut counts, &mut unparsed, &mut bad);
+                }
+            }
+        }
+        for (k, c) in &counts {
+            eprintln!("PARSED  {k:16} = {c}");
+        }
+        for (k, c) in &unparsed {
+            eprintln!("UNPARSED {k:15} = {c}");
+        }
+        assert!(unparsed.is_empty(), "unparsed widget classes remain: {unparsed:?}");
+        assert!(bad.is_empty(), "widget roundtrip failures:\n{}", bad.join("\n"));
+        for req in ["Dot", "Pie", "SymPolygon", "BezierCurve", "Scale", "JpegViewer", "Video", "Selector", "BarGraph", "AlarmSummary"] {
+            assert!(counts.get(req).copied().unwrap_or(0) > 0, "expected >=1 {req} in VD 6.2 samples");
+        }
     }
 }

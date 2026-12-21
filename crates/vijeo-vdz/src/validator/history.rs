@@ -73,7 +73,7 @@ fn check_group(db: &TagDb, g: &DataLogGroup, emit: &mut Emit) {
     }
     if !(10..=1000).contains(&g.ram_records)
         || matches!(g.storage_type.as_str(), "SRAM" | "SRAMANDFILE") && g.ram_records > 300
-        || !matches!(g.storage_type.as_str(), "SRAM" | "FILE" | "SRAMANDFILE")
+        || !matches!(g.storage_type.as_str(), "DRAM" | "SRAM" | "FILE" | "SRAMANDFILE")
         || g.storage_type == "SRAMANDFILE"
             && (!(1..=999).contains(&g.num_files_to_keep)
                 || g.file_limit == "Days" && !(1..=1825).contains(&g.num_days)
@@ -232,7 +232,7 @@ pub(super) fn configuration(
             if g.deviation > 0. {
                 note.push_str(" Deadband can extend this interval.")
             }
-            if g.storage_type == "SRAM" {
+            if matches!(g.storage_type.as_str(), "DRAM" | "SRAM") {
                 note.push_str(" Oldest records rotate in memory. Verify persistence after loss of power.")
             }
         } else if g.sampling_type == "Trigger" {
@@ -298,7 +298,7 @@ impl Audit {
             } else if g.sampling_type == "Trigger" {
                 timings.insert(format!("trigger {}", g.name));
             }
-            if g.storage_type == "SRAM" && t.num_samples > g.ram_records {
+            if matches!(g.storage_type.as_str(), "DRAM" | "SRAM") && t.num_samples > g.ram_records {
                 self.issues.insert((99157,format!("{label}: {} displayed samples exceed the {} records in memory for '{}'. Check available history after opening the panel.",t.num_samples,g.ram_records,g.name)));
             }
         }
@@ -341,12 +341,12 @@ impl Audit {
                         ),
                     ));
                 }
-                ("Sys", "flushAllDataLogging") if !self.groups.is_empty() && self.groups.values().all(|g| g.storage_type == "SRAM") => {
+                ("Sys", "flushAllDataLogging") if !self.groups.is_empty() && self.groups.values().all(|g| matches!(g.storage_type.as_str(), "DRAM" | "SRAM")) => {
                     self.issues.insert((99160, format!("{site}: flushAllDataLogging has no configured file-backed group.")));
                 }
                 (name, "flushToStorage") if db.declared_type(name).is_some() => {
                     let problem = match self.logged.get(&name.to_ascii_lowercase()).and_then(|k| self.groups.get(k)) {
-                        Some(g) if g.storage_type == "SRAM" => Some("has memory-only storage"),
+                        Some(g) if matches!(g.storage_type.as_str(), "DRAM" | "SRAM") => Some("has memory-only storage"),
                         None if !self.groups.is_empty() => Some("has no resolved logging group"),
                         _ => None,
                     };

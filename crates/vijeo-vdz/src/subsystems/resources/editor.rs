@@ -658,6 +658,7 @@ mod tests {
             dynamic_type: DYNAMIC_TYPE_INTEGER,
             rows: Vec::new(),
             states: vec![a, b],
+            legacy_v4_blobs: Vec::new(),
         });
         rm.image_libraries.push(RawImageLibrary {
             version: 5,

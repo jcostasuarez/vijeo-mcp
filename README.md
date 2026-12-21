@@ -9,7 +9,7 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 ### What It Offers
 
-- **Offline-first in milliseconds (even without Vijeo installed)**: creates brand-new `.vdz` projects (`vdz_project_new`) and reads, validates, migrates, and edits `.vdz` / `.SwxCF` files directly in memory (variables, BOOL & numeric alarms, UDTs, indirects, base/popup/master panels, all 17 native widgets, images, offline Toolchest parts, languages/translations, native & scripted actions, drivers/equipment/scan groups/PLC Dialog Tables, security, recipes, data logging, resource libraries, data files, function keys, and peripherals) **without opening `Vijeo-Frame.exe` or touching the clipboard**; if Vijeo-Designer is not installed, it automatically starts in pure offline mode.
+- **Offline-first in milliseconds (even without Vijeo installed)**: creates brand-new `.vdz` projects (`vdz_project_new`) and reads, validates, migrates, and edits `.vdz` / `.SwxCF` files directly in memory (variables, BOOL & numeric alarms, UDTs, indirects, base/popup/master panels, all 25 native widgets, images, offline Toolchest parts, languages/translations, native & scripted actions, drivers/equipment/scan groups/PLC Dialog Tables, security, recipes, data logging, resource libraries, data files, function keys, and peripherals) **without opening `Vijeo-Frame.exe` or touching the clipboard**; if Vijeo-Designer is not installed, it automatically starts in pure offline mode.
 - **Offline validation and script compilation** checks Vijeo-Designer 6.3 project structures, selected editor constraints and compiler diagnostics (`project_validate_offline`, `project_diagnose`, `project_validate_diff`). The 32-bit COM bridge `vijeo-script-x86.exe` compiles action scripts with `ScriptEngine.dll`.
 - **Atomic transactions (`vdz_batch`)**: chains up to 33 operation types on the same `.SwxCF` in memory, validates with `validate_after`, and writes the `.vdz` once (clean rollback on any error).
 - **Visual SVG/PNG preview, Executive Overview, Diff, and Documentation**: inspects a project in 1 call (`vdz_overview`), renders panels to SVG in `< 10 ms` and to **PNG** with multimodal preview (`include_image: true` / `save_png`) detecting overlaps (`vdz_panel_render`), compares two `.vdz` files (`vdz_diff`), and exports technical documentation in Markdown (`vdz_doc_export`).
@@ -24,11 +24,11 @@ A **Model Context Protocol (MCP)** server over `stdio`, written in pure Rust (`r
 
 **Option A — Precompiled Windows binaries (recommended):**
 
-Download `vijeo-mcp-1.2.0.zip` (and optional `vijeo-mcp-1.2.0.zip.sha256`) from [GitHub Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract the `vijeo-mcp` folder (for example, to `C:\tools\vijeo-mcp`). Keep `vijeo-mcp.exe` and `vijeo-script-x86.exe` in the same directory.
+Download `vijeo-mcp-1.3.0.zip` (and optional `vijeo-mcp-1.3.0.zip.sha256`) from [GitHub Releases](https://github.com/jcostasuarez/vijeo-mcp/releases/latest) and extract the `vijeo-mcp` folder (for example, to `C:\tools\vijeo-mcp`). Keep `vijeo-mcp.exe` and `vijeo-script-x86.exe` in the same directory.
 
 **Option B — Build from source:**
 
-Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.2.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then run these commands in PowerShell from the repository root:
+Extract the [source archive](https://github.com/jcostasuarez/vijeo-mcp/archive/refs/tags/v1.3.0.zip) or clone the repository. Install Rust with the MSVC toolchain and Visual Studio Build Tools with the C++ desktop workload and Windows SDK, then run these commands in PowerShell from the repository root:
 
 ```powershell
 rustup target add i686-pc-windows-msvc
@@ -955,7 +955,7 @@ The workspace is split into 7 Rust crates:
 
 - `crates/vijeo-core` — domain models, capabilities, errors, suggestions, and backend traits.
 - `crates/vijeo-dat` — `.dat` catalog reader/writer.
-- `crates/vijeo-vdz` — pure offline `.vdz`/`.SwxCF` binary engine (seed project creation, variables, panels, widgets, actions, subsystems, resources, peripherals, validation, SVG/PNG rendering, diff, and docs; zero Win32/`vijeo-ui` dependencies).
+- `crates/vijeo-vdz` — pure offline `.vdz`/`.SwxCF` binary engine (seed project creation, variables, panels, all 25 widget classes, actions, subsystems, resources, peripherals, validation, SVG/PNG rendering, diff, and docs; zero Win32/`vijeo-ui` dependencies). See [VDZ_FORMAT.md](VDZ_FORMAT.md) for the complete `.vdz` / `.SwxCF` binary format specification.
 - `crates/vijeo-ui` — Win32/OLE automation, persistent STA clipboard, and process management.
 - `crates/vijeo-backend-vd63` — Vijeo-Designer 6.x driver (verified for 6.3, parameterized via `Vd6xProfile`/`UiProfile` and `Vd6xFactory` for future 6.2/6.4 profiles), UI automation, caching/orchestration, and offline fallback.
 - `crates/vijeo-script-x86` — native 32-bit COM bridge (`i686-pc-windows-msvc`) that loads `ScriptEngine.dll` directly from the selected installation's `Vijeo-Frame` directory (`DllGetClassObject`, with `CoCreateInstance` fallback).

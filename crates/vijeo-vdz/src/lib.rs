@@ -8,6 +8,7 @@ pub mod drivers;
 pub mod format;
 pub mod langdb;
 pub mod lint;
+pub mod metadata;
 pub mod objects;
 pub mod panel_ops;
 pub mod peripherals;

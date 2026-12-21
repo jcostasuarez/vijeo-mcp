@@ -77,8 +77,8 @@ fn trigger_condition_name(code: u8) -> String {
 
 fn storage_type_name(code: u8) -> String {
     match code {
-        0 => "SRAM".to_owned(),
-        1 => "FILE".to_owned(),
+        0 => "DRAM".to_owned(),
+        1 => "SRAM".to_owned(),
         2 => "SRAMANDFILE".to_owned(),
         other => format!("Unknown({other})"),
     }
@@ -101,61 +101,45 @@ fn expr_display(expr: &Expr) -> String {
 }
 
 pub(crate) fn parse_data_logging(data: &[u8]) -> Result<DataLoggingReport, String> {
-    let mut r = Reader::new(data);
-    let _ver = r.u8()?;
-    let _flags = r.u32()?;
-    let group_count = r.u8()? as usize;
+    let parsed = parse_data_logging_raw(data)?;
+    let groups = parsed
+        .groups
+        .into_iter()
+        .map(|g| {
+            let (trigger_condition, trigger_variable, status_variable) = match g.trigger {
+                Some(t) => (
+                    Some(trigger_condition_name(t.cond)),
+                    Some(expr_display(&t.trigger_expr)),
+                    t.status_expr.as_ref().map(expr_display),
+                ),
+                None => (None, None, None),
+            };
+            let (file_limit, num_days, num_files_to_keep) = match g.file_storage {
+                Some(fs) => (file_limit_name(fs.file_limit_code), fs.num_days, fs.num_files_to_keep),
+                None => (String::new(), 0, 0),
+            };
+            DataLogGroup {
+                name: g.name,
+                sampling_type: sampling_type_name(g.sampling_code),
+                deviation: g.deviation_bits.map(f32::from_bits).unwrap_or(0.0),
+                trigger_condition,
+                trigger_variable,
+                status_variable,
+                interval_seconds: g.interval_seconds,
+                storage_type: storage_type_name(g.storage_code),
+                ram_records: g.ram_records,
+                file_limit,
+                num_days,
+                num_files_to_keep,
+            }
+        })
+        .collect();
 
-    let mut groups = Vec::with_capacity(group_count);
-    for _ in 0..group_count {
-        let name = r.bstr()?;
-        let sampling_code = r.u8()?;
-        let deviation = r.f32()?;
-
-        let (trigger_condition, trigger_variable, status_variable) = if sampling_code == 1 {
-            let cond = trigger_condition_name(r.u8()?);
-            let trig = Expr::parse(&mut r)?;
-            let has_status = r.u8()?;
-            let status = if has_status != 0 { Some(expr_display(&Expr::parse(&mut r)?)) } else { None };
-            (Some(cond), Some(expr_display(&trig)), status)
-        } else {
-            (None, None, None)
-        };
-
-        let interval_seconds = r.u32()?;
-        let storage_type = storage_type_name(r.u8()?);
-        let ram_records = r.u16()?;
-        let file_limit = file_limit_name(r.u8()?);
-        let num_days = r.u16()?;
-        let num_files_to_keep = r.u16()?;
-        let _extra = r.u8()?;
-        r.expect_u32(END_MARK, "DataLoggingGroup end mark")?;
-
-        groups.push(DataLogGroup {
-            name,
-            sampling_type: sampling_type_name(sampling_code),
-            deviation,
-            trigger_condition,
-            trigger_variable,
-            status_variable,
-            interval_seconds,
-            storage_type,
-            ram_records,
-            file_limit,
-            num_days,
-            num_files_to_keep,
-        });
-    }
-
-    let (flush_time, start_of_day) = if r.left() >= 5 {
-        let fh = r.u8()?;
-        let fm = r.u8()?;
-        let _u = r.u8()?;
-        let sh = r.u8()?;
-        let sm = r.u8()?;
-        (format!("{fh:02}:{fm:02}"), format!("{sh:02}:{sm:02}"))
-    } else {
-        ("00:00".to_owned(), "00:00".to_owned())
+    let (flush_time, start_of_day) = match parsed.tail {
+        RawDataLogTail::Structured { flush_hour, flush_min, start_hour, start_min, .. } => {
+            (format!("{flush_hour:02}:{flush_min:02}"), format!("{start_hour:02}:{start_min:02}"))
+        }
+        RawDataLogTail::Raw(_) => ("00:00".to_owned(), "00:00".to_owned()),
     };
 
     Ok(DataLoggingReport { flush_time, start_of_day, groups })
@@ -192,19 +176,27 @@ struct RawDataLogTrigger {
     status_expr: Option<Expr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RawFileStorage {
+    file_limit_code: u8,
+    num_days: u16,
+    num_files_to_keep: u16,
+}
+
 #[derive(Debug, Clone)]
 struct RawDataLogGroup {
     name: String,
     sampling_code: u8,
-    deviation_bits: u32,
+    /// Present in `DataLoggingStream` version >= 6.
+    deviation_bits: Option<u32>,
     trigger: Option<RawDataLogTrigger>,
     interval_seconds: u32,
     storage_code: u8,
     ram_records: u16,
-    file_limit_code: u8,
-    num_days: u16,
-    num_files_to_keep: u16,
-    extra: u8,
+    /// Present when `storage_code == 2` (`SRAMANDFILE`), and absent on memory-only (`DRAM`/`SRAM`) groups.
+    file_storage: Option<RawFileStorage>,
+    /// Trailing group byte + `END_MARK` present in `DataLoggingStream` version >= 4.
+    extra: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,17 +220,25 @@ pub(super) struct ParsedDataLogging {
     tail: RawDataLogTail,
 }
 
+fn has_end_mark_at(b: &[u8], offset: usize) -> bool {
+    b.get(offset..offset + 4)
+        .is_some_and(|s| u32::from_le_bytes(s.try_into().unwrap()) == END_MARK)
+}
+
 pub(super) fn parse_data_logging_raw(data: &[u8]) -> Result<ParsedDataLogging, String> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
     let flags = r.u32()?;
     let group_count = r.u8()? as usize;
 
+    let has_deviation = version >= 6;
+    let has_end_mark = version >= 4;
+
     let mut groups = Vec::with_capacity(group_count);
     for _ in 0..group_count {
         let name = r.bstr()?;
         let sampling_code = r.u8()?;
-        let deviation_bits = r.u32()?;
+        let deviation_bits = if has_deviation { Some(r.u32()?) } else { None };
         let trigger = if sampling_code == 1 {
             let cond = r.u8()?;
             let trigger_expr = Expr::parse(&mut r)?;
@@ -251,11 +251,34 @@ pub(super) fn parse_data_logging_raw(data: &[u8]) -> Result<ParsedDataLogging, S
         let interval_seconds = r.u32()?;
         let storage_code = r.u8()?;
         let ram_records = r.u16()?;
-        let file_limit_code = r.u8()?;
-        let num_days = r.u16()?;
-        let num_files_to_keep = r.u16()?;
-        let extra = r.u8()?;
-        r.expect_u32(END_MARK, "DataLoggingGroup end mark")?;
+
+        // In Vijeo-Designer (`public.xsd`: DRAM=0, SRAM=1, SRAMANDFILE=2), the 5 file-storage
+        // bytes (`file_limit`, `num_days`, `num_files_to_keep`) are stored only for `SRAMANDFILE` (2).
+        // For `version >= 4`, we also tolerate legacy files where `END_MARK` appears at +6 after
+        // `ram_records` on non-2 storage codes.
+        let read_file_fields = if storage_code == 2 {
+            true
+        } else if has_end_mark {
+            !has_end_mark_at(r.b, r.p + 1) && has_end_mark_at(r.b, r.p + 6)
+        } else {
+            false
+        };
+        let file_storage = if read_file_fields {
+            let file_limit_code = r.u8()?;
+            let num_days = r.u16()?;
+            let num_files_to_keep = r.u16()?;
+            Some(RawFileStorage { file_limit_code, num_days, num_files_to_keep })
+        } else {
+            None
+        };
+
+        let extra = if has_end_mark {
+            let e = r.u8()?;
+            r.expect_u32(END_MARK, "DataLoggingGroup end mark")?;
+            Some(e)
+        } else {
+            None
+        };
 
         groups.push(RawDataLogGroup {
             name,
@@ -265,9 +288,7 @@ pub(super) fn parse_data_logging_raw(data: &[u8]) -> Result<ParsedDataLogging, S
             interval_seconds,
             storage_code,
             ram_records,
-            file_limit_code,
-            num_days,
-            num_files_to_keep,
+            file_storage,
             extra,
         });
     }
@@ -295,7 +316,9 @@ pub(super) fn serialize_data_logging_raw(dl: &ParsedDataLogging) -> Vec<u8> {
     for g in &dl.groups {
         w.bstr(&g.name);
         w.u8(g.sampling_code);
-        w.u32(g.deviation_bits);
+        if let Some(dev) = g.deviation_bits {
+            w.u32(dev);
+        }
         if g.sampling_code == 1 {
             if let Some(t) = &g.trigger {
                 w.u8(t.cond);
@@ -309,11 +332,15 @@ pub(super) fn serialize_data_logging_raw(dl: &ParsedDataLogging) -> Vec<u8> {
         w.u32(g.interval_seconds);
         w.u8(g.storage_code);
         w.u16(g.ram_records);
-        w.u8(g.file_limit_code);
-        w.u16(g.num_days);
-        w.u16(g.num_files_to_keep);
-        w.u8(g.extra);
-        w.u32(END_MARK);
+        if let Some(fs) = g.file_storage {
+            w.u8(fs.file_limit_code);
+            w.u16(fs.num_days);
+            w.u16(fs.num_files_to_keep);
+        }
+        if let Some(extra) = g.extra {
+            w.u8(extra);
+            w.u32(END_MARK);
+        }
     }
     match &dl.tail {
         RawDataLogTail::Structured { flush_hour, flush_min, mid, start_hour, start_min, rest } => {
@@ -341,11 +368,11 @@ fn parse_sampling_type_code(s: &str) -> VijeoResult<u8> {
 
 fn parse_storage_type_code(s: &str) -> VijeoResult<u8> {
     match s.to_ascii_lowercase().as_str() {
-        "sram" => Ok(0),
-        "file" => Ok(1),
+        "dram" => Ok(0),
+        "sram" => Ok(1),
         "sramandfile" | "sram_and_file" | "sram+file" => Ok(2),
         _ => Err(VijeoError::Internal(format!(
-            "invalid storage_type '{s}': expected 'SRAM', 'FILE', or 'SRAMANDFILE'"
+            "invalid storage_type '{s}': expected 'DRAM', 'SRAM', or 'SRAMANDFILE'"
         ))),
     }
 }
@@ -444,18 +471,26 @@ pub fn edit_data_logging_offline(
                     None => 0, // Days
                 };
 
+                let file_storage = if storage_code == 2 {
+                    Some(RawFileStorage {
+                        file_limit_code,
+                        num_days: num_days.unwrap_or(7),
+                        num_files_to_keep: num_files_to_keep.unwrap_or(10),
+                    })
+                } else {
+                    None
+                };
+
                 parsed.groups.push(RawDataLogGroup {
                     name: name.clone(),
                     sampling_code,
-                    deviation_bits: deviation.unwrap_or(0.0).to_bits(),
+                    deviation_bits: (parsed.version >= 6).then(|| deviation.unwrap_or(0.0).to_bits()),
                     trigger: None,
                     interval_seconds: interval_sec.unwrap_or(60),
                     storage_code,
                     ram_records: ram_records.unwrap_or(100),
-                    file_limit_code,
-                    num_days: num_days.unwrap_or(7),
-                    num_files_to_keep: num_files_to_keep.unwrap_or(10),
-                    extra: 0,
+                    file_storage,
+                    extra: (parsed.version >= 4).then_some(0),
                 });
                 dirty = true;
                 outcome.changes.push(format!("added data logging group '{name}'"));
@@ -513,22 +548,35 @@ pub fn edit_data_logging_offline(
                     grp.interval_seconds = *iv;
                 }
                 if let Some(dev) = deviation {
-                    grp.deviation_bits = dev.to_bits();
+                    if parsed.version >= 6 {
+                        grp.deviation_bits = Some(dev.to_bits());
+                    }
                 }
                 if let Some(st) = new_storage {
                     grp.storage_code = st;
+                    if st == 2 && grp.file_storage.is_none() {
+                        grp.file_storage = Some(RawFileStorage {
+                            file_limit_code: 0,
+                            num_days: 7,
+                            num_files_to_keep: 10,
+                        });
+                    } else if st != 2 {
+                        grp.file_storage = None;
+                    }
                 }
                 if let Some(rr) = ram_records {
                     grp.ram_records = *rr;
                 }
-                if let Some(fl) = new_file_limit {
-                    grp.file_limit_code = fl;
-                }
-                if let Some(nd) = num_days {
-                    grp.num_days = *nd;
-                }
-                if let Some(nf) = num_files_to_keep {
-                    grp.num_files_to_keep = *nf;
+                if let Some(fs) = grp.file_storage.as_mut() {
+                    if let Some(fl) = new_file_limit {
+                        fs.file_limit_code = fl;
+                    }
+                    if let Some(nd) = num_days {
+                        fs.num_days = *nd;
+                    }
+                    if let Some(nf) = num_files_to_keep {
+                        fs.num_files_to_keep = *nf;
+                    }
                 }
                 dirty = true;
                 outcome.changes.push(format!("updated data logging group '{name}'"));
@@ -577,5 +625,166 @@ pub fn edit_data_logging_offline(
     }
 
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_v6_sram_only_and_sram_and_file() {
+        // Matches real Vijeo 6.2/6.3 DataLoggingStream v6 with SRAM-only (code 1, no file fields)
+        // and SRAMANDFILE (code 2, with 5-byte file storage fields).
+        let mut w = Writer::new();
+        w.u8(6); // version 6
+        w.u32(2); // flags
+        w.u8(2); // 2 groups
+
+        // Group 1: SRAM-only (storage_code = 1), 300 RAM records, deviation 0.0, interval 1s.
+        w.bstr("LoggingGroup01");
+        w.u8(0); // Periodic
+        w.u32(0.0f32.to_bits());
+        w.u32(1);
+        w.u8(1); // SRAM
+        w.u16(300);
+        w.u8(0); // extra
+        w.u32(END_MARK);
+
+        // Group 2: SRAMANDFILE (storage_code = 2), deviation 20.0, interval 60s.
+        w.bstr("LoggingGroup02_Dev");
+        w.u8(0); // Periodic
+        w.u32(20.0f32.to_bits());
+        w.u32(60);
+        w.u8(2); // SRAMANDFILE
+        w.u16(100);
+        w.u8(0); // Days
+        w.u16(7);
+        w.u16(10);
+        w.u8(0); // extra
+        w.u32(END_MARK);
+
+        // Tail schedule: 00:00 / 00:00 + trailing bytes.
+        w.bytes(&[0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let raw = parse_data_logging_raw(&w.o).expect("parse v6 mixed groups");
+        assert_eq!(serialize_data_logging_raw(&raw), w.o);
+
+        let rep = parse_data_logging(&w.o).expect("report v6 mixed groups");
+        assert_eq!(rep.groups.len(), 2);
+        assert_eq!(rep.groups[0].storage_type, "SRAM");
+        assert_eq!(rep.groups[0].ram_records, 300);
+        assert_eq!(rep.groups[0].num_days, 0);
+        assert_eq!(rep.groups[0].num_files_to_keep, 0);
+        assert_eq!(rep.groups[1].storage_type, "SRAMANDFILE");
+        assert_eq!(rep.groups[1].deviation, 20.0);
+        assert_eq!(rep.groups[1].num_days, 7);
+        assert_eq!(rep.groups[1].num_files_to_keep, 10);
+    }
+
+    #[test]
+    fn roundtrip_v5_and_v3_legacy_streams() {
+        // v5 SRAM-only (no deviation f32, no file fields, has extra + END_MARK).
+        let mut v5 = Writer::new();
+        v5.u8(5);
+        v5.u32(2);
+        v5.u8(1);
+        v5.bstr("LoggingGroup01");
+        v5.u8(0);
+        v5.u32(1);
+        v5.u8(1); // SRAM
+        v5.u16(100);
+        v5.u8(0);
+        v5.u32(END_MARK);
+        v5.bytes(&[0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let parsed5 = parse_data_logging_raw(&v5.o).expect("parse v5");
+        assert_eq!(serialize_data_logging_raw(&parsed5), v5.o);
+        let rep5 = parse_data_logging(&v5.o).unwrap();
+        assert_eq!(rep5.groups[0].storage_type, "SRAM");
+        assert_eq!(rep5.groups[0].ram_records, 100);
+
+        // v3 SRAMANDFILE (no deviation f32, no extra, no END_MARK).
+        let mut v3 = Writer::new();
+        v3.u8(3);
+        v3.u32(2);
+        v3.u8(1);
+        v3.bstr("LoggingGroup01");
+        v3.u8(0);
+        v3.u32(60);
+        v3.u8(2); // SRAMANDFILE
+        v3.u16(50);
+        v3.u8(0);
+        v3.u16(3);
+        v3.u16(10);
+        v3.bytes(&[0, 0, 0, 0, 0]);
+
+        let parsed3 = parse_data_logging_raw(&v3.o).expect("parse v3");
+        assert_eq!(serialize_data_logging_raw(&parsed3), v3.o);
+        let rep3 = parse_data_logging(&v3.o).unwrap();
+        assert_eq!(rep3.groups[0].storage_type, "SRAMANDFILE");
+        assert_eq!(rep3.groups[0].interval_seconds, 60);
+        assert_eq!(rep3.groups[0].ram_records, 50);
+        assert_eq!(rep3.groups[0].num_days, 3);
+        assert_eq!(rep3.groups[0].num_files_to_keep, 10);
+    }
+
+    #[test]
+    fn installed_vd62_samples_roundtrip_datalogging_and_bitmap_manager() {
+        let root = std::path::Path::new(r"C:\Users\Public\Documents\Vijeo-Designer 6.2\Vijeo-Manager");
+        if !root.exists() {
+            return;
+        }
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    collect(&p, out);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("SwxCF")) {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(root, &mut files);
+        files.sort();
+        let mut dl_ok = 0usize;
+        let mut bm_ok = 0usize;
+        let mut rm_ok = 0usize;
+        for f in &files {
+            let mut cfb = swx::open_swx(f).unwrap_or_else(|e| panic!("open {}: {e}", f.display()));
+            let n = swx::target_storages(&cfb).len();
+            for ti in 0..n {
+                if let Some(p) = find_target_stream(&cfb, ti, "/DataLogging/DataLoggingStream").unwrap() {
+                    let orig = swx::stream(&mut cfb, &p).unwrap();
+                    let raw = parse_data_logging_raw(&orig).unwrap_or_else(|e| panic!("{} dl: {e}", f.display()));
+                    assert_eq!(serialize_data_logging_raw(&raw), orig, "{} dl roundtrip", f.display());
+                    let _ = parse_data_logging(&orig).unwrap_or_else(|e| panic!("{} dl report: {e}", f.display()));
+                    dl_ok += 1;
+                }
+                if let Some(p) = find_target_stream(&cfb, ti, "/BitmapManager/BitmapManagerData").unwrap() {
+                    let orig = swx::stream(&mut cfb, &p).unwrap();
+                    let raw = super::super::resources::parse_bitmap_manager(&orig)
+                        .unwrap_or_else(|e| panic!("{} bm: {e}", f.display()));
+                    assert_eq!(super::super::resources::serialize_bitmap_manager(&raw), orig, "{} bm roundtrip", f.display());
+                    bm_ok += 1;
+                }
+                if let Some(p) = find_target_stream(&cfb, ti, "/ResourceManagerStorage/ResourceManagerStream").unwrap() {
+                    let orig = swx::stream(&mut cfb, &p).unwrap();
+                    let raw = super::super::resources::parse_resource_manager(&orig)
+                        .unwrap_or_else(|e| panic!("{} rm: {e}", f.display()));
+                    assert_eq!(super::super::resources::serialize_resource_manager(&raw), orig, "{} rm roundtrip", f.display());
+                    let _ = super::super::resources::list_resources(&mut cfb, ti)
+                        .unwrap_or_else(|e| panic!("{} list_resources: {e}", f.display()));
+                    rm_ok += 1;
+                }
+                let _ = super::super::read_subsystems(&mut cfb, ti)
+                    .unwrap_or_else(|e| panic!("{} read_subsystems: {e}", f.display()));
+            }
+        }
+        assert!(dl_ok >= 9, "expected at least 9 DataLoggingStream samples, got {dl_ok}");
+        assert!(bm_ok >= 9, "expected at least 9 BitmapManagerData samples, got {bm_ok}");
+        assert!(rm_ok >= 9, "expected at least 9 ResourceManagerStream samples, got {rm_ok}");
+    }
 }
 

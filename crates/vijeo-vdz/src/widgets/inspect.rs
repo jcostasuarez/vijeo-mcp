@@ -1,5 +1,4 @@
-//! Structured widget inspection (`Polyline`, `Polygon`, `Image`, `NativeList`, `TrendGraph`,
-//! `BarGraph`, `Meter`, `Arc`).
+//! Structured widget inspection across all 25 Vijeo-Designer screen object classes.
 //!
 //! Exposes typed summaries (`WidgetSummary` / `WidgetDetail`) and human-readable metadata for
 //! `Node::inspect` and `Node::strings` (`vdz_panel_objects`).
@@ -11,9 +10,12 @@ use super::anim;
 use super::arc::Arc;
 use super::bargraph::BarGraph;
 use super::display::DataDisplay;
+use super::geometry::{BezierCurve, Dot, Pie, Scale, SymPolygon};
 use super::image::Image;
+use super::media::{JpegSource, JpegViewer, TabletPart, Video, VideoPayload};
 use super::meter::Meter;
 use super::nativelist::NativeList;
+use super::selector::Selector;
 use super::shapes::{Polygon, Polyline};
 use super::switch::{self, Switch};
 use super::trend::TrendGraph;
@@ -143,6 +145,68 @@ pub enum WidgetDetail {
         custom_buttons: usize,
         show_buttons: bool,
         double_line: bool,
+    },
+    Dot {
+        x: f64,
+        y: f64,
+        color: u32,
+        size: u32,
+    },
+    Pie {
+        fill_color: u32,
+        line_color: u32,
+        line_width: f64,
+        start_angle_deg: f64,
+        end_angle_deg: f64,
+    },
+    SymPolygon {
+        num_sides: f64,
+        star: bool,
+        angle_deg: f64,
+        fill_color: u32,
+        line_color: u32,
+        line_width: f64,
+    },
+    BezierCurve {
+        points: Vec<(f64, f64)>,
+        line_color: u32,
+        line_width: f64,
+        line_style: u32,
+    },
+    Scale {
+        num_divisions: u32,
+        sub_divisions: f64,
+        orientation: u32,
+        start_angle_deg: f64,
+        end_angle_deg: f64,
+        line_color: u32,
+        line_width: f64,
+    },
+    JpegViewer {
+        image_name: String,
+        source_mode: &'static str,
+        use_control: bool,
+    },
+    Video {
+        source_type: &'static str,
+        file_alias: Option<String>,
+        channel_param: Option<u16>,
+    },
+    TabletPart {
+        name_or_id: String,
+        style_primary: String,
+        style_secondary: String,
+    },
+    Selector {
+        selector_kind: &'static str,
+        num_positions: u16,
+        variable: Option<String>,
+        action_count: usize,
+        start_angle: u16,
+        end_angle: u16,
+        radius: f32,
+        style_name: String,
+        security_group: String,
     },
 }
 
@@ -428,9 +492,135 @@ pub fn inspect_node(node: &Node) -> Option<WidgetSummary> {
                 alarm_list: a.alarm_list_kind(),
                 visible_columns: visible.len(),
                 column_widths: visible.iter().map(|c| c.width).collect(),
-                custom_buttons: a.buttons.len(),
+                custom_buttons: a.button_groups.iter().map(Vec::len).sum(),
                 show_buttons: a.show_buttons != 0,
                 double_line: a.display_mode != 0,
+            }
+        }
+        "Dot" => {
+            let d = Dot::parse(data).ok()?;
+            WidgetDetail::Dot { x: d.x, y: d.y, color: d.color.0, size: d.size }
+        }
+        "Pie" => {
+            let p = Pie::parse(data).ok()?;
+            WidgetDetail::Pie {
+                fill_color: p.fill_color.0,
+                line_color: p.line_color.0,
+                line_width: p.line_width,
+                start_angle_deg: p.start_angle_deg(),
+                end_angle_deg: p.end_angle_deg(),
+            }
+        }
+        "SymPolygon" => {
+            let sp = SymPolygon::parse(data).ok()?;
+            WidgetDetail::SymPolygon {
+                num_sides: sp.num_sides,
+                star: sp.shape_flag != 0,
+                angle_deg: sp.angle.to_degrees(),
+                fill_color: sp.fill_color.0,
+                line_color: sp.line_color.0,
+                line_width: sp.line_width,
+            }
+        }
+        "BezierCurve" => {
+            let bz = BezierCurve::parse(data).ok()?;
+            WidgetDetail::BezierCurve {
+                points: bz.points,
+                line_color: bz.line_color.0,
+                line_width: bz.line_width,
+                line_style: bz.line_style,
+            }
+        }
+        "Scale" => {
+            let sc = Scale::parse(data).ok()?;
+            WidgetDetail::Scale {
+                num_divisions: sc.num_divisions,
+                sub_divisions: sc.sub_divisions,
+                orientation: sc.orientation,
+                start_angle_deg: sc.start_angle.to_degrees(),
+                end_angle_deg: sc.end_angle.to_degrees(),
+                line_color: sc.line_color.0,
+                line_width: sc.line_width,
+            }
+        }
+        "JpegViewer" => {
+            let jv = JpegViewer::parse(data).ok()?;
+            let source_mode = match &jv.source {
+                JpegSource::Indexed(_) => "Indexed",
+                JpegSource::Dynamic(e) => {
+                    for v in e.referenced_vars() {
+                        if !variables.contains(&v) {
+                            variables.push(v);
+                        }
+                    }
+                    "Dynamic"
+                }
+                JpegSource::Other(_) => "Other",
+            };
+            WidgetDetail::JpegViewer {
+                image_name: jv.image_name,
+                source_mode,
+                use_control: jv.use_control != 0,
+            }
+        }
+        "Video" => {
+            let vd = Video::parse(data).ok()?;
+            let (source_type, file_alias, channel_param) = match &vd.payload {
+                VideoPayload::Movie { file_alias, source_expr, .. } => {
+                    if let Some(e) = source_expr {
+                        for v in e.referenced_vars() {
+                            if !variables.contains(&v) {
+                                variables.push(v);
+                            }
+                        }
+                    }
+                    ("Movie", file_alias.clone(), None)
+                }
+                VideoPayload::Live { channel_param, control_expr, capture, status_expr } => {
+                    for e in [
+                        control_expr.as_deref(),
+                        capture.as_deref().map(|(e, _)| e),
+                        status_expr.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        for v in e.referenced_vars() {
+                            if !variables.contains(&v) {
+                                variables.push(v);
+                            }
+                        }
+                    }
+                    ("Live", None, *channel_param)
+                }
+            };
+            WidgetDetail::Video { source_type, file_alias, channel_param }
+        }
+        "TabletPart" => {
+            let tp = TabletPart::parse(data).ok()?;
+            WidgetDetail::TabletPart {
+                name_or_id: tp.name_or_id,
+                style_primary: tp.style_primary,
+                style_secondary: tp.style_secondary,
+            }
+        }
+        "Selector" => {
+            let sel = Selector::parse(data).ok()?;
+            for v in sel.variables() {
+                if !variables.contains(&v) {
+                    variables.push(v);
+                }
+            }
+            WidgetDetail::Selector {
+                selector_kind: sel.kind().as_str(),
+                num_positions: sel.num_positions,
+                variable: sel.variable_name(),
+                action_count: sel.action_count(),
+                start_angle: sel.start_angle,
+                end_angle: sel.end_angle,
+                radius: sel.radius,
+                style_name: sel.style_name,
+                security_group: sel.security_group,
             }
         }
         _ => return None,
@@ -566,6 +756,60 @@ pub fn summary_strings(node: &Node) -> Vec<String> {
             v.push(format!("columns={visible_columns}"));
             let widths = column_widths.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
             v.push(format!("column_widths={widths}"));
+            v
+        }
+        Some(WidgetDetail::Dot { color, size, .. }) => {
+            vec![format!("dot={color:06X} {size}px")]
+        }
+        Some(WidgetDetail::Pie { fill_color, start_angle_deg, end_angle_deg, .. }) => {
+            vec![format!("angles={start_angle_deg:.1}..{end_angle_deg:.1}deg"), format!("fill={fill_color:06X}")]
+        }
+        Some(WidgetDetail::SymPolygon { num_sides, star, fill_color, .. }) => {
+            let shape = if star { "star" } else { "regular" };
+            vec![format!("sides={num_sides} ({shape})"), format!("fill={fill_color:06X}")]
+        }
+        Some(WidgetDetail::BezierCurve { points, line_color, line_width, .. }) => {
+            vec![format!("points={}", points.len()), format!("line={line_color:06X} {line_width}px")]
+        }
+        Some(WidgetDetail::Scale { num_divisions, sub_divisions, orientation, .. }) => {
+            vec![format!("div={num_divisions} sub={sub_divisions} orient={orientation}")]
+        }
+        Some(WidgetDetail::JpegViewer { image_name, source_mode, .. }) => {
+            let mut v = vec![format!("mode={source_mode}")];
+            if !image_name.is_empty() {
+                v.push(format!("image={image_name}"));
+            }
+            v
+        }
+        Some(WidgetDetail::Video { source_type, file_alias, channel_param }) => {
+            let mut v = vec![format!("source={source_type}")];
+            if let Some(f) = file_alias.filter(|s| !s.is_empty()) {
+                v.push(format!("file={f}"));
+            }
+            if let Some(ch) = channel_param {
+                v.push(format!("ch={ch}"));
+            }
+            v
+        }
+        Some(WidgetDetail::TabletPart { name_or_id, style_primary, .. }) => {
+            let mut v = Vec::new();
+            if !name_or_id.is_empty() {
+                v.push(format!("id={name_or_id}"));
+            }
+            if !style_primary.is_empty() {
+                v.push(format!("style={style_primary}"));
+            }
+            v
+        }
+        Some(WidgetDetail::Selector { selector_kind, num_positions, action_count, style_name, .. }) => {
+            let mut v = vec![
+                format!("kind={selector_kind}"),
+                format!("positions={num_positions}"),
+                format!("actions={action_count}"),
+            ];
+            if !style_name.is_empty() {
+                v.push(format!("style={style_name}"));
+            }
             v
         }
         None => Vec::new(),

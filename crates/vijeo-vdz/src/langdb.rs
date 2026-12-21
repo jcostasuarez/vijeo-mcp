@@ -16,7 +16,8 @@
 //!   u32 3 | u32 language id | u32 language number | u32 locale (eSysLanguage) | u32 digit grouping |
 //!   CLanguageFont (language default font) | BSTR language name | BSTR description | u32 n |
 //!   n × (u32 string id | CLanguageString: u32 2 | BSTR text | u8 has font | [CLanguageFont])
-//! tail: u32 k | k × u32 (system languages in use) | 9 opaque bytes
+//! tail: u32 k | k × u32 (system languages in use) | u32 custom_font_map_count |
+//!       custom_font_map_count × (u32 id, BSTR font_name) | u32 status_flags (this+0x3C) | [u8 slack]
 //! ```
 //!
 //! The first language's 20-byte head sits at `0x1C..0x30`, so its font starts at `0x30` ([`FONT_AT`]). The
@@ -188,6 +189,19 @@ struct BatchState {
     tail: Vec<u8>,
 }
 
+/// Decoded tail of `LangManagerData` (`CLanguageManager::Save` @ `HMIManagers.dll 0x630d0a0e..0x630d0bde`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LangTableTail {
+    /// System language IDs in use (`eSysLanguage`).
+    pub system_languages: Vec<u32>,
+    /// Optional custom font-id map (`count × (u32 id, BSTR font_name)`).
+    pub custom_font_map: Vec<(u32, String)>,
+    /// Manager status flags (`CLanguageManager+0x3C`, e.g. `0` in VD 6.2 or `4` in VD 6.3).
+    pub status_flags: u32,
+    /// Optional 1-byte `SetSize(pos + 1)` slack byte after `status_flags`.
+    pub slack: Option<u8>,
+}
+
 pub struct LangTable {
     pub b: Vec<u8>,
     pub languages: u32,
@@ -272,6 +286,45 @@ fn shift_offset(off: usize, delta: isize) -> usize {
 }
 
 impl LangTable {
+    /// Decodes the trailing bytes after all language blocks (`CLanguageManager::Save` @ `0x630d0a0e..0x630d0bde`):
+    /// `u32 sys_lang_count | sys_lang_count × u32 | u32 font_map_count | font_map_count × (u32, BSTR) | u32 status_flags | [u8 slack]`.
+    pub fn parse_tail(&self) -> Result<LangTableTail, String> {
+        let start = self.extra_languages.last().map(|l| l.entries_end).unwrap_or(self.entries_end);
+        let b = &self.b;
+        let mut p = start;
+        let sys_count = u32_at(b, p).ok_or_else(|| bad("tail system language count"))? as usize;
+        p += 4;
+        if sys_count > 256 || p + sys_count * 4 > b.len() {
+            return Err(bad("tail system languages"));
+        }
+        let mut system_languages = Vec::with_capacity(sys_count);
+        for _ in 0..sys_count {
+            system_languages.push(u32_at(b, p).unwrap());
+            p += 4;
+        }
+        let font_count = u32_at(b, p).ok_or_else(|| bad("tail custom font map count"))? as usize;
+        p += 4;
+        if font_count > 4096 {
+            return Err(bad("tail custom font map"));
+        }
+        let mut custom_font_map = Vec::with_capacity(font_count);
+        for _ in 0..font_count {
+            let id = u32_at(b, p).ok_or_else(|| bad("tail custom font id"))?;
+            p += 4;
+            let (name, next_p) = bstr(b, p).ok_or_else(|| bad("tail custom font name"))?;
+            p = next_p;
+            custom_font_map.push((id, name));
+        }
+        let status_flags = u32_at(b, p).ok_or_else(|| bad("tail status_flags"))?;
+        p += 4;
+        let slack = match b.len().checked_sub(p) {
+            Some(0) => None,
+            Some(1) => Some(b[p]),
+            _ => return Err(format!("LangManagerData tail: {} unexpected trailing bytes at {p:#x}", b.len() - p)),
+        };
+        Ok(LangTableTail { system_languages, custom_font_map, status_flags, slack })
+    }
+
     pub fn parse(b: Vec<u8>) -> Result<Self, String> {
         if u32_at(&b, 0) != Some(4) {
             return Err(bad("version"));

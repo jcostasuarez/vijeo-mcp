@@ -259,7 +259,11 @@ impl Audit {
         self.views.insert((group.clone(), a.alarm_list_kind()));
         self.summaries.insert((self.panel, object.to_ascii_lowercase()), group.clone());
         if a.show_buttons != 0
-            && (a.buttons.is_empty() || a.buttons.iter().any(|b| matches!(u32::from(b.button_type), k::ALARM_ACK | k::ALARM_ACK_ALL)))
+            && (a.button_groups.iter().all(Vec::is_empty)
+                || a.button_groups
+                    .iter()
+                    .flatten()
+                    .any(|b| matches!(u32::from(b.button_type), k::ALARM_ACK | k::ALARM_ACK_ALL)))
         {
             self.ack.insert((self.panel, group));
         }

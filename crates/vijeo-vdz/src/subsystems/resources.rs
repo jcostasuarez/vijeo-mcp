@@ -11,19 +11,19 @@
 //! (`0x6313f5b0`) in `HMIManagers.dll`:
 //!
 //! ```text
-//! u32 version (2)
+//! u32 version (1 or 2)
 //! u32 color_count  | color_count  × CColorLibrary
 //! u32 text_count   | text_count   × CTextLibrary
 //! u32 image_count  | image_count  × CImageLibrary
 //! u32 font_count   | font_count   × CFontLibrary
-//! BSTR default_font_name (e.g. "DefaultFont", "FuentePredeterminada")
+//! [version >= 2: BSTR default_font_name (e.g. "DefaultFont", "FuentePredeterminada")]
 //! u8 trailing_slack (1 byte from IStream::SetSize(cur_pos + 1))
 //! ```
 //!
-//! - **`CColorLibrary`**: `u32 5 | BSTR name | u32 object_support | rows | states`
-//! - **`CTextLibrary`**: `u32 5 | BSTR name | u32 object_support | u8 dynamic_type (2) | rows | states`
-//! - **`CImageLibrary`**: `u32 5 | BSTR name | u32 object_support | u8 dynamic_type (2) | u32 use_transparent | u32 transparent_color | rows | states`
-//! - **`CFontLibrary`**: `u32 5 | BSTR name | u8 has_texts | (CLanguageDataList | u32 lang_id)`
+//! - **`CColorLibrary`**: `u32 version (4 or 5) | BSTR name | u32 object_support | rows | states`
+//! - **`CTextLibrary`**: `u32 version (4 or 5) | BSTR name | u32 object_support | u8 dynamic_type (2) | rows | states | [ver == 4: u32 blob_count | blob_count × (u32 len, bytes)]`
+//! - **`CImageLibrary`**: `u32 version (4 or 5) | BSTR name | u32 object_support | u8 dynamic_type (2) | u32 use_transparent | u32 transparent_color | rows | states`
+//! - **`CFontLibrary`**: `u32 version (1..=5) | BSTR name | u8 has_texts | (CLanguageDataList | u32 lang_id)`
 //! - **`Row`**: `u32 row_id | u32 cell_count | cell_count × (u32 col_id, Widget)`
 //! - **`CImageWidget` (`col 0x600`)**:
 //!   - `flag == 0`: `BSTR file_path`, and if non-empty `u32 len | bytes[len]`
@@ -40,7 +40,7 @@
 //!     header (40B BITMAPINFOHEADER if 1, or ENHMETAHEADER of nSize bytes if 4)
 //! )
 //! u32 next_id
-//! u32 extra_u32 (0)
+//! u32 free_count | free_count × u32 free_ids (recycled deleted bitmap IDs)
 //! u32 derived_count | derived_count × (u32 id, BSTR filename, u32 ref_count)
 //! u8 trailing_slack (1 byte from IStream::SetSize(cur_pos + 1))
 //! ```
@@ -332,6 +332,58 @@ pub struct RawTextLibrary {
     pub dynamic_type: u8,
     pub rows: Vec<RawRmRow>,
     pub states: Vec<RawRmRow>,
+    /// Legacy embedded-variable snapshot blobs (`u32 count | count × (u32 len, bytes)`),
+    /// present on wire only when `version == 4` (removed in Vijeo v5).
+    pub legacy_v4_blobs: Vec<Vec<u8>>,
+}
+
+/// Best-effort decoded view of a legacy `CTextLibrary` v4 embedded blob.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedLegacyV4TextBlob {
+    /// Embedded `CExpression` if the blob begins with a valid `CExpression` record.
+    pub expr: Option<crate::widgets::expr::Expr>,
+    /// UTF-16 string snippets extracted from any embedded `TagDatabase` scalar record (`4005 EF×4`).
+    pub embedded_tag_strings: Vec<String>,
+    /// Raw byte length of the blob.
+    pub raw_len: usize,
+}
+
+impl RawTextLibrary {
+    /// Decodes the contents of `legacy_v4_blobs` without altering lossless raw bytes.
+    pub fn decode_legacy_v4_blobs(&self) -> Vec<DecodedLegacyV4TextBlob> {
+        self.legacy_v4_blobs
+            .iter()
+            .map(|blob| {
+                let mut r = Reader::new(blob);
+                let expr = crate::widgets::expr::Expr::parse(&mut r).ok();
+                let tail = if expr.is_some() { &blob[r.p..] } else { blob.as_slice() };
+                let mut embedded_tag_strings = Vec::new();
+                let mut i = 0;
+                while i + 8 <= tail.len() {
+                    let ty = u32::from_le_bytes([tail[i], tail[i + 1], tail[i + 2], tail[i + 3]]);
+                    let chars = u32::from_le_bytes([tail[i + 4], tail[i + 5], tail[i + 6], tail[i + 7]]) as usize;
+                    if (ty == 4 || ty == 0x17) && (1..=256).contains(&chars) && i + 8 + chars * 2 <= tail.len() {
+                        let units: Vec<u16> = tail[i + 8..i + 8 + chars * 2]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
+                            .collect();
+                        if let Ok(s) = String::from_utf16(&units) {
+                            let s = s.trim_end_matches('\0');
+                            if !s.is_empty() && s.chars().all(|c| !c.is_control()) {
+                                embedded_tag_strings.push(s.to_owned());
+                                i += 8 + chars * 2;
+                                continue;
+                            }
+                        }
+                    }
+                    i += 4;
+                }
+                DecodedLegacyV4TextBlob { expr, embedded_tag_strings, raw_len: blob.len() }
+            })
+            .collect()
+    }
 }
 
 /// Raw `CImageLibrary` record inside `ResourceManagerStream`.
@@ -369,6 +421,7 @@ impl RawResourceManager {
             text_libraries: Vec::new(),
             image_libraries: Vec::new(),
             font_libraries: vec![FontLibrary {
+                version: 5,
                 name: "DefaultFont".to_owned(),
                 value: LabelText::StringId(1),
             }],
@@ -499,8 +552,8 @@ fn write_rm_rows(rows: &[RawRmRow], w: &mut Writer) {
 pub fn parse_resource_manager(bytes: &[u8]) -> Result<RawResourceManager, String> {
     let mut r = Reader::new(bytes);
     let version = r.u32()?;
-    if version != 2 {
-        return Err(format!("ResourceManagerStream: unsupported version {version} (expected 2)"));
+    if version != 1 && version != 2 {
+        return Err(format!("ResourceManagerStream: unsupported version {version} (expected 1 or 2)"));
     }
 
     let color_count = r.u32()? as usize;
@@ -510,7 +563,7 @@ pub fn parse_resource_manager(bytes: &[u8]) -> Result<RawResourceManager, String
     let mut color_libraries = Vec::with_capacity(color_count);
     for _ in 0..color_count {
         let ver = r.u32()?;
-        if ver != 5 {
+        if ver != 4 && ver != 5 {
             return Err(format!("CColorLibrary: unsupported version {ver} at {:#x}", r.p - 4));
         }
         color_libraries.push(RawColorLibrary {
@@ -529,16 +582,37 @@ pub fn parse_resource_manager(bytes: &[u8]) -> Result<RawResourceManager, String
     let mut text_libraries = Vec::with_capacity(text_count);
     for _ in 0..text_count {
         let ver = r.u32()?;
-        if ver != 5 {
+        if ver != 4 && ver != 5 {
             return Err(format!("CTextLibrary: unsupported version {ver} at {:#x}", r.p - 4));
+        }
+        let name = RawBstr::parse(&mut r)?;
+        let object_support = r.u32()?;
+        let dynamic_type = r.u8()?;
+        let rows = parse_rm_rows(&mut r)?;
+        let states = parse_rm_rows(&mut r)?;
+        let mut legacy_v4_blobs = Vec::new();
+        if ver == 4 {
+            let blob_count = r.u32()? as usize;
+            if blob_count > 4096 {
+                return Err(format!(
+                    "CTextLibrary v4: implausible legacy_v4_blobs count {blob_count} at {:#x}",
+                    r.p - 4
+                ));
+            }
+            legacy_v4_blobs.reserve(blob_count);
+            for _ in 0..blob_count {
+                let len = r.u32()? as usize;
+                legacy_v4_blobs.push(r.bytes(len)?.to_vec());
+            }
         }
         text_libraries.push(RawTextLibrary {
             version: ver,
-            name: RawBstr::parse(&mut r)?,
-            object_support: r.u32()?,
-            dynamic_type: r.u8()?,
-            rows: parse_rm_rows(&mut r)?,
-            states: parse_rm_rows(&mut r)?,
+            name,
+            object_support,
+            dynamic_type,
+            rows,
+            states,
+            legacy_v4_blobs,
         });
     }
 
@@ -549,7 +623,7 @@ pub fn parse_resource_manager(bytes: &[u8]) -> Result<RawResourceManager, String
     let mut image_libraries = Vec::with_capacity(image_count);
     for _ in 0..image_count {
         let ver = r.u32()?;
-        if ver != 5 {
+        if ver != 4 && ver != 5 {
             return Err(format!("CImageLibrary: unsupported version {ver} at {:#x}", r.p - 4));
         }
         image_libraries.push(RawImageLibrary {
@@ -573,7 +647,11 @@ pub fn parse_resource_manager(bytes: &[u8]) -> Result<RawResourceManager, String
         font_libraries.push(FontLibrary::parse(&mut r)?);
     }
 
-    let default_font = RawBstr::parse(&mut r)?;
+    let default_font = if version >= 2 {
+        RawBstr::parse(&mut r)?
+    } else {
+        RawBstr { value: String::new(), is_null: true }
+    };
     let tail = r.b[r.p..].to_vec();
 
     Ok(RawResourceManager {
@@ -609,6 +687,13 @@ pub fn serialize_resource_manager(rm: &RawResourceManager) -> Vec<u8> {
         w.u8(lib.dynamic_type);
         write_rm_rows(&lib.rows, &mut w);
         write_rm_rows(&lib.states, &mut w);
+        if lib.version == 4 {
+            w.u32(lib.legacy_v4_blobs.len() as u32);
+            for blob in &lib.legacy_v4_blobs {
+                w.u32(blob.len() as u32);
+                w.bytes(blob);
+            }
+        }
     }
 
     w.u32(rm.image_libraries.len() as u32);
@@ -628,7 +713,9 @@ pub fn serialize_resource_manager(rm: &RawResourceManager) -> Vec<u8> {
         lib.write(&mut w);
     }
 
-    rm.default_font.write(&mut w);
+    if rm.version >= 2 {
+        rm.default_font.write(&mut w);
+    }
     w.bytes(&rm.tail);
     w.o
 }
@@ -722,7 +809,8 @@ pub struct RawBitmapManager {
     pub version: u32,
     pub originals: Vec<RawBitmapOriginal>,
     pub next_id: u32,
-    pub extra_u32: u32,
+    /// Recycled/deleted bitmap IDs (`u32 count | count × u32`).
+    pub free_ids: Vec<u32>,
     pub derived: Vec<RawBitmapDerived>,
     /// Trailing slack bytes (1 byte from `IStream::SetSize(pos + 1)`).
     pub tail: Vec<u8>,
@@ -734,7 +822,7 @@ impl RawBitmapManager {
             version: 6,
             originals: Vec::new(),
             next_id: 1,
-            extra_u32: 0,
+            free_ids: Vec::new(),
             derived: Vec::new(),
             tail: vec![0],
         }
@@ -807,7 +895,14 @@ pub fn parse_bitmap_manager(bytes: &[u8]) -> Result<RawBitmapManager, String> {
     }
 
     let next_id = r.u32()?;
-    let extra_u32 = r.u32()?;
+    let free_count = r.u32()? as usize;
+    if free_count > 131_072 {
+        return Err(format!("BitmapManagerData: implausible free_ids count {free_count}"));
+    }
+    let mut free_ids = Vec::with_capacity(free_count);
+    for _ in 0..free_count {
+        free_ids.push(r.u32()?);
+    }
     let derived_count = r.u32()? as usize;
     if derived_count > 131_072 {
         return Err(format!("BitmapManagerData: implausible derived count {derived_count}"));
@@ -826,7 +921,7 @@ pub fn parse_bitmap_manager(bytes: &[u8]) -> Result<RawBitmapManager, String> {
         version,
         originals,
         next_id,
-        extra_u32,
+        free_ids,
         derived,
         tail,
     })
@@ -847,7 +942,10 @@ pub fn serialize_bitmap_manager(bm: &RawBitmapManager) -> Vec<u8> {
         w.bytes(&o.header);
     }
     w.u32(bm.next_id);
-    w.u32(bm.extra_u32);
+    w.u32(bm.free_ids.len() as u32);
+    for &id in &bm.free_ids {
+        w.u32(id);
+    }
     w.u32(bm.derived.len() as u32);
     for d in &bm.derived {
         w.u32(d.id);
@@ -1651,6 +1749,7 @@ pub fn add_text_resource(
         dynamic_type: DYNAMIC_TYPE_INTEGER,
         rows: vec![default_row],
         states: state_rows,
+        legacy_v4_blobs: Vec::new(),
     };
     Kind::Text.check_states(new_lib.object_support, Some(new_lib.dynamic_type), &new_lib.states)?;
     let summary = decode_text_library(&new_lib, Some(&lang));
@@ -3260,5 +3359,97 @@ mod tests {
 
         assert_eq!(edited.states[1].localized_texts.get(&primary_lang).map(String::as_str), Some("En Marcha"));
         assert_eq!(edited.states[1].localized_texts.get("English").map(String::as_str), Some("Operating"));
+    }
+
+    #[test]
+    fn bitmap_manager_roundtrips_non_empty_free_ids() {
+        let bm = RawBitmapManager {
+            version: 6,
+            originals: vec![RawBitmapOriginal {
+                key: RawBstr::new("BMP001"),
+                original_path: RawBstr::new("C:\\img\\icon.bmp"),
+                primary_id: 1,
+                id_list: RawBstr::new("_1_"),
+                ref_count: 1,
+                image_type: IMAGE_TYPE_BMP,
+                header: vec![40; 40],
+            }],
+            next_id: 98,
+            free_ids: (67..=86).collect(),
+            derived: vec![RawBitmapDerived {
+                id: 2,
+                filename: RawBstr::new("Bitmap02.bmp"),
+                ref_count: 1,
+            }],
+            tail: vec![0],
+        };
+        let bytes = serialize_bitmap_manager(&bm);
+        let parsed = parse_bitmap_manager(&bytes).expect("parse BitmapManagerData with 20 free_ids");
+        assert_eq!(parsed, bm);
+        assert_eq!(serialize_bitmap_manager(&parsed), bytes);
+    }
+
+    #[test]
+    fn resource_manager_roundtrips_v1_and_v4_libraries() {
+        // v1 ResourceManagerStream (no trailing default_font BSTR).
+        let v1 = RawResourceManager {
+            version: 1,
+            color_libraries: Vec::new(),
+            text_libraries: Vec::new(),
+            image_libraries: Vec::new(),
+            font_libraries: vec![FontLibrary {
+                version: 1,
+                name: "DefaultFont".to_owned(),
+                value: LabelText::StringId(78),
+            }],
+            default_font: RawBstr { value: String::new(), is_null: true },
+            tail: vec![0],
+        };
+        let b1 = serialize_resource_manager(&v1);
+        let p1 = parse_resource_manager(&b1).expect("parse v1 ResourceManagerStream");
+        assert_eq!(p1, v1);
+        assert_eq!(serialize_resource_manager(&p1), b1);
+
+        // v2 ResourceManagerStream with v4 CColorLibrary, CTextLibrary, and CImageLibrary.
+        let v4_mix = RawResourceManager {
+            version: 2,
+            color_libraries: vec![RawColorLibrary {
+                version: 4,
+                name: RawBstr::new("LegacyColor"),
+                object_support: 0x80,
+                rows: vec![RawRmRow { row_id: 0, cells: vec![(COL_PATTERN, RawRmWidget::Pattern(1))] }],
+                states: Vec::new(),
+            }],
+            text_libraries: vec![RawTextLibrary {
+                version: 4,
+                name: RawBstr::new("LegacyText"),
+                object_support: 0x20,
+                dynamic_type: DYNAMIC_TYPE_INTEGER,
+                rows: Vec::new(),
+                states: Vec::new(),
+                legacy_v4_blobs: vec![vec![0xEF, 0xEF, 0xEF, 0xEF, 0xDA, 0x50, 0xED, 0x1C]],
+            }],
+            image_libraries: vec![RawImageLibrary {
+                version: 4,
+                name: RawBstr::new("LegacyImage"),
+                object_support: 0x08,
+                dynamic_type: DYNAMIC_TYPE_INTEGER,
+                use_transparent: 0,
+                transparent_color: DEFAULT_TRANSPARENT_COLOR,
+                rows: Vec::new(),
+                states: Vec::new(),
+            }],
+            font_libraries: vec![FontLibrary {
+                version: 5,
+                name: "DefaultFont".to_owned(),
+                value: LabelText::StringId(1),
+            }],
+            default_font: RawBstr::new("DefaultFont"),
+            tail: vec![0],
+        };
+        let b4 = serialize_resource_manager(&v4_mix);
+        let p4 = parse_resource_manager(&b4).expect("parse v4 libraries");
+        assert_eq!(p4, v4_mix);
+        assert_eq!(serialize_resource_manager(&p4), b4);
     }
 }

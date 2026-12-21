@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use super::anim;
 use super::bin::{Reader, Writer, R};
 use super::expr::{Expr, ValueKind};
-use super::hmi::{ColorBlock, LabelStorage};
+use super::hmi::{ColorBlock, ImageInfo, LabelStorage, NativePart};
 use crate::objects::Node;
 
 /// Class GUID for BarGraph (`BarGraph.dll`).
@@ -55,49 +55,111 @@ impl BarDirection {
     }
 }
 
+/// Numeric scale label formatting written by `BarGraph.dll` when `labels.kind` is `AUTO` (1)
+/// or `FLOATING` (2) (`CLabelStorage::IsAutoOrFloating`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarLabelNumFormat {
+    pub display_format: u8,
+    pub sign_flags: u8,
+    pub digits: u16,
+    pub decimals: u16,
+    pub scale_factor: u16,
+}
+
+impl BarLabelNumFormat {
+    pub fn default_vijeo() -> Self {
+        Self { display_format: 5, sign_flags: 3, digits: 0, decimals: 3, scale_factor: 0 }
+    }
+    pub fn parse(r: &mut Reader) -> R<Self> {
+        Ok(Self {
+            display_format: r.u8()?,
+            sign_flags: r.u8()?,
+            digits: r.u16()?,
+            decimals: r.u16()?,
+            scale_factor: r.u16()?,
+        })
+    }
+    pub fn write(&self, w: &mut Writer) {
+        w.u8(self.display_format);
+        w.u8(self.sign_flags);
+        w.u16(self.digits);
+        w.u16(self.decimals);
+        w.u16(self.scale_factor);
+    }
+}
+
 /// Class data for a `BarGraph` (`BarGraph.dll`, version 3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarGraph {
     pub version: u32,
     /// Save flags (0 in `.SwxCF`, bit 0 = embedded libraries/texts in clipboard).
     pub save_flags: u8,
-    /// Header configuration/style flags (`0xEC` in the corpus).
+    /// Header configuration/style flags:
+    /// - bit 0 (`0x01`): auto range (omits `min_expr` and `max_expr`)
+    /// - bit 1 (`0x02`): has `base_expr`
+    /// - bit 2 (`0x04`): display major scale (`major_divisions`/`major_length_pct`/`major_width`/`scale_flags`)
+    /// - bit 3 (`0x08`): display minor ticks (`minor_divisions`/`minor_length_pct`/`minor_width`)
+    /// - bit 4 (`0x10`): horizontal orientation
+    /// - bit 5 (`0x20`): has `bar_style`
     pub style_flags: u8,
     pub reserved_hdr: u16,
     /// Expression for the displayed analog variable.
     pub variable: Expr,
-    /// Expression for the minimum range value (default `"0"`).
+    /// Expression for the minimum range value (serialized when `style_flags & 0x01 == 0`).
     pub min_expr: Expr,
-    /// Expression for the maximum range value (default `"100"`).
+    /// Expression for the maximum range value (serialized when `style_flags & 0x01 == 0`).
     pub max_expr: Expr,
-    /// Native StartPoint. Orientation is stored separately in style_flags.
+    /// Native StartPoint. Orientation is stored separately in `style_flags` bit 4.
     pub start_point: u16,
-    /// Bar type / style (3 in the corpus).
+    /// Optional reference/base expression (serialized when `style_flags & 0x02 != 0`).
+    pub base_expr: Option<Expr>,
+    /// Bar type / style (serialized when `style_flags & 0x20 != 0`).
     pub bar_style: u16,
     pub display_mode: u16,
-    /// Major scale divisions (default 10).
+    /// Major scale divisions (default 10; serialized when `style_flags & 0x04 != 0`).
     pub major_divisions: u16,
-    /// Length of the major tick marks (default 70%).
+    /// Length of the major tick marks (default 70%; serialized when `style_flags & 0x04 != 0`).
     pub major_length_pct: u16,
-    /// Width of the major tick marks.
+    /// Width of the major tick marks (serialized when `style_flags & 0x04 != 0`).
     pub major_width: u16,
+    /// Scale tick flags (serialized when `style_flags & 0x04 != 0`).
     pub scale_flags: u8,
-    /// Number of minor divisions.
+    /// Number of minor divisions (serialized when `style_flags & 0x08 != 0`).
     pub minor_divisions: u16,
-    /// Length of the minor tick marks (default 50%).
+    /// Length of the minor tick marks (default 50%; serialized when `style_flags & 0x08 != 0`).
     pub minor_length_pct: u16,
+    /// Width of the minor tick marks (serialized when `style_flags & 0x08 != 0`).
     pub minor_width: u16,
     /// BarGraphIndicatorSize (default 50%).
     pub bar_width_pct: u16,
-    pub indicator_flags: u16,
-    /// Intermediate scale/image configuration block (18 bytes; includes transparent key `0x007B08FF`).
-    pub scale_extra: [u8; 18],
+    /// Background/plate image info (`CImageInfo`).
+    pub image: ImageInfo,
+    /// Whether image transparency color is enabled.
+    pub trans_color_enabled: u8,
+    /// Transparent color (`COLORREF`, default `0x007B08FF`).
+    pub trans_color: u32,
+    /// Alarm threshold flags (bits 1..=4 gate `alarm_exprs[0..4]`).
+    pub alarm_flags: u8,
+    /// Optional alarm band expressions (LowLow, Low, High, HighHigh) gated by `alarm_flags` bits 1..=4.
+    pub alarm_exprs: [Option<Expr>; 4],
     /// Scale label storage (`CLabelStorage`).
     pub labels: LabelStorage,
-    /// Scale/tick parameters after `LabelStorage` (10 bytes).
-    pub post_label: [u8; 10],
+    /// Label position (4 = Bottom, 5 = Left; serialized when `labels.kind != 0`).
+    pub label_location: Option<u8>,
+    /// Numeric format for auto/floating labels (serialized when `labels.kind` is 1 or 2).
+    pub label_num_format: Option<BarLabelNumFormat>,
+    /// Display/auxiliary feature flags (bit 0 = title label, bit 2 = low limit, bit 3 = high limit, bit 4 = target).
+    pub display_flags: u8,
     /// Auxiliary step/enable expression (default `"1"`).
     pub scale_expr: Expr,
+    /// Optional title label + position (`display_flags & 0x01`).
+    pub title_label: Option<(LabelStorage, u16)>,
+    /// Optional low limit expression (`display_flags & 0x04`).
+    pub low_limit_expr: Option<Expr>,
+    /// Optional high limit expression + mode (`display_flags & 0x08`).
+    pub high_limit_expr: Option<(Expr, u16)>,
+    /// Optional target/setpoint expression (`display_flags & 0x10`).
+    pub target_expr: Option<Expr>,
     /// Auxiliary string preceding the color block.
     pub aux_bstr: String,
     /// Color table for plate, frame, bar, and alarm bands (`CColorLibrary`, 7 rows).
@@ -106,6 +168,8 @@ pub struct BarGraph {
     pub security_group: String,
     /// Native style name (e.g., `"BarGraph_0001"`).
     pub style_name: String,
+    /// Optional clipboard native part trailer (present only if extra bytes follow `END_MARK`).
+    pub native_part: Option<NativePart>,
 }
 
 fn expr_var_name(e: &Expr) -> Option<String> {
@@ -136,29 +200,59 @@ impl BarGraph {
         let style_flags = r.u8()?;
         let reserved_hdr = r.u16()?;
         let variable = Expr::parse(&mut r)?;
-        let min_expr = Expr::parse(&mut r)?;
-        let max_expr = Expr::parse(&mut r)?;
+        let (min_expr, max_expr) = if style_flags & 0x01 == 0 {
+            (Expr::parse(&mut r)?, Expr::parse(&mut r)?)
+        } else {
+            (Expr::constant("0", ""), Expr::constant("100", ""))
+        };
         let start_point = r.u16()?;
-        let bar_style = r.u16()?;
+        let base_expr = if style_flags & 0x02 != 0 { Some(Expr::parse(&mut r)?) } else { None };
+        let bar_style = if style_flags & 0x20 != 0 { r.u16()? } else { 0 };
         let display_mode = r.u16()?;
-        let major_divisions = r.u16()?;
-        let major_length_pct = r.u16()?;
-        let major_width = r.u16()?;
-        let scale_flags = r.u8()?;
-        let minor_divisions = r.u16()?;
-        let minor_length_pct = r.u16()?;
-        let minor_width = r.u16()?;
+        let (major_divisions, major_length_pct, major_width, scale_flags) = if style_flags & 0x04 != 0 {
+            (r.u16()?, r.u16()?, r.u16()?, r.u8()?)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let (minor_divisions, minor_length_pct, minor_width) = if style_flags & 0x08 != 0 {
+            (r.u16()?, r.u16()?, r.u16()?)
+        } else {
+            (0, 0, 0)
+        };
         let bar_width_pct = r.u16()?;
-        let indicator_flags = r.u16()?;
-        let scale_extra: [u8; 18] = r.bytes(18)?.try_into().unwrap();
+        let image = ImageInfo::parse(&mut r, save_flags as u32)?;
+        let trans_color_enabled = r.u8()?;
+        let trans_color = r.u32()?;
+        let alarm_flags = r.u8()?;
+        let alarm_exprs = [
+            if alarm_flags & 0x02 != 0 { Some(Expr::parse(&mut r)?) } else { None },
+            if alarm_flags & 0x04 != 0 { Some(Expr::parse(&mut r)?) } else { None },
+            if alarm_flags & 0x08 != 0 { Some(Expr::parse(&mut r)?) } else { None },
+            if alarm_flags & 0x10 != 0 { Some(Expr::parse(&mut r)?) } else { None },
+        ];
         let labels = LabelStorage::parse(&mut r, save_flags as u32)?;
-        let post_label: [u8; 10] = r.bytes(10)?.try_into().unwrap();
+        let label_location = if labels.kind != 0 { Some(r.u8()?) } else { None };
+        let label_num_format = if labels.kind == 1 || labels.kind == 2 {
+            Some(BarLabelNumFormat::parse(&mut r)?)
+        } else {
+            None
+        };
+        let display_flags = r.u8()?;
         let scale_expr = Expr::parse(&mut r)?;
+        let title_label = if display_flags & 0x01 != 0 {
+            Some((LabelStorage::parse(&mut r, save_flags as u32)?, r.u16()?))
+        } else {
+            None
+        };
+        let low_limit_expr = if display_flags & 0x04 != 0 { Some(Expr::parse(&mut r)?) } else { None };
+        let high_limit_expr = if display_flags & 0x08 != 0 { Some((Expr::parse(&mut r)?, r.u16()?)) } else { None };
+        let target_expr = if display_flags & 0x10 != 0 { Some(Expr::parse(&mut r)?) } else { None };
         let aux_bstr = r.bstr()?;
         let colors = ColorBlock::parse(&mut r)?;
         let security_group = r.bstr()?;
         let style_name = r.bstr()?;
         r.expect_u32(END_MARK, "BarGraph END_MARK")?;
+        let native_part = if r.left() > 0 { Some(NativePart::parse(&mut r)?) } else { None };
         if r.left() != 0 {
             return Err(format!("BarGraph: {} trailing bytes at {:#x}", r.left(), r.p));
         }
@@ -171,6 +265,7 @@ impl BarGraph {
             min_expr,
             max_expr,
             start_point,
+            base_expr,
             bar_style,
             display_mode,
             major_divisions,
@@ -181,15 +276,25 @@ impl BarGraph {
             minor_length_pct,
             minor_width,
             bar_width_pct,
-            indicator_flags,
-            scale_extra,
+            image,
+            trans_color_enabled,
+            trans_color,
+            alarm_flags,
+            alarm_exprs,
             labels,
-            post_label,
+            label_location,
+            label_num_format,
+            display_flags,
             scale_expr,
+            title_label,
+            low_limit_expr,
+            high_limit_expr,
+            target_expr,
             aux_bstr,
             colors,
             security_group,
             style_name,
+            native_part,
         })
     }
 
@@ -200,29 +305,82 @@ impl BarGraph {
         w.u8(self.style_flags);
         w.u16(self.reserved_hdr);
         self.variable.write(&mut w);
-        self.min_expr.write(&mut w);
-        self.max_expr.write(&mut w);
+        if self.style_flags & 0x01 == 0 {
+            self.min_expr.write(&mut w);
+            self.max_expr.write(&mut w);
+        }
         w.u16(self.start_point);
-        w.u16(self.bar_style);
+        if let Some(e) = &self.base_expr {
+            if self.style_flags & 0x02 != 0 {
+                e.write(&mut w);
+            }
+        }
+        if self.style_flags & 0x20 != 0 {
+            w.u16(self.bar_style);
+        }
         w.u16(self.display_mode);
-        w.u16(self.major_divisions);
-        w.u16(self.major_length_pct);
-        w.u16(self.major_width);
-        w.u8(self.scale_flags);
-        w.u16(self.minor_divisions);
-        w.u16(self.minor_length_pct);
-        w.u16(self.minor_width);
+        if self.style_flags & 0x04 != 0 {
+            w.u16(self.major_divisions);
+            w.u16(self.major_length_pct);
+            w.u16(self.major_width);
+            w.u8(self.scale_flags);
+        }
+        if self.style_flags & 0x08 != 0 {
+            w.u16(self.minor_divisions);
+            w.u16(self.minor_length_pct);
+            w.u16(self.minor_width);
+        }
         w.u16(self.bar_width_pct);
-        w.u16(self.indicator_flags);
-        w.bytes(&self.scale_extra);
+        self.image.write(&mut w);
+        w.u8(self.trans_color_enabled);
+        w.u32(self.trans_color);
+        w.u8(self.alarm_flags);
+        for (bit, slot) in [(0x02, &self.alarm_exprs[0]), (0x04, &self.alarm_exprs[1]), (0x08, &self.alarm_exprs[2]), (0x10, &self.alarm_exprs[3])] {
+            if self.alarm_flags & bit != 0 {
+                if let Some(e) = slot {
+                    e.write(&mut w);
+                }
+            }
+        }
         self.labels.write(&mut w);
-        w.bytes(&self.post_label);
+        if self.labels.kind != 0 {
+            w.u8(self.label_location.unwrap_or(5));
+        }
+        if self.labels.kind == 1 || self.labels.kind == 2 {
+            self.label_num_format.unwrap_or_else(BarLabelNumFormat::default_vijeo).write(&mut w);
+        }
+        w.u8(self.display_flags);
         self.scale_expr.write(&mut w);
+        if self.display_flags & 0x01 != 0 {
+            if let Some((lbl, pos)) = &self.title_label {
+                lbl.write(&mut w);
+                w.u16(*pos);
+            }
+        }
+        if self.display_flags & 0x04 != 0 {
+            if let Some(e) = &self.low_limit_expr {
+                e.write(&mut w);
+            }
+        }
+        if self.display_flags & 0x08 != 0 {
+            if let Some((e, mode)) = &self.high_limit_expr {
+                e.write(&mut w);
+                w.u16(*mode);
+            }
+        }
+        if self.display_flags & 0x10 != 0 {
+            if let Some(e) = &self.target_expr {
+                e.write(&mut w);
+            }
+        }
         w.bstr(&self.aux_bstr);
         self.colors.write(&mut w);
         w.bstr(&self.security_group);
         w.bstr(&self.style_name);
         w.u32(END_MARK);
+        if let Some(np) = &self.native_part {
+            np.write(&mut w);
+        }
         w.o
     }
 
@@ -254,15 +412,36 @@ impl BarGraph {
         expr_var_name(&self.variable)
     }
 
-    /// All variables referenced in the widget's expressions (`variable`, `min_expr`, `max_expr`, `scale_expr`).
+    /// All variables referenced in the widget's expressions.
     pub fn variables(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for e in [&self.variable, &self.min_expr, &self.max_expr, &self.scale_expr] {
+        let mut push = |e: &Expr| {
             if let Some(v) = expr_var_name(e) {
                 if !out.contains(&v) {
                     out.push(v);
                 }
             }
+        };
+        push(&self.variable);
+        if self.style_flags & 0x01 == 0 {
+            push(&self.min_expr);
+            push(&self.max_expr);
+        }
+        if let Some(e) = &self.base_expr {
+            push(e);
+        }
+        for slot in self.alarm_exprs.iter().flatten() {
+            push(slot);
+        }
+        push(&self.scale_expr);
+        if let Some(e) = &self.low_limit_expr {
+            push(e);
+        }
+        if let Some((e, _)) = &self.high_limit_expr {
+            push(e);
+        }
+        if let Some(e) = &self.target_expr {
+            push(e);
         }
         out
     }
@@ -465,6 +644,31 @@ pub fn replace_bargraph_expressions(node: &mut Node, old: &str, new: &str) -> R<
     };
     let mut hits = 0;
     for e in [&mut bg.variable, &mut bg.min_expr, &mut bg.max_expr, &mut bg.scale_expr] {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if let Some(e) = &mut bg.base_expr {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    for e in bg.alarm_exprs.iter_mut().flatten() {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if let Some(e) = &mut bg.low_limit_expr {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if let Some((e, _)) = &mut bg.high_limit_expr {
+        if e.replace_expr(old, new)? {
+            hits += 1;
+        }
+    }
+    if let Some(e) = &mut bg.target_expr {
         if e.replace_expr(old, new)? {
             hits += 1;
         }

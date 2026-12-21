@@ -12,7 +12,7 @@ use super::action::{Action, Op};
 use super::alarm_summary::{self, AlarmSummary};
 use super::anim::{self, Animation, Kind, Use};
 use super::arc::{self, Arc};
-use super::bargraph::{self, bar_col, BarGraph};
+use super::bargraph::{self, bar_col, BarGraph, BarLabelNumFormat};
 use super::display::{self, Bound, DataDisplay, DisplaySpec};
 use super::expr::Expr;
 use super::hmi::{col, label_kind, ColorBlock, ColorLibrary, LabelInfo, LabelStorage, LanguageData, LanguageDataList, LanguageFont, Row, StateColors, Widget};
@@ -620,6 +620,7 @@ pub fn new_object(
                 min_expr,
                 max_expr,
                 start_point,
+                base_expr: None,
                 bar_style: 3,
                 display_mode: 1,
                 major_divisions: major_divisions.unwrap_or(10),
@@ -630,16 +631,26 @@ pub fn new_object(
                 minor_length_pct: 50,
                 minor_width: 1,
                 bar_width_pct: bar_width_pct.unwrap_or(50),
-                indicator_flags: 1,
-                scale_extra: [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0x08, 0x7B, 0, 0],
+                image: super::hmi::ImageInfo::empty(),
+                trans_color_enabled: 0,
+                trans_color: 0x007B_08FF,
+                alarm_flags: 0,
+                alarm_exprs: [None, None, None, None],
                 labels: gauge_labels_clipboard(),
                 // Native label location: Bottom (4) on horizontal bars, Left (5) on vertical bars.
-                post_label: [if style_flags & 0x10 != 0 { 4 } else { 5 }, 5, 3, 0, 0, 3, 0, 0, 0, 2],
+                label_location: Some(if style_flags & 0x10 != 0 { 4 } else { 5 }),
+                label_num_format: Some(BarLabelNumFormat::default_vijeo()),
+                display_flags: 2,
                 scale_expr: gauge_scale_expr(),
+                title_label: None,
+                low_limit_expr: None,
+                high_limit_expr: None,
+                target_expr: None,
                 aux_bstr: String::new(),
                 colors: gauge_colors(4, plate_c, scale_c, frame_c, bar_c),
                 security_group: String::new(),
                 style_name: style.to_owned(),
+                native_part: None,
             };
             bg.validate_editor().map_err(|e| format!("99027: {e}"))?;
             leaf(bargraph::GUID_BAR_GRAPH, name, rect, &bg.write())
@@ -1712,7 +1723,7 @@ mod tests {
             let n = new_object(&o, "BG1", 0, 0, None, None, None, &panels).unwrap();
             let mut b = BarGraph::parse(n.class_data()).unwrap();
             assert_eq!((b.style_flags, b.start_point), (flags, start));
-            assert_eq!(b.post_label[0], if flags == 0xfc { 4 } else { 5 });
+            assert_eq!(b.label_location, Some(if flags == 0xfc { 4 } else { 5 }));
             assert_eq!(b.bar_direction().as_str().to_lowercase(), direction);
             for point in [0, 1, 2, 3, 4, 5] {
                 b.start_point = point;
